@@ -68,10 +68,16 @@ M0 — завершён (T0.1–T0.8 приняты). Дальше M1.
   проверен тестом.
 
 ## В работе
-- T1.2 — `win`: pipe-сервер, job supervisor, NetGuard, DPAPI, NLM, single instance (исполнитель).
-- T1.3 — `core`: state machine, policy, classifier, scoring (mock-движки) (исполнитель).
+- T1.2 — `win`: pipe-сервер, job supervisor, NetGuard, DPAPI, NLM, single instance (исполнитель; clippy ещё
+  красный в `crates/win` — не коммитить до зелёного).
 
 ## Сделано в M1 (продолжение)
+- T1.3 `core` принято: `scoring` (формула, evaluate_candidate/rank, probe_pass, flaky), `policy` (decide_route,
+  protected, пороги 2 провалов), `orchestrator` (транзакции с NetGuardAction Snapshot/Restore, автоподбор всех
+  кандидатов с ранжированием, health 45с/видео каждый 3-й, ретрай, красный контроль → откат/SafeMode, паузы,
+  сеть/история, CoreEvent → Envelope). 70 тестов core (22 orchestrator), clippy/fmt core зелёные.
+  Решения: оцениваются все кандидаты (ранжирование), средний score по всем прогонам; proxy-фолбэк только Auto
+  и `proxy.available()`; SafeMode-проверка Direct через контрольные пробы.
 - T1.4 `engines` принято: установщик движков (`install_entry`/`install_manifest`, SHA-256+size, `zip` 9.10.1 с
   zip-slip/лимитами, staging+атомарная замена, маркер `.installed`, post-install zapret: `ipset-all.txt` = none,
   `protected-exclude.txt` из `PROTECTED_DOMAINS`), `Fetcher`/`SystemCurlFetcher` (curl.exe, таймауты), DPI-адаптер

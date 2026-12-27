@@ -1,0 +1,2089 @@
+//! Чистая синхронная state machine оркестратора Perehod.
+//!
+//! Оркестратор не знает о WinAPI, процессах, файлах и сети: движок DPI, исполнитель
+//! проб и proxy-подсистема инъектируются через трейты [`DpiEngine`], [`ProbeExecutor`],
+//! [`ProxyStub`]. Время передаётся явно (`now: SystemTime`), поэтому health-цикл,
+//! пауза и история детерминированно тестируются с mock-зависимостями.
+//!
+//! Основные инварианты:
+//! - fail-open: при любом сбое старта/проб сервисы возвращаются в Direct (или `Failed`
+//!   с фактическим трафиком напрямую);
+//! - protected-сервисы никогда не попадают под DPI и всегда проверяются как контрольные;
+//! - транзакция переключения: снапшот NetGuard → остановка старого → проверка чистоты
+//!   (`running_strategy() == None`) → старт → пробы (3 прогона) → коммит/откат;
+//! - красная контрольная проба → немедленный откат без коммита стратегии;
+//! - `Paused` не запускает пробы и не меняет маршруты; истечение/`resume` → перевалидация;
+//! - `SafeMode` останавливает движок, переводит сервисы в Direct и выставляется только
+//!   если Direct-проверка контрольных проб после отката провалилась.
+//!
+//! События для IPC/лога копятся в очереди и забираются [`Orchestrator::drain_events`];
+//! запросы к NetGuard (snapshot/restore) — отдельно в [`Orchestrator::drain_netguard_actions`].
+//! Демон транслирует `CoreEvent` в IPC-события через [`CoreEvent::to_envelope`] (или
+//! `method`/`topic`), а действия NetGuard передаёт в `crates/win::netguard` до/после
+//! соответствующих вызовов оркестратора.
+
+use std::collections::BTreeMap;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use perehod_common::ipc::events;
+use perehod_common::{
+    Config, CoreState, Envelope, HealthSummary, LogEvent, LogLevel, Mode, ProbeClass, ProbeDef,
+    ProbeKind, ProbeResult, ProbeResultEvent, ServiceConfig, ServiceDef, ServiceHistory,
+    ServiceRoute, ServiceRuntime, ServiceStateView, ServiceStatusEvent, State, StateEvent,
+    StrategyProfile, SubscribeTopic, ToastEvent, ToastLevel,
+};
+use thiserror::Error;
+
+use crate::policy::{
+    should_trip_control_failure, strategy_covers_all, strategy_covers_service, strategy_is_bad,
+    CONTROL_FAILURE_THRESHOLD,
+};
+use crate::scoring::{
+    evaluate_candidate, is_bad_for_network, probe_pass, ranked_candidates, CandidateRun,
+    CandidateVerdict, RunProbe, SCORING_RUNS,
+};
+
+/// Период health-цикла в секундах (45 с).
+pub const HEALTH_INTERVAL_SECS: u64 = 45;
+
+/// Каждый N-й цикл health включает тяжёлую пробу `youtube_video`.
+pub const HEALTH_VIDEO_EVERY: u32 = 3;
+
+/// Целевой компонент для [`LogEvent::target`].
+pub const LOG_TARGET: &str = "core.orchestrator";
+
+/// Типизированная ошибка движка DPI (запуск/остановка).
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+pub enum EngineError {
+    /// Не удалось скомпилировать/запустить стратегию.
+    #[error("не удалось запустить движок: {0}")]
+    Start(String),
+    /// Не удалось остановить/убрать процесс движка.
+    #[error("не удалось остановить движок: {0}")]
+    Stop(String),
+    /// Движок недоступен/не установлен.
+    #[error("движок недоступен: {0}")]
+    Unavailable(String),
+}
+
+/// Ошибка вызова API оркестратора.
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+pub enum OrchestratorError {
+    /// Запрошен неизвестный сервис.
+    #[error("сервис «{id}» не найден")]
+    UnknownService {
+        /// Идентификатор сервиса.
+        id: String,
+    },
+}
+
+/// Абстракция DPI-движка (в daemon — адаптер `winws2`).
+pub trait DpiEngine {
+    /// Запускает стратегию; `Ok(())` означает, что процесс жив и готов.
+    fn start(&mut self, strategy_id: &str) -> Result<(), EngineError>;
+    /// Останавливает движок; идемпотентно.
+    fn stop(&mut self) -> Result<(), EngineError>;
+    /// Идентификатор запущенной стратегии (`None`, если движок остановлен).
+    fn running_strategy(&self) -> Option<&str>;
+}
+
+/// Абстракция исполнения проб (в daemon — реальные зонды с таймаутами).
+pub trait ProbeExecutor {
+    /// Выполняет одну пробу сервиса и возвращает результат.
+    fn run(&mut self, service_id: &str, probe: &ProbeDef) -> ProbeResult;
+}
+
+/// Минимальная заготовка proxy-подсистемы (M2: sing-box/VPN-фолбэк).
+pub trait ProxyStub {
+    /// Настроена ли подписка и готов ли proxy-фолбэк.
+    fn available(&self) -> bool;
+    /// Имя группы/подписки для [`ServiceRuntime::Proxy`] (`None` → «subscription»).
+    fn group(&self) -> Option<&str>;
+}
+
+/// Событие оркестратора для IPC/лога (соответствует событиям из `docs/formats.md` §11).
+#[derive(Debug, Clone, PartialEq)]
+pub enum CoreEvent {
+    /// Изменилось runtime-состояние ядра или режим (`state`).
+    State(StateEvent),
+    /// Изменился runtime сервиса (`service_status`).
+    ServiceStatus(ServiceStatusEvent),
+    /// Результат выполненной пробы (`probe_result`).
+    ProbeResult(ProbeResultEvent),
+    /// Лог-сообщение без секретов (`log`).
+    Log(LogEvent),
+    /// Всплывающее уведомление для UI (`toast`).
+    Toast(ToastEvent),
+}
+
+impl CoreEvent {
+    /// Имя IPC-события (`state`, `service_status`, `probe_result`, `log`, `toast`).
+    pub fn method(&self) -> &'static str {
+        match self {
+            Self::State(_) => events::STATE,
+            Self::ServiceStatus(_) => events::SERVICE_STATUS,
+            Self::ProbeResult(_) => events::PROBE_RESULT,
+            Self::Log(_) => events::LOG,
+            Self::Toast(_) => events::TOAST,
+        }
+    }
+
+    /// Тема подписки IPC, которой соответствует событие.
+    pub fn topic(&self) -> SubscribeTopic {
+        match self {
+            Self::State(_) => SubscribeTopic::State,
+            Self::ServiceStatus(_) => SubscribeTopic::ServiceStatus,
+            Self::ProbeResult(_) => SubscribeTopic::ProbeResult,
+            Self::Log(_) => SubscribeTopic::Log,
+            Self::Toast(_) => SubscribeTopic::Toast,
+        }
+    }
+
+    /// Сериализует событие в IPC-конверт `evt` с заданным идентификатором.
+    pub fn to_envelope(&self, id: impl Into<String>) -> Result<Envelope, serde_json::Error> {
+        let params = match self {
+            Self::State(event) => serde_json::to_value(event)?,
+            Self::ServiceStatus(event) => serde_json::to_value(event)?,
+            Self::ProbeResult(event) => serde_json::to_value(event)?,
+            Self::Log(event) => serde_json::to_value(event)?,
+            Self::Toast(event) => serde_json::to_value(event)?,
+        };
+        Ok(Envelope::event(id, self.method(), params))
+    }
+}
+
+/// Действие, которое daemon должен выполнить через NetGuard (`crates/win`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NetGuardAction {
+    /// Снять снапшот состояния сети/служб перед первым запуском DPI-движка.
+    Snapshot,
+    /// Восстановить состояние сети/служб после окончательного ухода на Direct/proxy.
+    Restore,
+}
+
+/// Итог автоподбора (`pick_and_enable_strategy` / переподбора из health).
+#[derive(Debug, Clone, PartialEq)]
+pub enum PickOutcome {
+    /// Стратегия выбрана и закоммичена; движок запущен с ней.
+    Dpi {
+        /// Идентификатор выбранной стратегии.
+        strategy_id: String,
+        /// Итоговый score выбранного кандидата.
+        score: f64,
+    },
+    /// DPI-кандидаты кончились, сервисы уведены в proxy-фолбэк.
+    ProxyFallback {
+        /// Сервисы, переведённые в [`ServiceRuntime::Proxy`].
+        services: Vec<String>,
+    },
+    /// DPI-кандидаты кончились, proxy недоступен/запрещён: сервисы в `Failed`, трафик Direct.
+    Failed {
+        /// Сервисы, оставшиеся без обхода (в `Failed` + Direct).
+        services: Vec<String>,
+        /// Безопасная причина.
+        reason: String,
+    },
+    /// Транзакция отменена, восстановлено предыдущее рабочее состояние.
+    RolledBack {
+        /// Восстановленная предыдущая стратегия (`None` — прямое состояние).
+        strategy_id: Option<String>,
+        /// Причина отката.
+        reason: String,
+    },
+    /// Подбор не выполнялся (пауза, SafeMode, Off, нет целей).
+    Skipped {
+        /// Причина пропуска.
+        reason: String,
+    },
+}
+
+/// Результат одного тика health-монитора.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HealthTickResult {
+    /// Тик пропущен (пауза, SafeMode, Off, интервал не истёк, нет активной стратегии).
+    Skipped(&'static str),
+    /// Проверка зелёная (возможно, после успешного ретрая).
+    Healthy {
+        /// Был ли провал, исправленный немедленным ретраем.
+        recovered_after_retry: bool,
+    },
+    /// Провал после ретрая; применено действие (запись в историю/ре-подбор/откат).
+    Unhealthy {
+        /// Класс сбоя.
+        class: ProbeClass,
+    },
+    /// Включён аварийный режим (после 2 провалов контроля и плохого Direct).
+    SafeMode {
+        /// Класс сбоя, приведшего к SafeMode.
+        class: ProbeClass,
+    },
+}
+
+/// Оркестратор Perehod: policy, state machine, автоподбор, health, история.
+pub struct Orchestrator<D, P, X>
+where
+    D: DpiEngine,
+    P: ProbeExecutor,
+    X: ProxyStub,
+{
+    config: Config,
+    services: Vec<ServiceDef>,
+    profiles: Vec<StrategyProfile>,
+    state: State,
+    core_state: CoreState,
+    runtimes: BTreeMap<String, ServiceRuntime>,
+    active_strategy: Option<String>,
+    engine: D,
+    probes: P,
+    proxy: X,
+    events: Vec<CoreEvent>,
+    netguard_actions: Vec<NetGuardAction>,
+    netguard_active: bool,
+    health: HealthSummary,
+    health_cycle: u32,
+    last_health_at: Option<SystemTime>,
+    control_streak: u32,
+    target_streaks: BTreeMap<(String, String), u32>,
+    paused_until: Option<SystemTime>,
+    paused_reason: String,
+}
+
+impl<D, P, X> Orchestrator<D, P, X>
+where
+    D: DpiEngine,
+    P: ProbeExecutor,
+    X: ProxyStub,
+{
+    /// Создаёт оркестратор.
+    ///
+    /// Начальные маршруты: выключенные сервисы — `Disabled`, остальные — `Direct`
+    /// (fail-open до первого автоподбора). `CoreState` — `Off` при `config.mode == Off`,
+    /// иначе `Active`. `engine.running_strategy()` не проверяется и не меняется: движок
+    /// должен быть либо остановлен, либо передан для последующей транзакции.
+    pub fn new(
+        config: Config,
+        services: Vec<ServiceDef>,
+        profiles: Vec<StrategyProfile>,
+        state: State,
+        engine: D,
+        probes: P,
+        proxy: X,
+    ) -> Self {
+        let core_state = if config.mode == Mode::Off {
+            CoreState::Off
+        } else {
+            CoreState::Active
+        };
+        let mut orchestrator = Self {
+            config,
+            services,
+            profiles,
+            state,
+            core_state,
+            runtimes: BTreeMap::new(),
+            active_strategy: None,
+            engine,
+            probes,
+            proxy,
+            events: Vec::new(),
+            netguard_actions: Vec::new(),
+            netguard_active: false,
+            health: HealthSummary {
+                healthy: true,
+                last_check_at: None,
+                last_failure: None,
+            },
+            health_cycle: 0,
+            last_health_at: None,
+            control_streak: 0,
+            target_streaks: BTreeMap::new(),
+            paused_until: None,
+            paused_reason: String::new(),
+        };
+        let services_snapshot = orchestrator.services.clone();
+        for service in &services_snapshot {
+            let cfg = orchestrator.effective_service_config(service);
+            let runtime = if cfg.enabled {
+                ServiceRuntime::Direct
+            } else {
+                ServiceRuntime::Disabled
+            };
+            orchestrator.runtimes.insert(service.id.clone(), runtime);
+        }
+        orchestrator
+    }
+
+    /// Текущая конфигурация (включая изменения `set_mode`/`set_service`).
+    pub fn config(&self) -> &Config {
+        &self.config
+    }
+
+    /// Персистентное состояние (`last_mode`, `network.fingerprint` и история по сети).
+    pub fn state(&self) -> &State {
+        &self.state
+    }
+
+    /// Текущий режим пользователя.
+    pub fn mode(&self) -> Mode {
+        self.config.mode
+    }
+
+    /// Runtime-состояние ядра.
+    pub fn core_state(&self) -> &CoreState {
+        &self.core_state
+    }
+
+    /// Активная DPI-стратегия (если движок запущен с ней).
+    pub fn active_strategy(&self) -> Option<&str> {
+        self.active_strategy.as_deref()
+    }
+
+    /// Runtime-состояние сервиса по id.
+    pub fn service_runtime(&self, service_id: &str) -> Option<&ServiceRuntime> {
+        self.runtimes.get(service_id)
+    }
+
+    /// Срез сервиса для IPC `get_state`/`set_service`.
+    pub fn service_view(&self, service_id: &str) -> Option<ServiceStateView> {
+        let service = self.service(service_id)?;
+        let cfg = self.effective_service_config(service);
+        let runtime = self.runtimes.get(service_id).cloned().unwrap_or_default();
+        Some(ServiceStateView {
+            id: service_id.to_owned(),
+            enabled: cfg.enabled,
+            route: cfg.route,
+            runtime,
+        })
+    }
+
+    /// Срезы всех сервисов в порядке seed/конфигурации.
+    pub fn service_views(&self) -> Vec<ServiceStateView> {
+        self.services
+            .iter()
+            .filter_map(|service| self.service_view(&service.id))
+            .collect()
+    }
+
+    /// Сводка здоровья для IPC `get_state`.
+    pub fn health_summary(&self) -> HealthSummary {
+        self.health.clone()
+    }
+
+    /// Забирает накопленные события (очищая очередь).
+    pub fn drain_events(&mut self) -> Vec<CoreEvent> {
+        std::mem::take(&mut self.events)
+    }
+
+    /// Забирает накопленные действия NetGuard (snapshot/restore).
+    pub fn drain_netguard_actions(&mut self) -> Vec<NetGuardAction> {
+        std::mem::take(&mut self.netguard_actions)
+    }
+
+    /// Время окончания паузы, если пауза активна.
+    pub fn paused_until(&self) -> Option<SystemTime> {
+        self.paused_until
+    }
+
+    /// Доступ к инъектированному DPI-движку (для диагностики/тестов).
+    pub fn dpi_engine(&self) -> &D {
+        &self.engine
+    }
+
+    /// Изменяемый доступ к DPI-движку (для тестовых сценариев).
+    pub fn dpi_engine_mut(&mut self) -> &mut D {
+        &mut self.engine
+    }
+
+    /// Доступ к инъектированному исполнителю проб.
+    pub fn probe_executor(&self) -> &P {
+        &self.probes
+    }
+
+    /// Изменяемый доступ к исполнителю проб.
+    pub fn probe_executor_mut(&mut self) -> &mut P {
+        &mut self.probes
+    }
+
+    /// Доступ к proxy-заготовке.
+    pub fn proxy_stub(&self) -> &X {
+        &self.proxy
+    }
+
+    /// История стратегий сервиса для текущей сети.
+    pub fn history_for(&self, service_id: &str) -> Option<&ServiceHistory> {
+        self.state.network.history.get(service_id)
+    }
+
+    /// Устанавливает режим (`auto`/`dpi`/`off`).
+    ///
+    /// `Off` немедленно останавливает движок, сбрасывает паузу и переводит включённые
+    /// сервисы в `Direct`, `CoreState` → `Off`. `Auto`/`Dpi` выводят ядро из `Off`/
+    /// `SafeMode` в `Active` (из `Paused` пауза сохраняется), но не запускают автоподбор:
+    /// для него нужно вызвать [`Orchestrator::pick_and_enable_strategy`]. В режиме `Dpi`
+    /// существующие proxy-маршруты переводятся в `Failed` (VPN в этом режиме отключён).
+    pub fn set_mode(&mut self, mode: Mode) {
+        let previous_mode = self.config.mode;
+        self.config.mode = mode;
+        self.state.last_mode = mode;
+        match mode {
+            Mode::Off => {
+                let _ = self.stop_engine_clean();
+                self.active_strategy = None;
+                self.restore_netguard_if_active();
+                self.paused_until = None;
+                self.paused_reason.clear();
+                self.reset_health_trackers();
+                self.health.healthy = true;
+                self.health.last_failure = None;
+                let was_state = self.core_state.clone();
+                self.core_state = CoreState::Off;
+                let service_cfgs: Vec<(String, bool)> = self
+                    .services
+                    .iter()
+                    .map(|service| {
+                        (
+                            service.id.clone(),
+                            self.effective_service_config(service).enabled,
+                        )
+                    })
+                    .collect();
+                for (id, enabled) in service_cfgs {
+                    let runtime = if enabled {
+                        ServiceRuntime::Direct
+                    } else {
+                        ServiceRuntime::Disabled
+                    };
+                    self.set_runtime(&id, runtime);
+                }
+                if previous_mode != mode || was_state != CoreState::Off {
+                    self.emit_state_event();
+                    self.log(
+                        LogLevel::Info,
+                        "режим выключен (Off): движок остановлен, сервисы Direct",
+                    );
+                }
+            }
+            Mode::Auto | Mode::Dpi => {
+                let mut state_changed = false;
+                match &self.core_state {
+                    CoreState::Off | CoreState::SafeMode => {
+                        self.core_state = CoreState::Active;
+                        state_changed = true;
+                    }
+                    CoreState::Active | CoreState::Paused { .. } => {}
+                }
+                if mode == Mode::Dpi {
+                    let proxy_ids: Vec<String> = self
+                        .runtimes
+                        .iter()
+                        .filter(|(_, runtime)| matches!(runtime, ServiceRuntime::Proxy { .. }))
+                        .map(|(id, _)| id.clone())
+                        .collect();
+                    for id in proxy_ids {
+                        self.set_runtime(
+                            &id,
+                            ServiceRuntime::Failed {
+                                reason: "режим «Только DPI»: VPN отключён".to_owned(),
+                            },
+                        );
+                    }
+                }
+                if state_changed || previous_mode != mode {
+                    self.emit_state_event();
+                    let mode_name = mode.as_str();
+                    self.log(LogLevel::Info, format!("режим: {mode_name}"));
+                }
+            }
+        }
+    }
+
+    /// Меняет настройки сервиса (включение/маршрут) и пересчитывает его runtime.
+    ///
+    /// Protected-сервис всегда получает `Direct`. Включение сервиса с маршрутом,
+    /// требующим DPI, при уже активной покрывающей стратегии сразу подключает его к ней;
+    /// иначе сервис остаётся в `Direct` до вызова автоподбора. Если после изменения
+    /// не осталось ни одного `Dpi`-маршрута, движок останавливается.
+    pub fn set_service(
+        &mut self,
+        id: &str,
+        enabled: Option<bool>,
+        route: Option<ServiceRoute>,
+    ) -> Result<ServiceStateView, OrchestratorError> {
+        let service = self
+            .service(id)
+            .cloned()
+            .ok_or_else(|| OrchestratorError::UnknownService { id: id.to_owned() })?;
+        let mut cfg = self.effective_service_config(&service);
+        if let Some(enabled) = enabled {
+            cfg.enabled = enabled;
+        }
+        if let Some(route) = route {
+            cfg.route = route;
+        }
+        self.config.services.insert(id.to_owned(), cfg.clone());
+        let new_runtime = self.compute_runtime_for_service(&service, &cfg);
+        if self.set_runtime(id, new_runtime.clone()) {
+            let enabled_text = cfg.enabled;
+            let route_name = cfg.route.as_str();
+            let runtime_text = runtime_label(&new_runtime);
+            self.log(
+                LogLevel::Info,
+                format!(
+                    "сервис «{id}»: enabled={enabled_text}, route={route_name}, runtime={runtime_text}"
+                ),
+            );
+        }
+        if self.active_strategy.is_some()
+            && !self
+                .runtimes
+                .values()
+                .any(|runtime| matches!(runtime, ServiceRuntime::Dpi { .. }))
+        {
+            let _ = self.stop_engine_clean();
+            self.active_strategy = None;
+            self.restore_netguard_if_active();
+            self.log(
+                LogLevel::Info,
+                "активных DPI-сервисов не осталось — движок остановлен",
+            );
+        }
+        let runtime = self.runtimes.get(id).cloned().unwrap_or(new_runtime);
+        Ok(ServiceStateView {
+            id: id.to_owned(),
+            enabled: cfg.enabled,
+            route: cfg.route,
+            runtime,
+        })
+    }
+
+    /// Ставит паузу на `minutes` минут (`0` — снять паузу); причина «user».
+    ///
+    /// Во время паузы health не запускает пробы и не меняет маршруты; маршруты и движок
+    /// сохраняются как есть. После истечения срока или [`Orchestrator::resume`] выполняется
+    /// немедленная перевалидация (health-цикл вне интервала).
+    pub fn pause(&mut self, minutes: u32, now: SystemTime) {
+        if minutes == 0 {
+            let _ = self.resume(now);
+        } else {
+            self.pause_with_reason(minutes, "user", now);
+        }
+    }
+
+    /// Ставит паузу на `minutes` минут с указанной причиной (`0` — снять паузу).
+    pub fn pause_with_reason(&mut self, minutes: u32, reason: &str, now: SystemTime) {
+        if minutes == 0 {
+            let _ = self.resume(now);
+            return;
+        }
+        let seconds = u64::from(minutes).saturating_mul(60);
+        let until = now.checked_add(Duration::from_secs(seconds)).unwrap_or(now);
+        self.apply_pause(until, reason);
+    }
+
+    /// Ставит паузу до момента `until`; если `until <= now`, пауза не ставится (resume).
+    pub fn pause_until(&mut self, until: SystemTime, reason: &str, now: SystemTime) {
+        if until <= now {
+            let _ = self.resume(now);
+            return;
+        }
+        self.apply_pause(until, reason);
+    }
+
+    /// Снимает паузу и немедленно перевалидирует активную стратегию.
+    ///
+    /// Возвращает результат перевалидации; если паузы не было — `Skipped("не на паузе")`.
+    pub fn resume(&mut self, now: SystemTime) -> HealthTickResult {
+        if !matches!(self.core_state, CoreState::Paused { .. }) {
+            return HealthTickResult::Skipped("не на паузе");
+        }
+        self.clear_pause();
+        self.emit_state_event();
+        self.log(LogLevel::Info, "пауза снята — перевалидация");
+        self.run_health_cycle(now)
+    }
+
+    /// Список DPI-кандидатов в порядке seed, покрывающих целевые сервисы и не помеченных
+    /// «плохими» для этой сети.
+    ///
+    /// Пустой срез `target_services` означает все включённые не-protected сервисы с
+    /// маршрутом `auto`/`dpi`.
+    pub fn eligible_candidates(&self, target_services: &[String]) -> Vec<String> {
+        let targets = self.resolve_targets(target_services);
+        self.eligible_candidates_for(&targets)
+    }
+
+    /// Полный автоподбор и включение DPI-стратегии.
+    ///
+    /// Транзакция: снять снапшот NetGuard (если ещё не снят) → остановить старый движок →
+    /// для каждого кандидата в порядке seed (или в порядке `candidate_ids`): старт →
+    /// [`SCORING_RUNS`] прогонов целевых проб и контрольных проб всех protected-сервисов
+    /// → вердикт. Красная контрольная проба прерывает подбор немедленно (откат без
+    /// коммита). Кандидаты, провалившие цель, получают инкремент счётчика провалов
+    /// подряд; после 2 подряд помечаются «плохими для этой сети» в `state.network.history`.
+    /// Лучший кандидат (`passed && !flaky`, максимум score, при равенстве — порядок seed)
+    /// запускается и коммитится (маршруты `Dpi`, `best_strategy` в истории).
+    ///
+    /// Если кандидатов нет или все провалились: при наличии рабочей предыдущей стратегии
+    /// (не помеченной плохой и не провалившейся в этом подборе) она восстанавливается;
+    /// иначе сервисы с `proxy_fallback` уводятся в proxy (если подписка доступна и режим
+    /// не «Только DPI»), остальные получают `Failed` + трафик Direct.
+    ///
+    /// `candidate_ids = None` — все подходящие профили из переданных в `new` в порядке seed.
+    /// Во время паузы/SafeMode/Off или при отсутствии целей возвращается `Skipped`.
+    pub fn pick_and_enable_strategy(
+        &mut self,
+        target_services: &[String],
+        candidate_ids: Option<&[String]>,
+        now: SystemTime,
+    ) -> PickOutcome {
+        if matches!(self.core_state, CoreState::Paused { .. }) {
+            return PickOutcome::Skipped {
+                reason: "пауза".to_owned(),
+            };
+        }
+        if matches!(self.core_state, CoreState::SafeMode) {
+            return PickOutcome::Skipped {
+                reason: "SafeMode".to_owned(),
+            };
+        }
+        if matches!(self.core_state, CoreState::Off) || self.config.mode == Mode::Off {
+            return PickOutcome::Skipped {
+                reason: "режим выключен".to_owned(),
+            };
+        }
+        let targets = self.resolve_targets(target_services);
+        if targets.is_empty() {
+            return PickOutcome::Skipped {
+                reason: "нет активных сервисов для DPI".to_owned(),
+            };
+        }
+        let candidates = match candidate_ids {
+            None => self.eligible_candidates_for(&targets),
+            Some(list) => {
+                let mut result = Vec::new();
+                for id in list {
+                    if result.contains(id) {
+                        continue;
+                    }
+                    let Some(profile) = self.profile(id) else {
+                        let entry = id.clone();
+                        self.log(
+                            LogLevel::Warn,
+                            format!("автоподбор: неизвестный профиль «{entry}» пропущен"),
+                        );
+                        continue;
+                    };
+                    let covers = strategy_covers_all(profile, &targets);
+                    if !covers {
+                        let entry = id.clone();
+                        self.log(
+                            LogLevel::Info,
+                            format!("автоподбор: профиль «{entry}» не покрывает целевые сервисы — пропущен"),
+                        );
+                        continue;
+                    }
+                    if strategy_is_bad(&self.state.network.history, id, &targets) {
+                        let entry = id.clone();
+                        self.log(
+                            LogLevel::Info,
+                            format!(
+                                "автоподбор: профиль «{entry}» помечен плохим для сети — пропущен"
+                            ),
+                        );
+                        continue;
+                    }
+                    result.push(id.clone());
+                }
+                result
+            }
+        };
+        self.run_pick(&targets, &candidates, now, "автоподбор")
+    }
+
+    /// Помечает стратегию «плохой для этой сети» для сервиса (обновляет историю).
+    ///
+    /// Повторная пометка идемпотентна; `best_strategy` очищается, если совпадала.
+    pub fn mark_strategy_bad(&mut self, service_id: &str, strategy_id: &str) {
+        let newly_bad = {
+            let entry = self
+                .state
+                .network
+                .history
+                .entry(service_id.to_owned())
+                .or_default();
+            let already = entry.bad_strategies.iter().any(|bad| bad == strategy_id);
+            if !already {
+                entry.bad_strategies.push(strategy_id.to_owned());
+            }
+            if entry.best_strategy.as_deref() == Some(strategy_id) {
+                entry.best_strategy = None;
+            }
+            !already
+        };
+        if newly_bad {
+            self.log(
+                LogLevel::Warn,
+                format!(
+                    "стратегия «{strategy_id}» помечена плохой для сервиса «{service_id}» на этой сети"
+                ),
+            );
+        }
+    }
+
+    /// Health-тик (вызывать периодически; период — [`HEALTH_INTERVAL_SECS`]).
+    ///
+    /// - В `Paused`: до истечения `until` ничего не делает; после — снимает паузу и
+    ///   перевалидирует активную стратегию.
+    /// - В `SafeMode`: раз в 45 с проверяет Direct контрольными пробами и выходит из
+    ///   SafeMode при успехе.
+    /// - В `Active`: не чаще раза в 45 с выполняет лёгкие пробы активных DPI-целей и
+    ///   всех protected-сервисов; каждый 3-й цикл включает `youtube_video`. Провал пробы
+    ///   → один немедленный ретрай. 2 провала контроля подряд → откат стратегии
+    ///   (движок стоп, сервисы Direct) + проверка Direct (провал → SafeMode). 2 провала
+    ///   цели подряд на стратегии → стратегия помечается плохой + переподбор/фолбэк.
+    pub fn health_tick(&mut self, now: SystemTime) -> HealthTickResult {
+        if matches!(self.core_state, CoreState::Paused { .. }) {
+            let expired = match self.paused_until {
+                Some(until) => now >= until,
+                None => true,
+            };
+            if !expired {
+                return HealthTickResult::Skipped("пауза");
+            }
+            self.clear_pause();
+            self.emit_state_event();
+            self.log(LogLevel::Info, "пауза истекла — перевалидация");
+            return self.run_health_cycle(now);
+        }
+        if matches!(self.core_state, CoreState::SafeMode) {
+            return self.safe_mode_tick(now);
+        }
+        if matches!(self.core_state, CoreState::Off) {
+            return HealthTickResult::Skipped("режим выключен");
+        }
+        if let Some(last) = self.last_health_at {
+            if !interval_elapsed(last, now, HEALTH_INTERVAL_SECS) {
+                return HealthTickResult::Skipped("интервал health не истёк");
+            }
+        }
+        self.run_health_cycle(now)
+    }
+
+    /// Принудительно останавливает обход: движок стоп, включённые сервисы `Direct`,
+    /// `CoreState` → `Off`, пауза сбрасывается. `config.mode` не меняется.
+    pub fn force_direct(&mut self) {
+        let _ = self.stop_engine_clean();
+        self.active_strategy = None;
+        self.restore_netguard_if_active();
+        self.paused_until = None;
+        self.paused_reason.clear();
+        self.reset_health_trackers();
+        self.health.healthy = true;
+        self.health.last_failure = None;
+        self.core_state = CoreState::Off;
+        let service_cfgs: Vec<(String, bool)> = self
+            .services
+            .iter()
+            .map(|service| {
+                (
+                    service.id.clone(),
+                    self.effective_service_config(service).enabled,
+                )
+            })
+            .collect();
+        for (id, enabled) in service_cfgs {
+            let runtime = if enabled {
+                ServiceRuntime::Direct
+            } else {
+                ServiceRuntime::Disabled
+            };
+            self.set_runtime(&id, runtime);
+        }
+        self.emit_state_event();
+        self.log(
+            LogLevel::Info,
+            "принудительный переход в Direct: движок остановлен",
+        );
+    }
+
+    /// Синоним [`Orchestrator::force_direct`] для явной остановки всего обхода.
+    pub fn stop_all(&mut self) {
+        self.force_direct();
+    }
+
+    /// Реакция на смену сети: сбрасывает активную стратегию/движок в Direct, обновляет
+    /// отпечаток сети и очищает историю (для нового отпечатка истории нет).
+    ///
+    /// `CoreState` (Active/Paused/Off/SafeMode) не меняется; для нового отпечатка
+    /// вызывающий может подложить сохранённую историю через
+    /// [`Orchestrator::on_network_change_with_history`] и запустить автоподбор.
+    pub fn on_network_change(&mut self, new_fingerprint: &str) {
+        if self.state.network.fingerprint == new_fingerprint {
+            return;
+        }
+        self.reset_for_network_switch(new_fingerprint, BTreeMap::new());
+    }
+
+    /// То же, что [`Orchestrator::on_network_change`], но с готовой историей стратегий
+    /// нового отпечатка сети (её ведёт/подкладывает вызывающий).
+    ///
+    /// Если отпечаток совпадает с текущим, активный обход не сбрасывается — только
+    /// заменяется история.
+    pub fn on_network_change_with_history(
+        &mut self,
+        new_fingerprint: &str,
+        history: BTreeMap<String, ServiceHistory>,
+    ) {
+        if self.state.network.fingerprint == new_fingerprint {
+            self.state.network.history = history;
+            self.log(
+                LogLevel::Info,
+                "история стратегий для текущей сети обновлена",
+            );
+            return;
+        }
+        self.reset_for_network_switch(new_fingerprint, history);
+    }
+}
+
+// --- Внутренняя реализация ---------------------------------------------------------------
+
+impl<D, P, X> Orchestrator<D, P, X>
+where
+    D: DpiEngine,
+    P: ProbeExecutor,
+    X: ProxyStub,
+{
+    fn service(&self, id: &str) -> Option<&ServiceDef> {
+        self.services.iter().find(|service| service.id == id)
+    }
+
+    fn profile(&self, id: &str) -> Option<&StrategyProfile> {
+        self.profiles.iter().find(|profile| profile.id == id)
+    }
+
+    fn effective_service_config(&self, service: &ServiceDef) -> ServiceConfig {
+        self.config
+            .services
+            .get(&service.id)
+            .cloned()
+            .unwrap_or(ServiceConfig {
+                enabled: service.enabled_default,
+                route: ServiceRoute::Auto,
+            })
+    }
+
+    fn compute_runtime_for_service(
+        &self,
+        service: &ServiceDef,
+        cfg: &ServiceConfig,
+    ) -> ServiceRuntime {
+        if !cfg.enabled {
+            return ServiceRuntime::Disabled;
+        }
+        if service.policy.protected {
+            return ServiceRuntime::Direct;
+        }
+        if matches!(self.core_state, CoreState::Off | CoreState::SafeMode)
+            || self.config.mode == Mode::Off
+        {
+            return ServiceRuntime::Direct;
+        }
+        match cfg.route {
+            ServiceRoute::Direct => ServiceRuntime::Direct,
+            ServiceRoute::Telegram => ServiceRuntime::Failed {
+                reason: "Telegram-мост недоступен".to_owned(),
+            },
+            ServiceRoute::Vpn => {
+                if self.config.mode != Mode::Dpi
+                    && self.proxy.available()
+                    && !matches!(self.core_state, CoreState::Paused { .. })
+                {
+                    let group = self.proxy.group().unwrap_or("subscription").to_owned();
+                    ServiceRuntime::Proxy { group }
+                } else {
+                    ServiceRuntime::Failed {
+                        reason: "VPN-подписка недоступна".to_owned(),
+                    }
+                }
+            }
+            ServiceRoute::Auto | ServiceRoute::Dpi => {
+                if matches!(self.core_state, CoreState::Paused { .. }) {
+                    return ServiceRuntime::Direct;
+                }
+                if let Some(strategy_id) = &self.active_strategy {
+                    if self.engine.running_strategy() == Some(strategy_id.as_str()) {
+                        if let Some(profile) = self.profile(strategy_id) {
+                            if strategy_covers_service(profile, &service.id) {
+                                return ServiceRuntime::Dpi {
+                                    strategy_id: strategy_id.clone(),
+                                };
+                            }
+                        }
+                    }
+                }
+                ServiceRuntime::Direct
+            }
+        }
+    }
+
+    fn emit_state_event(&mut self) {
+        self.events.push(CoreEvent::State(StateEvent {
+            core_state: self.core_state.clone(),
+            mode: self.config.mode,
+        }));
+    }
+
+    fn set_runtime(&mut self, service_id: &str, runtime: ServiceRuntime) -> bool {
+        let changed = self
+            .runtimes
+            .get(service_id)
+            .map(|current| current != &runtime)
+            .unwrap_or(true);
+        if changed {
+            self.runtimes.insert(service_id.to_owned(), runtime.clone());
+            self.events
+                .push(CoreEvent::ServiceStatus(ServiceStatusEvent {
+                    id: service_id.to_owned(),
+                    runtime,
+                }));
+        }
+        changed
+    }
+
+    fn log(&mut self, level: LogLevel, message: impl Into<String>) {
+        self.events.push(CoreEvent::Log(LogEvent {
+            level,
+            target: LOG_TARGET.to_owned(),
+            message: message.into(),
+        }));
+    }
+
+    fn toast(&mut self, level: ToastLevel, text: impl Into<String>) {
+        self.events.push(CoreEvent::Toast(ToastEvent {
+            level,
+            text: text.into(),
+        }));
+    }
+
+    fn ensure_netguard_snapshot(&mut self) {
+        if !self.netguard_active {
+            self.netguard_actions.push(NetGuardAction::Snapshot);
+            self.netguard_active = true;
+        }
+    }
+
+    fn restore_netguard_if_active(&mut self) {
+        if self.netguard_active {
+            self.netguard_actions.push(NetGuardAction::Restore);
+            self.netguard_active = false;
+        }
+    }
+
+    fn reset_health_trackers(&mut self) {
+        self.health_cycle = 0;
+        self.control_streak = 0;
+        self.target_streaks.clear();
+        self.last_health_at = None;
+    }
+
+    fn apply_pause(&mut self, until: SystemTime, reason: &str) {
+        if !matches!(
+            self.core_state,
+            CoreState::Active | CoreState::Paused { .. }
+        ) {
+            self.log(LogLevel::Info, "пауза проигнорирована: обход не активен");
+            return;
+        }
+        let until_text = format_rfc3339(until);
+        self.paused_until = Some(until);
+        self.paused_reason = reason.to_owned();
+        self.core_state = CoreState::Paused {
+            until: until_text.clone(),
+            reason: reason.to_owned(),
+        };
+        self.emit_state_event();
+        self.log(LogLevel::Info, format!("пауза до {until_text} ({reason})"));
+    }
+
+    fn clear_pause(&mut self) {
+        self.paused_until = None;
+        self.paused_reason.clear();
+        self.core_state = CoreState::Active;
+    }
+
+    fn resolve_targets(&self, requested: &[String]) -> Vec<String> {
+        let mut resolved = Vec::new();
+        if requested.is_empty() {
+            for service in &self.services {
+                let cfg = self.effective_service_config(service);
+                if !cfg.enabled || service.policy.protected {
+                    continue;
+                }
+                if matches!(cfg.route, ServiceRoute::Auto | ServiceRoute::Dpi) {
+                    resolved.push(service.id.clone());
+                }
+            }
+        } else {
+            for id in requested {
+                if resolved.contains(id) {
+                    continue;
+                }
+                if let Some(service) = self.service(id) {
+                    let cfg = self.effective_service_config(service);
+                    if !cfg.enabled || service.policy.protected {
+                        continue;
+                    }
+                    if matches!(cfg.route, ServiceRoute::Auto | ServiceRoute::Dpi) {
+                        resolved.push(id.clone());
+                    }
+                }
+            }
+        }
+        resolved
+    }
+
+    fn eligible_candidates_for(&self, targets: &[String]) -> Vec<String> {
+        if targets.is_empty() {
+            return Vec::new();
+        }
+        let mut ids = Vec::new();
+        for profile in &self.profiles {
+            if ids.contains(&profile.id) {
+                continue;
+            }
+            if !strategy_covers_all(profile, targets) {
+                continue;
+            }
+            if strategy_is_bad(&self.state.network.history, &profile.id, targets) {
+                continue;
+            }
+            ids.push(profile.id.clone());
+        }
+        ids
+    }
+
+    fn active_dpi_targets(&self) -> Vec<String> {
+        self.services
+            .iter()
+            .filter(|service| {
+                !service.policy.protected
+                    && matches!(
+                        self.runtimes.get(&service.id),
+                        Some(ServiceRuntime::Dpi { .. })
+                    )
+            })
+            .map(|service| service.id.clone())
+            .collect()
+    }
+
+    fn execute_probe(&mut self, service_id: &str, probe: &ProbeDef) -> ProbeResult {
+        let result = self.probes.run(service_id, probe);
+        self.events.push(CoreEvent::ProbeResult(ProbeResultEvent {
+            service_id: service_id.to_owned(),
+            probe: probe.name.clone(),
+            result: result.clone(),
+        }));
+        result
+    }
+
+    fn stop_engine_clean(&mut self) -> Result<(), EngineError> {
+        let first = self.engine.stop();
+        if self.engine.running_strategy().is_none() {
+            if let Err(error) = first {
+                self.log(
+                    LogLevel::Warn,
+                    format!("остановка движка вернула ошибку, но движок не запущен: {error}"),
+                );
+            }
+            return Ok(());
+        }
+        let second = self.engine.stop();
+        if self.engine.running_strategy().is_none() {
+            return Ok(());
+        }
+        let detail = match second.err().or_else(|| first.err()) {
+            Some(error) => error.to_string(),
+            None => "движок всё ещё запущен после stop()".to_owned(),
+        };
+        Err(EngineError::Stop(detail))
+    }
+
+    fn run_pick(
+        &mut self,
+        targets: &[String],
+        candidates: &[String],
+        now: SystemTime,
+        action_label: &str,
+    ) -> PickOutcome {
+        let previous_strategy = self.active_strategy.clone();
+        let previous_working = previous_strategy
+            .as_deref()
+            .map(|id| self.engine.running_strategy() == Some(id))
+            .unwrap_or(false);
+        let previous_runtimes: BTreeMap<String, ServiceRuntime> = targets
+            .iter()
+            .filter_map(|id| self.runtimes.get(id).map(|rt| (id.clone(), rt.clone())))
+            .collect();
+
+        if candidates.is_empty() {
+            let reason = "нет доступных DPI-кандидатов".to_owned();
+            self.log(LogLevel::Warn, format!("{action_label}: {reason}"));
+            return self.finish_without_candidate(
+                targets,
+                &previous_strategy,
+                previous_working,
+                &previous_runtimes,
+                false,
+                reason,
+            );
+        }
+
+        self.ensure_netguard_snapshot();
+        for target in targets {
+            self.set_runtime(target, ServiceRuntime::Probing);
+        }
+        if let Err(error) = self.stop_engine_clean() {
+            let reason = format!("не удалось остановить предыдущий движок: {error}");
+            self.log(LogLevel::Error, format!("{action_label}: {reason}"));
+            return self.finish_without_candidate(
+                targets,
+                &previous_strategy,
+                previous_working,
+                &previous_runtimes,
+                false,
+                reason,
+            );
+        }
+        self.active_strategy = None;
+
+        let target_plans: Vec<(String, Vec<ProbeDef>)> = targets
+            .iter()
+            .filter_map(|id| {
+                self.service(id)
+                    .map(|service| (id.clone(), service.probes.clone()))
+            })
+            .collect();
+        let control_plans: Vec<(String, Vec<ProbeDef>)> = self
+            .services
+            .iter()
+            .filter(|service| service.policy.protected && !service.probes.is_empty())
+            .map(|service| (service.id.clone(), service.probes.clone()))
+            .collect();
+
+        let mut evaluated: Vec<(String, CandidateVerdict)> = Vec::new();
+        for candidate_id in candidates {
+            self.log(
+                LogLevel::Info,
+                format!("{action_label}: пробуем стратегию «{candidate_id}»"),
+            );
+            if let Err(error) = self.engine.start(candidate_id) {
+                self.log(
+                    LogLevel::Warn,
+                    format!("{action_label}: стратегия «{candidate_id}» не запустилась: {error}"),
+                );
+                if let Err(stop_error) = self.stop_engine_clean() {
+                    self.log(
+                        LogLevel::Error,
+                        format!(
+                            "{action_label}: не удалось очистить движок после ошибки старта: {stop_error}"
+                        ),
+                    );
+                    break;
+                }
+                continue;
+            }
+            if self.engine.running_strategy() != Some(candidate_id.as_str()) {
+                self.log(
+                    LogLevel::Error,
+                    format!("{action_label}: после старта «{candidate_id}» движок не запущен"),
+                );
+                let _ = self.stop_engine_clean();
+                continue;
+            }
+
+            let mut runs: Vec<CandidateRun> = Vec::with_capacity(SCORING_RUNS);
+            let mut control_red: Option<(String, String, ProbeClass, String)> = None;
+            for _ in 0..SCORING_RUNS {
+                let mut run = CandidateRun::default();
+                for (service_id, probes) in &target_plans {
+                    for probe in probes {
+                        let result = self.execute_probe(service_id, probe);
+                        run.targets
+                            .push(RunProbe::from_result(service_id, probe, &result));
+                    }
+                }
+                for (service_id, probes) in &control_plans {
+                    for probe in probes {
+                        let result = self.execute_probe(service_id, probe);
+                        let passed = probe_pass(probe, &result);
+                        run.controls
+                            .push(RunProbe::from_result(service_id, probe, &result));
+                        if !passed {
+                            let class = result_failure_class(&result);
+                            control_red = Some((
+                                service_id.clone(),
+                                probe.name.clone(),
+                                class,
+                                candidate_id.clone(),
+                            ));
+                            break;
+                        }
+                    }
+                    if control_red.is_some() {
+                        break;
+                    }
+                }
+                if control_red.is_some() {
+                    break;
+                }
+                for (service_id, _) in &target_plans {
+                    let failed = run
+                        .targets
+                        .iter()
+                        .any(|probe| probe.service_id == *service_id && !probe.passed);
+                    let key = (service_id.clone(), candidate_id.clone());
+                    if failed {
+                        let streak = self.target_streaks.entry(key).or_insert(0);
+                        *streak = streak.saturating_add(1);
+                        let streak_value = *streak;
+                        if is_bad_for_network(streak_value) {
+                            self.mark_strategy_bad(service_id, candidate_id);
+                        }
+                    } else {
+                        self.target_streaks.remove(&key);
+                    }
+                }
+                runs.push(run);
+            }
+
+            if let Some((service_id, probe_name, class, failed_candidate)) = control_red {
+                self.log(
+                    LogLevel::Error,
+                    format!(
+                        "{action_label}: контрольная проба {service_id}/{probe_name} не прошла ({class}) под стратегией «{failed_candidate}» — немедленный откат"
+                    ),
+                );
+                self.toast(
+                    ToastLevel::Error,
+                    format!(
+                        "Контрольная проба {service_id}/{probe_name} не прошла — стратегия «{failed_candidate}» отклонена"
+                    ),
+                );
+                if let Err(error) = self.stop_engine_clean() {
+                    self.log(
+                        LogLevel::Error,
+                        format!("{action_label}: ошибка остановки движка при откате: {error}"),
+                    );
+                }
+                let reason =
+                    format!("контрольная проба {service_id}/{probe_name} не прошла ({class})");
+                return self.finish_abort(
+                    targets,
+                    &previous_strategy,
+                    previous_working,
+                    &previous_runtimes,
+                    &failed_candidate,
+                    reason,
+                );
+            }
+
+            if let Err(error) = self.stop_engine_clean() {
+                self.log(
+                    LogLevel::Error,
+                    format!(
+                        "{action_label}: ошибка остановки движка после «{candidate_id}»: {error}"
+                    ),
+                );
+            }
+            let verdict = evaluate_candidate(&runs);
+            if verdict.passed && !verdict.flaky {
+                self.log(
+                    LogLevel::Info,
+                    format!(
+                        "{action_label}: стратегия «{candidate_id}» прошла все прогоны (score {:.3})",
+                        verdict.score
+                    ),
+                );
+            } else if verdict.flaky {
+                self.log(
+                    LogLevel::Warn,
+                    format!(
+                        "{action_label}: стратегия «{candidate_id}» нестабильна (score {:.3})",
+                        verdict.score
+                    ),
+                );
+            } else {
+                self.log(
+                    LogLevel::Warn,
+                    format!(
+                        "{action_label}: стратегия «{candidate_id}» не прошла проверку (score {:.3})",
+                        verdict.score
+                    ),
+                );
+            }
+            evaluated.push((candidate_id.clone(), verdict));
+        }
+
+        let verdicts: Vec<CandidateVerdict> = evaluated
+            .iter()
+            .map(|(_, verdict)| verdict.clone())
+            .collect();
+        let ranked = ranked_candidates(&verdicts);
+        if ranked.is_empty() {
+            self.log(
+                LogLevel::Warn,
+                format!("{action_label}: ни один кандидат не прошёл все прогоны"),
+            );
+            let previous_failed = previous_strategy
+                .as_ref()
+                .map(|prev| {
+                    evaluated
+                        .iter()
+                        .any(|(id, verdict)| id == prev && !verdict.passed)
+                })
+                .unwrap_or(false);
+            return self.finish_without_candidate(
+                targets,
+                &previous_strategy,
+                previous_working,
+                &previous_runtimes,
+                previous_failed,
+                "ни один DPI-кандидат не прошёл проверку".to_owned(),
+            );
+        }
+        for index in ranked {
+            let (candidate_id, verdict) = &evaluated[index];
+            if let Err(error) = self.stop_engine_clean() {
+                self.log(
+                    LogLevel::Error,
+                    format!(
+                        "{action_label}: не удалось подготовить движок к запуску «{candidate_id}»: {error}"
+                    ),
+                );
+                break;
+            }
+            if let Err(error) = self.engine.start(candidate_id) {
+                self.log(
+                    LogLevel::Warn,
+                    format!(
+                        "{action_label}: не удалось запустить выбранную стратегию «{candidate_id}»: {error}"
+                    ),
+                );
+                let _ = self.stop_engine_clean();
+                continue;
+            }
+            if self.engine.running_strategy() != Some(candidate_id.as_str()) {
+                self.log(
+                    LogLevel::Error,
+                    format!("{action_label}: движок не подтвердил запуск «{candidate_id}»"),
+                );
+                let _ = self.stop_engine_clean();
+                continue;
+            }
+            let committed_id = candidate_id.clone();
+            self.active_strategy = Some(committed_id.clone());
+            for target in targets {
+                self.set_runtime(
+                    target,
+                    ServiceRuntime::Dpi {
+                        strategy_id: committed_id.clone(),
+                    },
+                );
+                let entry = self
+                    .state
+                    .network
+                    .history
+                    .entry(target.clone())
+                    .or_default();
+                entry.best_strategy = Some(committed_id.clone());
+                entry.bad_strategies.retain(|bad| bad != &committed_id);
+            }
+            self.health_cycle = 0;
+            self.control_streak = 0;
+            self.last_health_at = Some(now);
+            for target in targets {
+                self.target_streaks
+                    .remove(&(target.clone(), committed_id.clone()));
+            }
+            self.health = HealthSummary {
+                healthy: true,
+                last_check_at: Some(format_rfc3339(now)),
+                last_failure: None,
+            };
+            self.log(
+                LogLevel::Info,
+                format!(
+                    "{action_label}: стратегия «{committed_id}» выбрана и включена (score {:.3})",
+                    verdict.score
+                ),
+            );
+            return PickOutcome::Dpi {
+                strategy_id: committed_id,
+                score: verdict.score,
+            };
+        }
+
+        self.finish_without_candidate(
+            targets,
+            &previous_strategy,
+            previous_working,
+            &previous_runtimes,
+            false,
+            "не удалось запустить выбранную стратегию".to_owned(),
+        )
+    }
+
+    fn finish_abort(
+        &mut self,
+        targets: &[String],
+        previous_strategy: &Option<String>,
+        previous_working: bool,
+        previous_runtimes: &BTreeMap<String, ServiceRuntime>,
+        failed_candidate: &str,
+        reason: String,
+    ) -> PickOutcome {
+        if let Some(prev) = previous_strategy.as_deref() {
+            if previous_working
+                && prev != failed_candidate
+                && !strategy_is_bad(&self.state.network.history, prev, targets)
+            {
+                if let Some(outcome) =
+                    self.try_restore_previous(prev, targets, previous_runtimes, &reason)
+                {
+                    return outcome;
+                }
+            }
+        }
+        self.apply_direct_failure(targets, reason)
+    }
+
+    fn finish_without_candidate(
+        &mut self,
+        targets: &[String],
+        previous_strategy: &Option<String>,
+        previous_working: bool,
+        previous_runtimes: &BTreeMap<String, ServiceRuntime>,
+        previous_failed: bool,
+        reason: String,
+    ) -> PickOutcome {
+        if let Some(prev) = previous_strategy.as_deref() {
+            if previous_working
+                && !previous_failed
+                && !strategy_is_bad(&self.state.network.history, prev, targets)
+            {
+                if let Some(outcome) =
+                    self.try_restore_previous(prev, targets, previous_runtimes, &reason)
+                {
+                    return outcome;
+                }
+            }
+        }
+        self.apply_dpi_fallback(targets, reason)
+    }
+
+    fn try_restore_previous(
+        &mut self,
+        previous_id: &str,
+        targets: &[String],
+        previous_runtimes: &BTreeMap<String, ServiceRuntime>,
+        reason: &str,
+    ) -> Option<PickOutcome> {
+        let _ = self.stop_engine_clean();
+        if self.engine.start(previous_id).is_err()
+            || self.engine.running_strategy() != Some(previous_id)
+        {
+            let _ = self.stop_engine_clean();
+            return None;
+        }
+        self.active_strategy = Some(previous_id.to_owned());
+        for target in targets {
+            let runtime = previous_runtimes
+                .get(target)
+                .cloned()
+                .unwrap_or(ServiceRuntime::Direct);
+            self.set_runtime(target, runtime);
+        }
+        self.log(
+            LogLevel::Info,
+            format!("восстановлена предыдущая стратегия «{previous_id}»: {reason}"),
+        );
+        Some(PickOutcome::RolledBack {
+            strategy_id: Some(previous_id.to_owned()),
+            reason: reason.to_owned(),
+        })
+    }
+
+    fn apply_direct_failure(&mut self, targets: &[String], reason: String) -> PickOutcome {
+        let _ = self.stop_engine_clean();
+        self.active_strategy = None;
+        self.restore_netguard_if_active();
+        self.health_cycle = 0;
+        self.control_streak = 0;
+        self.target_streaks.clear();
+        for target in targets {
+            self.set_runtime(
+                target,
+                ServiceRuntime::Failed {
+                    reason: reason.clone(),
+                },
+            );
+        }
+        self.health.healthy = false;
+        self.log(
+            LogLevel::Warn,
+            format!(
+                "DPI недоступно — сервисы {} в Failed + Direct: {reason}",
+                targets.join(", ")
+            ),
+        );
+        PickOutcome::Failed {
+            services: targets.to_vec(),
+            reason,
+        }
+    }
+
+    fn apply_dpi_fallback(&mut self, targets: &[String], reason: String) -> PickOutcome {
+        let _ = self.stop_engine_clean();
+        self.active_strategy = None;
+        self.restore_netguard_if_active();
+        self.health_cycle = 0;
+        self.control_streak = 0;
+        self.target_streaks.clear();
+        let proxy_available = self.proxy.available();
+        let proxy_group = self.proxy.group().unwrap_or("subscription").to_owned();
+        let mut proxy_services: Vec<String> = Vec::new();
+        let mut failed_services: Vec<String> = Vec::new();
+        let target_services: Vec<ServiceDef> = targets
+            .iter()
+            .filter_map(|id| self.service(id).cloned())
+            .collect();
+        for service in &target_services {
+            let allows_proxy = !service.policy.protected
+                && service.policy.proxy_fallback
+                && self.config.mode == Mode::Auto
+                && proxy_available;
+            if allows_proxy {
+                self.set_runtime(
+                    &service.id,
+                    ServiceRuntime::Proxy {
+                        group: proxy_group.clone(),
+                    },
+                );
+                proxy_services.push(service.id.clone());
+            } else {
+                self.set_runtime(
+                    &service.id,
+                    ServiceRuntime::Failed {
+                        reason: reason.clone(),
+                    },
+                );
+                failed_services.push(service.id.clone());
+            }
+        }
+        self.health.healthy = false;
+        if failed_services.is_empty() {
+            self.log(
+                LogLevel::Info,
+                format!(
+                    "сервисы переведены на proxy-фолбэк: {}",
+                    proxy_services.join(", ")
+                ),
+            );
+            PickOutcome::ProxyFallback {
+                services: proxy_services,
+            }
+        } else {
+            self.log(
+                LogLevel::Warn,
+                format!(
+                    "DPI-фолбэк недоступен — сервисы {} в Failed + Direct: {reason}",
+                    failed_services.join(", ")
+                ),
+            );
+            PickOutcome::Failed {
+                services: failed_services,
+                reason,
+            }
+        }
+    }
+
+    fn collect_health_probes(
+        &self,
+        active_targets: &[String],
+        include_video: bool,
+    ) -> Vec<HealthProbe> {
+        let mut probes = Vec::new();
+        for target_id in active_targets {
+            if let Some(service) = self.service(target_id) {
+                for probe in &service.probes {
+                    if probe.kind == ProbeKind::YoutubeVideo && !include_video {
+                        continue;
+                    }
+                    probes.push(HealthProbe {
+                        service_id: service.id.clone(),
+                        probe: probe.clone(),
+                        control: false,
+                    });
+                }
+            }
+        }
+        for service in &self.services {
+            if service.policy.protected {
+                for probe in &service.probes {
+                    if probe.kind == ProbeKind::YoutubeVideo && !include_video {
+                        continue;
+                    }
+                    probes.push(HealthProbe {
+                        service_id: service.id.clone(),
+                        probe: probe.clone(),
+                        control: true,
+                    });
+                }
+            }
+        }
+        probes
+    }
+
+    fn check_direct_controls(&mut self) -> (bool, Option<ProbeClass>) {
+        let mut controls: Vec<(String, ProbeDef)> = Vec::new();
+        for service in &self.services {
+            if service.policy.protected {
+                for probe in &service.probes {
+                    controls.push((service.id.clone(), probe.clone()));
+                }
+            }
+        }
+        let mut first_failure = None;
+        for (service_id, probe) in controls {
+            let result = self.execute_probe(&service_id, &probe);
+            if !probe_pass(&probe, &result) && first_failure.is_none() {
+                first_failure = Some(result_failure_class(&result));
+            }
+        }
+        (first_failure.is_none(), first_failure)
+    }
+
+    fn enter_safe_mode(&mut self, class: ProbeClass, now: SystemTime) {
+        self.core_state = CoreState::SafeMode;
+        self.paused_until = None;
+        self.paused_reason.clear();
+        let _ = self.stop_engine_clean();
+        self.active_strategy = None;
+        self.restore_netguard_if_active();
+        self.reset_health_trackers();
+        self.last_health_at = Some(now);
+        let service_cfgs: Vec<(String, bool)> = self
+            .services
+            .iter()
+            .map(|service| {
+                (
+                    service.id.clone(),
+                    self.effective_service_config(service).enabled,
+                )
+            })
+            .collect();
+        for (id, enabled) in service_cfgs {
+            let runtime = if enabled {
+                ServiceRuntime::Direct
+            } else {
+                ServiceRuntime::Disabled
+            };
+            self.set_runtime(&id, runtime);
+        }
+        self.health = HealthSummary {
+            healthy: false,
+            last_check_at: Some(format_rfc3339(now)),
+            last_failure: Some(class),
+        };
+        self.emit_state_event();
+        self.log(
+            LogLevel::Error,
+            format!("SafeMode: прямое подключение не работает ({class}); обход отключён"),
+        );
+        self.toast(
+            ToastLevel::Error,
+            "Аварийный режим: прямое подключение не работает. Проверьте сеть/DNS.",
+        );
+    }
+
+    fn safe_mode_tick(&mut self, now: SystemTime) -> HealthTickResult {
+        if let Some(last) = self.last_health_at {
+            if !interval_elapsed(last, now, HEALTH_INTERVAL_SECS) {
+                return HealthTickResult::Skipped("интервал health не истёк");
+            }
+        }
+        let (direct_ok, direct_class) = self.check_direct_controls();
+        self.last_health_at = Some(now);
+        self.health.last_check_at = Some(format_rfc3339(now));
+        if direct_ok {
+            self.core_state = if self.config.mode == Mode::Off {
+                CoreState::Off
+            } else {
+                CoreState::Active
+            };
+            self.health.healthy = true;
+            self.health.last_failure = None;
+            self.emit_state_event();
+            self.log(
+                LogLevel::Info,
+                "прямое подключение восстановлено — выход из SafeMode",
+            );
+            self.toast(
+                ToastLevel::Info,
+                "Прямое подключение восстановлено — аварийный режим снят",
+            );
+            HealthTickResult::Healthy {
+                recovered_after_retry: false,
+            }
+        } else {
+            let class = direct_class.unwrap_or(ProbeClass::Timeout);
+            self.health.healthy = false;
+            self.health.last_failure = Some(class);
+            HealthTickResult::SafeMode { class }
+        }
+    }
+
+    fn handle_engine_lost(&mut self, now: SystemTime, expected: &str) -> HealthTickResult {
+        let targets = self.active_dpi_targets();
+        self.log(
+            LogLevel::Error,
+            format!(
+                "health: DPI-движок не запущен (ожидалась стратегия «{expected}») — переподбор"
+            ),
+        );
+        if let Err(error) = self.stop_engine_clean() {
+            self.log(
+                LogLevel::Error,
+                format!("не удалось очистить движок после потери: {error}"),
+            );
+        }
+        self.active_strategy = None;
+        self.health_cycle = 0;
+        self.control_streak = 0;
+        self.target_streaks.clear();
+        self.last_health_at = Some(now);
+        self.health.healthy = false;
+        self.health.last_check_at = Some(format_rfc3339(now));
+        self.health.last_failure = Some(ProbeClass::Engine);
+        if !targets.is_empty() {
+            let _ = self.pick_and_enable_strategy(&targets, None, now);
+            self.last_health_at = Some(now);
+            self.health.healthy = false;
+            self.health.last_check_at = Some(format_rfc3339(now));
+            self.health.last_failure = Some(ProbeClass::Engine);
+        }
+        HealthTickResult::Unhealthy {
+            class: ProbeClass::Engine,
+        }
+    }
+
+    fn run_health_cycle(&mut self, now: SystemTime) -> HealthTickResult {
+        let Some(active_id) = self.active_strategy.clone() else {
+            return HealthTickResult::Skipped("нет активной стратегии");
+        };
+        if self.engine.running_strategy() != Some(active_id.as_str()) {
+            return self.handle_engine_lost(now, &active_id);
+        }
+        let targets = self.active_dpi_targets();
+        if targets.is_empty() {
+            return HealthTickResult::Skipped("нет активных DPI-маршрутов");
+        }
+        self.health_cycle = self.health_cycle.wrapping_add(1);
+        let include_video = self.health_cycle.is_multiple_of(HEALTH_VIDEO_EVERY);
+        let probes = self.collect_health_probes(&targets, include_video);
+
+        let mut target_failures: BTreeMap<String, ProbeClass> = BTreeMap::new();
+        let mut control_failures: Vec<(String, String, ProbeClass)> = Vec::new();
+        let mut recovered = false;
+        for health_probe in probes {
+            let first = self.execute_probe(&health_probe.service_id, &health_probe.probe);
+            let mut passed = probe_pass(&health_probe.probe, &first);
+            let mut final_result = first;
+            if !passed {
+                let retry = self.execute_probe(&health_probe.service_id, &health_probe.probe);
+                if probe_pass(&health_probe.probe, &retry) {
+                    passed = true;
+                    recovered = true;
+                }
+                final_result = retry;
+            }
+            if !passed {
+                let class = result_failure_class(&final_result);
+                if health_probe.control {
+                    control_failures.push((
+                        health_probe.service_id.clone(),
+                        health_probe.probe.name.clone(),
+                        class,
+                    ));
+                } else {
+                    target_failures
+                        .entry(health_probe.service_id.clone())
+                        .or_insert(class);
+                }
+            }
+        }
+
+        let first_failure = target_failures
+            .values()
+            .next()
+            .copied()
+            .or_else(|| control_failures.first().map(|(_, _, class)| *class));
+        self.last_health_at = Some(now);
+        self.health.last_check_at = Some(format_rfc3339(now));
+        self.health.healthy = first_failure.is_none();
+        self.health.last_failure = first_failure;
+
+        if !control_failures.is_empty() {
+            self.control_streak = self.control_streak.saturating_add(1);
+            let class = control_failures[0].2;
+            let first_service = control_failures[0].0.clone();
+            let first_probe = control_failures[0].1.clone();
+            let streak = self.control_streak;
+            self.log(
+                LogLevel::Warn,
+                format!(
+                    "health: контрольная проба {first_service}/{first_probe} не прошла ({class}); провалов контроля подряд: {streak}"
+                ),
+            );
+            if !should_trip_control_failure(streak) {
+                return HealthTickResult::Unhealthy { class };
+            }
+            self.control_streak = 0;
+            self.health_cycle = 0;
+            self.log(
+                LogLevel::Error,
+                format!(
+                    "health: {CONTROL_FAILURE_THRESHOLD} провала контроля подряд — откат стратегии «{active_id}» и проверка Direct"
+                ),
+            );
+            for target in &targets {
+                self.mark_strategy_bad(target, &active_id);
+            }
+            if let Err(error) = self.stop_engine_clean() {
+                self.log(
+                    LogLevel::Error,
+                    format!("не удалось остановить движок при откате: {error}"),
+                );
+            }
+            self.active_strategy = None;
+            self.target_streaks.clear();
+            for target in &targets {
+                self.set_runtime(target, ServiceRuntime::Direct);
+            }
+            self.toast(
+                ToastLevel::Warn,
+                "Стратегия откатана: проверяем прямое подключение",
+            );
+            let (direct_ok, direct_class) = self.check_direct_controls();
+            if direct_ok {
+                self.restore_netguard_if_active();
+                self.health.healthy = false;
+                self.health.last_failure = Some(class);
+                self.log(
+                    LogLevel::Warn,
+                    "откат к Direct: контрольные пробы напрямую проходят",
+                );
+                return HealthTickResult::Unhealthy { class };
+            }
+            let safe_class = direct_class.unwrap_or(class);
+            self.enter_safe_mode(safe_class, now);
+            return HealthTickResult::SafeMode { class };
+        }
+        self.control_streak = 0;
+
+        let mut bad_services: Vec<String> = Vec::new();
+        for target in &targets {
+            let key = (target.clone(), active_id.clone());
+            if let Some(class) = target_failures.get(target).copied() {
+                let streak = self.target_streaks.entry(key).or_insert(0);
+                *streak = streak.saturating_add(1);
+                let streak_value = *streak;
+                self.log(
+                    LogLevel::Warn,
+                    format!(
+                        "health: цель {target} не прошла ({class}); провалов подряд: {streak_value}"
+                    ),
+                );
+                if is_bad_for_network(streak_value) {
+                    self.mark_strategy_bad(target, &active_id);
+                    bad_services.push(target.clone());
+                }
+            } else {
+                self.target_streaks.remove(&key);
+            }
+        }
+        if !bad_services.is_empty() {
+            let class = target_failures
+                .values()
+                .next()
+                .copied()
+                .unwrap_or(ProbeClass::Timeout);
+            self.log(
+                LogLevel::Warn,
+                format!(
+                    "health: стратегия «{active_id}» помечена плохой для {} — переподбор",
+                    bad_services.join(", ")
+                ),
+            );
+            if let Err(error) = self.stop_engine_clean() {
+                self.log(
+                    LogLevel::Error,
+                    format!("не удалось остановить движок перед переподбором: {error}"),
+                );
+            }
+            self.active_strategy = None;
+            self.health_cycle = 0;
+            self.control_streak = 0;
+            self.target_streaks.clear();
+            let pick_targets = targets.clone();
+            let _ = self.pick_and_enable_strategy(&pick_targets, None, now);
+            self.last_health_at = Some(now);
+            self.health.healthy = false;
+            self.health.last_failure = Some(class);
+            self.health.last_check_at = Some(format_rfc3339(now));
+            return HealthTickResult::Unhealthy { class };
+        }
+        if let Some(class) = first_failure {
+            return HealthTickResult::Unhealthy { class };
+        }
+        HealthTickResult::Healthy {
+            recovered_after_retry: recovered,
+        }
+    }
+
+    fn reset_for_network_switch(
+        &mut self,
+        new_fingerprint: &str,
+        history: BTreeMap<String, ServiceHistory>,
+    ) {
+        let _ = self.stop_engine_clean();
+        self.active_strategy = None;
+        self.restore_netguard_if_active();
+        self.reset_health_trackers();
+        self.health = HealthSummary {
+            healthy: true,
+            last_check_at: None,
+            last_failure: None,
+        };
+        let service_cfgs: Vec<(String, bool)> = self
+            .services
+            .iter()
+            .map(|service| {
+                (
+                    service.id.clone(),
+                    self.effective_service_config(service).enabled,
+                )
+            })
+            .collect();
+        for (id, enabled) in service_cfgs {
+            let runtime = if enabled {
+                ServiceRuntime::Direct
+            } else {
+                ServiceRuntime::Disabled
+            };
+            self.set_runtime(&id, runtime);
+        }
+        self.state.network.fingerprint = new_fingerprint.to_owned();
+        self.state.network.history = history;
+        self.log(
+            LogLevel::Warn,
+            "смена сети: отпечаток обновлён, активный обход сброшен, сервисы Direct",
+        );
+        self.toast(
+            ToastLevel::Info,
+            "Сеть изменилась — обход сброшен, требуется перевалидация",
+        );
+    }
+}
+
+struct HealthProbe {
+    service_id: String,
+    probe: ProbeDef,
+    control: bool,
+}
+
+fn result_failure_class(result: &ProbeResult) -> ProbeClass {
+    result.class().unwrap_or(ProbeClass::Timeout)
+}
+
+fn runtime_label(runtime: &ServiceRuntime) -> String {
+    match runtime {
+        ServiceRuntime::Disabled => "Disabled".to_owned(),
+        ServiceRuntime::Direct => "Direct".to_owned(),
+        ServiceRuntime::Probing => "Probing".to_owned(),
+        ServiceRuntime::Dpi { strategy_id } => format!("Dpi({strategy_id})"),
+        ServiceRuntime::Proxy { group } => format!("Proxy({group})"),
+        ServiceRuntime::TelegramBridge => "TelegramBridge".to_owned(),
+        ServiceRuntime::Degraded => "Degraded".to_owned(),
+        ServiceRuntime::Failed { reason } => format!("Failed({reason})"),
+    }
+}
+
+fn interval_elapsed(last: SystemTime, now: SystemTime, seconds: u64) -> bool {
+    match now.duration_since(last) {
+        Ok(elapsed) => elapsed.as_secs() >= seconds,
+        Err(_) => false,
+    }
+}
+
+/// Форматирует момент времени в UTC RFC3339 (`YYYY-MM-DDTHH:MM:SSZ`) без внешних крейтов.
+fn format_rfc3339(time: SystemTime) -> String {
+    let seconds = match time.duration_since(UNIX_EPOCH) {
+        Ok(duration) => duration.as_secs() as i64,
+        Err(error) => -(error.duration().as_secs() as i64),
+    };
+    let days = seconds.div_euclid(86_400);
+    let seconds_of_day = seconds.rem_euclid(86_400);
+    let hour = seconds_of_day / 3600;
+    let minute = (seconds_of_day % 3600) / 60;
+    let second = seconds_of_day % 60;
+    let (year, month, day) = civil_from_days(days);
+    format!("{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}Z")
+}
+
+/// Перевод числа дней от 1970-01-01 в григорианскую дату (алгоритм Howard Hinnant).
+fn civil_from_days(days: i64) -> (i64, u32, u32) {
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let day_of_era = (z - era * 146_097) as u64;
+    let year_of_era =
+        (day_of_era - day_of_era / 1460 + day_of_era / 36_524 - day_of_era / 146_096) / 365;
+    let year = year_of_era as i64 + era * 400;
+    let day_of_year = day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
+    let month_prime = (5 * day_of_year + 2) / 153;
+    let day = (day_of_year - (153 * month_prime + 2) / 5 + 1) as u32;
+    let month = if month_prime < 10 {
+        month_prime + 3
+    } else {
+        month_prime - 9
+    } as u32;
+    let year = if month <= 2 { year + 1 } else { year };
+    (year, month, day)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rfc3339_known_timestamps() {
+        assert_eq!(
+            format_rfc3339(UNIX_EPOCH + Duration::from_secs(1_798_365_600)),
+            "2026-12-27T10:00:00Z"
+        );
+        assert_eq!(format_rfc3339(UNIX_EPOCH), "1970-01-01T00:00:00Z");
+        assert_eq!(
+            format_rfc3339(UNIX_EPOCH + Duration::from_secs(951_782_400)),
+            "2000-02-29T00:00:00Z"
+        );
+    }
+
+    #[test]
+    fn interval_elapsed_handles_clock_backwards() {
+        let t0 = UNIX_EPOCH + Duration::from_secs(1000);
+        assert!(!interval_elapsed(t0, t0 + Duration::from_secs(44), 45));
+        assert!(interval_elapsed(t0, t0 + Duration::from_secs(45), 45));
+        assert!(!interval_elapsed(t0, t0 - Duration::from_secs(1), 45));
+    }
+}
