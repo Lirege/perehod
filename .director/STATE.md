@@ -60,8 +60,19 @@ M0 — завершён (T0.1–T0.8 приняты). Дальше M1.
   Пины: zapret 2.0.0 commit `7c8937de…`, sing-box v1.14.11 commit `dd41fd80…`, tg-ws-proxy v1.12.0 commit
   `3fc8b9ee…`, wintun 0.14.1. M0 завершён — следующий этап M1.
 
+- T1.1 принято: `perehod-common` — все модели/форматы/IPC/redaction (12 модулей), 63 теста; `ProxyServer` сериализует
+  секреты только для DPAPI, Debug/Display redacted; `OptsMap` сохраняет порядок ключей opts; `PortSpec` serde
+  число/[lo,hi]; `ProbeResult` тег `status`; `CoreState`/`ServiceRuntime` теги `state`/`runtime`; `ErrorBody.detail_code`
+  опционален. Директор добавил `assets/seed/services.json` и тест сверки с `seed_services()`.
+  Замечания: `SecretString`/`SecretHex32` без zeroize (новая зависимость — решить в M2); `seed services.json`
+  проверен тестом.
+
+## В работе
+- T1.2 — `win`: pipe-сервер, job supervisor, NetGuard, DPAPI, NLM, single instance (исполнитель).
+- T1.3d — `core::dpi`: валидатор `StrategyProfile` + компилятор argv winws2 + golden-тесты (исполнитель).
+
 ## Следующий шаг
-- M1: запустить T1.1 (`common`: модели, IPC, форматы + тесты), затем T1.3/T1.5 (core), T1.2 (win), T1.4 (dpi),
+- Затем T1.3 (core state machine/policy/scoring), T1.5 (probes), T1.4 (engines::dpi supervisor + installer),
   T1.6 (daemon), T1.7 (ui), T1.8 (ctl/install/manual-smoke).
 
 ## Ждём от владельца

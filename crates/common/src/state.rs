@@ -1,0 +1,544 @@
+//! Персистентные `config.json`/`state.json` и runtime-модели состояния.
+
+use std::collections::BTreeMap;
+
+use serde::{Deserialize, Serialize};
+
+use crate::paths::{CONFIG_VERSION, DEFAULT_TELEGRAM_PORT, STATE_VERSION};
+use crate::probe::ProbeClass;
+
+fn default_mode_auto() -> Mode {
+    Mode::Auto
+}
+
+/// Режим работы, выбранный пользователем (`config.mode`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Mode {
+    /// Автоподбор стратегии и фолбэк.
+    Auto,
+    /// Только DPI (winws2).
+    Dpi,
+    /// Обход выключен (Direct); значение по умолчанию для `State.last_mode`
+    /// (в `Config::default()` режим — `auto`).
+    #[default]
+    Off,
+}
+
+impl Mode {
+    /// Строковое имя режима (совпадает с JSON).
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Dpi => "dpi",
+            Self::Off => "off",
+        }
+    }
+}
+
+/// Политика QUIC (`config.quic_policy`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum QuicPolicy {
+    /// Подмена/фейк QUIC Initial (профили winws2).
+    #[default]
+    Fake,
+    /// Блокировка UDP/443 с переходом на TCP (M3).
+    #[serde(rename = "block_udp443")]
+    BlockUdp443,
+}
+
+/// Маршрут сервиса в конфигурации (`config.services.<id>.route`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ServiceRoute {
+    /// По политике/автоподбору.
+    #[default]
+    Auto,
+    /// Только DPI.
+    Dpi,
+    /// Через VPN-подписку.
+    Vpn,
+    /// Напрямую.
+    Direct,
+    /// Через Telegram-мост.
+    Telegram,
+}
+
+impl ServiceRoute {
+    /// Строковое имя маршрута (совпадает с JSON).
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Dpi => "dpi",
+            Self::Vpn => "vpn",
+            Self::Direct => "direct",
+            Self::Telegram => "telegram",
+        }
+    }
+}
+
+/// Настройки сервиса в `config.json`.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ServiceConfig {
+    /// Включён ли сервис.
+    pub enabled: bool,
+    /// Выбранный маршрут.
+    pub route: ServiceRoute,
+}
+
+/// Настройки Telegram в `config.json`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct TelegramPrefs {
+    /// Включён ли Telegram-мост.
+    pub enabled: bool,
+    /// Порт локального MTProto-прокси.
+    pub port: u16,
+}
+
+impl Default for TelegramPrefs {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            port: DEFAULT_TELEGRAM_PORT,
+        }
+    }
+}
+
+/// Метаданные подписки в `config.json` (без секретов).
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SubscriptionMeta {
+    /// Настроена ли подписка.
+    pub configured: bool,
+    /// Отображаемое имя подписки.
+    pub display_name: Option<String>,
+    /// Маска источника (`https://host/••••` и т.п.).
+    pub masked_source: Option<String>,
+}
+
+/// Dev-настройки в `config.json`.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DevConfig {
+    /// Путь к каталогу движков для разработки (вместо `%ProgramData%\Perehod\engines`).
+    pub engine_root_override: Option<String>,
+    /// Консольный режим отладки.
+    pub console: bool,
+}
+
+/// Содержимое `%ProgramData%\Perehod\config.json` (без секретов).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Config {
+    /// Версия схемы (1).
+    pub config_version: u32,
+    /// Режим работы; по умолчанию `auto`.
+    pub mode: Mode,
+    /// Настройки сервисов по id.
+    pub services: BTreeMap<String, ServiceConfig>,
+    /// Политика QUIC; по умолчанию `fake`.
+    pub quic_policy: QuicPolicy,
+    /// Время окончания паузы (RFC3339 UTC), если приостановлено.
+    pub paused_until: Option<String>,
+    /// Настройки Telegram-моста.
+    pub telegram: TelegramPrefs,
+    /// Метаданные подписки.
+    pub subscription: SubscriptionMeta,
+    /// Автозапуск UI.
+    pub autostart_ui: bool,
+    /// Dev-настройки.
+    pub dev: DevConfig,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Self {
+            config_version: CONFIG_VERSION,
+            mode: default_mode_auto(),
+            services: BTreeMap::new(),
+            quic_policy: QuicPolicy::Fake,
+            paused_until: None,
+            telegram: TelegramPrefs::default(),
+            subscription: SubscriptionMeta::default(),
+            autostart_ui: false,
+            dev: DevConfig::default(),
+        }
+    }
+}
+
+/// Runtime-состояние ядра (не персистентно).
+///
+/// JSON: внутренне тегировано по `state` (`{"state":"paused","until":"...","reason":"..."}`).
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum CoreState {
+    /// Всё выключено (Direct), движки не запущены.
+    #[default]
+    Off,
+    /// Обход активен.
+    Active,
+    /// Временная пауза (например, по таймеру или античит-пауза).
+    Paused {
+        /// Время окончания паузы (RFC3339 UTC).
+        until: String,
+        /// Причина паузы (без секретов).
+        reason: String,
+    },
+    /// Аварийный режим: всё выключено, DNS сброшен, требуется внимание пользователя.
+    SafeMode,
+}
+
+/// Runtime-маршрут сервиса.
+///
+/// JSON: внутренне тегировано по `runtime`. Благодаря этому тип можно
+/// `#[serde(flatten)]`-ить в события/срезы состояния, получая
+/// `{"runtime":"dpi","strategy_id":"general"}` или `{"runtime":"failed","reason":"..."}`.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(tag = "runtime", rename_all = "snake_case")]
+pub enum ServiceRuntime {
+    /// Сервис выключен пользователем.
+    #[default]
+    Disabled,
+    /// Трафик идёт напрямую.
+    Direct,
+    /// Идёт проба/подбор.
+    Probing,
+    /// Обход DPI активной стратегией.
+    Dpi {
+        /// Идентификатор активного профиля стратегии.
+        strategy_id: String,
+    },
+    /// Трафик идёт через VPN-группу/подписку.
+    Proxy {
+        /// Имя группы/подписки.
+        group: String,
+    },
+    /// Трафик идёт через Telegram-мост.
+    TelegramBridge,
+    /// Деградация (например, фолбэк после сбоя).
+    Degraded,
+    /// Провал маршрутизации.
+    Failed {
+        /// Безопасная причина.
+        reason: String,
+    },
+}
+
+/// История лучших/плохих стратегий сервиса для текущей сети.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ServiceHistory {
+    /// Лучшая стратегия для сети, если есть.
+    pub best_strategy: Option<String>,
+    /// Стратегии, показавшие себя плохо на этой сети.
+    pub bad_strategies: Vec<String>,
+}
+
+/// Сетевая секция `state.json`.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct NetworkState {
+    /// Отпечаток сети (OUI шлюза + подсеть + DNS + MTU).
+    pub fingerprint: String,
+    /// История стратегий по id сервиса.
+    pub history: BTreeMap<String, ServiceHistory>,
+}
+
+/// Метаданные подписки в `state.json`.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SubscriptionStateMeta {
+    /// Время последнего успешного обновления (RFC3339 UTC).
+    pub updated_at: Option<String>,
+    /// Число серверов в последней удачной подписке.
+    pub servers_count: usize,
+}
+
+/// Метаданные Telegram в `state.json`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct TelegramStateMeta {
+    /// Настроен ли постоянный секрет в DPAPI.
+    pub secret_configured: bool,
+    /// Порт локального MTProto-прокси.
+    pub port: u16,
+}
+
+impl Default for TelegramStateMeta {
+    fn default() -> Self {
+        Self {
+            secret_configured: false,
+            port: DEFAULT_TELEGRAM_PORT,
+        }
+    }
+}
+
+/// Содержимое `%ProgramData%\Perehod\state.json` (без секретов).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct State {
+    /// Версия схемы (1).
+    pub state_version: u32,
+    /// Последний выбранный режим.
+    pub last_mode: Mode,
+    /// Сетевой отпечаток и история стратегий.
+    pub network: NetworkState,
+    /// Метаданные подписки.
+    pub subscription: SubscriptionStateMeta,
+    /// Метаданные Telegram.
+    pub telegram: TelegramStateMeta,
+}
+
+impl Default for State {
+    fn default() -> Self {
+        Self {
+            state_version: STATE_VERSION,
+            last_mode: Mode::Off,
+            network: NetworkState::default(),
+            subscription: SubscriptionStateMeta::default(),
+            telegram: TelegramStateMeta::default(),
+        }
+    }
+}
+
+/// Минимальная сводка здоровья для `get_state` (без лишних полей).
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct HealthSummary {
+    /// Здоров ли текущий активный обход по последнему циклу.
+    pub healthy: bool,
+    /// Время последней проверки (RFC3339 UTC), если была.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_check_at: Option<String>,
+    /// Последний класс сбоя, если здоровье не в норме.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_failure: Option<ProbeClass>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn config_defaults_match_formats_example() {
+        let config = Config::default();
+        assert_eq!(config.config_version, 1);
+        assert_eq!(config.mode, Mode::Auto);
+        assert!(config.services.is_empty());
+        assert_eq!(config.quic_policy, QuicPolicy::Fake);
+        assert_eq!(config.paused_until, None);
+        assert_eq!(
+            config.telegram,
+            TelegramPrefs {
+                enabled: false,
+                port: 1443
+            }
+        );
+        assert!(!config.subscription.configured);
+        assert_eq!(config.subscription.display_name, None);
+        assert_eq!(config.subscription.masked_source, None);
+        assert!(!config.autostart_ui);
+        assert_eq!(config.dev, DevConfig::default());
+
+        let value = serde_json::to_value(&config).unwrap();
+        assert_eq!(
+            value,
+            json!({
+                "config_version": 1,
+                "mode": "auto",
+                "services": {},
+                "quic_policy": "fake",
+                "paused_until": null,
+                "telegram": {"enabled": false, "port": 1443},
+                "subscription": {"configured": false, "display_name": null, "masked_source": null},
+                "autostart_ui": false,
+                "dev": {"engine_root_override": null, "console": false}
+            })
+        );
+
+        // Пустой JSON заполняется дефолтами (serde-дефолты).
+        let from_empty: Config = serde_json::from_str("{}").unwrap();
+        assert_eq!(from_empty, config);
+
+        // Частичный JSON дополняется.
+        let partial: Config =
+            serde_json::from_str(r#"{"mode":"dpi","telegram":{"enabled":true}}"#).unwrap();
+        assert_eq!(partial.mode, Mode::Dpi);
+        assert_eq!(partial.telegram.port, 1443);
+        assert_eq!(partial.config_version, 1);
+    }
+
+    #[test]
+    fn config_formats_sample_parses() {
+        let sample = r#"{
+            "config_version": 1,
+            "mode": "auto",
+            "services": {
+                "youtube": {"enabled": true, "route": "auto"},
+                "discord": {"enabled": true, "route": "auto"},
+                "opencode": {"enabled": true, "route": "direct"}
+            },
+            "quic_policy": "fake",
+            "paused_until": null,
+            "telegram": {"enabled": false, "port": 1443},
+            "subscription": {"configured": false, "display_name": null, "masked_source": null},
+            "autostart_ui": false,
+            "dev": {"engine_root_override": null, "console": false}
+        }"#;
+        let config: Config = serde_json::from_str(sample).unwrap();
+        assert_eq!(config.services["youtube"].route, ServiceRoute::Auto);
+        assert_eq!(config.services["opencode"].route, ServiceRoute::Direct);
+        assert!(config.services["youtube"].enabled);
+        assert_eq!(
+            serde_json::from_str::<Config>(&serde_json::to_string(&config).unwrap()).unwrap(),
+            config
+        );
+    }
+
+    #[test]
+    fn state_defaults_and_sample() {
+        let state = State::default();
+        assert_eq!(state.state_version, 1);
+        assert_eq!(state.last_mode, Mode::Off);
+        assert_eq!(state.network.fingerprint, "");
+        assert!(state.network.history.is_empty());
+        assert_eq!(state.subscription.servers_count, 0);
+        assert!(!state.telegram.secret_configured);
+        assert_eq!(state.telegram.port, 1443);
+        assert_eq!(serde_json::from_str::<State>("{}").unwrap(), state);
+
+        let sample = r#"{
+            "state_version": 1,
+            "last_mode": "off",
+            "network": {
+                "fingerprint": "gw-oui:aa-bb-cc|subnet:192.168.1.0/24|dns:1.1.1.1,8.8.8.8|mtu:1500",
+                "history": {
+                    "youtube": {"best_strategy": "general", "bad_strategies": ["general-simple-fake"]}
+                }
+            },
+            "subscription": {"updated_at": "2026-12-27T10:00:00Z", "servers_count": 0},
+            "telegram": {"secret_configured": false, "port": 1443}
+        }"#;
+        let state: State = serde_json::from_str(sample).unwrap();
+        assert_eq!(
+            state.network.history["youtube"].best_strategy.as_deref(),
+            Some("general")
+        );
+        assert_eq!(
+            state.network.history["youtube"].bad_strategies,
+            vec!["general-simple-fake".to_owned()]
+        );
+        assert_eq!(
+            serde_json::from_str::<State>(&serde_json::to_string(&state).unwrap()).unwrap(),
+            state
+        );
+    }
+
+    #[test]
+    fn core_state_serde_roundtrip() {
+        let cases = [
+            (CoreState::Off, json!({"state": "off"})),
+            (CoreState::Active, json!({"state": "active"})),
+            (CoreState::SafeMode, json!({"state": "safe_mode"})),
+            (
+                CoreState::Paused {
+                    until: "2026-12-27T12:00:00Z".to_owned(),
+                    reason: "user".to_owned(),
+                },
+                json!({"state": "paused", "until": "2026-12-27T12:00:00Z", "reason": "user"}),
+            ),
+        ];
+        for (state, expected) in cases {
+            let value = serde_json::to_value(&state).unwrap();
+            assert_eq!(value, expected);
+            assert_eq!(serde_json::from_value::<CoreState>(value).unwrap(), state);
+        }
+        assert_eq!(CoreState::default(), CoreState::Off);
+    }
+
+    #[test]
+    fn service_runtime_serde_roundtrip() {
+        let cases = [
+            (ServiceRuntime::Disabled, json!({"runtime": "disabled"})),
+            (ServiceRuntime::Direct, json!({"runtime": "direct"})),
+            (ServiceRuntime::Probing, json!({"runtime": "probing"})),
+            (
+                ServiceRuntime::Dpi {
+                    strategy_id: "general".to_owned(),
+                },
+                json!({"runtime": "dpi", "strategy_id": "general"}),
+            ),
+            (
+                ServiceRuntime::Proxy {
+                    group: "sub-1".to_owned(),
+                },
+                json!({"runtime": "proxy", "group": "sub-1"}),
+            ),
+            (
+                ServiceRuntime::TelegramBridge,
+                json!({"runtime": "telegram_bridge"}),
+            ),
+            (ServiceRuntime::Degraded, json!({"runtime": "degraded"})),
+            (
+                ServiceRuntime::Failed {
+                    reason: "engine exited".to_owned(),
+                },
+                json!({"runtime": "failed", "reason": "engine exited"}),
+            ),
+        ];
+        for (runtime, expected) in cases {
+            let value = serde_json::to_value(&runtime).unwrap();
+            assert_eq!(value, expected);
+            assert_eq!(
+                serde_json::from_value::<ServiceRuntime>(value).unwrap(),
+                runtime
+            );
+        }
+    }
+
+    #[test]
+    fn mode_route_quic_names() {
+        assert_eq!(serde_json::to_value(Mode::Auto).unwrap(), json!("auto"));
+        assert_eq!(serde_json::to_value(Mode::Dpi).unwrap(), json!("dpi"));
+        assert_eq!(serde_json::to_value(Mode::Off).unwrap(), json!("off"));
+        assert_eq!(Mode::default(), Mode::Off);
+
+        assert_eq!(
+            serde_json::to_value(ServiceRoute::Vpn).unwrap(),
+            json!("vpn")
+        );
+        assert_eq!(
+            serde_json::to_value(ServiceRoute::Telegram).unwrap(),
+            json!("telegram")
+        );
+        assert_eq!(ServiceRoute::default(), ServiceRoute::Auto);
+
+        assert_eq!(
+            serde_json::to_value(QuicPolicy::BlockUdp443).unwrap(),
+            json!("block_udp443")
+        );
+        assert_eq!(QuicPolicy::default(), QuicPolicy::Fake);
+    }
+
+    #[test]
+    fn health_summary_minimal_roundtrip() {
+        let health = HealthSummary {
+            healthy: false,
+            last_check_at: Some("2026-12-27T10:00:00Z".to_owned()),
+            last_failure: Some(ProbeClass::Timeout),
+        };
+        let value = serde_json::to_value(&health).unwrap();
+        assert_eq!(
+            value,
+            json!({"healthy": false, "last_check_at": "2026-12-27T10:00:00Z", "last_failure": "timeout"})
+        );
+        let parsed: HealthSummary = serde_json::from_value(value).unwrap();
+        assert_eq!(parsed, health);
+        let minimal: HealthSummary = serde_json::from_str("{}").unwrap();
+        assert_eq!(minimal, HealthSummary::default());
+    }
+}

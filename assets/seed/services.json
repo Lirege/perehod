@@ -1,0 +1,91 @@
+{
+  "schema_version": 1,
+  "services": [
+    {
+      "id": "youtube",
+      "title": "YouTube",
+      "enabled_default": true,
+      "domains": ["youtube.com", "youtu.be", "googlevideo.com", "ytimg.com", "ggpht.com"],
+      "ips": [],
+      "ports": [443, 80],
+      "probes": [
+        {"kind": "http", "name": "web", "url": "https://www.youtube.com/", "timeout_ms": 4000},
+        {"kind": "youtube_video", "name": "video", "timeout_ms": 10000, "min_mbps": 2.0}
+      ],
+      "policy": {"prefer": "dpi", "proxy_fallback": true, "protected": false}
+    },
+    {
+      "id": "discord",
+      "title": "Discord",
+      "enabled_default": true,
+      "domains": ["discord.com", "discord.gg", "discord.media", "discordapp.net"],
+      "ips": [],
+      "ports": [443, 80],
+      "probes": [
+        {"kind": "discord_gateway", "name": "gateway", "url": "https://discord.com/api/v9/gateway", "timeout_ms": 4000},
+        {"kind": "udp_stun", "name": "voice", "host": "stun.l.google.com", "port": 19302, "timeout_ms": 3000}
+      ],
+      "policy": {"prefer": "dpi", "proxy_fallback": true, "protected": false}
+    },
+    {
+      "id": "opencode",
+      "title": "OpenCode",
+      "enabled_default": true,
+      "domains": ["opencode.ai"],
+      "ips": [],
+      "ports": [443, 80],
+      "probes": [
+        {"kind": "http", "name": "web", "url": "https://opencode.ai/", "timeout_ms": 5000}
+      ],
+      "policy": {"prefer": "dpi", "proxy_fallback": false, "protected": true}
+    },
+    {
+      "id": "github",
+      "title": "GitHub",
+      "enabled_default": true,
+      "domains": ["github.com", "api.github.com", "raw.githubusercontent.com"],
+      "ips": [],
+      "ports": [443, 80],
+      "probes": [
+        {"kind": "http", "name": "web", "url": "https://github.com/", "timeout_ms": 5000}
+      ],
+      "policy": {"prefer": "dpi", "proxy_fallback": false, "protected": true}
+    },
+    {
+      "id": "yandex",
+      "title": "Яндекс",
+      "enabled_default": true,
+      "domains": ["yandex.ru", "ya.ru"],
+      "ips": [],
+      "ports": [443, 80],
+      "probes": [
+        {"kind": "http", "name": "web", "url": "https://ya.ru/", "timeout_ms": 5000}
+      ],
+      "policy": {"prefer": "dpi", "proxy_fallback": false, "protected": true}
+    },
+    {
+      "id": "gosuslugi",
+      "title": "Госуслуги",
+      "enabled_default": true,
+      "domains": ["gosuslugi.ru"],
+      "ips": [],
+      "ports": [443, 80],
+      "probes": [
+        {"kind": "http", "name": "web", "url": "https://www.gosuslugi.ru/", "timeout_ms": 5000}
+      ],
+      "policy": {"prefer": "dpi", "proxy_fallback": false, "protected": true}
+    },
+    {
+      "id": "steam",
+      "title": "Steam",
+      "enabled_default": true,
+      "domains": ["steampowered.com", "steamcommunity.com"],
+      "ips": [],
+      "ports": [443, 80],
+      "probes": [
+        {"kind": "http", "name": "web", "url": "https://store.steampowered.com/", "timeout_ms": 5000}
+      ],
+      "policy": {"prefer": "dpi", "proxy_fallback": false, "protected": true}
+    }
+  ]
+}

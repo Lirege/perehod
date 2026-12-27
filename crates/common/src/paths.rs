@@ -1,0 +1,294 @@
+//! Константы версий и лимитов, имя IPC-канала и пути по умолчанию Perehod.
+//!
+//! Модуль не использует WinAPI и не читает переменные окружения: базовые каталоги
+//! (`%ProgramData%`, `%LocalAppData%`) передаются снаружи в [`DaemonPaths::from_bases`].
+
+use std::path::{Path, PathBuf};
+
+/// Версия схемы `config.json`.
+pub const CONFIG_VERSION: u32 = 1;
+/// Версия схемы `state.json`.
+pub const STATE_VERSION: u32 = 1;
+/// Версия схемы seed/feed (`services.json`, `engines.json`, профили).
+pub const SCHEMA_VERSION: u32 = 1;
+/// Версия конверта IPC.
+pub const ENVELOPE_VERSION: u32 = 1;
+/// Версия протокола IPC (поле `protocol` в ответе `hello`).
+pub const IPC_PROTOCOL_VERSION: u32 = 1;
+
+/// Имя named pipe демона.
+pub const PIPE_NAME: &str = r"\\.\pipe\perehod-daemon-v1";
+
+/// Максимальный размер одного IPC-сообщения (сериализованный JSON), байт.
+pub const IPC_MAX_MESSAGE_BYTES: usize = 1024 * 1024;
+/// Максимальный размер тела ответа подписки, байт.
+pub const SUBSCRIPTION_MAX_BYTES: usize = 4 * 1024 * 1024;
+/// Максимальное число серверов в подписке.
+pub const SUBSCRIPTION_MAX_SERVERS: usize = 500;
+/// Максимальная суммарная длина argv winws2, символов.
+pub const ARGV_MAX_LEN: usize = 30_000;
+/// Число файлов ротации логов (5 файлов).
+pub const LOG_MAX_FILES: usize = 5;
+/// Максимальный размер одного файла лога, байт (10 МБ).
+pub const LOG_MAX_FILE_BYTES: u64 = 10 * 1024 * 1024;
+/// Максимальное число фильтров в `StrategyProfile`.
+pub const PROFILE_MAX_FILTERS: usize = 32;
+/// Таймаут установки соединения HTTP-клиента подписки, секунд.
+pub const SUBSCRIPTION_CONNECT_TIMEOUT_SECS: u64 = 10;
+/// Таймаут всего запроса подписки, секунд.
+pub const SUBSCRIPTION_TOTAL_TIMEOUT_SECS: u64 = 20;
+/// Хост по умолчанию для tg-ws-proxy.
+pub const DEFAULT_TELEGRAM_HOST: &str = "127.0.0.1";
+/// Порт по умолчанию для tg-ws-proxy.
+pub const DEFAULT_TELEGRAM_PORT: u16 = 1443;
+
+/// Имя переменной окружения базового каталога ProgramData.
+pub const PROGRAM_DATA_ENV: &str = "ProgramData";
+/// Имя переменной окружения базового каталога LocalAppData.
+pub const LOCAL_APP_DATA_ENV: &str = "LOCALAPPDATA";
+
+/// Имя файла конфигурации службы.
+pub const CONFIG_FILE_NAME: &str = "config.json";
+/// Имя файла персистентного состояния.
+pub const STATE_FILE_NAME: &str = "state.json";
+/// Имя каталога секретов.
+pub const SECRETS_DIR_NAME: &str = "secrets";
+/// Имя файла DPAPI-хранилища подписок.
+pub const SUBSCRIPTIONS_SECRET_FILE: &str = "subscriptions.bin";
+/// Имя файла DPAPI-секрета tg-ws-proxy.
+pub const TELEGRAM_SECRET_FILE: &str = "tg-ws-proxy.bin";
+/// Имя каталога установленных движков.
+pub const ENGINES_DIR_NAME: &str = "engines";
+/// Имя каталога временных конфигов запущенных движков.
+pub const RUN_DIR_NAME: &str = "run";
+/// Имя каталога пользовательских данных.
+pub const DATA_DIR_NAME: &str = "data";
+/// Имя каталога списков внутри `data`.
+pub const LISTS_DIR_NAME: &str = "lists";
+/// Имя каталога логов.
+pub const LOGS_DIR_NAME: &str = "logs";
+/// Имя каталога отчётов.
+pub const REPORTS_DIR_NAME: &str = "reports";
+/// Имя каталога seed-файлов.
+pub const SEED_DIR_NAME: &str = "seed";
+/// Имя каталога seed-профилей внутри `seed`.
+pub const PROFILES_DIR_NAME: &str = "profiles";
+/// Имя файла манифеста движков в seed.
+pub const ENGINES_MANIFEST_FILE: &str = "engines.json";
+/// Имя файла seed-сервисов.
+pub const SERVICES_FILE: &str = "services.json";
+/// Имя каталога данных tg-ws-proxy внутри `%LocalAppData%\Perehod`.
+pub const TG_WS_PROXY_DIR_NAME: &str = "tg-ws-proxy";
+/// Имя portable-каталога данных tg-ws-proxy.
+pub const TG_WS_PROXY_DATA_DIR_NAME: &str = "TgWsProxy_data";
+/// Имя файла лога UI.
+pub const UI_LOG_FILE: &str = "ui.log";
+/// Имя файла лога службы.
+pub const DAEMON_LOG_FILE: &str = "daemon.log";
+
+/// Каталог данных службы: `<ProgramData>\Perehod`.
+pub fn perehod_program_data_dir(program_data_base: &Path) -> PathBuf {
+    program_data_base.join("Perehod")
+}
+
+/// Каталог локальных данных: `<LocalAppData>\Perehod`.
+pub fn perehod_local_app_data_dir(local_app_data_base: &Path) -> PathBuf {
+    local_app_data_base.join("Perehod")
+}
+
+/// Разрешённые пути службы Perehod, вычисленные от базовых каталогов ОС.
+///
+/// Хранит только пути; создание каталогов и проверку ACL выполняет `perehod-win`/установщик.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DaemonPaths {
+    program_data: PathBuf,
+    local_app_data: PathBuf,
+}
+
+impl DaemonPaths {
+    /// Создаёт пути от базовых каталогов `%ProgramData%` и `%LocalAppData%` (без подпапки `Perehod`).
+    pub fn from_bases(program_data_base: &Path, local_app_data_base: &Path) -> Self {
+        Self {
+            program_data: perehod_program_data_dir(program_data_base),
+            local_app_data: perehod_local_app_data_dir(local_app_data_base),
+        }
+    }
+
+    /// Корень данных службы (`%ProgramData%\Perehod`).
+    pub fn program_data(&self) -> &Path {
+        &self.program_data
+    }
+
+    /// Корень локальных данных (`%LocalAppData%\Perehod`).
+    pub fn local_app_data(&self) -> &Path {
+        &self.local_app_data
+    }
+
+    /// Путь к `config.json`.
+    pub fn config_file(&self) -> PathBuf {
+        self.program_data.join(CONFIG_FILE_NAME)
+    }
+
+    /// Путь к `state.json`.
+    pub fn state_file(&self) -> PathBuf {
+        self.program_data.join(STATE_FILE_NAME)
+    }
+
+    /// Каталог секретов (`secrets`).
+    pub fn secrets_dir(&self) -> PathBuf {
+        self.program_data.join(SECRETS_DIR_NAME)
+    }
+
+    /// Путь к DPAPI-хранилищу подписок (`secrets\subscriptions.bin`).
+    pub fn subscriptions_secret_file(&self) -> PathBuf {
+        self.secrets_dir().join(SUBSCRIPTIONS_SECRET_FILE)
+    }
+
+    /// Путь к DPAPI-секрету tg-ws-proxy (`secrets\tg-ws-proxy.bin`).
+    pub fn telegram_secret_file(&self) -> PathBuf {
+        self.secrets_dir().join(TELEGRAM_SECRET_FILE)
+    }
+
+    /// Каталог установленных движков (`engines`).
+    pub fn engines_dir(&self) -> PathBuf {
+        self.program_data.join(ENGINES_DIR_NAME)
+    }
+
+    /// Каталог движка `<id>/<version>` внутри `engines`.
+    pub fn engine_dir(&self, id: &str, version: &str) -> PathBuf {
+        self.engines_dir().join(id).join(version)
+    }
+
+    /// Каталог временных конфигов запущенных движков (`run`).
+    pub fn run_dir(&self) -> PathBuf {
+        self.program_data.join(RUN_DIR_NAME)
+    }
+
+    /// Каталог пользовательских списков (`data\lists`).
+    pub fn lists_dir(&self) -> PathBuf {
+        self.program_data.join(DATA_DIR_NAME).join(LISTS_DIR_NAME)
+    }
+
+    /// Каталог логов службы (`logs`).
+    pub fn logs_dir(&self) -> PathBuf {
+        self.program_data.join(LOGS_DIR_NAME)
+    }
+
+    /// Путь к логу службы (`logs\daemon.log`).
+    pub fn daemon_log_file(&self) -> PathBuf {
+        self.logs_dir().join(DAEMON_LOG_FILE)
+    }
+
+    /// Каталог отчётов (`reports`).
+    pub fn reports_dir(&self) -> PathBuf {
+        self.program_data.join(REPORTS_DIR_NAME)
+    }
+
+    /// Каталог seed-файлов (`seed`).
+    pub fn seed_dir(&self) -> PathBuf {
+        self.program_data.join(SEED_DIR_NAME)
+    }
+
+    /// Путь к seed-манифесту движков (`seed\engines.json`).
+    pub fn seed_engines_manifest(&self) -> PathBuf {
+        self.seed_dir().join(ENGINES_MANIFEST_FILE)
+    }
+
+    /// Путь к seed-сервисам (`seed\services.json`).
+    pub fn seed_services_file(&self) -> PathBuf {
+        self.seed_dir().join(SERVICES_FILE)
+    }
+
+    /// Каталог seed-профилей (`seed\profiles`).
+    pub fn seed_profiles_dir(&self) -> PathBuf {
+        self.seed_dir().join(PROFILES_DIR_NAME)
+    }
+
+    /// Каталог логов UI (`%LocalAppData%\Perehod\logs`).
+    pub fn ui_logs_dir(&self) -> PathBuf {
+        self.local_app_data.join(LOGS_DIR_NAME)
+    }
+
+    /// Путь к логу UI (`%LocalAppData%\Perehod\logs\ui.log`).
+    pub fn ui_log_file(&self) -> PathBuf {
+        self.ui_logs_dir().join(UI_LOG_FILE)
+    }
+
+    /// Каталог данных tg-ws-proxy (`%LocalAppData%\Perehod\tg-ws-proxy`).
+    pub fn tg_ws_proxy_dir(&self) -> PathBuf {
+        self.local_app_data.join(TG_WS_PROXY_DIR_NAME)
+    }
+
+    /// Portable-каталог данных tg-ws-proxy (`...\tg-ws-proxy\TgWsProxy_data`).
+    pub fn tg_ws_proxy_data_dir(&self) -> PathBuf {
+        self.tg_ws_proxy_dir().join(TG_WS_PROXY_DATA_DIR_NAME)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn constants_match_formats() {
+        assert_eq!(CONFIG_VERSION, 1);
+        assert_eq!(STATE_VERSION, 1);
+        assert_eq!(SCHEMA_VERSION, 1);
+        assert_eq!(ENVELOPE_VERSION, 1);
+        assert_eq!(IPC_PROTOCOL_VERSION, 1);
+        assert_eq!(PIPE_NAME, r"\\.\pipe\perehod-daemon-v1");
+        assert_eq!(IPC_MAX_MESSAGE_BYTES, 1_048_576);
+        assert_eq!(SUBSCRIPTION_MAX_BYTES, 4_194_304);
+        assert_eq!(SUBSCRIPTION_MAX_SERVERS, 500);
+        assert_eq!(ARGV_MAX_LEN, 30_000);
+        assert_eq!(LOG_MAX_FILES, 5);
+        assert_eq!(LOG_MAX_FILE_BYTES, 10_485_760);
+    }
+
+    #[test]
+    fn daemon_paths_are_relative_to_bases() {
+        let paths = DaemonPaths::from_bases(Path::new(r"C:\PD"), Path::new(r"C:\LAD"));
+        assert_eq!(paths.program_data(), Path::new(r"C:\PD\Perehod"));
+        assert_eq!(paths.local_app_data(), Path::new(r"C:\LAD\Perehod"));
+        assert_eq!(paths.config_file(), Path::new(r"C:\PD\Perehod\config.json"));
+        assert_eq!(paths.state_file(), Path::new(r"C:\PD\Perehod\state.json"));
+        assert_eq!(
+            paths.subscriptions_secret_file(),
+            Path::new(r"C:\PD\Perehod\secrets\subscriptions.bin")
+        );
+        assert_eq!(
+            paths.telegram_secret_file(),
+            Path::new(r"C:\PD\Perehod\secrets\tg-ws-proxy.bin")
+        );
+        assert_eq!(
+            paths.engine_dir("zapret", "2.0.0"),
+            Path::new(r"C:\PD\Perehod\engines\zapret\2.0.0")
+        );
+        assert_eq!(paths.run_dir(), Path::new(r"C:\PD\Perehod\run"));
+        assert_eq!(paths.lists_dir(), Path::new(r"C:\PD\Perehod\data\lists"));
+        assert_eq!(paths.logs_dir(), Path::new(r"C:\PD\Perehod\logs"));
+        assert_eq!(paths.reports_dir(), Path::new(r"C:\PD\Perehod\reports"));
+        assert_eq!(paths.seed_dir(), Path::new(r"C:\PD\Perehod\seed"));
+        assert_eq!(
+            paths.seed_engines_manifest(),
+            Path::new(r"C:\PD\Perehod\seed\engines.json")
+        );
+        assert_eq!(
+            paths.seed_services_file(),
+            Path::new(r"C:\PD\Perehod\seed\services.json")
+        );
+        assert_eq!(
+            paths.seed_profiles_dir(),
+            Path::new(r"C:\PD\Perehod\seed\profiles")
+        );
+        assert_eq!(paths.ui_logs_dir(), Path::new(r"C:\LAD\Perehod\logs"));
+        assert_eq!(
+            paths.ui_log_file(),
+            Path::new(r"C:\LAD\Perehod\logs\ui.log")
+        );
+        assert_eq!(
+            paths.tg_ws_proxy_data_dir(),
+            Path::new(r"C:\LAD\Perehod\tg-ws-proxy\TgWsProxy_data")
+        );
+    }
+}

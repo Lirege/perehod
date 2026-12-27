@@ -1,0 +1,1370 @@
+//! IPC-конверт (`cmd`/`resp`/`evt`), ответы/ошибки, структуры params/result методов
+//! из `docs/formats.md` §9 и события. Без секретов в ответах и событиях
+//! (исключение — `telegram.get_link`, где ссылка отдаётся только UI).
+
+use std::fmt;
+
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+use crate::error::{InstallError, IpcValidationError, SubscriptionError, TelegramError};
+use crate::paths::{ENVELOPE_VERSION, IPC_MAX_MESSAGE_BYTES, IPC_PROTOCOL_VERSION};
+use crate::probe::ProbeResult;
+use crate::state::{CoreState, HealthSummary, Mode, ServiceRoute, ServiceRuntime};
+use crate::subscription::{SubscriptionInput, SubscriptionView};
+use crate::telegram::TelegramBridgeState;
+
+/// Вид IPC-сообщения (`kind` в конверте).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum EnvelopeKind {
+    /// Запрос клиента (`cmd`).
+    Cmd,
+    /// Ответ на запрос (`resp`).
+    Resp,
+    /// Событие сервера (`evt`).
+    Evt,
+}
+
+/// Конверт IPC (`JSON-lines`, ≤ 1 МиБ).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Envelope {
+    /// Версия конверта (1).
+    #[serde(default)]
+    pub v: u32,
+    /// Идентификатор сообщения (непустая строка).
+    #[serde(default)]
+    pub id: String,
+    /// Вид сообщения.
+    pub kind: EnvelopeKind,
+    /// Имя метода/события.
+    #[serde(default)]
+    pub method: String,
+    /// Параметры/результат/данные события.
+    #[serde(default)]
+    pub params: Value,
+}
+
+impl Envelope {
+    /// Создаёт запрос `cmd` с версией 1.
+    pub fn command(id: impl Into<String>, method: impl Into<String>, params: Value) -> Self {
+        Self {
+            v: ENVELOPE_VERSION,
+            id: id.into(),
+            kind: EnvelopeKind::Cmd,
+            method: method.into(),
+            params,
+        }
+    }
+
+    /// Создаёт событие `evt` с версией 1.
+    pub fn event(id: impl Into<String>, method: impl Into<String>, params: Value) -> Self {
+        Self {
+            v: ENVELOPE_VERSION,
+            id: id.into(),
+            kind: EnvelopeKind::Evt,
+            method: method.into(),
+            params,
+        }
+    }
+
+    /// Создаёт успешный ответ `resp` (`{"ok":true,"result":...}`).
+    pub fn response_ok<T: Serialize>(
+        id: impl Into<String>,
+        method: impl Into<String>,
+        result: &T,
+    ) -> Result<Self, serde_json::Error> {
+        let params = serde_json::to_value(ResponseOk::new(result))?;
+        Ok(Self {
+            v: ENVELOPE_VERSION,
+            id: id.into(),
+            kind: EnvelopeKind::Resp,
+            method: method.into(),
+            params,
+        })
+    }
+
+    /// Создаёт ответ с ошибкой `resp` (`{"ok":false,"error":{...}}`).
+    pub fn response_error(
+        id: impl Into<String>,
+        method: impl Into<String>,
+        error: ResponseError,
+    ) -> Result<Self, serde_json::Error> {
+        let params = serde_json::to_value(error)?;
+        Ok(Self {
+            v: ENVELOPE_VERSION,
+            id: id.into(),
+            kind: EnvelopeKind::Resp,
+            method: method.into(),
+            params,
+        })
+    }
+
+    /// Проверяет конверт (см. [`validate_envelope`]).
+    pub fn validate(&self) -> Result<(), IpcValidationError> {
+        validate_envelope(self)
+    }
+
+    /// Синоним [`Envelope::validate`] для вызовов по имени `validate_envelope`.
+    pub fn validate_envelope(&self) -> Result<(), IpcValidationError> {
+        validate_envelope(self)
+    }
+}
+
+/// Проверяет конверт IPC: `v == 1`, непустой `id`, сериализованный размер ≤ 1 МиБ.
+pub fn validate_envelope(envelope: &Envelope) -> Result<(), IpcValidationError> {
+    if envelope.v != ENVELOPE_VERSION {
+        return Err(IpcValidationError::UnsupportedVersion {
+            version: envelope.v,
+        });
+    }
+    if envelope.id.trim().is_empty() {
+        return Err(IpcValidationError::EmptyId);
+    }
+    let encoded = serde_json::to_vec(envelope).map_err(|error| IpcValidationError::Serialize {
+        reason: error.to_string(),
+    })?;
+    if encoded.len() > IPC_MAX_MESSAGE_BYTES {
+        return Err(IpcValidationError::TooLarge {
+            size: encoded.len(),
+            limit: IPC_MAX_MESSAGE_BYTES,
+        });
+    }
+    Ok(())
+}
+
+/// Коды ошибок IPC (`error.code`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ErrorCode {
+    /// Некорректные параметры запроса.
+    BadRequest,
+    /// Неизвестный метод.
+    UnknownMethod,
+    /// Объект не найден.
+    NotFound,
+    /// Метод/этап/служба пока недоступны.
+    NotAvailable,
+    /// Конфликт (например, идёт транзакция).
+    Conflict,
+    /// Ошибка движка/установки/Telegram-адаптера.
+    EngineError,
+    /// Ошибка подписки.
+    SubscriptionError,
+    /// Внутренняя ошибка.
+    Internal,
+}
+
+impl ErrorCode {
+    /// Стабильное snake_case-имя кода (совпадает с JSON).
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::BadRequest => "bad_request",
+            Self::UnknownMethod => "unknown_method",
+            Self::NotFound => "not_found",
+            Self::NotAvailable => "not_available",
+            Self::Conflict => "conflict",
+            Self::EngineError => "engine_error",
+            Self::SubscriptionError => "subscription_error",
+            Self::Internal => "internal",
+        }
+    }
+}
+
+impl fmt::Display for ErrorCode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Тело ошибки IPC (`{"code":"...","message":"...","detail_code"?: "..."}`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ErrorBody {
+    /// Общий код ошибки.
+    pub code: ErrorCode,
+    /// Безопасное сообщение (без секретов).
+    pub message: String,
+    /// Детальный код (`ErrorCode::EngineError{code}`/`SubscriptionError{code}` из формата).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail_code: Option<String>,
+}
+
+impl ErrorBody {
+    /// Ошибка с общим кодом и сообщением.
+    pub fn new(code: ErrorCode, message: impl Into<String>) -> Self {
+        Self {
+            code,
+            message: message.into(),
+            detail_code: None,
+        }
+    }
+
+    /// Ошибка с детальным кодом (например, `hash_mismatch`, `http_status`).
+    pub fn with_detail(
+        code: ErrorCode,
+        detail_code: impl Into<String>,
+        message: impl Into<String>,
+    ) -> Self {
+        Self {
+            code,
+            message: message.into(),
+            detail_code: Some(detail_code.into()),
+        }
+    }
+
+    /// Преобразует [`SubscriptionError`] в безопасное тело ошибки IPC.
+    pub fn from_subscription(error: &SubscriptionError) -> Self {
+        Self::with_detail(
+            ErrorCode::SubscriptionError,
+            error.code(),
+            error.to_string(),
+        )
+    }
+
+    /// Преобразует [`TelegramError`] в безопасное тело ошибки IPC (`EngineError`).
+    pub fn from_telegram(error: &TelegramError) -> Self {
+        Self::with_detail(ErrorCode::EngineError, error.code(), error.to_string())
+    }
+
+    /// Преобразует [`InstallError`] в безопасное тело ошибки IPC (`EngineError`).
+    pub fn from_install(error: &InstallError) -> Self {
+        Self::with_detail(ErrorCode::EngineError, error.code(), error.to_string())
+    }
+}
+
+/// Успешный ответ (`{"ok":true,"result":...}`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ResponseOk<T> {
+    /// Всегда `true` для успешного ответа.
+    pub ok: bool,
+    /// Результат метода.
+    pub result: T,
+}
+
+impl<T> ResponseOk<T> {
+    /// Создаёт успешный ответ.
+    pub fn new(result: T) -> Self {
+        Self { ok: true, result }
+    }
+}
+
+/// Ответ с ошибкой (`{"ok":false,"error":{...}}`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ResponseError {
+    /// Всегда `false` для ответа с ошибкой.
+    pub ok: bool,
+    /// Описание ошибки.
+    pub error: ErrorBody,
+}
+
+impl ResponseError {
+    /// Создаёт ответ с ошибкой.
+    pub fn new(error: ErrorBody) -> Self {
+        Self { ok: false, error }
+    }
+}
+
+/// Клиент IPC в `hello`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ClientKind {
+    /// UI-процесс.
+    Ui,
+    /// CLI `perehod-ctl`.
+    Ctl,
+}
+
+/// Пустые параметры `{}` для методов без параметров.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct EmptyParams {}
+
+/// Параметры `hello`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HelloParams {
+    /// Тип клиента.
+    pub client: ClientKind,
+    /// Версия клиента.
+    pub version: String,
+}
+
+/// Результат `hello`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HelloResult {
+    /// Версия демона.
+    pub daemon_version: String,
+    /// Версия протокола (1).
+    pub protocol: u32,
+    /// Признак работы службы.
+    pub service: bool,
+}
+
+impl HelloResult {
+    /// Создаёт ответ с текущей версией протокола.
+    pub fn new(daemon_version: impl Into<String>, service: bool) -> Self {
+        Self {
+            daemon_version: daemon_version.into(),
+            protocol: IPC_PROTOCOL_VERSION,
+            service,
+        }
+    }
+}
+
+/// Тема подписки в `subscribe`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SubscribeTopic {
+    /// События `state`.
+    State,
+    /// События `service_status`.
+    ServiceStatus,
+    /// События `probe_result`.
+    ProbeResult,
+    /// События `log`.
+    Log,
+    /// События `toast`.
+    Toast,
+}
+
+/// Параметры `subscribe`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SubscribeParams {
+    /// Темы событий.
+    pub topics: Vec<SubscribeTopic>,
+}
+
+/// Универсальный результат `{"ok": true}`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OkResult {
+    /// Признак успеха.
+    pub ok: bool,
+}
+
+impl OkResult {
+    /// Успешный результат.
+    pub fn ok() -> Self {
+        Self { ok: true }
+    }
+}
+
+/// Параметры `set_mode`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SetModeParams {
+    /// Новый режим пользователя.
+    pub mode: Mode,
+}
+
+/// Результат `set_mode`/`pause` (`{"state": CoreState}`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StateResult {
+    /// Новое runtime-состояние ядра.
+    pub state: CoreState,
+}
+
+/// Параметры `set_service`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SetServiceParams {
+    /// Идентификатор сервиса.
+    pub id: String,
+    /// Включить/выключить сервис (необязательно).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enabled: Option<bool>,
+    /// Новый маршрут сервиса (необязательно).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub route: Option<ServiceRoute>,
+}
+
+/// Срез состояния сервиса для `get_state`/`set_service`.
+///
+/// `runtime` встраивается плоско: `{"id":"youtube","enabled":true,"route":"auto","runtime":"dpi","strategy_id":"general"}`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ServiceStateView {
+    /// Идентификатор сервиса.
+    pub id: String,
+    /// Включён ли сервис.
+    pub enabled: bool,
+    /// Настроенный маршрут.
+    pub route: ServiceRoute,
+    /// Текущее runtime-состояние (плоско).
+    #[serde(flatten)]
+    pub runtime: ServiceRuntime,
+}
+
+/// Результат `set_service` (`{"service": ...}`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SetServiceResult {
+    /// Обновлённое состояние сервиса.
+    pub service: ServiceStateView,
+}
+
+/// Параметры `pick_strategy`.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct PickStrategyParams {
+    /// Подмножество id сервисов (если не задано — все активные).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub services: Option<Vec<String>>,
+}
+
+/// Результат `pick_strategy`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PickStrategyResult {
+    /// Идентификатор задачи подбора.
+    pub job_id: String,
+}
+
+/// Параметры `probe_service`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProbeServiceParams {
+    /// Идентификатор сервиса.
+    pub id: String,
+}
+
+/// Результат `probe_service`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ProbeServiceResult {
+    /// Результат пробы.
+    pub result: ProbeResult,
+}
+
+/// Параметры `pause` (`minutes = 0` — снять паузу).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PauseParams {
+    /// Длительность паузы в минутах.
+    pub minutes: u32,
+}
+
+/// Запись последней пробы для `get_diagnostics`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ProbeRecord {
+    /// Идентификатор сервиса.
+    pub service_id: String,
+    /// Имя пробы.
+    pub probe: String,
+    /// Результат.
+    pub result: ProbeResult,
+    /// Время выполнения (RFC3339 UTC), если известно.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub at: Option<String>,
+}
+
+/// Статус процесса движка для диагностики.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct EngineProcessStatus {
+    /// Запущен ли процесс.
+    pub running: bool,
+    /// PID процесса.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pid: Option<u32>,
+    /// Версия установленного движка.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub version: Option<String>,
+    /// Безопасная деталь/причина.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+}
+
+/// Сводка статусов движков для `get_diagnostics`.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct EngineStatus {
+    /// DPI-движок (winws2).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub dpi: Option<EngineProcessStatus>,
+    /// Proxy-движок (sing-box).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub proxy: Option<EngineProcessStatus>,
+    /// Telegram-мост (tg-ws-proxy).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub telegram: Option<EngineProcessStatus>,
+}
+
+/// Результат `get_diagnostics`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DiagnosticsResult {
+    /// Последние выполненные пробы.
+    pub last_probes: Vec<ProbeRecord>,
+    /// Статусы движков.
+    pub engine_status: EngineStatus,
+    /// Краткая сводка снапшота NetGuard (без секретов).
+    pub netguard_snapshot_summary: Option<String>,
+}
+
+/// Результат `export_report`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExportReportResult {
+    /// Путь к собранному zip-отчёту (без секретов внутри).
+    pub path: String,
+}
+
+/// Статус Telegram для `get_state` (без ссылки/секрета).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TelegramStatusView {
+    /// Состояние моста.
+    pub state: TelegramBridgeState,
+    /// Порт локального прокси.
+    pub port: u16,
+    /// Настроен ли секрет в DPAPI.
+    pub secret_configured: bool,
+}
+
+/// Результат `telegram.connect`/`disconnect`/`status` (`{"state": ...}`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TelegramStateResult {
+    /// Состояние моста.
+    pub state: TelegramBridgeState,
+}
+
+/// Результат `telegram.get_link` (единственный ответ с `tg://`-ссылкой).
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TelegramGetLinkResult {
+    /// `tg://proxy?...&secret=dd<32hex>` (не логировать).
+    pub link: String,
+    /// Порт локального прокси.
+    pub port: u16,
+    /// Состояние моста.
+    pub state: TelegramBridgeState,
+}
+
+impl fmt::Debug for TelegramGetLinkResult {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("TelegramGetLinkResult")
+            .field("link", &"tg://proxy?••••")
+            .field("port", &self.port)
+            .field("state", &self.state)
+            .finish()
+    }
+}
+
+/// Метаданные подписки для `get_state` (без секретов).
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SubscriptionStatusView {
+    /// Настроена ли подписка.
+    pub configured: bool,
+    /// Отображаемое имя.
+    pub display_name: Option<String>,
+    /// Маскированный источник.
+    pub masked_source: Option<String>,
+    /// Время последнего обновления (RFC3339 UTC).
+    pub updated_at: Option<String>,
+    /// Число серверов в последней подписке.
+    pub servers_count: usize,
+}
+
+/// Результат `get_state`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GetStateResult {
+    /// Runtime-состояние ядра.
+    pub core_state: CoreState,
+    /// Текущий режим.
+    pub mode: Mode,
+    /// Срез состояний сервисов.
+    pub services: Vec<ServiceStateView>,
+    /// Сводка здоровья.
+    pub health: HealthSummary,
+    /// Статус Telegram (без секрета/ссылки).
+    pub telegram: TelegramStatusView,
+    /// Метаданные подписки (без секретов).
+    pub subscription: SubscriptionStatusView,
+}
+
+/// Параметры `proxy.import_subscription` (секрет передаётся только внутрь).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProxyImportSubscriptionParams {
+    /// Входные данные подписки (URL/ключ/ссылки/JSON).
+    pub secret: SubscriptionInput,
+}
+
+/// Параметры `proxy.refresh_subscription`.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct ProxyRefreshSubscriptionParams {
+    /// Идентификатор подписки (если не задан — текущая).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
+}
+
+/// Параметры `proxy.remove_subscription`.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct ProxyRemoveSubscriptionParams {
+    /// Идентификатор подписки (если не задан — текущая).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
+}
+
+/// Результат импорта/обновления подписки (`{"view": SubscriptionView}`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ProxySubscriptionResult {
+    /// Безопасное представление подписки.
+    pub view: SubscriptionView,
+}
+
+/// Результат `updates.check`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UpdatesCheckResult {
+    /// Есть ли доступное обновление.
+    pub available: bool,
+    /// Версия обновления, если есть.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version: Option<String>,
+}
+
+/// Параметры `stop_daemon`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StopDaemonParams {
+    /// Подтверждение остановки (должно быть `true`).
+    pub confirm: bool,
+}
+
+/// Параметры `get_state` (`{}`).
+pub type GetStateParams = EmptyParams;
+/// Параметры `get_diagnostics` (`{}`).
+pub type GetDiagnosticsParams = EmptyParams;
+/// Параметры `export_report` (`{}`).
+pub type ExportReportParams = EmptyParams;
+/// Параметры `telegram.connect` (`{}`).
+pub type TelegramConnectParams = EmptyParams;
+/// Параметры `telegram.disconnect` (`{}`).
+pub type TelegramDisconnectParams = EmptyParams;
+/// Параметры `telegram.get_link` (`{}`).
+pub type TelegramGetLinkParams = EmptyParams;
+/// Параметры `telegram.status` (`{}`).
+pub type TelegramStatusParams = EmptyParams;
+/// Параметры `updates.check` (`{}`).
+pub type UpdatesCheckParams = EmptyParams;
+/// Параметры `updates.apply` (`{}`).
+pub type UpdatesApplyParams = EmptyParams;
+
+/// Уровень события `log`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum LogLevel {
+    /// Отладка.
+    Debug,
+    /// Информация.
+    Info,
+    /// Предупреждение.
+    Warn,
+    /// Ошибка.
+    Error,
+}
+
+/// Уровень всплывающего уведомления `toast`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ToastLevel {
+    /// Информация.
+    Info,
+    /// Предупреждение.
+    Warn,
+    /// Ошибка.
+    Error,
+}
+
+/// Событие `state`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StateEvent {
+    /// Runtime-состояние ядра.
+    pub core_state: CoreState,
+    /// Режим пользователя.
+    pub mode: Mode,
+}
+
+/// Событие `service_status`: `runtime` и его поля (`strategy_id`/`reason`/...) плоско.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ServiceStatusEvent {
+    /// Идентификатор сервиса.
+    pub id: String,
+    /// Текущее состояние сервиса (плоско).
+    #[serde(flatten)]
+    pub runtime: ServiceRuntime,
+}
+
+/// Событие `probe_result`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ProbeResultEvent {
+    /// Идентификатор сервиса.
+    pub service_id: String,
+    /// Имя пробы.
+    pub probe: String,
+    /// Результат.
+    pub result: ProbeResult,
+}
+
+/// Событие `log` (сообщение уже прошло redaction).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LogEvent {
+    /// Уровень.
+    pub level: LogLevel,
+    /// Целевой модуль/компонент.
+    pub target: String,
+    /// Текст сообщения (после redaction).
+    pub message: String,
+}
+
+/// Событие `toast`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ToastEvent {
+    /// Уровень уведомления.
+    pub level: ToastLevel,
+    /// Текст (после redaction).
+    pub text: String,
+}
+
+/// Имена методов IPC.
+pub mod methods {
+    /// `hello`.
+    pub const HELLO: &str = "hello";
+    /// `get_state`.
+    pub const GET_STATE: &str = "get_state";
+    /// `subscribe`.
+    pub const SUBSCRIBE: &str = "subscribe";
+    /// `set_mode`.
+    pub const SET_MODE: &str = "set_mode";
+    /// `set_service`.
+    pub const SET_SERVICE: &str = "set_service";
+    /// `pick_strategy`.
+    pub const PICK_STRATEGY: &str = "pick_strategy";
+    /// `probe_service`.
+    pub const PROBE_SERVICE: &str = "probe_service";
+    /// `pause`.
+    pub const PAUSE: &str = "pause";
+    /// `get_diagnostics`.
+    pub const GET_DIAGNOSTICS: &str = "get_diagnostics";
+    /// `export_report`.
+    pub const EXPORT_REPORT: &str = "export_report";
+    /// `telegram.connect`.
+    pub const TELEGRAM_CONNECT: &str = "telegram.connect";
+    /// `telegram.disconnect`.
+    pub const TELEGRAM_DISCONNECT: &str = "telegram.disconnect";
+    /// `telegram.get_link`.
+    pub const TELEGRAM_GET_LINK: &str = "telegram.get_link";
+    /// `telegram.status`.
+    pub const TELEGRAM_STATUS: &str = "telegram.status";
+    /// `proxy.import_subscription`.
+    pub const PROXY_IMPORT_SUBSCRIPTION: &str = "proxy.import_subscription";
+    /// `proxy.remove_subscription`.
+    pub const PROXY_REMOVE_SUBSCRIPTION: &str = "proxy.remove_subscription";
+    /// `proxy.refresh_subscription`.
+    pub const PROXY_REFRESH_SUBSCRIPTION: &str = "proxy.refresh_subscription";
+    /// `updates.check`.
+    pub const UPDATES_CHECK: &str = "updates.check";
+    /// `updates.apply`.
+    pub const UPDATES_APPLY: &str = "updates.apply";
+    /// `stop_daemon`.
+    pub const STOP_DAEMON: &str = "stop_daemon";
+}
+
+/// Имена событий IPC.
+pub mod events {
+    /// `state`.
+    pub const STATE: &str = "state";
+    /// `service_status`.
+    pub const SERVICE_STATUS: &str = "service_status";
+    /// `probe_result`.
+    pub const PROBE_RESULT: &str = "probe_result";
+    /// `log`.
+    pub const LOG: &str = "log";
+    /// `toast`.
+    pub const TOAST: &str = "toast";
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::error::{IpcValidationError, SubscriptionError};
+    use crate::probe::ProbeClass;
+    use crate::subscription::{ServerView, SourceKind, SubscriptionUserInfo};
+    use crate::telegram::{SecretHex32, TelegramOptions};
+    use serde_json::json;
+
+    fn sample_view() -> SubscriptionView {
+        SubscriptionView {
+            id: "sub-1".to_owned(),
+            display_name: "Provider".to_owned(),
+            masked_source: "https://sub.example.com/••••".to_owned(),
+            source_kind: SourceKind::SubscriptionUrl,
+            imported_via_crypt1: false,
+            hide_url: false,
+            servers: vec![ServerView {
+                name: "node".to_owned(),
+                protocol: "vless".to_owned(),
+                transport: "ws".to_owned(),
+                security: "tls".to_owned(),
+                tag: "srv-001".to_owned(),
+            }],
+            servers_count: 1,
+            skipped: vec![],
+            update_interval_hours: Some(24),
+            userinfo: Some(SubscriptionUserInfo {
+                upload: 1,
+                download: 2,
+                total: 3,
+                expire: None,
+            }),
+            updated_at: Some("2026-12-27T10:00:00Z".to_owned()),
+        }
+    }
+
+    #[test]
+    fn envelope_serde_and_validation() {
+        let envelope = Envelope::command("req-1", methods::GET_STATE, json!({}));
+        assert_eq!(
+            serde_json::to_value(&envelope).unwrap(),
+            json!({"v": 1, "id": "req-1", "kind": "cmd", "method": "get_state", "params": {}})
+        );
+        assert!(envelope.validate().is_ok());
+        assert!(validate_envelope(&envelope).is_ok());
+
+        let parsed: Envelope =
+            serde_json::from_value(serde_json::to_value(&envelope).unwrap()).unwrap();
+        assert_eq!(parsed, envelope);
+
+        let mut bad_version = envelope.clone();
+        bad_version.v = 2;
+        assert_eq!(
+            validate_envelope(&bad_version),
+            Err(IpcValidationError::UnsupportedVersion { version: 2 })
+        );
+
+        let mut empty_id = envelope.clone();
+        empty_id.id = "   ".to_owned();
+        assert_eq!(
+            validate_envelope(&empty_id),
+            Err(IpcValidationError::EmptyId)
+        );
+
+        let mut too_large = envelope;
+        too_large.params = json!({"blob": "x".repeat(IPC_MAX_MESSAGE_BYTES)});
+        assert!(matches!(
+            validate_envelope(&too_large),
+            Err(IpcValidationError::TooLarge { .. })
+        ));
+
+        // kind-сериализация
+        assert_eq!(
+            serde_json::to_value(EnvelopeKind::Cmd).unwrap(),
+            json!("cmd")
+        );
+        assert_eq!(
+            serde_json::to_value(EnvelopeKind::Resp).unwrap(),
+            json!("resp")
+        );
+        assert_eq!(
+            serde_json::to_value(EnvelopeKind::Evt).unwrap(),
+            json!("evt")
+        );
+
+        // отсутствие v/id ловится валидатором
+        let parsed: Envelope =
+            serde_json::from_value(json!({"kind": "cmd", "method": "hello", "params": {}}))
+                .unwrap();
+        assert!(matches!(
+            parsed.validate(),
+            Err(IpcValidationError::UnsupportedVersion { version: 0 })
+        ));
+    }
+
+    #[test]
+    fn envelope_response_constructors() {
+        let ok = Envelope::response_ok("1", "hello", &HelloResult::new("0.1.0", true)).unwrap();
+        assert_eq!(
+            ok.params,
+            json!({"ok": true, "result": {"daemon_version": "0.1.0", "protocol": 1, "service": true}})
+        );
+        assert_eq!(ok.kind, EnvelopeKind::Resp);
+
+        let err = Envelope::response_error(
+            "2",
+            "probe_service",
+            ResponseError::new(ErrorBody::from_subscription(
+                &SubscriptionError::HttpStatus { status: 404 },
+            )),
+        )
+        .unwrap();
+        let value = serde_json::to_value(&err).unwrap();
+        assert_eq!(
+            value["params"],
+            json!({
+                "ok": false,
+                "error": {
+                    "code": "subscription_error",
+                    "message": "Сервер подписки вернул HTTP 404",
+                    "detail_code": "http_status"
+                }
+            })
+        );
+    }
+
+    #[test]
+    fn error_codes_serde_names() {
+        let cases = [
+            (ErrorCode::BadRequest, "bad_request"),
+            (ErrorCode::UnknownMethod, "unknown_method"),
+            (ErrorCode::NotFound, "not_found"),
+            (ErrorCode::NotAvailable, "not_available"),
+            (ErrorCode::Conflict, "conflict"),
+            (ErrorCode::EngineError, "engine_error"),
+            (ErrorCode::SubscriptionError, "subscription_error"),
+            (ErrorCode::Internal, "internal"),
+        ];
+        for (code, name) in cases {
+            assert_eq!(serde_json::to_value(code).unwrap(), json!(name));
+            assert_eq!(code.as_str(), name);
+            let back: ErrorCode = serde_json::from_value(json!(name)).unwrap();
+            assert_eq!(back, code);
+        }
+
+        let body = ErrorBody::new(ErrorCode::NotFound, "not found");
+        assert_eq!(
+            serde_json::to_value(&body).unwrap(),
+            json!({"code": "not_found", "message": "not found"})
+        );
+        let err = ResponseError::new(body);
+        assert_eq!(
+            serde_json::to_value(&err).unwrap(),
+            json!({"ok": false, "error": {"code": "not_found", "message": "not found"}})
+        );
+        let ok = ResponseOk::new(42);
+        assert_eq!(
+            serde_json::to_value(ok).unwrap(),
+            json!({"ok": true, "result": 42})
+        );
+    }
+
+    #[test]
+    fn params_and_results_roundtrip() {
+        let hello = HelloParams {
+            client: ClientKind::Ui,
+            version: "0.1.0".to_owned(),
+        };
+        assert_eq!(
+            serde_json::to_value(&hello).unwrap(),
+            json!({"client": "ui", "version": "0.1.0"})
+        );
+
+        let subscribe = SubscribeParams {
+            topics: vec![
+                SubscribeTopic::State,
+                SubscribeTopic::ServiceStatus,
+                SubscribeTopic::ProbeResult,
+                SubscribeTopic::Log,
+                SubscribeTopic::Toast,
+            ],
+        };
+        assert_eq!(
+            serde_json::to_value(&subscribe).unwrap(),
+            json!({"topics": ["state", "service_status", "probe_result", "log", "toast"]})
+        );
+
+        assert_eq!(serde_json::to_value(EmptyParams {}).unwrap(), json!({}));
+        assert_eq!(
+            serde_json::to_value(OkResult::ok()).unwrap(),
+            json!({"ok": true})
+        );
+
+        let set_mode = SetModeParams { mode: Mode::Dpi };
+        assert_eq!(
+            serde_json::to_value(&set_mode).unwrap(),
+            json!({"mode": "dpi"})
+        );
+
+        let set_service = SetServiceParams {
+            id: "youtube".to_owned(),
+            enabled: Some(true),
+            route: Some(ServiceRoute::Auto),
+        };
+        assert_eq!(
+            serde_json::to_value(&set_service).unwrap(),
+            json!({"id": "youtube", "enabled": true, "route": "auto"})
+        );
+        let set_service_min = SetServiceParams {
+            id: "youtube".to_owned(),
+            enabled: None,
+            route: None,
+        };
+        assert_eq!(
+            serde_json::to_value(&set_service_min).unwrap(),
+            json!({"id": "youtube"})
+        );
+
+        let pick = PickStrategyParams {
+            services: Some(vec!["youtube".to_owned()]),
+        };
+        assert_eq!(
+            serde_json::to_value(&pick).unwrap(),
+            json!({"services": ["youtube"]})
+        );
+        assert_eq!(
+            serde_json::to_value(PickStrategyParams::default()).unwrap(),
+            json!({})
+        );
+        let pick_result = PickStrategyResult {
+            job_id: "job-1".to_owned(),
+        };
+        assert_eq!(
+            serde_json::to_value(&pick_result).unwrap(),
+            json!({"job_id": "job-1"})
+        );
+
+        let probe = ProbeServiceParams {
+            id: "youtube".to_owned(),
+        };
+        assert_eq!(
+            serde_json::to_value(&probe).unwrap(),
+            json!({"id": "youtube"})
+        );
+        let probe_result = ProbeServiceResult {
+            result: ProbeResult::Fail {
+                class: ProbeClass::Timeout,
+                latency_ms: 4000,
+            },
+        };
+        assert_eq!(
+            serde_json::to_value(&probe_result).unwrap(),
+            json!({"result": {"status": "fail", "class": "timeout", "latency_ms": 4000}})
+        );
+
+        let pause = PauseParams { minutes: 30 };
+        assert_eq!(
+            serde_json::to_value(&pause).unwrap(),
+            json!({"minutes": 30})
+        );
+        let state_result = StateResult {
+            state: CoreState::Paused {
+                until: "2026-12-27T12:00:00Z".to_owned(),
+                reason: "user".to_owned(),
+            },
+        };
+        assert_eq!(
+            serde_json::to_value(&state_result).unwrap(),
+            json!({"state": {"state": "paused", "until": "2026-12-27T12:00:00Z", "reason": "user"}})
+        );
+
+        let diagnostics = DiagnosticsResult {
+            last_probes: vec![ProbeRecord {
+                service_id: "youtube".to_owned(),
+                probe: "web".to_owned(),
+                result: ProbeResult::Ok {
+                    latency_ms: 100,
+                    mbps: None,
+                },
+                at: Some("2026-12-27T10:00:00Z".to_owned()),
+            }],
+            engine_status: EngineStatus {
+                dpi: Some(EngineProcessStatus {
+                    running: true,
+                    pid: Some(1234),
+                    version: Some("2.0.0".to_owned()),
+                    detail: None,
+                }),
+                proxy: None,
+                telegram: None,
+            },
+            netguard_snapshot_summary: Some("ok".to_owned()),
+        };
+        let value = serde_json::to_value(&diagnostics).unwrap();
+        assert_eq!(
+            value,
+            json!({
+                "last_probes": [{
+                    "service_id": "youtube",
+                    "probe": "web",
+                    "result": {"status": "ok", "latency_ms": 100},
+                    "at": "2026-12-27T10:00:00Z"
+                }],
+                "engine_status": {
+                    "dpi": {"running": true, "pid": 1234, "version": "2.0.0"}
+                },
+                "netguard_snapshot_summary": "ok"
+            })
+        );
+        let back: DiagnosticsResult = serde_json::from_value(value).unwrap();
+        assert_eq!(back, diagnostics);
+
+        let report = ExportReportResult {
+            path: r"C:\PD\Perehod\reports\report.zip".to_owned(),
+        };
+        assert_eq!(
+            serde_json::to_value(&report).unwrap(),
+            json!({"path": r"C:\PD\Perehod\reports\report.zip"})
+        );
+
+        let tg = TelegramGetLinkResult {
+            link: "tg://proxy?server=127.0.0.1&port=1443&secret=dd00112233445566778899aabbccddeeff"
+                .to_owned(),
+            port: 1443,
+            state: TelegramBridgeState::Running { pid: 1, port: 1443 },
+        };
+        let debug = format!("{tg:?}");
+        assert!(!debug.contains("00112233445566778899aabbccddeeff"));
+        let value = serde_json::to_value(&tg).unwrap();
+        assert_eq!(value["port"], json!(1443));
+        assert!(value["link"].as_str().unwrap().starts_with("tg://proxy?"));
+
+        let import = ProxyImportSubscriptionParams {
+            secret: SubscriptionInput::SubscriptionUrl(
+                "https://sub.example.com/secret-token".to_owned(),
+            ),
+        };
+        let value = serde_json::to_value(&import).unwrap();
+        assert_eq!(
+            value,
+            json!({"secret": {"kind": "subscription_url", "value": "https://sub.example.com/secret-token"}})
+        );
+        assert!(!format!("{import:?}").contains("secret-token"));
+
+        assert_eq!(
+            serde_json::to_value(ProxyRefreshSubscriptionParams::default()).unwrap(),
+            json!({})
+        );
+        assert_eq!(
+            serde_json::to_value(ProxyRemoveSubscriptionParams {
+                id: Some("sub-1".to_owned())
+            })
+            .unwrap(),
+            json!({"id": "sub-1"})
+        );
+        let sub_result = ProxySubscriptionResult {
+            view: sample_view(),
+        };
+        let value = serde_json::to_value(&sub_result).unwrap();
+        assert_eq!(value["view"]["servers_count"], json!(1));
+        assert!(!value.to_string().contains("password"));
+        assert!(!value.to_string().contains("uuid"));
+
+        assert_eq!(
+            serde_json::to_value(UpdatesCheckResult {
+                available: true,
+                version: Some("2.1.0".to_owned())
+            })
+            .unwrap(),
+            json!({"available": true, "version": "2.1.0"})
+        );
+        assert_eq!(
+            serde_json::to_value(UpdatesCheckResult {
+                available: false,
+                version: None
+            })
+            .unwrap(),
+            json!({"available": false})
+        );
+
+        let stop = StopDaemonParams { confirm: true };
+        assert_eq!(
+            serde_json::to_value(&stop).unwrap(),
+            json!({"confirm": true})
+        );
+    }
+
+    #[test]
+    fn get_state_result_roundtrip_without_secrets() {
+        let result = GetStateResult {
+            core_state: CoreState::Active,
+            mode: Mode::Auto,
+            services: vec![
+                ServiceStateView {
+                    id: "youtube".to_owned(),
+                    enabled: true,
+                    route: ServiceRoute::Auto,
+                    runtime: ServiceRuntime::Dpi {
+                        strategy_id: "general".to_owned(),
+                    },
+                },
+                ServiceStateView {
+                    id: "discord".to_owned(),
+                    enabled: true,
+                    route: ServiceRoute::Auto,
+                    runtime: ServiceRuntime::Failed {
+                        reason: "engine exited".to_owned(),
+                    },
+                },
+                ServiceStateView {
+                    id: "opencode".to_owned(),
+                    enabled: true,
+                    route: ServiceRoute::Direct,
+                    runtime: ServiceRuntime::Direct,
+                },
+            ],
+            health: HealthSummary {
+                healthy: true,
+                last_check_at: Some("2026-12-27T10:00:00Z".to_owned()),
+                last_failure: None,
+            },
+            telegram: TelegramStatusView {
+                state: TelegramBridgeState::Running { pid: 7, port: 1443 },
+                port: 1443,
+                secret_configured: true,
+            },
+            subscription: SubscriptionStatusView {
+                configured: true,
+                display_name: Some("Provider".to_owned()),
+                masked_source: Some("https://sub.example.com/••••".to_owned()),
+                updated_at: Some("2026-12-27T10:00:00Z".to_owned()),
+                servers_count: 3,
+            },
+        };
+
+        let value = serde_json::to_value(&result).unwrap();
+        assert_eq!(
+            value["services"][0],
+            json!({
+                "id": "youtube",
+                "enabled": true,
+                "route": "auto",
+                "runtime": "dpi",
+                "strategy_id": "general"
+            })
+        );
+        assert_eq!(
+            value["services"][1],
+            json!({
+                "id": "discord",
+                "enabled": true,
+                "route": "auto",
+                "runtime": "failed",
+                "reason": "engine exited"
+            })
+        );
+        assert_eq!(value["services"][2]["runtime"], json!("direct"));
+        let text = value.to_string();
+        assert!(!text.contains("tg://"));
+        assert!(!text.contains("link"));
+        assert_eq!(value["telegram"]["secret_configured"], json!(true));
+
+        let back: GetStateResult = serde_json::from_value(value).unwrap();
+        assert_eq!(back, result);
+    }
+
+    #[test]
+    fn events_serde_shape() {
+        let state = StateEvent {
+            core_state: CoreState::Active,
+            mode: Mode::Auto,
+        };
+        assert_eq!(
+            serde_json::to_value(&state).unwrap(),
+            json!({"core_state": {"state": "active"}, "mode": "auto"})
+        );
+
+        let service_status = ServiceStatusEvent {
+            id: "youtube".to_owned(),
+            runtime: ServiceRuntime::Dpi {
+                strategy_id: "general".to_owned(),
+            },
+        };
+        assert_eq!(
+            serde_json::to_value(&service_status).unwrap(),
+            json!({"id": "youtube", "runtime": "dpi", "strategy_id": "general"})
+        );
+        let back: ServiceStatusEvent = serde_json::from_value(json!({
+            "id": "youtube", "runtime": "dpi", "strategy_id": "general"
+        }))
+        .unwrap();
+        assert_eq!(back, service_status);
+
+        let failed = ServiceStatusEvent {
+            id: "discord".to_owned(),
+            runtime: ServiceRuntime::Failed {
+                reason: "timeout".to_owned(),
+            },
+        };
+        assert_eq!(
+            serde_json::to_value(&failed).unwrap(),
+            json!({"id": "discord", "runtime": "failed", "reason": "timeout"})
+        );
+
+        let probe = ProbeResultEvent {
+            service_id: "youtube".to_owned(),
+            probe: "web".to_owned(),
+            result: ProbeResult::Ok {
+                latency_ms: 50,
+                mbps: Some(3.5),
+            },
+        };
+        assert_eq!(
+            serde_json::to_value(&probe).unwrap(),
+            json!({
+                "service_id": "youtube",
+                "probe": "web",
+                "result": {"status": "ok", "latency_ms": 50, "mbps": 3.5}
+            })
+        );
+
+        let log = LogEvent {
+            level: LogLevel::Warn,
+            target: "core".to_owned(),
+            message: "redacted".to_owned(),
+        };
+        assert_eq!(
+            serde_json::to_value(&log).unwrap(),
+            json!({"level": "warn", "target": "core", "message": "redacted"})
+        );
+        let toast = ToastEvent {
+            level: ToastLevel::Error,
+            text: "Ошибка".to_owned(),
+        };
+        assert_eq!(
+            serde_json::to_value(&toast).unwrap(),
+            json!({"level": "error", "text": "Ошибка"})
+        );
+    }
+
+    #[test]
+    fn telegram_views_and_link() {
+        let options = TelegramOptions::default();
+        assert_eq!(options.language, "ru");
+        assert!(!options.check_updates);
+        let secret = SecretHex32::from_hex("00112233445566778899aabbccddeeff").unwrap();
+        let result = TelegramGetLinkResult {
+            link: crate::telegram::tg_proxy_link("127.0.0.1", 1443, &secret),
+            port: 1443,
+            state: TelegramBridgeState::Stopped,
+        };
+        let value = serde_json::to_value(&result).unwrap();
+        assert_eq!(value["state"], json!({"status": "stopped"}));
+        let back: TelegramGetLinkResult = serde_json::from_value(value).unwrap();
+        assert_eq!(back, result);
+
+        let status_result = TelegramStateResult {
+            state: TelegramBridgeState::Starting,
+        };
+        assert_eq!(
+            serde_json::to_value(&status_result).unwrap(),
+            json!({"state": {"status": "starting"}})
+        );
+        let status = TelegramStatusView {
+            state: TelegramBridgeState::Stopped,
+            port: 1443,
+            secret_configured: false,
+        };
+        assert_eq!(
+            serde_json::to_value(&status).unwrap(),
+            json!({"state": {"status": "stopped"}, "port": 1443, "secret_configured": false})
+        );
+        let sub_status = SubscriptionStatusView::default();
+        assert_eq!(
+            serde_json::to_value(&sub_status).unwrap(),
+            json!({
+                "configured": false,
+                "display_name": null,
+                "masked_source": null,
+                "updated_at": null,
+                "servers_count": 0
+            })
+        );
+    }
+
+    #[test]
+    fn method_and_event_constants() {
+        assert_eq!(methods::HELLO, "hello");
+        assert_eq!(methods::GET_STATE, "get_state");
+        assert_eq!(methods::TELEGRAM_GET_LINK, "telegram.get_link");
+        assert_eq!(
+            methods::PROXY_IMPORT_SUBSCRIPTION,
+            "proxy.import_subscription"
+        );
+        assert_eq!(methods::UPDATES_APPLY, "updates.apply");
+        assert_eq!(methods::STOP_DAEMON, "stop_daemon");
+        assert_eq!(events::PROBE_RESULT, "probe_result");
+    }
+}
