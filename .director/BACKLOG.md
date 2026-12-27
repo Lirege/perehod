@@ -13,13 +13,13 @@
 | T0.7 | M0 | Seed-профили M1 из пресетов Flowseal (ipset off) | T0.3 | Готово | принято; 8 профилей + SCHEMA-NOTES, сверка с bat 2.0.0 |
 | T0.8 | M0 | `docs/THIRD_PARTY.md` (лицензии и пины движков/списков) + `assets/seed/engines.json` | T0.3–T0.5 | Готово | Директор; wintun 0.14.1 проверен локально, пины 4 движков |
 | T1.1 | M1 | `common`: модели, форматы, IPC-сообщения + тесты | T0.6 | Готово | принято; 63 теста, +`assets/seed/services.json` (Директор) |
-| T1.2 | M1 | `win`: job supervisor, pipe-сервер, NetGuard, DPAPI, NLM-события | T1.1 | В работе | исполнитель |
+| T1.2 | M1 | `win`: job supervisor, pipe-сервер, NetGuard, DPAPI, NLM-события | T1.1 | Готово | принято; 58 тестов; NLM-события не реализованы (polling сети в daemon) |
 | T1.3 | M1 | `core`: state machine, policy, classifier, scoring (mock-движки) | T1.1 | Готово | принято; 70 тестов core (22 orchestrator), gate ждёт T1.2 |
 | T1.3d | M1 | `core::dpi`: валидатор `StrategyProfile` + компилятор argv winws2 + golden-тесты | T1.1 | Готово | принято; 24 теста, 8 golden argv |
 | T1.4 | M1 | `engines::dpi`: супервизор winws2 + установщик движков (SHA-256) | T1.1, T1.3d | Готово | принято; 27 тестов; `zip` 9.10.1; job-обёртка — в T1.6 |
 | T1.5 | M1 | `core::probes`: http, youtube_video, discord_gateway, udp_stun, классификатор | T1.1 | Готово | принято; curl.exe-транспорт, mock-тесты, 97 тестов core |
-| T1.6 | M1 | `daemon`: служба + `--console`, конфиг, логи, wire всего | T1.2–T1.5 | Todo | после T1.2/T1.5 |
-| T1.7 | M1 | `ui`: egui + tray (Статус, Сервисы, Диагностика), IPC-клиент | T1.1 | Todo | |
+| T1.6 | M1 | `daemon`: служба + `--console`, конфиг, логи, wire всего | T1.2–T1.5 | В работе | исполнитель |
+| T1.7 | M1 | `ui`: egui + tray (Статус, Сервисы, Диагностика), IPC-клиент | T1.1 | В работе | исполнитель |
 | T1.8 | M1 | `ctl`, `scripts/install.ps1`, `docs/manual-smoke.md`, приёмка M1 с владельцем | T1.6, T1.7 | Todo | |
 | T2.1 | M2 | Proxy-адаптер sing-box + подписка INCY → outbounds + тесты | T1.6, T0.4 | Todo | |
 | T2.2 | M2 | Hybrid-маршрутизация (TUN, правила, DoH) + fallback DPI→VPN | T2.1 | Todo | |

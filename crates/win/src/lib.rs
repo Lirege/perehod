@@ -1,2 +1,49 @@
-//! Windows-интеграция Perehod: служба, named-pipe транспорт, job supervisor,
-//! NetGuard, DPAPI, NLM-события, single instance и автозапуск.
+//! Windows-интеграция Perehod: примитивы для службы daemon.
+//!
+//! Крейт предоставляет безопасные обёртки над WinAPI:
+//! - [`job`] — Job Object supervisor с `KILL_ON_JOB_CLOSE` (запуск движков,
+//!   надёжное завершение дерева процессов);
+//! - [`pipe`] — named pipe сервер/клиент с ACL и JSON-lines фреймингом
+//!   (лимит 1 МиБ);
+//! - [`dpapi`] — шифрование секретов `CryptProtectData` в machine scope;
+//! - [`netguard`] — снапшот/восстановление сетевого состояния (TCP timestamps,
+//!   службы WinDivert, хэш `hosts`, маршрут/DNS);
+//! - [`session`] — запуск процесса в активной пользовательской сессии
+//!   (`WTSQueryUserToken` + `CreateProcessAsUserW`);
+//! - [`mutex`] — single instance через именованный мьютекс;
+//! - [`process`] — запуск дочерних процессов без окна, захват вывода с
+//!   таймаутом, инъекция команд ([`process::CommandRunner`]).
+//!
+//! Все опасные вызовы WinAPI сосредоточены в этом крейте и снабжены
+//! комментариями `// SAFETY:`; handle-ы закрываются через RAII (`OwnedHandle`).
+
+#![warn(missing_docs)]
+
+mod handle;
+
+pub mod dpapi;
+pub mod job;
+pub mod mutex;
+pub mod netguard;
+pub mod pipe;
+pub mod process;
+pub mod session;
+
+pub use dpapi::{protect_machine, unprotect_machine, DpapiError};
+pub use job::{JobError, JobSupervisor, ManagedProcess, KILL_TREE_TIMEOUT};
+pub use mutex::{AcquireError, SingleInstance};
+pub use netguard::{
+    capture_snapshot, cleanup_our_windivert, diff_summary, parse_sc_state, parse_tcp_timestamps,
+    restore_timestamps, CleanupAction, CleanupEntry, CleanupReport, NetSnapshot, NetguardError,
+    ScState, ServiceSnapshot, WINDIVERT_SERVICE_NAMES,
+};
+pub use pipe::{
+    encode_line, ClientId, FrameDecoder, FrameError, PipeClient, PipeError, PipeEvent, PipeServer,
+    PipeServerHandle, PIPE_SECURITY_SDDL,
+};
+pub use process::{
+    decode_console_output, is_process_alive, kill_pid, quote_windows_arg, run_capture,
+    spawn_process, CommandError, CommandOutput, CommandRunner, ProcessError, ProcessHandle,
+    ProcessSpec, SystemCommandRunner, WaitStatus,
+};
+pub use session::{launch_in_active_user_session, SessionError, SessionProcess};

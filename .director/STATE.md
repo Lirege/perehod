@@ -67,9 +67,19 @@ M0 — завершён (T0.1–T0.8 приняты). Дальше M1.
   Замечания: `SecretString`/`SecretHex32` без zeroize (новая зависимость — решить в M2); `seed services.json`
   проверен тестом.
 
+- T1.2 `win` принято: `process` (CreateProcessW, таймауты, run_capture, CommandRunner), `job` (KILL_ON_JOB_CLOSE,
+  CREATE_SUSPENDED→assign→resume, kill_tree), `pipe` (overlapped named pipe, ACL SDDL + FA создателю, несколько
+  клиентов, broadcast, FrameDecoder ≤1 МиБ), `dpapi` (machine scope, LocalFree, обнуление), `netguard` (снапшот:
+  timestamps, WinDivert/WinDivert14, hosts SHA-256, default route GetIpForwardTable2, DNS GetAdaptersAddresses;
+  restore timestamps; cleanup только Absent→появившиеся), `session` (WTSQueryUserToken+DuplicateTokenEx+
+  CreateEnvironmentBlock+CreateProcessAsUserW; под обычным user → SessionUnavailable(1314)), `mutex`.
+  58 тестов, реально проверены DPAPI/job/pipe/netguard-readonly/mutex. NLM-подписка (сеть/сон) НЕ реализована —
+  в T1.6 polling отпечатка сети/таймера (или отдельная задача позже). Замечания: PIPE_SECURITY_SDDL базовый +
+  динамический FA; реальный restore/cleanup и session под SYSTEM — ручной смоук.
+
 ## В работе
-- T1.2 — `win`: pipe-сервер, job supervisor, NetGuard, DPAPI, NLM, single instance (исполнитель; clippy ещё
-  красный в `crates/win` — не коммитить до зелёного).
+- T1.6 — `daemon`: служба + `--console`, конфиг, логи, wire всего (исполнитель).
+- T1.7 — `ui`: egui + tray, IPC-клиент (исполнитель).
 
 ## Сделано в M1 (продолжение)
 - T1.3 `core` принято: `scoring` (формула, evaluate_candidate/rank, probe_pass, flaky), `policy` (decide_route,
