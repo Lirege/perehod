@@ -16,10 +16,16 @@ M0 — бутстрап и спайки (в работе).
   (serde/serde_json/thiserror/anyhow); тяжёлые зависимости ещё не собирались — проверить при первом подключении.
   `unused_dependencies`/`unused_workspace_dependencies` временно в `allow` до M1.
 
+- T0.5 принято: `docs/research/tg-ws-proxy.md` (v1.12.0 от 23.11.2026, `TgWsProxy_windows.exe` 21 843 941 байт,
+  SHA-256 `859575ced2…4d67a`, MIT; tray-GUI без CLI/API, ссылка `tg://` детерминированно из `config.json`;
+  конфиг portable `TgWsProxy_data`, `check_updates=false`, маркеры первого запуска создавать заранее).
+  Решения Директора: запускать мост в пользовательской сессии из службы (`WTSQueryUserToken`+`CreateProcessAsUser`);
+  данные и логи — `%LocalAppData%\Perehod\tg-ws-proxy\` (ACL user+SYSTEM); `secret` постоянный (хранить в DPAPI,
+  ссылка не «протухает»); источник — pinned GitHub URL + SHA-256 из seed, зеркала не пинним (см. DECISIONS 2026-12-27).
+
 ## В работе
 - T0.3 — Spike A: zapret/Flowseal (исполнитель-исследователь).
 - T0.4 — Spike B: INCY-подписка → sing-box (исполнитель-исследователь).
-- T0.5 — Spike C: tg-ws-proxy (исполнитель-исследователь).
 
 ## Следующий шаг
 - Принять T0.1/T0.3–T0.5, зафиксировать факты в DECISIONS, запустить T0.6/T0.7 и M1.
