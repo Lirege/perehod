@@ -52,7 +52,7 @@ crates/daemon    служба perehod-daemon (--console), IPC, конфиг/ло
 crates/ui        perehod-ui.exe (egui + tray)
 crates/ctl       perehod-ctl.exe (CLI)
 assets/seed      engines.json, services.json, profiles/*.json
-scripts          check.ps1, install.ps1, uninstall.ps1, build-release.ps1
+scripts          check.ps1, install.ps1, uninstall.ps1, build-release.ps1, prepare-offline-engines.ps1
 docs             архитектура, форматы, тестирование, лицензии, ручные проверки, исследования
 ```
 

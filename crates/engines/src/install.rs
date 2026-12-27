@@ -406,7 +406,46 @@ pub fn install_manifest(
     for entry in &manifest.engines {
         outcomes.push(install_entry(entry, fetcher, layout)?);
     }
+    // wintun.dll должен лежать рядом с sing-box.exe (TUN inbound ищет его там).
+    install_wintun_for_singbox(manifest, layout)?;
     Ok(outcomes)
+}
+
+/// Копирует `wintun.dll` из установленного движка `wintun` в каталог
+/// `sing-box` (рядом с `sing-box.exe`), если оба движка присутствуют в
+/// манифесте и установлены. Возвращает `true`, если файл скопирован.
+pub fn install_wintun_for_singbox(
+    manifest: &EngineManifest,
+    layout: &InstallLayout,
+) -> Result<bool, InstallError> {
+    let (Some(wintun), Some(sing_box)) = (manifest.find("wintun"), manifest.find("sing-box"))
+    else {
+        return Ok(false);
+    };
+    let wintun_dll = layout.entry_path(wintun)?;
+    if !wintun_dll.is_file() {
+        return Ok(false);
+    }
+    let sing_box_dir = layout.engine_dir_for_entry(sing_box)?;
+    if !sing_box_dir.is_dir() {
+        return Ok(false);
+    }
+    let target = sing_box_dir.join("wintun.dll");
+    std::fs::copy(&wintun_dll, &target).map_err(|error| InstallError::Io {
+        reason: format!("копирование wintun.dll к sing-box: {error}"),
+    })?;
+    // Лицензия wintun — из корня архива wintun (wintun/LICENSE.txt).
+    if let Some(wintun_root) = wintun_dll
+        .parent()
+        .and_then(|p| p.parent())
+        .and_then(|p| p.parent())
+    {
+        let license = wintun_root.join("LICENSE.txt");
+        if license.is_file() {
+            let _ = std::fs::copy(&license, sing_box_dir.join("wintun-LICENSE.txt"));
+        }
+    }
+    Ok(true)
 }
 
 fn validate_entry(entry: &EngineEntry, layout: &InstallLayout) -> Result<(), InstallError> {

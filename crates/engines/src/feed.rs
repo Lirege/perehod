@@ -429,6 +429,8 @@ impl FeedStore {
                 .map_err(|error| FeedError::Io(format!("движок {}: {error}", entry.id)))?;
             outcomes.push(outcome);
         }
+        crate::install::install_wintun_for_singbox(&manifest, layout)
+            .map_err(|error| FeedError::Io(format!("wintun для sing-box: {error}")))?;
         Ok(outcomes)
     }
 }

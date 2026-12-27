@@ -84,6 +84,17 @@ pub fn install_and_report(
         );
         outcomes.push(outcome);
     }
+    match perehod_engines::install::install_wintun_for_singbox(manifest, layout) {
+        Ok(true) => {
+            let _ = writeln!(out, "  wintun.dll скопирован рядом с sing-box.exe (TUN)");
+        }
+        Ok(false) => {}
+        Err(error) => {
+            return Err(format!(
+                "не удалось подготовить wintun для sing-box: {error}"
+            ))
+        }
+    }
     Ok(outcomes)
 }
 

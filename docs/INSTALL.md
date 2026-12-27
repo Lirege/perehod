@@ -28,6 +28,15 @@ powershell -ExecutionPolicy Bypass -File .\scripts\install.ps1 -InstallEngines
 
    (можно выборочно: `--only zapret`, `--only sing-box,wintun`, `--only tg-ws-proxy`).
 
+   Если интернета нет, но движки уже лежат в локальном кэше исследований
+   (`%LOCALAPPDATA%\Temp\opencode`: zapret 2.0.0, sing-box 1.14.11, wintun 0.14.1), их можно поставить оффлайн:
+
+```powershell
+powershell -ExecutionPolicy Bypass -File .\scripts\prepare-offline-engines.ps1
+```
+
+   (для `tg-ws-proxy` нужен интернет: `perehod-daemon.exe --install-engines --only tg-ws-proxy`).
+
 3. Запустите интерфейс (без прав администратора):
 
 ```powershell
