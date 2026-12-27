@@ -483,9 +483,11 @@ DPAPI: `CryptProtectData` с `CRYPTPROTECT_LOCAL_MACHINE | CRYPTPROTECT_UI_FORBI
 
 - Seed-запись — в `assets/seed/engines.json` (`id: tg-ws-proxy`); установка в
   `engines\tg-ws-proxy\1.12.0\TgWsProxy_windows.exe` + `LICENSE`.
-- Данные: `%LocalAppData%\Perehod\tg-ws-proxy\TgWsProxy_data\` (ACL: пользователь, SYSTEM, Administrators):
-  `config.json`, `proxy.log`, `.first_run_done_mtproto`, `.ipv6_warned`; `secret` — постоянный, хранится в DPAPI
-  (`secrets/tg-ws-proxy.bin`), 32 hex-символа (`[u8;16]` hex).
+- Данные: `%LocalAppData%\Perehod\tg-ws-proxy\` (ACL: пользователь, SYSTEM, Administrators): там лежит копия
+  `TgWsProxy_windows.exe` (нужна, чтобы portable-каталог `TgWsProxy_data` находился рядом с exe) и
+  `TgWsProxy_data\` с `config.json`, `proxy.log`, `.first_run_done_mtproto`, `.ipv6_warned`; `secret` — постоянный,
+  хранится в DPAPI (`%ProgramData%\Perehod\secrets\tg-ws-proxy.bin`, запись `current`, значение — 32 hex-символа
+  UTF-8 под `CRYPTPROTECT_LOCAL_MACHINE`), `[u8;16]` hex.
 - `config.json` tg-ws-proxy (все ключи явно; значения по умолчанию): `host:"127.0.0.1"`, `port:1443`,
   `secret:"<32hex>"`, `dc_ip:["2:149.154.167.220","4:149.154.167.220"]`, `verbose:false`, `check_updates:false`,
   `log_max_mb:5`, `buf_kb:256`, `pool_size:4`, `cfproxy:true`, `h2:true`, `cfproxy_user_domain_enabled:false`,

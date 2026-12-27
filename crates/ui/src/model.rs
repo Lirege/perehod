@@ -93,6 +93,9 @@ pub struct UiModel {
     pub job_id: Option<String>,
     /// Идёт ли подбор стратегии (ждём завершения по событию `state`).
     pub picking: bool,
+    /// Последняя полученная ссылка `tg://proxy?...` (только в памяти UI, по
+    /// кнопке «Показать ссылку»; очищается при отключении моста).
+    pub telegram_link: Option<String>,
     next_toast_id: u64,
 }
 
@@ -111,6 +114,7 @@ impl Default for UiModel {
             report_path: None,
             job_id: None,
             picking: false,
+            telegram_link: None,
             next_toast_id: 1,
         }
     }

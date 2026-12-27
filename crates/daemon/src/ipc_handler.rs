@@ -17,8 +17,10 @@ use perehod_common::redact::redact_text;
 use perehod_common::{
     validate_envelope, EmptyParams, Envelope, EnvelopeKind, ErrorBody, ErrorCode,
     GetDiagnosticsParams, HelloParams, HelloResult, OkResult, PauseParams, PickStrategyParams,
-    ProbeServiceParams, ResponseError, SetModeParams, SetServiceParams, StopDaemonParams,
-    SubscribeParams, SubscribeTopic,
+    ProbeServiceParams, ProxyImportSubscriptionParams, ProxyRefreshSubscriptionParams,
+    ProxyRemoveSubscriptionParams, ResponseError, SetModeParams, SetServiceParams,
+    StopDaemonParams, SubscribeParams, SubscribeTopic, TelegramConnectParams,
+    TelegramDisconnectParams, TelegramGetLinkParams, TelegramStatusParams,
 };
 use perehod_core::orchestrator::{DpiEngine, ProbeExecutor, ProxyStub};
 use perehod_win::pipe::{ClientId, PipeError, PipeEvent, PipeServer, PipeServerHandle};
@@ -340,19 +342,39 @@ where
             }
             Err(body) => DispatchOutcome::err(body),
         },
-        methods::TELEGRAM_CONNECT
-        | methods::TELEGRAM_DISCONNECT
-        | methods::TELEGRAM_GET_LINK
-        | methods::TELEGRAM_STATUS => DispatchOutcome::err(ErrorBody::new(
-            ErrorCode::NotAvailable,
-            "Telegram-мост будет доступен начиная с M2",
-        )),
-        methods::PROXY_IMPORT_SUBSCRIPTION
-        | methods::PROXY_REMOVE_SUBSCRIPTION
-        | methods::PROXY_REFRESH_SUBSCRIPTION => DispatchOutcome::err(ErrorBody::new(
-            ErrorCode::NotAvailable,
-            "подписка и VPN-фолбэк будут доступны начиная с M2",
-        )),
+        methods::TELEGRAM_CONNECT => {
+            with_params::<TelegramConnectParams, _, _>(params, |_parsed| {
+                shared.op_telegram_connect()
+            })
+        }
+        methods::TELEGRAM_DISCONNECT => {
+            with_params::<TelegramDisconnectParams, _, _>(params, |_parsed| {
+                shared.op_telegram_disconnect()
+            })
+        }
+        methods::TELEGRAM_GET_LINK => {
+            with_params::<TelegramGetLinkParams, _, _>(params, |_parsed| {
+                shared.op_telegram_get_link()
+            })
+        }
+        methods::TELEGRAM_STATUS => {
+            with_params::<TelegramStatusParams, _, _>(params, |_parsed| shared.op_telegram_status())
+        }
+        methods::PROXY_IMPORT_SUBSCRIPTION => {
+            with_params::<ProxyImportSubscriptionParams, _, _>(params, |parsed| {
+                shared.op_import_subscription(&parsed.secret)
+            })
+        }
+        methods::PROXY_REFRESH_SUBSCRIPTION => {
+            with_params::<ProxyRefreshSubscriptionParams, _, _>(params, |_parsed| {
+                shared.op_refresh_subscription()
+            })
+        }
+        methods::PROXY_REMOVE_SUBSCRIPTION => {
+            with_params::<ProxyRemoveSubscriptionParams, _, _>(params, |_parsed| {
+                shared.op_remove_subscription()
+            })
+        }
         methods::UPDATES_CHECK | methods::UPDATES_APPLY => DispatchOutcome::err(ErrorBody::new(
             ErrorCode::NotAvailable,
             "обновления будут доступны начиная с M3",

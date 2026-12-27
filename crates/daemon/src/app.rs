@@ -27,17 +27,20 @@ use std::time::{Duration, Instant, SystemTime};
 
 use perehod_common::redact::redact_text;
 use perehod_common::{
-    Config, DaemonPaths, DiagnosticsResult, EngineManifest, EngineStatus, Envelope, ErrorBody,
-    ErrorCode, ExportReportResult, GetStateResult, LogEvent, LogLevel, Mode, PickStrategyResult,
-    ProbeRecord, ProbeResult, ProbeResultEvent, ProbeServiceResult, ServiceDef, ServiceRoute,
-    SetServiceResult, State, StateEvent, StateResult, StrategyProfile, SubscribeTopic,
-    SubscriptionStatusView, TelegramBridgeState, TelegramStatusView, ToastEvent,
+    Config, DaemonPaths, DiagnosticsResult, EngineManifest, EngineProcessStatus, EngineStatus,
+    Envelope, ErrorBody, ErrorCode, ExportReportResult, GetStateResult, LogEvent, LogLevel, Mode,
+    PickStrategyResult, ProbeKind, ProbeRecord, ProbeResult, ProbeResultEvent, ProbeServiceResult,
+    ProxySubscriptionResult, ServiceDef, ServiceRoute, SetServiceResult, State, StateEvent,
+    StateResult, StrategyProfile, SubscribeTopic, SubscriptionInput, SubscriptionStatusView,
+    TelegramBridgeState, TelegramGetLinkResult, TelegramStateResult, TelegramStatusView,
+    ToastEvent,
 };
 use perehod_core::orchestrator::{
     CoreEvent, DpiEngine, HealthTickResult, NetGuardAction, Orchestrator, OrchestratorError,
     PickOutcome, ProbeExecutor, ProxyStub,
 };
 use perehod_core::probes::ProbeEngine;
+use perehod_core::scoring::probe_pass;
 use perehod_win::mutex::{AcquireError, SingleInstance};
 use perehod_win::netguard::{
     capture_default_route, capture_dns_servers, capture_system_snapshot, cleanup_our_windivert,
@@ -52,14 +55,20 @@ use tracing_subscriber::filter::LevelFilter;
 use crate::cli::RunOptions;
 use crate::config::{resolve_paths, ConfigStore};
 use crate::logging::{init_logging, parse_log_level, read_log_tail, LOG_LEVEL_ENV};
+use crate::proxy_runtime::{ProxyAdmin, ProxyAdminError, RuntimeProxy};
 use crate::report::{engine_report_entries, write_report, ReportData, REPORT_LOG_TAIL_BYTES};
-use crate::runtime::{load_seed, CoreDpiEngine, DpiEngineDiagnostics, NoProxy};
+use crate::runtime::{load_seed, CoreDpiEngine, DpiEngineDiagnostics};
+use crate::telegram_runtime::{TelegramAdmin, TelegramRuntime};
 use crate::util::format_rfc3339;
 
 /// Ёмкость кольцевого буфера последних проб для диагностики.
 pub const PROBE_LOG_CAPACITY: usize = 200;
 /// Период фонового цикла (health-тик и проверка shutdown).
 pub const TICK_INTERVAL: Duration = Duration::from_millis(500);
+/// Интервал проверок сервисов, идущих через VPN-фолбэк (сек).
+pub const PROXY_HEALTH_INTERVAL_SECS: u64 = 45;
+/// Каждый N-й цикл проверки VPN включает `youtube_video`.
+pub const PROXY_HEALTH_VIDEO_EVERY: u32 = 3;
 /// Период лёгкой проверки смены сети (отпечаток: маршрут по умолчанию + DNS).
 pub const NETWORK_CHECK_INTERVAL: Duration = Duration::from_secs(15);
 /// Пауза перед остановкой IPC-сервера, чтобы клиентские потоки дописали очередь
@@ -382,7 +391,7 @@ impl EventBus {
 }
 
 /// Параметры инициализации [`DaemonShared`].
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct DaemonInit {
     /// Пути службы.
     pub paths: DaemonPaths,
@@ -398,6 +407,27 @@ pub struct DaemonInit {
     pub engine_installed: bool,
     /// Сигнал остановки, общий с `run_daemon` (SCM/консоль/`stop_daemon`).
     pub shutdown: ShutdownSignal,
+    /// Административные операции подписки (VPN-фолбэк, M2); `None` — M1-режим
+    /// (методы `proxy.*` возвращают `NotAvailable`).
+    pub proxy_admin: Option<Arc<dyn ProxyAdmin>>,
+    /// Административные операции Telegram-моста (M2); `None` — методы
+    /// `telegram.*` возвращают `NotAvailable`.
+    pub telegram_admin: Option<Arc<dyn TelegramAdmin>>,
+    /// Конкретный handle proxy-рантайма для управления фолбэком CIDR Telegram.
+    pub proxy_runtime: Option<RuntimeProxy>,
+}
+
+impl fmt::Debug for DaemonInit {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("DaemonInit")
+            .field("paths", &self.paths)
+            .field("pipe_name", &self.pipe_name)
+            .field("is_service", &self.is_service)
+            .field("engine_installed", &self.engine_installed)
+            .field("proxy_admin", &self.proxy_admin.is_some())
+            .field("telegram_admin", &self.telegram_admin.is_some())
+            .finish_non_exhaustive()
+    }
 }
 
 impl DaemonInit {
@@ -411,6 +441,9 @@ impl DaemonInit {
             engine_manifest: None,
             engine_installed: false,
             shutdown: ShutdownSignal::new(),
+            proxy_admin: None,
+            telegram_admin: None,
+            proxy_runtime: None,
         }
     }
 
@@ -498,6 +531,16 @@ where
     job_counter: AtomicU64,
     service_ids: Vec<String>,
     daemon_version: String,
+    proxy_admin: Option<Arc<dyn ProxyAdmin>>,
+    telegram_admin: Option<Arc<dyn TelegramAdmin>>,
+    proxy_runtime: Option<RuntimeProxy>,
+    proxy_health: Mutex<ProxyProbeHealth>,
+}
+
+#[derive(Default)]
+struct ProxyProbeHealth {
+    last_check: Option<SystemTime>,
+    cycle: u32,
 }
 
 #[derive(Clone, Copy)]
@@ -569,6 +612,10 @@ where
             job_counter: AtomicU64::new(0),
             service_ids,
             daemon_version: env!("CARGO_PKG_VERSION").to_owned(),
+            proxy_admin: init.proxy_admin,
+            telegram_admin: init.telegram_admin,
+            proxy_runtime: init.proxy_runtime,
+            proxy_health: Mutex::new(ProxyProbeHealth::default()),
         })
     }
 
@@ -780,7 +827,16 @@ where
         let now = SystemTime::now();
         let data = {
             let core = lock_unpoisoned(&self.core);
-            let view = build_cached_view(&core);
+            let proxy_status = self
+                .proxy_admin
+                .as_ref()
+                .map(|admin| admin.proxy_engine_status());
+            let telegram_view = self.telegram_view(&core);
+            let telegram_engine = self
+                .telegram_admin
+                .as_ref()
+                .map(|admin| admin.engine_status());
+            let view = build_cached_view(&core, proxy_status, telegram_view, telegram_engine);
             let diagnostics = DiagnosticsResult {
                 last_probes: lock_unpoisoned(&self.probe_log).snapshot(),
                 engine_status: view.engine_status,
@@ -818,6 +874,174 @@ where
         })
     }
 
+    /// `proxy.import_subscription`: импорт подписки (URL/INCY-ключ/ссылки/JSON).
+    ///
+    /// Сеть вызывается без удержания мьютекса ядра; секреты сохраняются в
+    /// DPAPI-хранилище, наружу возвращается только `SubscriptionView` (маска).
+    pub fn op_import_subscription(
+        &self,
+        input: &SubscriptionInput,
+    ) -> Result<ProxySubscriptionResult, ErrorBody> {
+        let admin = self.subscription_admin()?;
+        let now = format_rfc3339(SystemTime::now());
+        let view = admin
+            .import_subscription(input, now)
+            .map_err(|error| map_proxy_admin_error(&error))?;
+        tracing::info!(
+            "подписка импортирована: серверов {}, пропущено {}",
+            view.servers_count,
+            view.skipped.len()
+        );
+        self.after_subscription_change(&admin);
+        Ok(ProxySubscriptionResult { view })
+    }
+
+    /// `proxy.refresh_subscription`: повторная загрузка подписки по сохранённому URL.
+    pub fn op_refresh_subscription(&self) -> Result<ProxySubscriptionResult, ErrorBody> {
+        let admin = self.subscription_admin()?;
+        let now = format_rfc3339(SystemTime::now());
+        let view = admin
+            .refresh_subscription(now)
+            .map_err(|error| map_proxy_admin_error(&error))?;
+        tracing::info!(
+            "подписка обновлена: серверов {}, пропущено {}",
+            view.servers_count,
+            view.skipped.len()
+        );
+        self.after_subscription_change(&admin);
+        Ok(ProxySubscriptionResult { view })
+    }
+
+    /// `proxy.remove_subscription`: удаление подписки и остановка proxy.
+    pub fn op_remove_subscription(&self) -> Result<perehod_common::OkResult, ErrorBody> {
+        let admin = self.subscription_admin()?;
+        let removed = admin
+            .remove_subscription()
+            .map_err(|error| map_proxy_admin_error(&error))?;
+        tracing::info!(
+            "подписка удалена: {}",
+            if removed {
+                "да"
+            } else {
+                "записи не было"
+            }
+        );
+        self.after_subscription_change(&admin);
+        Ok(perehod_common::OkResult::ok())
+    }
+
+    /// `telegram.connect`: запускает мост в пользовательской сессии.
+    pub fn op_telegram_connect(&self) -> Result<TelegramStateResult, ErrorBody> {
+        let admin = self.telegram_admin()?;
+        let outcome = admin.connect();
+        self.after_telegram_change(&admin, Some(true));
+        outcome.map_err(|error| ErrorBody::from_telegram(&error))
+    }
+
+    /// `telegram.disconnect`: останавливает мост.
+    pub fn op_telegram_disconnect(&self) -> Result<TelegramStateResult, ErrorBody> {
+        let admin = self.telegram_admin()?;
+        let outcome = admin.disconnect();
+        self.after_telegram_change(&admin, Some(false));
+        outcome.map_err(|error| ErrorBody::from_telegram(&error))
+    }
+
+    /// `telegram.status`: состояние моста (без секретов).
+    pub fn op_telegram_status(&self) -> Result<TelegramStateResult, ErrorBody> {
+        let admin = self.telegram_admin()?;
+        Ok(TelegramStateResult {
+            state: admin.status().state,
+        })
+    }
+
+    /// `telegram.get_link`: ссылка `tg://proxy?...` (только для UI, пока мост запущен).
+    pub fn op_telegram_get_link(&self) -> Result<TelegramGetLinkResult, ErrorBody> {
+        let admin = self.telegram_admin()?;
+        admin.link().ok_or_else(|| {
+            ErrorBody::new(
+                ErrorCode::NotAvailable,
+                "Telegram-мост не запущен — сначала подключите его",
+            )
+        })
+    }
+
+    fn telegram_admin(&self) -> Result<Arc<dyn TelegramAdmin>, ErrorBody> {
+        self.telegram_admin.clone().ok_or_else(|| {
+            ErrorBody::new(
+                ErrorCode::NotAvailable,
+                "Telegram-мост недоступен в этом режиме",
+            )
+        })
+    }
+
+    fn after_telegram_change(&self, admin: &Arc<dyn TelegramAdmin>, enabled: Option<bool>) {
+        if let Some(proxy) = &self.proxy_runtime {
+            proxy.set_telegram_fallback(admin.cidr_fallback_enabled());
+        }
+        let status = admin.status();
+        let toast = match &status.state {
+            TelegramBridgeState::Running { .. } => Some((
+                perehod_common::ToastLevel::Info,
+                "Telegram-мост подключён — откройте ссылку в Telegram".to_owned(),
+            )),
+            TelegramBridgeState::Failed { reason } => Some((
+                perehod_common::ToastLevel::Error,
+                redact_text(&format!("Telegram-мост не запущен: {reason}")),
+            )),
+            TelegramBridgeState::Stopped => Some((
+                perehod_common::ToastLevel::Info,
+                "Telegram-мост остановлен".to_owned(),
+            )),
+            TelegramBridgeState::Degraded { .. } => Some((
+                perehod_common::ToastLevel::Warn,
+                "Telegram-мост перезапускается".to_owned(),
+            )),
+            _ => None,
+        };
+        {
+            let mut core = lock_unpoisoned(&self.core);
+            core.orchestrator
+                .update_telegram_meta(enabled, status.port, status.secret_configured);
+            let now = SystemTime::now();
+            self.finish_mutation(
+                &mut core,
+                now,
+                PersistFlags {
+                    state: true,
+                    config: enabled.is_some(),
+                },
+            );
+        }
+        if let Some((level, text)) = toast {
+            self.bus
+                .publish_core_event(&CoreEvent::Toast(ToastEvent { level, text }));
+        }
+    }
+
+    fn subscription_admin(&self) -> Result<Arc<dyn ProxyAdmin>, ErrorBody> {
+        self.proxy_admin.clone().ok_or_else(|| {
+            ErrorBody::new(
+                ErrorCode::NotAvailable,
+                "подписка и VPN-фолбэк недоступны в этом режиме",
+            )
+        })
+    }
+
+    fn after_subscription_change(&self, admin: &Arc<dyn ProxyAdmin>) {
+        let mut core = lock_unpoisoned(&self.core);
+        let status = admin.subscription_status();
+        core.orchestrator.update_subscription_meta(
+            status.configured,
+            status.display_name,
+            status.masked_source,
+            status.updated_at,
+            status.servers_count,
+        );
+        core.orchestrator.reload_proxy();
+        let now = SystemTime::now();
+        self.finish_mutation(&mut core, now, PersistFlags::STATE_AND_CONFIG);
+    }
+
     /// Отправляет клиенту событие `state` с текущим состоянием (после `subscribe`).
     pub fn send_state_event_to(&self, client: ClientId) {
         let view = self.cached_view_or_compute();
@@ -835,6 +1059,21 @@ where
     pub fn initialize_startup(&self, fingerprint: Option<&str>) {
         let now = SystemTime::now();
         let mut core = lock_unpoisoned(&self.core);
+        if let Some(admin) = &self.proxy_admin {
+            let status = admin.subscription_status();
+            core.orchestrator.update_subscription_meta(
+                status.configured,
+                status.display_name,
+                status.masked_source,
+                status.updated_at,
+                status.servers_count,
+            );
+        }
+        if let Some(admin) = &self.telegram_admin {
+            let status = admin.status();
+            core.orchestrator
+                .update_telegram_meta(None, status.port, status.secret_configured);
+        }
         if let Some(fingerprint) = fingerprint {
             let current = core.orchestrator.state().network.fingerprint.clone();
             if current != fingerprint {
@@ -861,6 +1100,36 @@ where
         let mut changed = !matches!(tick_result, HealthTickResult::Skipped(_));
         if let HealthTickResult::Unhealthy { class } = &tick_result {
             tracing::debug!("health: провал ({class})");
+        }
+        if let Some(admin) = &self.telegram_admin {
+            if admin.watchdog_tick(now) {
+                changed = true;
+                if let Some(proxy) = &self.proxy_runtime {
+                    proxy.set_telegram_fallback(admin.cidr_fallback_enabled());
+                }
+                let status = admin.status();
+                core.orchestrator
+                    .update_telegram_meta(None, status.port, status.secret_configured);
+                let text = match &status.state {
+                    TelegramBridgeState::Running { .. } => "Telegram-мост работает",
+                    TelegramBridgeState::Degraded { .. } => "Telegram-мост перезапускается",
+                    TelegramBridgeState::Failed { .. } => "Telegram-мост недоступен",
+                    _ => "Telegram-мост остановлен",
+                };
+                self.bus.publish_core_event(&CoreEvent::Toast(ToastEvent {
+                    level: perehod_common::ToastLevel::Warn,
+                    text: text.to_owned(),
+                }));
+            }
+        }
+        if !core.orchestrator.check_proxy_health() {
+            changed = true;
+        }
+        if core.orchestrator.ensure_proxy().is_err() {
+            changed = true;
+        }
+        if self.proxy_health_tick(&mut core, now) {
+            changed = true;
         }
         if let Some(fingerprint) = network_fingerprint {
             let current = core.orchestrator.state().network.fingerprint.clone();
@@ -901,15 +1170,25 @@ where
     }
 
     fn cached_view_or_compute(&self) -> CachedView {
+        let proxy_status = self
+            .proxy_admin
+            .as_ref()
+            .map(|admin| admin.proxy_engine_status());
+        let telegram_engine = self
+            .telegram_admin
+            .as_ref()
+            .map(|admin| admin.engine_status());
         match self.core.try_lock() {
             Ok(core) => {
-                let view = build_cached_view(&core);
+                let telegram_view = self.telegram_view(&core);
+                let view = build_cached_view(&core, proxy_status, telegram_view, telegram_engine);
                 *lock_unpoisoned(&self.cached) = Some(view.clone());
                 view
             }
             Err(TryLockError::Poisoned(poisoned)) => {
                 let core = poisoned.into_inner();
-                let view = build_cached_view(&core);
+                let telegram_view = self.telegram_view(&core);
+                let view = build_cached_view(&core, proxy_status, telegram_view, telegram_engine);
                 *lock_unpoisoned(&self.cached) = Some(view.clone());
                 view
             }
@@ -918,8 +1197,20 @@ where
                     return view;
                 }
                 let core = lock_unpoisoned(&self.core);
-                build_cached_view(&core)
+                let telegram_view = self.telegram_view(&core);
+                build_cached_view(&core, proxy_status, telegram_view, telegram_engine)
             }
+        }
+    }
+
+    fn telegram_view(&self, core: &DaemonCore<D, P, X>) -> TelegramStatusView {
+        match &self.telegram_admin {
+            Some(admin) => admin.status(),
+            None => TelegramStatusView {
+                state: TelegramBridgeState::Stopped,
+                port: core.orchestrator.config().telegram.port,
+                secret_configured: core.orchestrator.state().telegram.secret_configured,
+            },
         }
     }
 
@@ -929,6 +1220,8 @@ where
         now: SystemTime,
         persist: PersistFlags,
     ) {
+        // Согласуем proxy-движок с новыми маршрутами (start/stop/reconfigure).
+        let _ = core.orchestrator.ensure_proxy();
         self.process_netguard_actions(core);
         self.flush_events(core, now);
         if persist.state {
@@ -941,8 +1234,116 @@ where
     }
 
     fn refresh_cached_state(&self, core: &DaemonCore<D, P, X>) {
-        let view = build_cached_view(core);
+        let proxy_status = self
+            .proxy_admin
+            .as_ref()
+            .map(|admin| admin.proxy_engine_status());
+        let telegram_view = self.telegram_view(core);
+        let telegram_engine = self
+            .telegram_admin
+            .as_ref()
+            .map(|admin| admin.engine_status());
+        let view = build_cached_view(core, proxy_status, telegram_view, telegram_engine);
         *lock_unpoisoned(&self.cached) = Some(view);
+    }
+
+    /// Проверяет сервисы, идущие через VPN-фолбэк: раз в 45 с прогоняет их
+    /// пробы (видео — каждый 3-й цикл); при провале всех проб сервиса
+    /// уведомляет orchestrator (сервисы → Failed + Direct). Возвращает `true`,
+    /// если состояние изменилось.
+    fn proxy_health_tick(&self, core: &mut DaemonCore<D, P, X>, now: SystemTime) -> bool {
+        let proxy_ids = core.orchestrator.proxy_services();
+        if proxy_ids.is_empty() {
+            return false;
+        }
+        let cycle = {
+            let mut health = lock_unpoisoned(&self.proxy_health);
+            if let Some(last) = health.last_check {
+                let elapsed = now
+                    .duration_since(last)
+                    .map(|duration| duration.as_secs())
+                    .unwrap_or(0);
+                if elapsed < PROXY_HEALTH_INTERVAL_SECS {
+                    return false;
+                }
+            }
+            health.last_check = Some(now);
+            health.cycle = health.cycle.wrapping_add(1);
+            health.cycle
+        };
+        let include_video = cycle.is_multiple_of(PROXY_HEALTH_VIDEO_EVERY);
+        let targets: Vec<ServiceDef> = core
+            .services
+            .iter()
+            .filter(|service| proxy_ids.iter().any(|id| id == &service.id))
+            .cloned()
+            .collect();
+        for service in &targets {
+            if !core
+                .orchestrator
+                .proxy_services()
+                .iter()
+                .any(|id| id == &service.id)
+            {
+                continue;
+            }
+            let mut probe_failed = false;
+            let mut fail_class = None;
+            for probe in &service.probes {
+                if probe.kind == ProbeKind::YoutubeVideo && !include_video {
+                    continue;
+                }
+                let first = core
+                    .orchestrator
+                    .probe_executor_mut()
+                    .run(&service.id, probe);
+                let mut passed = probe_pass(probe, &first);
+                let mut final_result = first;
+                if !passed {
+                    let retry = core
+                        .orchestrator
+                        .probe_executor_mut()
+                        .run(&service.id, probe);
+                    if probe_pass(probe, &retry) {
+                        passed = true;
+                    }
+                    final_result = retry;
+                }
+                if let ProbeResult::Fail { class, .. } = &final_result {
+                    if !passed {
+                        fail_class = Some(*class);
+                    }
+                }
+                self.push_probe_record(ProbeRecord {
+                    service_id: service.id.clone(),
+                    probe: probe.name.clone(),
+                    result: final_result.clone(),
+                    at: Some(format_rfc3339(now)),
+                });
+                self.bus
+                    .publish_core_event(&CoreEvent::ProbeResult(ProbeResultEvent {
+                        service_id: service.id.clone(),
+                        probe: probe.name.clone(),
+                        result: final_result,
+                    }));
+                if !passed {
+                    probe_failed = true;
+                }
+            }
+            if probe_failed {
+                let reason = format!(
+                    "пробы сервиса «{}» через VPN не проходят ({})",
+                    service.id,
+                    fail_class
+                        .map(|class| format!("{class:?}"))
+                        .unwrap_or_else(|| "fail".to_owned())
+                );
+                tracing::warn!("proxy health: {reason}");
+                core.orchestrator.notify_proxy_failed(&reason);
+                return true;
+            }
+        }
+        false
     }
 
     fn persist_state(&self, core: &DaemonCore<D, P, X>) {
@@ -1046,8 +1447,12 @@ where
     }
 }
 
-/// Строит `GetStateResult` из текущего состояния оркестратора.
-pub fn build_get_state<D, P, X>(core: &DaemonCore<D, P, X>) -> GetStateResult
+/// Строит `GetStateResult` из текущего состояния оркестратора и статуса
+/// Telegram-моста (без секретов).
+pub fn build_get_state<D, P, X>(
+    core: &DaemonCore<D, P, X>,
+    telegram: TelegramStatusView,
+) -> GetStateResult
 where
     D: DpiEngine + DpiEngineDiagnostics,
     P: ProbeExecutor,
@@ -1060,11 +1465,7 @@ where
         mode: core.orchestrator.mode(),
         services: core.orchestrator.service_views(),
         health: core.orchestrator.health_summary(),
-        telegram: TelegramStatusView {
-            state: TelegramBridgeState::Stopped,
-            port: config.telegram.port,
-            secret_configured: state.telegram.secret_configured,
-        },
+        telegram,
         subscription: SubscriptionStatusView {
             configured: config.subscription.configured,
             display_name: config.subscription.display_name.clone(),
@@ -1075,18 +1476,32 @@ where
     }
 }
 
-fn build_cached_view<D, P, X>(core: &DaemonCore<D, P, X>) -> CachedView
+fn map_proxy_admin_error(error: &ProxyAdminError) -> ErrorBody {
+    match error {
+        ProxyAdminError::Subscription(error) => ErrorBody::from_subscription(error),
+        ProxyAdminError::Unsupported(message) => {
+            ErrorBody::new(ErrorCode::BadRequest, (*message).to_owned())
+        }
+    }
+}
+
+fn build_cached_view<D, P, X>(
+    core: &DaemonCore<D, P, X>,
+    proxy_status: Option<EngineProcessStatus>,
+    telegram_view: TelegramStatusView,
+    telegram_engine: Option<EngineProcessStatus>,
+) -> CachedView
 where
     D: DpiEngine + DpiEngineDiagnostics,
     P: ProbeExecutor,
     X: ProxyStub,
 {
     CachedView {
-        state: build_get_state(core),
+        state: build_get_state(core, telegram_view),
         engine_status: EngineStatus {
             dpi: Some(core.orchestrator.dpi_engine().process_status()),
-            proxy: None,
-            telegram: None,
+            proxy: proxy_status,
+            telegram: telegram_engine,
         },
         netguard_summary: core.netguard_snapshot.as_ref().map(summarize_netguard),
     }
@@ -1256,6 +1671,21 @@ pub fn run_daemon(
         seed.profiles.clone(),
     );
     let probes = ProbeEngine::new(perehod_core::probes::SystemTransport::new());
+    let proxy_runtime = RuntimeProxy::for_paths(&paths, seed.services.clone());
+    let telegram_runtime = TelegramRuntime::for_paths(&paths, config.telegram.port);
+    let telegram_admin: Arc<dyn TelegramAdmin> = Arc::new(telegram_runtime);
+    if config.telegram.enabled {
+        match telegram_admin.connect() {
+            Ok(result) => tracing::info!("Telegram-мост автозапуск: {:?}", result.state),
+            Err(error) => tracing::warn!(
+                "Telegram-мост не запущен при старте ({}): {}",
+                error.code(),
+                redact_text(&error.to_string())
+            ),
+        }
+    }
+    proxy_runtime.set_telegram_fallback(telegram_admin.cidr_fallback_enabled());
+    let proxy_admin: Arc<dyn ProxyAdmin> = Arc::new(proxy_runtime.clone());
     let init = DaemonInit {
         paths: paths.clone(),
         pipe_name: options.pipe_name.clone(),
@@ -1264,6 +1694,9 @@ pub fn run_daemon(
         engine_manifest: seed.engine_manifest.clone(),
         engine_installed: seed.engine_installed,
         shutdown: shutdown.clone(),
+        proxy_admin: Some(proxy_admin),
+        telegram_admin: Some(telegram_admin),
+        proxy_runtime: Some(proxy_runtime.clone()),
     };
     let shared = DaemonShared::new(
         init,
@@ -1273,7 +1706,7 @@ pub fn run_daemon(
         seed.profiles.clone(),
         engine,
         probes,
-        NoProxy,
+        proxy_runtime,
         Box::new(SystemNetGuard::new()),
     );
     let fingerprint = system_network_fingerprint();

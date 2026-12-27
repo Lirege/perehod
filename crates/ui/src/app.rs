@@ -9,7 +9,7 @@ use perehod_common::{
     CoreState, LogLevel, Mode, QuicPolicy, ServiceRoute, ServiceStateView, ToastLevel,
 };
 
-use crate::ipc_client::{IpcClient, IpcClientConfig, IpcCommand};
+use crate::ipc_client::{classify_subscription_input, IpcClient, IpcClientConfig, IpcCommand};
 use crate::model::{ConnectionState, UiModel};
 use crate::tray::{TrayHandle, TraySignals};
 use crate::view_model::{self, StatusColor, Tab};
@@ -21,8 +21,10 @@ pub const WINDOW_TITLE: &str = "Perehod — Переход";
 enum UiAction {
     SelectTab(Tab),
     Send(IpcCommand),
+    Notice(String),
     DismissToast(u64),
     ClearToasts,
+    OpenTelegramLink(String),
     ExitApp,
 }
 
@@ -31,6 +33,7 @@ pub struct PerehodApp {
     model: Arc<Mutex<UiModel>>,
     client: IpcClient,
     tab: Tab,
+    subscription_input: String,
     tray: Option<TrayHandle>,
     signals: TraySignals,
     exiting: bool,
@@ -43,11 +46,21 @@ impl PerehodApp {
     ///
     /// Если трей не удалось создать, приложение продолжает работать без него
     /// (ошибка пишется в stderr, закрытие окна завершает процесс).
-    pub fn new(cc: &eframe::CreationContext<'_>, config: IpcClientConfig) -> Self {
+    pub fn new(cc: &eframe::CreationContext<'_>, mut config: IpcClientConfig) -> Self {
         setup_style(&cc.egui_ctx);
         let model = Arc::new(Mutex::new(UiModel::new()));
         let repaint_ctx = cc.egui_ctx.clone();
         let repaint: Arc<dyn Fn() + Send + Sync> = Arc::new(move || repaint_ctx.request_repaint());
+        // Ссылка tg:// доставляется колбэком (в модель не логируется, показывается
+        // на экране Telegram по кнопке «Показать ссылку»).
+        let link_model = Arc::clone(&model);
+        let link_repaint = cc.egui_ctx.clone();
+        config.on_telegram_link = Some(Arc::new(move |result| {
+            if let Ok(mut model) = link_model.lock() {
+                model.telegram_link = Some(result.link);
+            }
+            link_repaint.request_repaint();
+        }));
         let client = IpcClient::start(config, model.clone(), Some(repaint.clone()));
         let signals = TraySignals::new();
         let tray = match TrayHandle::new(signals.clone(), client.sender(), repaint) {
@@ -61,6 +74,7 @@ impl PerehodApp {
             model,
             client,
             tab: Tab::Status,
+            subscription_input: String::new(),
             tray,
             signals,
             exiting: false,
@@ -74,6 +88,13 @@ impl PerehodApp {
             match action {
                 UiAction::SelectTab(tab) => self.tab = tab,
                 UiAction::Send(command) => {
+                    match &command {
+                        IpcCommand::ProxyImport(_) => self.subscription_input.clear(),
+                        IpcCommand::TelegramDisconnect => {
+                            lock_model(&self.model).telegram_link = None;
+                        }
+                        _ => {}
+                    }
                     if let Err(err) = self.client.send(command) {
                         lock_model(&self.model).push_notice(
                             ToastLevel::Error,
@@ -81,8 +102,24 @@ impl PerehodApp {
                         );
                     }
                 }
+                UiAction::Notice(text) => {
+                    lock_model(&self.model).push_notice(ToastLevel::Error, text)
+                }
                 UiAction::DismissToast(id) => lock_model(&self.model).dismiss_toast(id),
                 UiAction::ClearToasts => lock_model(&self.model).clear_toasts(),
+                UiAction::OpenTelegramLink(link) => {
+                    // Открываем tg:// в пользовательской сессии через обработчик
+                    // протокола Windows (ошибку показываем уведомлением).
+                    let result = std::process::Command::new("rundll32.exe")
+                        .args(["url.dll,FileProtocolHandler", &link])
+                        .spawn();
+                    if let Err(err) = result {
+                        lock_model(&self.model).push_notice(
+                            ToastLevel::Error,
+                            format!("Не удалось открыть ссылку в Telegram: {err}"),
+                        );
+                    }
+                }
                 UiAction::ExitApp => {
                     self.exiting = true;
                     ctx.send_viewport_cmd(egui::ViewportCommand::Close);
@@ -157,13 +194,16 @@ impl eframe::App for PerehodApp {
                         .auto_shrink(egui::Vec2b::new(false, false))
                         .show(ui, |ui| services_tab(ui, &model, &mut actions));
                 }
-                Tab::Telegram => telegram_tab(ui, &model),
+                Tab::Telegram => telegram_tab(ui, &model, &mut actions),
                 Tab::Diagnostics => diagnostics_tab(ui, &model, &mut actions),
                 Tab::Settings => {
+                    let subscription_input = &mut self.subscription_input;
                     ScrollArea::vertical()
                         .id_salt("settings_scroll")
                         .auto_shrink(egui::Vec2b::new(false, false))
-                        .show(ui, |ui| settings_tab(ui, &model, &mut actions));
+                        .show(ui, |ui| {
+                            settings_tab(ui, &model, subscription_input, &mut actions)
+                        });
                 }
             }
         });
@@ -481,14 +521,16 @@ fn services_tab(ui: &mut Ui, model: &UiModel, actions: &mut Vec<UiAction>) {
     }
 }
 
-fn telegram_tab(ui: &mut Ui, model: &UiModel) {
+fn telegram_tab(ui: &mut Ui, model: &UiModel, actions: &mut Vec<UiAction>) {
+    use perehod_common::TelegramBridgeState;
+    let connected = model.connection.is_connected();
     ui.label(RichText::new("Telegram").strong().size(22.0));
     ui.add_space(6.0);
     egui::Frame::group(ui.style())
         .inner_margin(egui::Margin::same(12))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
-            match (&model.connection, &model.snapshot) {
+            let bridge_state = match (&model.connection, &model.snapshot) {
                 (ConnectionState::Connected, Some(snapshot)) => {
                     ui.horizontal(|ui| {
                         status_dot(
@@ -504,29 +546,70 @@ fn telegram_tab(ui: &mut Ui, model: &UiModel) {
                         );
                     });
                     ui.label(view_model::telegram_status_text(&snapshot.telegram));
+                    Some(snapshot.telegram.state.clone())
                 }
                 (ConnectionState::Disconnected { .. }, _) => {
                     ui.label(view_model::SERVICE_UNAVAILABLE_TEXT);
+                    None
                 }
                 _ => {
                     ui.label("Ожидание данных от службы…");
+                    None
                 }
-            }
+            };
             ui.add_space(8.0);
             ui.label(
-                "Локальный MTProto-прокси для Telegram (tg-ws-proxy) и подключение по tg://-ссылке \
-                 будут доступны в следующем этапе (M2). Сейчас экран показывает только состояние \
-                 службы и ссылка не запрашивается.",
+                "Локальный MTProto-прокси для Telegram Desktop (tg-ws-proxy) для текста и медиа. \
+                 Нажмите «Подключить», затем «Показать ссылку» и «Открыть в Telegram» — \
+                 Telegram Desktop подтвердит подключение прокси (звонки не поддерживаются).",
             );
             ui.add_space(8.0);
+            let running = matches!(bridge_state, Some(TelegramBridgeState::Running { .. }));
+            let failed = matches!(bridge_state, Some(TelegramBridgeState::Failed { .. }));
             ui.horizontal(|ui| {
-                let connect = egui::Button::new("Подключить").min_size(egui::vec2(140.0, 32.0));
-                ui.add_enabled(false, connect)
-                    .on_disabled_hover_text("Будет доступно в M2");
-                let link = egui::Button::new("Показать ссылку").min_size(egui::vec2(150.0, 32.0));
-                ui.add_enabled(false, link)
-                    .on_disabled_hover_text("Ссылка tg:// появится в M2");
+                if ui
+                    .add_enabled(
+                        connected && !running,
+                        egui::Button::new("Подключить").min_size(egui::vec2(140.0, 32.0)),
+                    )
+                    .clicked()
+                {
+                    actions.push(UiAction::Send(IpcCommand::TelegramConnect));
+                    actions.push(UiAction::Send(IpcCommand::GetState));
+                }
+                if ui
+                    .add_enabled(
+                        connected && (running || failed),
+                        egui::Button::new("Отключить").min_size(egui::vec2(140.0, 32.0)),
+                    )
+                    .clicked()
+                {
+                    actions.push(UiAction::Send(IpcCommand::TelegramDisconnect));
+                    actions.push(UiAction::Send(IpcCommand::GetState));
+                }
+                if ui
+                    .add_enabled(
+                        connected && running,
+                        egui::Button::new("Показать ссылку").min_size(egui::vec2(150.0, 32.0)),
+                    )
+                    .on_disabled_hover_text("Ссылка доступна, когда мост запущен")
+                    .clicked()
+                {
+                    actions.push(UiAction::Send(IpcCommand::TelegramGetLink));
+                }
             });
+            if let Some(link) = &model.telegram_link {
+                ui.add_space(8.0);
+                ui.label(RichText::new("Ссылка для Telegram Desktop:").weak().small());
+                ui.add(egui::Label::new(RichText::new(link).monospace()).wrap());
+                if ui
+                    .add(egui::Button::new("Открыть в Telegram").min_size(egui::vec2(180.0, 30.0)))
+                    .on_hover_text("Секрет ссылки не сохраняется в логах и отчётах")
+                    .clicked()
+                {
+                    actions.push(UiAction::OpenTelegramLink(link.clone()));
+                }
+            }
         });
 }
 
@@ -627,23 +710,84 @@ fn diagnostics_tab(ui: &mut Ui, model: &UiModel, actions: &mut Vec<UiAction>) {
     }
 }
 
-fn settings_tab(ui: &mut Ui, model: &UiModel, actions: &mut Vec<UiAction>) {
+fn settings_tab(
+    ui: &mut Ui,
+    model: &UiModel,
+    subscription_input: &mut String,
+    actions: &mut Vec<UiAction>,
+) {
     let connected = model.connection.is_connected();
     ui.label(RichText::new("Настройки").strong().size(22.0));
     ui.add_space(8.0);
 
     ui.label(RichText::new("Подписка").strong().size(16.0));
-    match (&model.connection, &model.snapshot) {
+    let configured = match (&model.connection, &model.snapshot) {
         (ConnectionState::Connected, Some(snapshot)) => {
             ui.label(view_model::subscription_summary(&snapshot.subscription));
+            snapshot.subscription.configured
         }
         (ConnectionState::Disconnected { .. }, _) => {
             ui.label(RichText::new(view_model::SERVICE_UNAVAILABLE_TEXT).weak());
+            false
         }
         _ => {
             ui.label(RichText::new("Ожидание данных от службы…").weak());
+            false
         }
-    }
+    };
+    ui.add_enabled_ui(connected, |ui| {
+        ui.add(
+            egui::TextEdit::singleline(subscription_input)
+                .password(true)
+                .hint_text("https://… , incy://crypt1/… , JSON sing-box или share-ссылки")
+                .desired_width(f32::INFINITY),
+        );
+    });
+    ui.horizontal(|ui| {
+        if ui
+            .add_enabled(
+                connected && !subscription_input.trim().is_empty(),
+                egui::Button::new("Импортировать подписку"),
+            )
+            .clicked()
+        {
+            match classify_subscription_input(subscription_input) {
+                Ok(input) => {
+                    actions.push(UiAction::Send(IpcCommand::ProxyImport(input)));
+                    actions.push(UiAction::Send(IpcCommand::GetState));
+                }
+                Err(message) => actions.push(UiAction::Notice(message)),
+            }
+        }
+        if ui
+            .add_enabled(
+                connected && configured,
+                egui::Button::new("Обновить подписку"),
+            )
+            .clicked()
+        {
+            actions.push(UiAction::Send(IpcCommand::ProxyRefreshSubscription));
+            actions.push(UiAction::Send(IpcCommand::GetState));
+        }
+        if ui
+            .add_enabled(
+                connected && configured,
+                egui::Button::new("Удалить подписку"),
+            )
+            .clicked()
+        {
+            actions.push(UiAction::Send(IpcCommand::ProxyRemoveSubscription));
+            actions.push(UiAction::Send(IpcCommand::GetState));
+        }
+    });
+    ui.label(
+        RichText::new(
+            "Ключ/ссылка передаётся службе один раз и хранится только в DPAPI; в логах и \
+             отчётах его нет.",
+        )
+        .weak()
+        .small(),
+    );
 
     ui.add_space(10.0);
     ui.separator();

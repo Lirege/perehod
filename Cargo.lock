@@ -3289,6 +3289,7 @@ dependencies = [
  "hex",
  "perehod-common",
  "perehod-core",
+ "ring",
  "serde",
  "serde_json",
  "sha2",

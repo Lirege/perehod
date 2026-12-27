@@ -3,8 +3,8 @@
 Обновлено: 2026-12-28
 
 ## Этап
-M0 — завершён. M1 (код) завершён (T1.1–T1.8); ручные проверки M1 — за владельцем (`docs/manual-smoke.md`).
-M2–M3 — в работе в автономном режиме (интернет недоступен; сетевые/ручные проверки отложены).
+M0 — завершён. M1 (код) завершён (T1.1–T1.8). M2 (код) завершён (T2.1–T2.4); ручные проверки M1/M2 — за владельцем
+(`docs/manual-smoke.md`). M3 — в работе в автономном режиме (интернет недоступен; сетевые/ручные проверки отложены).
 
 ## Сделано
 - Планирование завершено, план заморожен (`.director/PLAN.md`).
@@ -137,8 +137,41 @@ M2–M3 — в работе в автономном режиме (интерне
 M1 (код) завершён: все задачи T1.1–T1.8 приняты; ждёт ручных проверок владельца (`docs/manual-smoke.md` §1–2).
 Дальше — M2 (T2.1–T2.4) и M3 (T3.1–T3.3) в автономном режиме (сеть недоступна; движки/подписка не скачиваются).
 
+## M2 (код завершён, автономный режим; ручные проверки — `docs/manual-smoke.md` §3–4)
+- T2.1: `core::subscription` (crypt1 AES-256-GCM через `ring` 0.17, KDF/fingerprint/тест-вектор; парсеры share-ссылок
+  VLESS/VMess/Trojan/SS/Hysteria2/SOCKS/HTTP/WG, WG `.conf`, Xray-outbounds, mixed/base64/JSON; `SubscriptionInput`
+  Links/SingBoxJson; `build_config` sing-box 1.14.11: TUN+mixed, DoH+local, outbounds, selector `proxy`, WG в
+  `endpoints[]`, route rules direct/proxy/telegram CIDR; curl.exe-загрузчик HTTPS-only с INCY-заголовками; маска/redaction).
+  `win::secrets::SecretStore` (DPAPI machine scope, файл `PRHD` v1, повреждённые записи не фатальны).
+  `engines::proxy::ProxyAdapter` (`sing-box check` + `run -c` через `ProcessLauncher`, конфиг в `run\sing-box.json`,
+  удаление после stop, SystemConfigChecker с redaction). Проверено реальным `sing-box.exe 1.14.11 check` на
+  сгенерированном конфиге (VLESS Reality + Hysteria2 + WireGuard endpoint) — OK.
+- T2.1/T2.2 daemon: `proxy_runtime::RuntimeProxy` (Arc<Mutex>, DPAPI запись `current` в `secrets/subscriptions.bin`,
+  метаданные в config/state; ensure_started/stop/report_failure/reload; конфиг: direct = protected + не-proxy сервисы,
+  proxy = сервисы в Proxy, telegram CIDR при включённом мосте); `op_import/refresh/remove_subscription` (сеть без
+  удержания мьютекса ядра); `Orchestrator`: `ensure_proxy`, `check_proxy_health`, `notify_proxy_failed`, `reload_proxy`,
+  `update_subscription_meta`, `apply_dpi_fallback` вызывает `ensure_started` (ошибка → Failed+Direct), `ProxyStub::group`
+  теперь `Option<String>`, добавлены `is_running/ensure_started/stop/report_failure/reload` с дефолтами;
+  `finish_mutation`/`tick_once` согласуют proxy; `proxy_health_tick` (45 с, видео каждый 3-й цикл) при провале проб
+  переводит Proxy-сервисы в Failed+Direct; падение процесса → notify_proxy_failed. Тесты daemon: 42 unit + 3
+  proxy_pipeline (импорт без сети, meta в config/state без секретов, VPN-маршрут без движка → Failed+Direct, ошибки
+  подписки с detail_code).
+- T2.3: `engines::telegram::TelegramAdapter<L>` (5 тестов: portable config+маркеры, копия exe в LocalAppData, `--portable`,
+  готовность TCP+жив, PortBusy/NotInstalled/ProcessExited с redacted-хвостом лога, StartTimeout/StopTimeout,
+  идемпотентный stop, чистка `<pid>.lock`); `generate_secret` (ring SystemRandom). `daemon::telegram_runtime`
+  (`TelegramRuntime`/`TelegramAdmin`, `SessionTelegramLauncher` через `win::session`, DPAPI `secrets/tg-ws-proxy.bin`
+  запись `current` hex, watchdog backoff 1/2/5/10/20 с до 5 попыток, автозапуск при `config.telegram.enabled`,
+  CIDR-фолбэк при Running/Degraded). IPC `telegram.connect/disconnect/status/get_link`; ops + toasts; `build_get_state`
+  берёт telegram/engine status из админов. UI: рабочие кнопки Telegram (подключить/отключить/показать ссылку/открыть
+  в Telegram через rundll32, ссылка через колбэк в памяти модели), в Настройках поле подписки (password), кнопки
+  импорт/обновить/удалить (`IpcCommand::ProxyImport/Refresh/Remove`), `classify_subscription_input`.
+  UI-тесты 34 зелёные; daemon +3 telegram тест.
+- Документация: architecture.md §6–7, formats.md §8 обновлены (копия exe для portable-режима tg-ws-proxy, DPAPI-записи,
+  RuntimeProxy/TelegramRuntime).
+
 ## Ждём от владельца
-- Пока ничего. Позже: ручные проверки на Билайн/Ростелеком/ТИС Диалог и ввод ключа INCY в UI.
+- Ручные проверки M1/M2 по `docs/manual-smoke.md` (сети Билайн/Ростелеком/ТИС Диалог, ключ INCY, Telegram Desktop);
+  интернет недоступен — сетевые/ручные шаги отложены.
 
 ## Факты окружения
 - Канон: `C:\Users\gents\dev\perehod`.

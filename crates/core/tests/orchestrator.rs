@@ -209,8 +209,8 @@ impl ProxyStub for MockProxy {
         self.available
     }
 
-    fn group(&self) -> Option<&str> {
-        Some("sub-test")
+    fn group(&self) -> Option<String> {
+        Some("sub-test".to_owned())
     }
 }
 

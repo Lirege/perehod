@@ -160,7 +160,21 @@ DHCP, уведомление в UI).
 - Подписка: `proxy.import_subscription { secret: SubscriptionInput }` → `crypt1`/URL/links/JSON → HTTP(S) GET
   (HTTPS-only, таймауты, лимит 4 МиБ, 500 серверов, заголовки INCY-совместимые, без `x-hwid` по умолчанию) →
   парсер → `SubscriptionView` (маска, без секретов) в UI; секреты — в DPAPI (machine scope) + ACL.
-  Обновление в M2 — вручную; при ошибке прежний список серверов не затирается.
+  Хранение: запись `current` в `%ProgramData%\Perehod\secrets\subscriptions.bin` (JSON `{version, view, servers,
+  source_url, updated_at}` под DPAPI machine scope); `config.json`/`state.json` получают только метаданные
+  (`configured`, `display_name`, `masked_source`, `servers_count`, `updated_at`).
+  Обновление в M2 — вручную (`proxy.refresh_subscription` по сохранённому URL; для Links/SingBoxJson — `BadRequest`);
+  при ошибке прежний список серверов не затирается.
+- Рантайм (`daemon::proxy_runtime::RuntimeProxy`, реализует `ProxyStub`): `available = подписка есть и !failed`;
+  `ensure_started(services)` собирает конфиг (`SingboxOptions`: direct = домены protected и не-proxy сервисов,
+  proxy = домены сервисов в `Proxy`, опционально CIDR Telegram), пишет `run\sing-box.json`, вызывает
+  `ProxyAdapter::start` (check + запуск через `JobLauncher`), `stop()` идемпотентен; `report_failure` помечает
+  proxy недоступным; `reload` перечитывает DPAPI-хранилище и сбрасывает флаг отказа.
+- Daemon согласует proxy в `finish_mutation`/`tick_once` (`Orchestrator::ensure_proxy`, `check_proxy_health`):
+  падение процесса sing-box → `notify_proxy_failed` → `Proxy`-сервисы в `Failed` + Direct; раз в 45 с
+  `proxy_health_tick` прогоняет пробы сервисов в `Proxy` (видео — каждый 3-й цикл), при провале → тот же откат.
+  `Orchestrator::apply_dpi_fallback` при исчерпании DPI-кандидатов вызывает `ensure_started`; ошибка запуска
+  переводит сервисы в `Failed` + Direct (fail-open).
 - Падение sing-box/TUN → откат к DPI/Direct; teardown снимает TUN (процесс убит), маршруты/DNS возвращаются
   NetGuard'ом.
 
@@ -172,10 +186,22 @@ DHCP, уведомление в UI).
   получает токен активного пользователя (`WTSQueryUserToken` + `DuplicateTokenEx` + `CreateProcessAsUser`), либо
   запуск инициируется UI-процессом по IPC-команде `telegram.connect`, а служба контролирует статус. Процесс не
   разделяет job object службы; teardown — kill по PID/имени после проверки пути exe + проверка освобождения порта.
-- Данные/логи (`config.json`, `proxy.log`, маркеры) — в `%LocalAppData%\Perehod\tg-ws-proxy\` (ACL: пользователь,
-  SYSTEM, Administrators), portable-каталог `TgWsProxy_data` рядом с exe копируется/ссылается туда же; `secret`
-  постоянный, хранится в DPAPI; `check_updates: false`; заранее создаются `.first_run_done_mtproto` и
-  `.ipv6_warned`, чтобы не было модальных окон.
+- Данные/логи — в `%LocalAppData%\Perehod\tg-ws-proxy\` (ACL: пользователь, SYSTEM, Administrators).
+  Portable-режим `tg-ws-proxy` ищет `TgWsProxy_data` **рядом с exe**, поэтому адаптер при старте копирует
+  `TgWsProxy_windows.exe` из ProgramData-каталога движка в пользовательский каталог и запускает копию с
+  `--portable`; `config.json`/`proxy.log`/маркеры живут в `%LocalAppData%\Perehod\tg-ws-proxy\TgWsProxy_data\`.
+  `secret` постоянный (32 hex), хранится в `%ProgramData%\Perehod\secrets\tg-ws-proxy.bin` (DPAPI machine scope,
+  запись `current`); `check_updates: false`; заранее создаются `.first_run_done_mtproto` и `.ipv6_warned`, чтобы
+  не было модальных окон; старый `proxy.log.1` удаляется.
+- Рантайм (`daemon::telegram_runtime::TelegramRuntime`, `TelegramAdmin` + `TelegramLauncher` поверх
+  `perehod_win::session`): состояния `Stopped/Starting/Running/Degraded/Stopping/Failed`; подключение —
+  `telegram.connect`, отключение — `telegram.disconnect`, ссылка — `telegram.get_link` (только пока мост
+  запущен, не логируется/не сохраняется в отчёт). Watchdog в `tick_once`: при падении процесса — `Degraded`
+  и перезапуск с backoff 1/2/5/10/20 с (до 5 попыток), затем `Failed`; при `Running/Degraded` включается
+  фолбэк CIDR Telegram через proxy-outbound (`RuntimeProxy::set_telegram_fallback`). При старте службы, если
+  `config.telegram.enabled=true`, выполняется попытка автозапуска моста (ошибка не фатальна, fail-open).
+- `tg://`-ссылка открывается UI (`rundll32 url.dll,FileProtocolHandler <tg://...>`), кнопка «Показать ссылку»
+  доступна только при запущенном мосте; UI получает ссылку через колбэк IPC-клиента и не пишет её в логи.
 - Предпроверки до старта: exe/LICENSE на месте, порт 1443 (или настроенный) свободен, нет чужих `TgWsProxy*.exe`/
   lock/мьютекса. Готовность: процесс жив + TCP-connect к `127.0.0.1:<port>` (таймаут 8–10 с) + строка `Listening on`
   в логе. Watchdog: каждые 15–30 с процесс + TCP; до N рестартов с backoff, затем `Failed` (fail-open).

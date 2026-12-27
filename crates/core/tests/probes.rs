@@ -944,7 +944,7 @@ impl ProxyStub for NoProxy {
         false
     }
 
-    fn group(&self) -> Option<&str> {
+    fn group(&self) -> Option<String> {
         None
     }
 }

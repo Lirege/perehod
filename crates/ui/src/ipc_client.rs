@@ -20,7 +20,7 @@ use perehod_common::{
     ExportReportResult, GetStateResult, HelloParams, HelloResult, Mode, OkResult, PauseParams,
     PickStrategyParams, PickStrategyResult, ProbeResultEvent, ProbeServiceParams,
     ProbeServiceResult, ServiceRoute, ServiceStatusEvent, SetModeParams, SetServiceParams,
-    SetServiceResult, StateEvent, StateResult, SubscribeParams, SubscribeTopic,
+    SetServiceResult, StateEvent, StateResult, SubscribeParams, SubscribeTopic, SubscriptionInput,
     TelegramGetLinkResult, TelegramStateResult, ToastEvent, ToastLevel, PIPE_NAME,
 };
 use perehod_win::{PipeClient, PipeError};
@@ -70,6 +70,12 @@ pub enum IpcCommand {
     TelegramDisconnect,
     /// `telegram.get_link {}` (M2; ссылка с секретом не сохраняется в модели).
     TelegramGetLink,
+    /// `proxy.import_subscription { secret }` (M2; секрет передаётся только в службу).
+    ProxyImport(SubscriptionInput),
+    /// `proxy.refresh_subscription {}` (M2).
+    ProxyRefreshSubscription,
+    /// `proxy.remove_subscription {}` (M2).
+    ProxyRemoveSubscription,
 }
 
 impl IpcCommand {
@@ -88,6 +94,9 @@ impl IpcCommand {
             Self::TelegramConnect => methods::TELEGRAM_CONNECT,
             Self::TelegramDisconnect => methods::TELEGRAM_DISCONNECT,
             Self::TelegramGetLink => methods::TELEGRAM_GET_LINK,
+            Self::ProxyImport(_) => methods::PROXY_IMPORT_SUBSCRIPTION,
+            Self::ProxyRefreshSubscription => methods::PROXY_REFRESH_SUBSCRIPTION,
+            Self::ProxyRemoveSubscription => methods::PROXY_REMOVE_SUBSCRIPTION,
         }
     }
 
@@ -106,6 +115,9 @@ impl IpcCommand {
             Self::TelegramConnect => "подключение Telegram",
             Self::TelegramDisconnect => "отключение Telegram",
             Self::TelegramGetLink => "получение ссылки Telegram",
+            Self::ProxyImport(_) => "импорт подписки",
+            Self::ProxyRefreshSubscription => "обновление подписки",
+            Self::ProxyRemoveSubscription => "удаление подписки",
         }
     }
 
@@ -134,8 +146,66 @@ impl IpcCommand {
             Self::StopDaemon => {
                 serde_json::to_value(perehod_common::StopDaemonParams { confirm: true })
             }
+            Self::ProxyImport(secret) => {
+                serde_json::to_value(perehod_common::ProxyImportSubscriptionParams {
+                    secret: secret.clone(),
+                })
+            }
+            Self::ProxyRefreshSubscription => {
+                serde_json::to_value(perehod_common::ProxyRefreshSubscriptionParams { id: None })
+            }
+            Self::ProxyRemoveSubscription => {
+                serde_json::to_value(perehod_common::ProxyRemoveSubscriptionParams { id: None })
+            }
         }
     }
+}
+
+/// Классифицирует введённый текст подписки для `proxy.import_subscription`
+/// (URL/https, `incy://`, JSON sing-box или список share-ссылок).
+pub fn classify_subscription_input(raw: &str) -> Result<SubscriptionInput, String> {
+    let trimmed = raw.trim().trim_start_matches('\u{feff}').trim();
+    if trimmed.is_empty() {
+        return Err("введите ключ или ссылку подписки".to_owned());
+    }
+    if trimmed.starts_with('{') || trimmed.starts_with('[') {
+        return Ok(SubscriptionInput::SingBoxJson(trimmed.to_owned()));
+    }
+    if trimmed.starts_with("incy://") {
+        return Ok(SubscriptionInput::IncyKey(trimmed.to_owned()));
+    }
+    if trimmed.starts_with("https://") || trimmed.starts_with("http://") {
+        return Ok(SubscriptionInput::SubscriptionUrl(trimmed.to_owned()));
+    }
+    let lines: Vec<String> = trimmed
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .map(str::to_owned)
+        .collect();
+    const SCHEMES: &[&str] = &[
+        "vless://",
+        "vmess://",
+        "trojan://",
+        "ss://",
+        "hysteria2://",
+        "hy2://",
+        "socks://",
+        "socks5://",
+        "wireguard://",
+        "wg://",
+    ];
+    if !lines.is_empty()
+        && lines
+            .iter()
+            .all(|line| SCHEMES.iter().any(|scheme| line.starts_with(scheme)))
+    {
+        return Ok(SubscriptionInput::Links(lines));
+    }
+    Err(
+        "не удалось распознать формат: https://, incy://, JSON sing-box или share-ссылки"
+            .to_owned(),
+    )
 }
 
 /// Колбэк уведомления о перерисовке (обычно `egui::Context::request_repaint`).
@@ -997,5 +1067,31 @@ fn apply_command_result(command: IpcCommand, result: serde_json::Value, ctx: &Se
                 }),
             }
         }
+        IpcCommand::ProxyImport(_) | IpcCommand::ProxyRefreshSubscription => {
+            match serde_json::from_value::<perehod_common::ProxySubscriptionResult>(result) {
+                Ok(response) => ctx.update(|state| {
+                    state.push_notice(
+                        ToastLevel::Info,
+                        format!(
+                            "Подписка «{}»: серверов {}, пропущено {}",
+                            response.view.display_name,
+                            response.view.servers_count,
+                            response.view.skipped.len()
+                        ),
+                    );
+                }),
+                Err(err) => ctx.update(|state| {
+                    state.push_command_error("подписка", &err.to_string());
+                }),
+            }
+        }
+        IpcCommand::ProxyRemoveSubscription => match serde_json::from_value::<OkResult>(result) {
+            Ok(_) => ctx.update(|state| {
+                state.push_notice(ToastLevel::Info, "Подписка удалена");
+            }),
+            Err(err) => ctx.update(|state| {
+                state.push_command_error("удаление подписки", &err.to_string());
+            }),
+        },
     }
 }

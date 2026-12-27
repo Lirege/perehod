@@ -23,6 +23,28 @@ use perehod_win::process::{ProcessSpec, WaitStatus};
 pub const ZAPRET_ENGINE_ID: &str = "zapret";
 /// Версия DPI-движка по умолчанию (если манифест seed недоступен).
 pub const DEFAULT_ZAPRET_VERSION: &str = "2.0.0";
+/// Идентификатор proxy-движка в `engines.json`.
+pub const SING_BOX_ENGINE_ID: &str = "sing-box";
+/// Версия proxy-движка по умолчанию (если манифест seed недоступен).
+pub const DEFAULT_SINGBOX_VERSION: &str = "1.14.11";
+
+/// Разрешает каталог установки `sing-box` по манифесту движков (или путь по
+/// умолчанию `%ProgramData%\Perehod\engines\sing-box\1.14.11`).
+pub fn resolve_singbox_engine_root(
+    paths: &DaemonPaths,
+    manifest: Option<&EngineManifest>,
+) -> PathBuf {
+    let entry = manifest.and_then(|m| m.find(SING_BOX_ENGINE_ID));
+    let version = entry
+        .map(|e| e.version.clone())
+        .unwrap_or_else(|| DEFAULT_SINGBOX_VERSION.to_owned());
+    match entry {
+        Some(entry) if !entry.install_dir.trim().is_empty() => {
+            paths.program_data().join(&entry.install_dir)
+        }
+        _ => paths.engine_dir(SING_BOX_ENGINE_ID, &version),
+    }
+}
 
 /// Загруженные данные seed для запуска демона.
 #[derive(Debug, Clone)]
@@ -503,7 +525,7 @@ impl ProxyStub for NoProxy {
         false
     }
 
-    fn group(&self) -> Option<&str> {
+    fn group(&self) -> Option<String> {
         None
     }
 }

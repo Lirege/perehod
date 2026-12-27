@@ -93,12 +93,33 @@ pub trait ProbeExecutor {
     fn run(&mut self, service_id: &str, probe: &ProbeDef) -> ProbeResult;
 }
 
-/// Минимальная заготовка proxy-подсистемы (M2: sing-box/VPN-фолбэк).
+/// Абстракция proxy-подсистемы (M2: sing-box/VPN-фолбэк).
+///
+/// Обязательны только [`ProxyStub::available`] и [`ProxyStub::group`]; методы
+/// запуска/остановки имеют реализации по умолчанию (no-op) для mock-заглушек.
 pub trait ProxyStub {
-    /// Настроена ли подписка и готов ли proxy-фолбэк.
+    /// Настроена ли подписка и готов ли proxy-фолбэк (не в состоянии отказа).
     fn available(&self) -> bool;
     /// Имя группы/подписки для [`ServiceRuntime::Proxy`] (`None` → «subscription»).
-    fn group(&self) -> Option<&str>;
+    fn group(&self) -> Option<String>;
+    /// Жив ли процесс proxy-движка (для health-мониторинга; no-op stub — `true`).
+    fn is_running(&self) -> bool {
+        true
+    }
+    /// Запустить proxy-движок для указанных сервисов (или переконфигурировать).
+    /// `Err(причина)` — proxy недоступен, сервисы получают `Failed` + Direct.
+    fn ensure_started(&mut self, _services: &[String]) -> Result<(), String> {
+        Ok(())
+    }
+    /// Остановить proxy-движок (идемпотентно).
+    fn stop(&mut self) -> Result<(), String> {
+        Ok(())
+    }
+    /// Отметить отказ proxy (процесс умер/пробы не проходят): до повторного
+    /// `ensure_started` proxy считается недоступным.
+    fn report_failure(&mut self, _reason: &str) {}
+    /// Перечитать состояние подписки (после импорта/удаления/обновления).
+    fn reload(&mut self) {}
 }
 
 /// Событие оркестратора для IPC/лога (соответствует событиям из `docs/formats.md` §11).
@@ -428,6 +449,7 @@ where
         match mode {
             Mode::Off => {
                 let _ = self.stop_engine_clean();
+                let _ = self.proxy.stop();
                 self.active_strategy = None;
                 self.restore_netguard_if_active();
                 self.paused_until = None;
@@ -651,6 +673,8 @@ where
                 reason: "режим выключен".to_owned(),
             };
         }
+        // Новый подбор — шанс перезапустить proxy-фолбэк после прошлого отказа.
+        self.proxy.reload();
         let targets = self.resolve_targets(target_services);
         if targets.is_empty() {
             return PickOutcome::Skipped {
@@ -730,6 +754,148 @@ where
         }
     }
 
+    /// Идентификаторы сервисов, текущий runtime которых — `Proxy` (VPN-фолбэк).
+    pub fn proxy_services(&self) -> Vec<String> {
+        self.runtimes
+            .iter()
+            .filter(|(_, runtime)| matches!(runtime, ServiceRuntime::Proxy { .. }))
+            .map(|(id, _)| id.clone())
+            .collect()
+    }
+
+    /// Согласует proxy-движок с текущими runtime-маршрутами: если есть сервисы
+    /// в `Proxy` — запускает/переконфигурирует proxy, иначе останавливает.
+    ///
+    /// При ошибке запуска proxy сервисы переводятся в `Failed` + Direct
+    /// (fail-open), возвращается ошибка для лога/UI.
+    pub fn ensure_proxy(&mut self) -> Result<(), String> {
+        let services = self.proxy_services();
+        if services.is_empty() {
+            if let Err(error) = self.proxy.stop() {
+                self.log(
+                    LogLevel::Warn,
+                    format!("не удалось остановить proxy-движок: {error}"),
+                );
+            }
+            return Ok(());
+        }
+        match self.proxy.ensure_started(&services) {
+            Ok(()) => Ok(()),
+            Err(error) => {
+                let reason = format!("proxy недоступен: {error}");
+                self.proxy.report_failure(&reason);
+                for id in &services {
+                    self.set_runtime(
+                        id,
+                        ServiceRuntime::Failed {
+                            reason: reason.clone(),
+                        },
+                    );
+                }
+                self.health.healthy = false;
+                self.health.last_failure = Some(ProbeClass::Engine);
+                self.log(
+                    LogLevel::Error,
+                    format!(
+                        "сервисы {} переведены в Failed + Direct: {reason}",
+                        services.join(", ")
+                    ),
+                );
+                self.toast(
+                    ToastLevel::Error,
+                    "VPN-фолбэк недоступен — трафик идёт напрямую (Direct)",
+                );
+                Err(reason)
+            }
+        }
+    }
+
+    /// Уведомляет о падении/отказе proxy-движка (процесс умер, пробы через VPN
+    /// не проходят): `Proxy`-сервисы переводятся в `Failed` + Direct, proxy
+    /// помечается недоступным до повторного запуска/обновления подписки.
+    pub fn notify_proxy_failed(&mut self, reason: &str) {
+        let services = self.proxy_services();
+        self.proxy.report_failure(reason);
+        if services.is_empty() {
+            return;
+        }
+        let text = format!("VPN-процесс недоступен: {reason}");
+        for id in &services {
+            self.set_runtime(
+                id,
+                ServiceRuntime::Failed {
+                    reason: text.clone(),
+                },
+            );
+        }
+        self.health.healthy = false;
+        self.health.last_failure = Some(ProbeClass::Engine);
+        self.log(
+            LogLevel::Error,
+            format!(
+                "proxy-фолбэк остановлен ({reason}); сервисы {} переведены в Direct",
+                services.join(", ")
+            ),
+        );
+        self.toast(
+            ToastLevel::Warn,
+            "VPN-процесс остановлен — затронутые сервисы работают напрямую (Direct)",
+        );
+    }
+
+    /// Перечитывает состояние подписки в proxy-адаптере (после импорта,
+    /// обновления или удаления подписки).
+    pub fn reload_proxy(&mut self) {
+        self.proxy.reload();
+        self.log(LogLevel::Info, "состояние proxy-подписки обновлено");
+    }
+
+    /// Проверяет, что proxy-процесс жив при наличии `Proxy`-маршрутов; при
+    /// падении уведомляет и переводит такие сервисы в `Failed` + Direct.
+    /// Возвращает `false`, если зафиксирована потеря proxy.
+    pub fn check_proxy_health(&mut self) -> bool {
+        if self.proxy_services().is_empty() {
+            return true;
+        }
+        if self.proxy.is_running() {
+            return true;
+        }
+        self.notify_proxy_failed("процесс sing-box остановлен");
+        false
+    }
+
+    /// Обновляет метаданные Telegram-моста (`config.telegram`/`state.telegram`).
+    /// `enabled = None` — не менять флаг включённости.
+    pub fn update_telegram_meta(
+        &mut self,
+        enabled: Option<bool>,
+        port: u16,
+        secret_configured: bool,
+    ) {
+        if let Some(enabled) = enabled {
+            self.config.telegram.enabled = enabled;
+        }
+        self.config.telegram.port = port;
+        self.state.telegram.port = port;
+        self.state.telegram.secret_configured = secret_configured;
+    }
+
+    /// Обновляет метаданные подписки в `config.json`/`state.json` (без секретов).
+    pub fn update_subscription_meta(
+        &mut self,
+        configured: bool,
+        display_name: Option<String>,
+        masked_source: Option<String>,
+        updated_at: Option<String>,
+        servers_count: usize,
+    ) {
+        self.config.subscription.configured = configured;
+        self.config.subscription.display_name = display_name;
+        self.config.subscription.masked_source = masked_source;
+        self.state.subscription.updated_at = updated_at;
+        self.state.subscription.servers_count = servers_count;
+    }
+
     /// Health-тик (вызывать периодически; период — [`HEALTH_INTERVAL_SECS`]).
     ///
     /// - В `Paused`: до истечения `until` ничего не делает; после — снимает паузу и
@@ -773,6 +939,7 @@ where
     /// `CoreState` → `Off`, пауза сбрасывается. `config.mode` не меняется.
     pub fn force_direct(&mut self) {
         let _ = self.stop_engine_clean();
+        let _ = self.proxy.stop();
         self.active_strategy = None;
         self.restore_netguard_if_active();
         self.paused_until = None;
@@ -899,7 +1066,10 @@ where
                     && self.proxy.available()
                     && !matches!(self.core_state, CoreState::Paused { .. })
                 {
-                    let group = self.proxy.group().unwrap_or("subscription").to_owned();
+                    let group = self
+                        .proxy
+                        .group()
+                        .unwrap_or_else(|| "subscription".to_owned());
                     ServiceRuntime::Proxy { group }
                 } else {
                     ServiceRuntime::Failed {
@@ -1551,19 +1721,35 @@ where
         self.control_streak = 0;
         self.target_streaks.clear();
         let proxy_available = self.proxy.available();
-        let proxy_group = self.proxy.group().unwrap_or("subscription").to_owned();
-        let mut proxy_services: Vec<String> = Vec::new();
-        let mut failed_services: Vec<String> = Vec::new();
+        let proxy_group = self
+            .proxy
+            .group()
+            .unwrap_or_else(|| "subscription".to_owned());
         let target_services: Vec<ServiceDef> = targets
             .iter()
             .filter_map(|id| self.service(id).cloned())
             .collect();
+        let mut wanted_proxy: Vec<String> = target_services
+            .iter()
+            .filter(|service| {
+                !service.policy.protected
+                    && service.policy.proxy_fallback
+                    && self.config.mode == Mode::Auto
+                    && proxy_available
+            })
+            .map(|service| service.id.clone())
+            .collect();
+        let mut proxy_failure: Option<String> = None;
+        if !wanted_proxy.is_empty() {
+            if let Err(error) = self.proxy.ensure_started(&wanted_proxy) {
+                proxy_failure = Some(error);
+                wanted_proxy.clear();
+            }
+        }
+        let mut proxy_services: Vec<String> = Vec::new();
+        let mut failed_services: Vec<String> = Vec::new();
         for service in &target_services {
-            let allows_proxy = !service.policy.protected
-                && service.policy.proxy_fallback
-                && self.config.mode == Mode::Auto
-                && proxy_available;
-            if allows_proxy {
+            if wanted_proxy.iter().any(|id| id == &service.id) {
                 self.set_runtime(
                     &service.id,
                     ServiceRuntime::Proxy {
@@ -1572,10 +1758,14 @@ where
                 );
                 proxy_services.push(service.id.clone());
             } else {
+                let failure_reason = match &proxy_failure {
+                    Some(error) => format!("{reason}; proxy: {error}"),
+                    None => reason.clone(),
+                };
                 self.set_runtime(
                     &service.id,
                     ServiceRuntime::Failed {
-                        reason: reason.clone(),
+                        reason: failure_reason,
                     },
                 );
                 failed_services.push(service.id.clone());
@@ -1594,6 +1784,10 @@ where
                 services: proxy_services,
             }
         } else {
+            let reason = match &proxy_failure {
+                Some(error) => format!("{reason}; proxy: {error}"),
+                None => reason,
+            };
             self.log(
                 LogLevel::Warn,
                 format!(

@@ -6,7 +6,9 @@
 //! - [`dpi`] — компиляция профиля стратегии и запуск/остановка `winws2.exe`
 //!   через абстракцию процесса [`dpi::ProcessLauncher`];
 //! - [`proxy`] — адаптер VPN-фолбэка: `sing-box check` и запуск/остановка
-//!   `sing-box.exe`.
+//!   `sing-box.exe`;
+//! - [`telegram`] — адаптер Telegram-моста `tg-ws-proxy` (portable-данные,
+//!   готовность, teardown).
 
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
@@ -14,3 +16,4 @@
 pub mod dpi;
 pub mod install;
 pub mod proxy;
+pub mod telegram;
