@@ -16,7 +16,7 @@
 | T1.2 | M1 | `win`: job supervisor, pipe-сервер, NetGuard, DPAPI, NLM-события | T1.1 | В работе | исполнитель |
 | T1.3 | M1 | `core`: state machine, policy, classifier, scoring (mock-движки) | T1.1 | В работе | исполнитель |
 | T1.3d | M1 | `core::dpi`: валидатор `StrategyProfile` + компилятор argv winws2 + golden-тесты | T1.1 | Готово | принято; 24 теста, 8 golden argv |
-| T1.4 | M1 | `engines::dpi`: супервизор winws2 + установщик движков (SHA-256) | T1.1, T1.3d | Todo | |
+| T1.4 | M1 | `engines::dpi`: супервизор winws2 + установщик движков (SHA-256) | T1.1, T1.3d | Готово | принято; 27 тестов; `zip` 9.10.1; job-обёртка — в T1.6 |
 | T1.5 | M1 | `core::probes`: http, youtube_video, discord_gateway, udp_stun, классификатор | T1.1 | Todo | |
 | T1.6 | M1 | `daemon`: служба + `--console`, конфиг, логи, wire всего | T1.2–T1.5 | Todo | |
 | T1.7 | M1 | `ui`: egui + tray (Статус, Сервисы, Диагностика), IPC-клиент | T1.1 | Todo | |

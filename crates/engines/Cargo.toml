@@ -4,8 +4,13 @@ version.workspace = true
 edition.workspace = true
 
 [dependencies]
+perehod-common = { path = "../common" }
+perehod-core = { path = "../core" }
 serde.workspace = true
 serde_json.workspace = true
+sha2.workspace = true
+hex.workspace = true
+zip.workspace = true
 thiserror.workspace = true
 
 [lints]
