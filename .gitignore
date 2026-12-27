@@ -1,0 +1,8 @@
+/target/
+**/*.exe
+**/*.dll
+**/*.pdb
+**/*.zip
+/engines/
+*.log
+.env

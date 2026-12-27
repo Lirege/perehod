@@ -1,0 +1,29 @@
+# Perehod — бэклог
+
+Статусы: Todo / В работе / На приёмке / Готово / Блокер. Задачи берутся сверху вниз с учётом зависимостей.
+
+| ID | Этап | Задача | Зависит от | Статус | Примечание |
+|---|---|---|---|---|---|
+| T0.1 | M0 | Тулчейн + скелет Cargo workspace, `scripts/check.ps1`, `.gitignore`, `rust-toolchain.toml` | — | В работе | исполнитель |
+| T0.2 | M0 | Бутстрап репозитория: AGENTS.md, `.director/*`, скиллы, git init, очистка OpenCode | — | Готово | Директор |
+| T0.3 | M0 | Spike A: zapret/Flowseal (winws2, пресеты, аргументы, teardown, лицензия) → `docs/research/zapret.md` | T0.1 (файлы) | В работе | исполнитель-исследователь |
+| T0.4 | M0 | Spike B: INCY-подписка → sing-box → `docs/research/incy.md` | T0.1 (файлы) | В работе | исполнитель-исследователь |
+| T0.5 | M0 | Spike C: tg-ws-proxy → `docs/research/tg-ws-proxy.md` | T0.1 (файлы) | В работе | исполнитель-исследователь |
+| T0.6 | M0 | `docs/architecture.md` + `docs/formats.md` + `docs/testing.md` из PLAN | T0.1 | Todo | |
+| T0.7 | M0 | Seed-профили M1 из пресетов Flowseal (ipset off) | T0.3 | Todo | |
+| T0.8 | M0 | `docs/THIRD_PARTY.md` (лицензии и пины движков/списков) | T0.3–T0.5 | Todo | |
+| T1.1 | M1 | `common`: модели, форматы, IPC-сообщения + тесты | T0.6 | Todo | |
+| T1.2 | M1 | `win`: job supervisor, pipe-сервер, NetGuard, DPAPI, NLM-события | T1.1 | Todo | |
+| T1.3 | M1 | `core`: state machine, policy, classifier, scoring (mock-движки) | T1.1 | Todo | |
+| T1.4 | M1 | `engines::dpi`: компилятор winws2 + супервизор | T1.1, T0.3 | Todo | |
+| T1.5 | M1 | `core::probes`: http, youtube_video, discord_gateway, udp_stun, классификатор | T1.1 | Todo | |
+| T1.6 | M1 | `daemon`: служба + `--console`, конфиг, логи, wire всего | T1.2–T1.5 | Todo | |
+| T1.7 | M1 | `ui`: egui + tray (Статус, Сервисы, Диагностика), IPC-клиент | T1.1 | Todo | |
+| T1.8 | M1 | `ctl`, `scripts/install.ps1`, `docs/manual-smoke.md`, приёмка M1 с владельцем | T1.6, T1.7 | Todo | |
+| T2.1 | M2 | Proxy-адаптер sing-box + подписка INCY → outbounds + тесты | T1.6, T0.4 | Todo | |
+| T2.2 | M2 | Hybrid-маршрутизация (TUN, правила, DoH) + fallback DPI→VPN | T2.1 | Todo | |
+| T2.3 | M2 | Telegram-адаптер tg-ws-proxy + UI-карточка + фолбэк по CIDR | T1.6, T0.5 | Todo | |
+| T2.4 | M2 | Приёмка M2 (VPN-фолбэк, Telegram, откаты) | T2.1–T2.3 | Todo | |
+| T3.1 | M3 | Каталог сервисов + общие списки (Re:filter/geosite), QUIC, IPv6 | T2.4 | Todo | |
+| T3.2 | M3 | Feed/updater (Ed25519, A/B-слоты, откат), установщик для друзей | T2.4 | Todo | |
+| T3.3 | M3 | Полировка UI, античиты-пауза, LAN-прокси (опц.), релиз для своих | T3.1, T3.2 | Todo | |
