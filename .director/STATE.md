@@ -91,8 +91,16 @@ M0 — завершён (T0.1–T0.8 приняты). Дальше M1.
 - T1.1 `common` (63 теста), T1.3d `core::dpi` (24 теста, golden argv 8 профилей: `--name=<id>-<n>`, `zero4` blob,
   `protected-exclude.txt` добавляется компилятором, union портов сливает смежные диапазоны).
 
+- T1.5 `core::probes` принято: `ProbeTransport` (mock в тестах), реальный `SystemTransport` на `curl.exe` (без новых
+  крейтов; `--noproxy *`, таймауты, лимиты чтения; curl.exe присутствует в Windows), `ProbeEngine<T>` + `impl
+  ProbeExecutor`, STUN build/parse (RFC 5389, 2 попытки), `youtube_video` (watch `dQw4w9WgXcQ` → parse
+  videoplayback → Range 2 МиБ; порог min_mbps, <min → `Throttled`), `discord_gateway` (GET + JSON url, WSS позже),
+  tcp_connect/dns (поток + recv_timeout), классификатор. 97 тестов core (56 unit + 11 probes + остальные), гейт
+  зелёный. Решения: <0.5 Мбит/с = `Throttled`; таймаут STUN = `Timeout` (невалидный ответ = `Udp`); таймаут
+  youtube_video на каждый из 2 запросов; WSS-апгрейд Discord отложен.
+
 ## Следующий шаг
-- После T1.2–T1.4: T1.5 probes, T1.6 daemon, T1.7 ui, T1.8 ctl/install/manual-smoke.
+- T1.2 win (завершить приёмку), затем T1.6 daemon, T1.7 ui, T1.8 ctl/install/manual-smoke.
 
 ## Ждём от владельца
 - Пока ничего. Позже: ручные проверки на Билайн/Ростелеком/ТИС Диалог и ввод ключа INCY в UI.

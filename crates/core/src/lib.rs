@@ -7,6 +7,7 @@
 pub mod dpi;
 pub mod orchestrator;
 pub mod policy;
+pub mod probes;
 pub mod scoring;
 
 pub use orchestrator::{
@@ -18,6 +19,10 @@ pub use policy::{
     decide_route, should_mark_bad, should_trip_control_failure, strategy_covers_all,
     strategy_covers_service, strategy_is_bad, RouteDecision, BAD_STRATEGY_THRESHOLD,
     CONTROL_FAILURE_THRESHOLD,
+};
+pub use probes::{
+    classify_transport_error, extract_videoplayback_url, HttpRequest, HttpResponse, ProbeEngine,
+    ProbeTransport, SystemTransport, TransportError,
 };
 pub use scoring::{
     evaluate_candidate, is_bad_for_network, probe_pass, rank_candidates, ranked_candidates, score,
