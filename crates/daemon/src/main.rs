@@ -2,11 +2,15 @@
 //! режим `--console`, `--version`, `--help`.
 
 use std::ffi::OsString;
+use std::io::Write;
+use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::OnceLock;
 
+use perehod_common::paths::perehod_program_data_dir;
 use perehod_daemon::app::{run_daemon, DaemonHooks, DaemonRunError, ShutdownSignal};
-use perehod_daemon::cli::{parse_args, CliCommand, USAGE};
+use perehod_daemon::cli::{parse_args, CliCommand, InstallEnginesOptions, USAGE};
+use perehod_daemon::install_engines::install_engines_from_seed_dir;
 use perehod_daemon::service;
 use windows::core::BOOL;
 use windows::Win32::System::Console::SetConsoleCtrlHandler;
@@ -38,9 +42,43 @@ fn exit_code_for(error: &DaemonRunError) -> u8 {
     }
 }
 
+fn run_install_engines(options: &InstallEnginesOptions) -> ExitCode {
+    let base = options
+        .data_dir
+        .clone()
+        .or_else(|| std::env::var_os("ProgramData").map(PathBuf::from))
+        .unwrap_or_else(|| PathBuf::from(r"C:\ProgramData"));
+    let data_root = perehod_program_data_dir(&base);
+    let seed_dir = options
+        .seed_dir
+        .clone()
+        .unwrap_or_else(|| data_root.join("seed"));
+    let mut out = std::io::stdout();
+    match install_engines_from_seed_dir(&seed_dir, &data_root, &options.only, &mut out) {
+        Ok(outcomes) => {
+            let _ = writeln!(
+                out,
+                "Готово: движков установлено/проверено: {} (каталог {})",
+                outcomes.len(),
+                data_root.join("engines").display()
+            );
+            let _ = out.flush();
+            ExitCode::SUCCESS
+        }
+        Err(error) => {
+            let _ = writeln!(
+                std::io::stderr(),
+                "perehod-daemon: установка движков не выполнена: {error}"
+            );
+            ExitCode::from(1)
+        }
+    }
+}
+
 fn main() -> ExitCode {
     let args: Vec<OsString> = std::env::args_os().skip(1).collect();
     match parse_args(args) {
+        Ok(CliCommand::InstallEngines(options)) => run_install_engines(&options),
         Ok(CliCommand::Version) => {
             println!("perehod-daemon {}", env!("CARGO_PKG_VERSION"));
             ExitCode::SUCCESS

@@ -1,9 +1,10 @@
 # Perehod — STATE (Директор)
 
-Обновлено: 2026-12-27
+Обновлено: 2026-12-28
 
 ## Этап
-M0 — завершён (T0.1–T0.8 приняты). Дальше M1.
+M0 — завершён. M1 (код) завершён (T1.1–T1.8); ручные проверки M1 — за владельцем (`docs/manual-smoke.md`).
+M2–M3 — в работе в автономном режиме (интернет недоступен; сетевые/ручные проверки отложены).
 
 ## Сделано
 - Планирование завершено, план заморожен (`.director/PLAN.md`).
@@ -124,8 +125,17 @@ M0 — завершён (T0.1–T0.8 приняты). Дальше M1.
   зелёный. Решения: <0.5 Мбит/с = `Throttled`; таймаут STUN = `Timeout` (невалидный ответ = `Udp`); таймаут
   youtube_video на каждый из 2 запросов; WSS-апгрейд Discord отложен.
 
-## Следующий шаг
-- T1.2 win (завершить приёмку), затем T1.6 daemon, T1.7 ui, T1.8 ctl/install/manual-smoke.
+- T1.8 принято (код): `perehod-ctl` (lib+bin: hello/status/mode/service/pick/probe/pause/diag/report/telegram.*/
+  proxy import|refresh|remove/updates/stop, `--pipe-name`, `--json`, `--timeout`, `--services`; 15 unit + 2
+  интеграционных против PipeServer); `perehod-daemon --install-engines [--only ids] [--seed-dir]` (установка
+  движков из seed/engines.json через engines::install, 5 новых тестов с локальным zip-фикстурой); `scripts/install.ps1`
+  (admin, ACL SYSTEM+Admins, seed, бинарники, служба, recovery, `-InstallEngines`, `-NoStart`), `scripts/uninstall.ps1`
+  (`-RemoveData`/`-RemoveLocalData`/`-Force`), `docs/manual-smoke.md`. Скрипты с BOM UTF-8, AST-парс без ошибок,
+  не запускались (нет прав/сети). `scripts\check.ps1` зелёный.
+
+## Этап
+M1 (код) завершён: все задачи T1.1–T1.8 приняты; ждёт ручных проверок владельца (`docs/manual-smoke.md` §1–2).
+Дальше — M2 (T2.1–T2.4) и M3 (T3.1–T3.3) в автономном режиме (сеть недоступна; движки/подписка не скачиваются).
 
 ## Ждём от владельца
 - Пока ничего. Позже: ручные проверки на Билайн/Ростелеком/ТИС Диалог и ввод ключа INCY в UI.

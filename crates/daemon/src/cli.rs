@@ -68,11 +68,24 @@ impl RunOptions {
     }
 }
 
+/// Параметры установки движков по seed-манифесту (`--install-engines`).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct InstallEnginesOptions {
+    /// Dev-override базового каталога `%ProgramData%` (данные — `<data_dir>\Perehod`).
+    pub data_dir: Option<PathBuf>,
+    /// Каталог seed с `engines.json` (по умолчанию `<data_root>\seed`).
+    pub seed_dir: Option<PathBuf>,
+    /// Установить только перечисленные движки (пусто — все из манифеста).
+    pub only: Vec<String>,
+}
+
 /// Разобранная команда запуска.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CliCommand {
     /// Запуск демона (службы или `--console`).
     Run(RunOptions),
+    /// `--install-engines`: скачать/проверить/установить движки из seed-манифеста.
+    InstallEngines(InstallEnginesOptions),
     /// `--version` / `-V`: вывести версию и выйти.
     Version,
     /// `--help` / `-h`: вывести справку и выйти.
@@ -86,11 +99,16 @@ perehod-daemon — служба обхода DPI Perehod
 Использование:
   perehod-daemon [--console] [--data-dir <path>] [--local-data-dir <path>]
                  [--pipe-name <name>] [--log-level <trace|debug|info|warn|error>]
+  perehod-daemon --install-engines [--data-dir <path>] [--seed-dir <path>] [--only id1,id2]
   perehod-daemon --version
   perehod-daemon --help
 
 Без аргументов запускается как служба Windows (управление через SCM).
   --console              консольный режим (тот же демон, без SCM; Ctrl+C — остановка)
+  --install-engines      скачать по pinned URL и установить движки из seed/engines.json
+                         (проверка SHA-256; нужен доступ в интернет и права администратора)
+  --seed-dir <path>      каталог seed с engines.json (по умолчанию <data_root>\\seed)
+  --only <id1,id2>       установить только перечисленные движки (zapret, sing-box, wintun, tg-ws-proxy)
   --data-dir <path>      dev: базовый каталог вместо %ProgramData% (данные в <path>\\Perehod)
   --local-data-dir <p>   dev: базовый каталог вместо %LocalAppData% (данные в <p>\\Perehod)
   --pipe-name <name>     dev: имя named pipe (по умолчанию \\\\.\\pipe\\perehod-daemon-v1)
@@ -103,6 +121,9 @@ where
     I: IntoIterator<Item = OsString>,
 {
     let mut options = RunOptions::default();
+    let mut install_engines = false;
+    let mut seed_dir: Option<PathBuf> = None;
+    let mut only: Vec<String> = Vec::new();
     let mut version = false;
     let mut help = false;
     let mut iter = args.into_iter();
@@ -125,6 +146,41 @@ where
             }
             "--version" | "-V" => version = true,
             "--help" | "-h" => help = true,
+            "--install-engines" => {
+                if inline_value.is_some() {
+                    return Err(CliError::UnknownArgument(text));
+                }
+                install_engines = true;
+            }
+            "--seed-dir" | "--only" => {
+                let value = match inline_value {
+                    Some(value) => value,
+                    None => iter
+                        .next()
+                        .ok_or_else(|| CliError::MissingValue(flag.clone()))?
+                        .into_string()
+                        .map_err(|_| CliError::InvalidUtf8(flag.clone()))?,
+                };
+                if value.trim().is_empty() {
+                    return Err(CliError::MissingValue(flag));
+                }
+                match flag.as_str() {
+                    "--seed-dir" => seed_dir = Some(PathBuf::from(value)),
+                    "--only" => {
+                        only.extend(
+                            value
+                                .split(',')
+                                .map(str::trim)
+                                .filter(|item| !item.is_empty())
+                                .map(str::to_owned),
+                        );
+                        if only.is_empty() {
+                            return Err(CliError::MissingValue("--only".to_owned()));
+                        }
+                    }
+                    _ => {}
+                }
+            }
             "--data-dir" | "--local-data-dir" | "--pipe-name" | "--log-level" => {
                 let value = match inline_value {
                     Some(value) => value,
@@ -153,6 +209,13 @@ where
     }
     if help {
         return Ok(CliCommand::Help);
+    }
+    if install_engines {
+        return Ok(CliCommand::InstallEngines(InstallEnginesOptions {
+            data_dir: options.data_dir,
+            seed_dir,
+            only,
+        }));
     }
     Ok(CliCommand::Run(options))
 }
@@ -210,6 +273,34 @@ mod tests {
         assert_eq!(parse(&["-V"]).unwrap(), CliCommand::Version);
         assert_eq!(parse(&["--help"]).unwrap(), CliCommand::Help);
         assert_eq!(parse(&["-h"]).unwrap(), CliCommand::Help);
+    }
+
+    #[test]
+    fn install_engines_flags() {
+        let command = parse(&[
+            "--install-engines",
+            "--data-dir",
+            r"C:\Temp\pd",
+            "--seed-dir",
+            r"C:\Temp\seed",
+            "--only",
+            "zapret,sing-box",
+        ])
+        .expect("парс");
+        assert_eq!(
+            command,
+            CliCommand::InstallEngines(InstallEnginesOptions {
+                data_dir: Some(PathBuf::from(r"C:\Temp\pd")),
+                seed_dir: Some(PathBuf::from(r"C:\Temp\seed")),
+                only: vec!["zapret".to_owned(), "sing-box".to_owned()],
+            })
+        );
+        let command = parse(&["--install-engines"]).unwrap();
+        assert_eq!(
+            command,
+            CliCommand::InstallEngines(InstallEnginesOptions::default())
+        );
+        assert!(parse(&["--install-engines", "--only"]).is_err());
     }
 
     #[test]

@@ -20,7 +20,7 @@
 | T1.5 | M1 | `core::probes`: http, youtube_video, discord_gateway, udp_stun, классификатор | T1.1 | Готово | принято; curl.exe-транспорт, mock-тесты, 97 тестов core |
 | T1.6 | M1 | `daemon`: служба + `--console`, конфиг, логи, wire всего | T1.2–T1.5 | Готово | принято; 38 тестов (+smoke процесса), fix busy-loop в win/pipe |
 | T1.7 | M1 | `ui`: egui + tray (Статус, Сервисы, Диагностика), IPC-клиент | T1.1 | Готово | принято; 34 теста, eframe 0.38 (wgpu), визуально не проверено |
-| T1.8 | M1 | `ctl`, `scripts/install.ps1`, `docs/manual-smoke.md`, приёмка M1 с владельцем | T1.6, T1.7 | Todo | |
+| T1.8 | M1 | `ctl`, `scripts/install.ps1`, `docs/manual-smoke.md`, приёмка M1 с владельцем | T1.6, T1.7 | Готово (код) / ждёт ручной приёмки | 17 тестов ctl; `--install-engines`; install/uninstall.ps1 (AST ok); manual-smoke.md |
 | T2.1 | M2 | Proxy-адаптер sing-box + подписка INCY → outbounds + тесты | T1.6, T0.4 | Todo | |
 | T2.2 | M2 | Hybrid-маршрутизация (TUN, правила, DoH) + fallback DPI→VPN | T2.1 | Todo | |
 | T2.3 | M2 | Telegram-адаптер tg-ws-proxy + UI-карточка + фолбэк по CIDR | T1.6, T0.5 | Todo | |

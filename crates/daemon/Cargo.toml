@@ -29,5 +29,8 @@ zip.workspace = true
 workspace = true
 features = ["Win32_Foundation", "Win32_System_Console"]
 
+[dev-dependencies]
+sha2.workspace = true
+
 [lints]
 workspace = true
