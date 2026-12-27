@@ -86,6 +86,23 @@ pub enum CliCommand {
     Run(RunOptions),
     /// `--install-engines`: скачать/проверить/установить движки из seed-манифеста.
     InstallEngines(InstallEnginesOptions),
+    /// `--apply-feed <path>`: проверить подпись feed и активировать A/B-слот.
+    ApplyFeed {
+        /// Путь к подписанному `feed.json`.
+        path: PathBuf,
+        /// Dev-override базового каталога `%ProgramData%`.
+        data_dir: Option<PathBuf>,
+    },
+    /// `--rollback-feed`: вернуть предыдущий feed-слот.
+    RollbackFeed {
+        /// Dev-override базового каталога `%ProgramData%`.
+        data_dir: Option<PathBuf>,
+    },
+    /// `--install-feed-engines`: установить движки из активного проверенного feed.
+    InstallFeedEngines {
+        /// Dev-override базового каталога `%ProgramData%`.
+        data_dir: Option<PathBuf>,
+    },
     /// `--version` / `-V`: вывести версию и выйти.
     Version,
     /// `--help` / `-h`: вывести справку и выйти.
@@ -100,6 +117,9 @@ perehod-daemon — служба обхода DPI Perehod
   perehod-daemon [--console] [--data-dir <path>] [--local-data-dir <path>]
                  [--pipe-name <name>] [--log-level <trace|debug|info|warn|error>]
   perehod-daemon --install-engines [--data-dir <path>] [--seed-dir <path>] [--only id1,id2]
+  perehod-daemon --apply-feed <feed.json> [--data-dir <path>]
+  perehod-daemon --rollback-feed [--data-dir <path>]
+  perehod-daemon --install-feed-engines [--data-dir <path>]
   perehod-daemon --version
   perehod-daemon --help
 
@@ -109,6 +129,9 @@ perehod-daemon — служба обхода DPI Perehod
                          (проверка SHA-256; нужен доступ в интернет и права администратора)
   --seed-dir <path>      каталог seed с engines.json (по умолчанию <data_root>\\seed)
   --only <id1,id2>       установить только перечисленные движки (zapret, sing-box, wintun, tg-ws-proxy)
+  --apply-feed <path>    проверить Ed25519-подпись feed и активировать его в неактивном A/B-слоте
+  --rollback-feed        откатить активный feed на предыдущий слот (с проверкой подписи)
+  --install-feed-engines установить движки из активного feed (SHA-256; нужен интернет)
   --data-dir <path>      dev: базовый каталог вместо %ProgramData% (данные в <path>\\Perehod)
   --local-data-dir <p>   dev: базовый каталог вместо %LocalAppData% (данные в <p>\\Perehod)
   --pipe-name <name>     dev: имя named pipe (по умолчанию \\\\.\\pipe\\perehod-daemon-v1)
@@ -122,6 +145,9 @@ where
 {
     let mut options = RunOptions::default();
     let mut install_engines = false;
+    let mut apply_feed_path: Option<PathBuf> = None;
+    let mut rollback_feed = false;
+    let mut install_feed_engines = false;
     let mut seed_dir: Option<PathBuf> = None;
     let mut only: Vec<String> = Vec::new();
     let mut version = false;
@@ -152,7 +178,19 @@ where
                 }
                 install_engines = true;
             }
-            "--seed-dir" | "--only" => {
+            "--rollback-feed" => {
+                if inline_value.is_some() {
+                    return Err(CliError::UnknownArgument(text));
+                }
+                rollback_feed = true;
+            }
+            "--install-feed-engines" => {
+                if inline_value.is_some() {
+                    return Err(CliError::UnknownArgument(text));
+                }
+                install_feed_engines = true;
+            }
+            "--apply-feed" | "--seed-dir" | "--only" => {
                 let value = match inline_value {
                     Some(value) => value,
                     None => iter
@@ -165,6 +203,7 @@ where
                     return Err(CliError::MissingValue(flag));
                 }
                 match flag.as_str() {
+                    "--apply-feed" => apply_feed_path = Some(PathBuf::from(value)),
                     "--seed-dir" => seed_dir = Some(PathBuf::from(value)),
                     "--only" => {
                         only.extend(
@@ -209,6 +248,22 @@ where
     }
     if help {
         return Ok(CliCommand::Help);
+    }
+    if let Some(path) = apply_feed_path {
+        return Ok(CliCommand::ApplyFeed {
+            path,
+            data_dir: options.data_dir,
+        });
+    }
+    if rollback_feed {
+        return Ok(CliCommand::RollbackFeed {
+            data_dir: options.data_dir,
+        });
+    }
+    if install_feed_engines {
+        return Ok(CliCommand::InstallFeedEngines {
+            data_dir: options.data_dir,
+        });
     }
     if install_engines {
         return Ok(CliCommand::InstallEngines(InstallEnginesOptions {
@@ -301,6 +356,32 @@ mod tests {
             CliCommand::InstallEngines(InstallEnginesOptions::default())
         );
         assert!(parse(&["--install-engines", "--only"]).is_err());
+    }
+
+    #[test]
+    fn feed_flags() {
+        assert_eq!(
+            parse(&[
+                "--apply-feed",
+                r"C:\feed\feed.json",
+                "--data-dir",
+                r"C:\Temp\pd"
+            ])
+            .unwrap(),
+            CliCommand::ApplyFeed {
+                path: PathBuf::from(r"C:\feed\feed.json"),
+                data_dir: Some(PathBuf::from(r"C:\Temp\pd")),
+            }
+        );
+        assert_eq!(
+            parse(&["--rollback-feed"]).unwrap(),
+            CliCommand::RollbackFeed { data_dir: None }
+        );
+        assert_eq!(
+            parse(&["--install-feed-engines"]).unwrap(),
+            CliCommand::InstallFeedEngines { data_dir: None }
+        );
+        assert!(parse(&["--apply-feed"]).is_err());
     }
 
     #[test]

@@ -1,0 +1,80 @@
+# Perehod — итоговая оценка результатов (M0–M3)
+
+Дата: 2026-12-28. Режим: автономный (интернет недоступен; реальные загрузки движков, подписка владельца, Telegram
+Desktop и сети Билайн/Ростелеком/ТИС Диалог не проверялись — вынесены в `docs/manual-smoke.md`).
+
+## 1. Что сделано
+
+| Этап | Содержание | Статус |
+|---|---|---|
+| M0 | Планирование, очистка OpenCode, репозиторий, 9 скиллов, скелет Cargo workspace, `scripts/check.ps1`, спайки A (zapret 2.0.0), B (INCY/crypt1/sing-box 1.14.11), C (tg-ws-proxy 1.12.0), 8 seed-профилей, `docs/architecture.md`, `formats.md`, `testing.md`, `THIRD_PARTY.md`, `assets/seed/engines.json` (4 движка, включая wintun 0.14.1) | Готово |
+| M1 | `common` (модели/IPC/redaction), `core` (компилятор+валидатор winws2 с golden argv, orchestrator/scoring/policy/health, пробы HTTP/YouTube/Discord/STUN/TCP/DNS), `win` (Job Object, named pipe ACL, DPAPI, NetGuard, user-session launch, Toolhelp32), `engines` (установщик SHA-256 + безопасный zip + post-install zapret, DPI-адаптер), `daemon` (служба Windows + `--console`, IPC, конфиг/логи/report, `--install-engines`), `ui` (egui+tray), `ctl` (CLI), `scripts/install.ps1`/`uninstall.ps1`, `docs/manual-smoke.md` | Код готов; ручная приёмка за владельцем |
+| M2 | `core::subscription` (crypt1 AES-256-GCM, парсеры VLESS/VMess/Trojan/SS/Hysteria2/SOCKS/HTTP/WG, WG `.conf`, Xray-outbounds, sing-box config с TUN/DoH/selector/WG endpoint, curl.exe-загрузчик), `win::secrets` (DPAPI SecretStore), `engines::proxy` (`sing-box check`+запуск), `daemon::proxy_runtime` (подписка в DPAPI, метаданные в config/state, hybrid-маршрутизация, fallback DPI→VPN, health-пробы VPN 45 с, откат Failed+Direct), `engines::telegram` + `daemon::telegram_runtime` (portable-данные, копия exe в LocalAppData, постоянный secret, watchdog backoff, CIDR-фолбэк), IPC `proxy.*`/`telegram.*`, UI Telegram + подписка | Код готов; ручная приёмка за владельцем |
+| M3 | Каталог 19 сервисов (12 выключенных по умолчанию), QUIC-политика (`apply_quic_policy`, `block_udp443` → `drop`), автопауза античитов (vgc/FACEIT/ESEA, Toolhelp32), `engines::feed` (Ed25519 через ring, A/B-слоты, откат, установка движков из feed), CLI `--apply-feed/--rollback-feed/--install-feed-engines`, `scripts/build-release.ps1`, `docs/INSTALL.md`, `README.md`, обновлённая документация | Код готов; часть возможностей — задел (см. §4) |
+
+## 2. Автотесты и гейты (финальный прогон)
+
+`powershell -ExecutionPolicy Bypass -File scripts\check.ps1` → `ALL CHECKS PASSED` (fmt, clippy `-D warnings`,
+`cargo test --workspace`).
+
+| Крат | Тестов | Покрытие ключевого |
+|---|---:|---|
+| `perehod-common` | 63 | модели, serde round-trip, seed-файлы (8 профилей, engines.json, services.json = seed_services()), IPC-конверт, redaction, 19 seed-сервисов |
+| `perehod-core` | 142 | golden argv 8 профилей (51/24/6/15/22/11/17/3 = unit 65 + golden 3 + validate 15 + compiler 6 + orchestrator 22 + probes 11 + subscription 17 + quic_policy 3) |
+| `perehod-win` | 62 | DPAPI round-trip, SecretStore (формат PRHD, повреждённые записи), Job Object kill tree, pipe ACL/фрейминг, NetGuard-парсеры, session, mutex, Toolhelp32 |
+| `perehod-engines` | 42 | установщик (SHA-256, zip-slip, лимиты, post-install zapret), DPI-адаптер, proxy-адаптер (`check`, stop timeout), telegram-адаптер (5), feed Ed25519/A/B/rollback (6) |
+| `perehod-daemon` | 56 | 46 unit (config/store, logging+redaction, report zip без секретов, runtime, proxy_runtime, telegram_runtime, feed_cli, anticheat) + console_smoke 2 (реальный процесс `--console` + IPC) + ipc_pipeline 5 + proxy_pipeline 3 |
+| `perehod-ctl` | 17 | 15 unit (разбор команд/форматирование/ошибки) + 2 интеграционных против PipeServer |
+| `perehod-ui` | 35 | 28 unit (view_model, model, tray, cli) + 7 интеграционных IPC-клиента (реконнект, команды, классификация подписки) |
+| **Итого** | **417** | 0 failed, 0 ignored |
+
+Внешние проверки, выполненные локально:
+- `crypt1`: KDF/fingerprint `b6bf7084…c08c`, официальный вектор `incy-link-encoder` расшифрован и повторно
+  зашифрован бит-в-бит.
+- Сгенерированный конфиг sing-box (VLESS Reality + Hysteria2 + WireGuard endpoint + TUN + DoH + selector)
+  прошёл `sing-box.exe 1.14.11 check` (тест `singbox_config_passes_singbox_check_when_available` с
+  `PEREHOD_SINGBOX_EXE`).
+- Реальные zip zapret/sing-box/wintun имеют ровно один корень, совпадающий с `archive_root` в `engines.json`.
+- Скрипты `install.ps1`, `uninstall.ps1`, `build-release.ps1`, `check.ps1` прошли разбор AST PowerShell (0 ошибок);
+  `install.ps1`/`uninstall.ps1` не запускались (нет прав администратора/сети).
+- `cargo build --release --offline` — успешно (1m57s): `target\release\perehod-{daemon,ui,ctl}.exe`.
+- `scripts\build-release.ps1 -SkipCheck` — успешно: `dist\perehod-0.1.0-win64.zip` (10 697 488 байт, 19 записей:
+  bin/3 exe, assets/seed с 8 профилями + services.json + engines.json, scripts/2, docs/2, README.md);
+  `install.ps1` в архиве находит бинарники в `bin\`.
+
+## 3. Соответствие критериям приёмки PLAN §10
+
+- **M0:** гейты зелёные; спайки с конкретикой (имена файлов/аргументы/хэши/лицензии) — да.
+- **M1:** (1) гейты — да; (2) kill winws2 → ≤2 с деградация → рестарт/Direct — логика покрыта тестами
+  orchestrator (22) и proxy/health тестами, реальный замер — ручной смоук; (3) kill службы/стоп → Direct, Job
+  Object kill-on-close — тесты win + ручной смоук; (4) контрольные пробы/авто-откат при красном контроле — тесты
+  orchestrator; (5) сети Билайн/Ростелеком/ТИС Диалог — ручной смоук (не выполнялся, нет сети/доступа);
+  (6) никаких `.bat` — компилятор argv + golden-тесты.
+- **M2:** VPN-фолбэк, гибридные правила TUN, откат при падении sing-box, Telegram-мост (запуск в user-сессии,
+  постоянный secret, watchdog, CIDR-фолбэк), отсутствие секретов в логах/отчётах/конфигах — покрыто
+  автотестами; реальная подписка/TUN/wintun/Telegram Desktop — ручной смоук `docs/manual-smoke.md` §3–4.
+- **M3:** каталог сервисов, QUIC-политика, античиты-пауза, подписанный feed с A/B-слотами и откатом, установщик и
+  релизная сборка — покрыто автотестами; «всё заблокированное» общими списками (Re:filter/geosite) и сетевое
+  обновление — не подключены в автономном режиме (см. §4).
+
+## 4. Ограничения и задел (осознанно не сделано в автономном режиме)
+
+1. **Реальные сетевые проверки** (загрузка движков, подписка INCY, Telegram Desktop, TUN+WinDivert, сети
+   Билайн/Ростелеком/ТИС Диалог) — требуют интернета и участия владельца; сценарии описаны в
+   `docs/manual-smoke.md`.
+2. **Re:filter/geosite** — списки не скачивались; каталог сервисов и hostlist-профили Flowseal работают,
+   место под общие списки (`data/lists/`) и feed-обновления подготовлено.
+3. **Сетевой updater по URL** — механика feed (Ed25519, A/B-слоты, откат, установка движков из feed) готова;
+   URL/расписание и `updates.*` через сеть не подключены (`updates.*` честно возвращает `NotAvailable`).
+   `FEED_PUBLIC_KEY_HEX` — демо-ключ (тестовый seed), владелец должен заменить его своим публичным ключом.
+4. **IPv6-политика и LAN-прокси** — mixed-inbound слушает только `127.0.0.1:2080`; IPv6-фильтры не выделены в
+   схему профиля.
+5. **Визуальная приёмка UI** (окно, трей, сворачивание, DPI-масштаб) — не выполнялась (GUI не запускался в
+   автономном прогоне); сборка `cargo build --release` проверена, логика покрыта тестами view-model/IPC.
+
+## 5. Вердикт
+
+Кодовая часть M0–M3 завершена: 417 автотестов зелёные, `scripts\check.ps1` зелёный, бинарники собираются
+(debug/release), установка/удаление/сборка релиза автоматизированы. Проект готов к ручной приёмке владельцем по
+`docs/manual-smoke.md` (реальные движки, сети, ключ INCY, Telegram) и к замене демо-ключа feed перед реальным
+выпуском обновлений.

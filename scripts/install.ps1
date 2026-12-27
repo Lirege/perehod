@@ -67,12 +67,15 @@ if (-not (Test-IsAdmin)) {
 if ([string]::IsNullOrWhiteSpace($BinDir)) {
     $release = Join-Path $RepoRoot 'target\release'
     $debug = Join-Path $RepoRoot 'target\debug'
+    $packaged = Join-Path $RepoRoot 'bin'
     if (Test-Path (Join-Path $release 'perehod-daemon.exe')) {
         $BinDir = $release
     } elseif (Test-Path (Join-Path $debug 'perehod-daemon.exe')) {
         $BinDir = $debug
+    } elseif (Test-Path (Join-Path $packaged 'perehod-daemon.exe')) {
+        $BinDir = $packaged
     } else {
-        throw "Не найдены собранные бинарники в target\release или target\debug. Соберите проект: cargo build --release"
+        throw "Не найдены собранные бинарники в target\release, target\debug или bin\. Соберите проект: cargo build --release"
     }
 }
 if ([string]::IsNullOrWhiteSpace($SeedDir)) {

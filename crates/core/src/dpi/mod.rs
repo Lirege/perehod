@@ -8,7 +8,9 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
-use perehod_common::{PayloadType, PortSpec, Protocol, StrategyProfile};
+use perehod_common::{
+    DesyncStep, OptsMap, PayloadType, PortSpec, Protocol, QuicPolicy, StrategyProfile,
+};
 use thiserror::Error;
 
 mod compile;
@@ -593,4 +595,41 @@ pub(crate) fn validate_list_path_syntax(path: &str) -> Result<(), &'static str> 
         return Err("недопустимые символы в имени файла");
     }
     Ok(())
+}
+
+/// Применяет политику QUIC (`config.quic_policy`) к профилю стратегии.
+///
+/// * `QuicPolicy::Fake` — профиль без изменений;
+/// * `QuicPolicy::BlockUdp443` — UDP/443-фильтры (QUIC Initial) заменяются на
+///   шаг `drop` (QUIC Initial отбрасывается, клиент переходит на TCP/HTTPS);
+///   фильтры TCP и Discord Voice (порты 19294-19344/50000-50100) не меняются.
+pub fn apply_quic_policy(
+    profile: &StrategyProfile,
+    policy: QuicPolicy,
+) -> Result<StrategyProfile, ProfileError> {
+    if policy == QuicPolicy::Fake {
+        return Ok(profile.clone());
+    }
+    let mut out = profile.clone();
+    for filter in &mut out.filters {
+        if filter.proto != Protocol::Udp {
+            continue;
+        }
+        let touches_443 = filter.ports.iter().any(|port| match port {
+            PortSpec::Port(p) => *p == 443,
+            PortSpec::Range { lo, hi } => *lo <= 443 && 443 <= *hi,
+        });
+        if !touches_443 {
+            continue;
+        }
+        filter.payload = vec![PayloadType::QuicInitial];
+        filter.desync = vec![DesyncStep {
+            r#type: "drop".to_owned(),
+            payload: None,
+            out_range: None,
+            in_range: None,
+            opts: OptsMap::default(),
+        }];
+    }
+    Ok(out)
 }

@@ -25,6 +25,6 @@
 | T2.2 | M2 | Hybrid-маршрутизация (TUN, правила, DoH) + fallback DPI→VPN | T2.1 | Готово | конфиг sing-box проверен `sing-box check` 1.14.11; proxy health 45с; откат Failed+Direct |
 | T2.3 | M2 | Telegram-адаптер tg-ws-proxy + UI-карточка + фолбэк по CIDR | T1.6, T0.5 | Готово | engines::telegram (5 тестов), daemon telegram_runtime, IPC, UI кнопки/ссылка, CIDR через proxy |
 | T2.4 | M2 | Приёмка M2 (VPN-фолбэк, Telegram, откаты) | T2.1–T2.3 | Готово (код) / ждёт ручной приёмки | автотесты зелёные; ручные шаги — `docs/manual-smoke.md` §3–4 |
-| T3.1 | M3 | Каталог сервисов + общие списки (Re:filter/geosite), QUIC, IPv6 | T2.4 | Todo | |
-| T3.2 | M3 | Feed/updater (Ed25519, A/B-слоты, откат), установщик для друзей | T2.4 | Todo | |
-| T3.3 | M3 | Полировка UI, античиты-пауза, LAN-прокси (опц.), релиз для своих | T3.1, T3.2 | Todo | |
+| T3.1 | M3 | Каталог сервисов + общие списки (Re:filter/geosite), QUIC, IPv6 | T2.4 | Готово (частично) | каталог 19 сервисов; QUIC `apply_quic_policy` + 3 теста; античиты (Toolhelp32 + tick + тест); Re:filter/geosite и IPv6-политика — задел (нет сети) |
+| T3.2 | M3 | Feed/updater (Ed25519, A/B-слоты, откат), установщик для друзей | T2.4 | Готово (частично) | `engines::feed` (Ed25519 ring, A/B, rollback, 6 тестов) + CLI `--apply-feed/--rollback-feed/--install-feed-engines` (2 теста) + `build-release.ps1` + `INSTALL.md`; сетевой URL/расписание не подключены; ключ feed — демо |
+| T3.3 | M3 | Полировка UI, античиты-пауза, LAN-прокси (опц.), релиз для своих | T3.1, T3.2 | Готово (частично) | UI: Telegram + импорт подписки; README/INSTALL/скрипты; LAN-прокси не включён (mixed только 127.0.0.1:2080); визуальная приёмка UI — за владельцем |

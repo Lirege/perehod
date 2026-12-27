@@ -388,10 +388,25 @@ fn service(
     }
 }
 
-/// Возвращает seed-сервисы M1 (7 сервисов, 5 из них protected).
+fn catalog_service(id: &str, title: &str, domains: &[&str], url: &str) -> ServiceDef {
+    let mut service = service(
+        id,
+        title,
+        domains,
+        vec![http_probe("web", url, 5000)],
+        false,
+    );
+    service.enabled_default = false;
+    service
+}
+
+/// Возвращает seed-сервисы (M1: 7 базовых + M3: 12 сервисов каталога).
 ///
-/// Таблица соответствует `docs/formats.md` §2: `youtube`, `discord`, `opencode`,
-/// `github`, `yandex`, `gosuslugi`, `steam`.
+/// Первые 7 (`youtube`, `discord` и 5 protected: `opencode`, `github`, `yandex`,
+/// `gosuslugi`, `steam`) включены по умолчанию (`docs/formats.md` §2).
+/// Остальные (`instagram`, `facebook`, `whatsapp`, `telegram`, `x`, `spotify`,
+/// `twitch`, `openai`, `anthropic`, `linkedin`, `reddit`, `proton`) — каталог M3:
+/// `enabled_default=false`, пользователь включает нужные во вкладке «Сервисы».
 pub fn seed_services() -> Vec<ServiceDef> {
     vec![
         service(
@@ -484,6 +499,95 @@ pub fn seed_services() -> Vec<ServiceDef> {
             vec![http_probe("web", "https://store.steampowered.com/", 5000)],
             true,
         ),
+        // --- Каталог M3 (по умолчанию выключен) ---
+        catalog_service(
+            "instagram",
+            "Instagram",
+            &["instagram.com", "cdninstagram.com", "fbcdn.net"],
+            "https://www.instagram.com/",
+        ),
+        catalog_service(
+            "facebook",
+            "Facebook",
+            &["facebook.com", "fb.com", "fbcdn.net", "fbsbx.com"],
+            "https://www.facebook.com/",
+        ),
+        catalog_service(
+            "whatsapp",
+            "WhatsApp",
+            &["whatsapp.com", "whatsapp.net", "wa.me"],
+            "https://web.whatsapp.com/",
+        ),
+        catalog_service(
+            "telegram",
+            "Telegram",
+            &[
+                "telegram.org",
+                "telegram.me",
+                "t.me",
+                "telegram-cdn.org",
+                "tdesktop.com",
+            ],
+            "https://telegram.org/",
+        ),
+        catalog_service(
+            "x",
+            "X (Twitter)",
+            &["x.com", "twitter.com", "twimg.com", "t.co"],
+            "https://x.com/",
+        ),
+        catalog_service(
+            "spotify",
+            "Spotify",
+            &["spotify.com", "scdn.co", "spotifycdn.com"],
+            "https://open.spotify.com/",
+        ),
+        catalog_service(
+            "twitch",
+            "Twitch",
+            &["twitch.tv", "ttvnw.net", "jtvnw.net"],
+            "https://www.twitch.tv/",
+        ),
+        catalog_service(
+            "openai",
+            "ChatGPT / OpenAI",
+            &[
+                "chatgpt.com",
+                "openai.com",
+                "oaistatic.com",
+                "oaiusercontent.com",
+            ],
+            "https://chatgpt.com/",
+        ),
+        catalog_service(
+            "anthropic",
+            "Claude / Anthropic",
+            &["claude.ai", "anthropic.com"],
+            "https://claude.ai/",
+        ),
+        catalog_service(
+            "linkedin",
+            "LinkedIn",
+            &["linkedin.com", "licdn.com"],
+            "https://www.linkedin.com/",
+        ),
+        catalog_service(
+            "reddit",
+            "Reddit",
+            &[
+                "reddit.com",
+                "redd.it",
+                "redditmedia.com",
+                "redditstatic.com",
+            ],
+            "https://www.reddit.com/",
+        ),
+        catalog_service(
+            "proton",
+            "Proton",
+            &["proton.me", "protonmail.com", "protonvpn.com"],
+            "https://proton.me/",
+        ),
     ]
 }
 
@@ -507,7 +611,7 @@ mod tests {
     #[test]
     fn seed_services_shape() {
         let services = seed_services();
-        assert_eq!(services.len(), 7);
+        assert_eq!(services.len(), 19);
         let ids: Vec<&str> = services.iter().map(|s| s.id.as_str()).collect();
         assert_eq!(
             ids,
@@ -518,7 +622,19 @@ mod tests {
                 "github",
                 "yandex",
                 "gosuslugi",
-                "steam"
+                "steam",
+                "instagram",
+                "facebook",
+                "whatsapp",
+                "telegram",
+                "x",
+                "spotify",
+                "twitch",
+                "openai",
+                "anthropic",
+                "linkedin",
+                "reddit",
+                "proton"
             ]
         );
         let protected: Vec<&str> = services
@@ -531,14 +647,36 @@ mod tests {
             ["opencode", "github", "yandex", "gosuslugi", "steam"]
         );
         assert_eq!(protected.len(), 5);
+        let base_enabled = [
+            "youtube",
+            "discord",
+            "opencode",
+            "github",
+            "yandex",
+            "gosuslugi",
+            "steam",
+        ];
         for service in &services {
-            assert!(service.enabled_default);
             assert_eq!(service.policy.prefer, ServicePrefer::Dpi);
+            let is_base = base_enabled.contains(&service.id.as_str());
+            assert_eq!(
+                service.enabled_default, is_base,
+                "enabled_default для {}",
+                service.id
+            );
             if service.policy.protected {
                 assert!(!service.policy.proxy_fallback);
             } else {
                 assert!(service.policy.proxy_fallback);
             }
+        }
+        // Каталог M3: у каждого сервиса каталога есть проба http и хотя бы один домен.
+        for service in &services[7..] {
+            assert!(!service.domains.is_empty());
+            assert!(service
+                .probes
+                .iter()
+                .any(|probe| probe.kind == ProbeKind::Http));
         }
         assert!(validate_services(&services).is_ok());
 
@@ -549,7 +687,7 @@ mod tests {
         assert!(manifest.validate().is_ok());
         let manifest: ServicesManifest =
             serde_json::from_str(&serde_json::to_string(&manifest).unwrap()).unwrap();
-        assert_eq!(manifest.services.len(), 7);
+        assert_eq!(manifest.services.len(), 19);
     }
 
     #[test]

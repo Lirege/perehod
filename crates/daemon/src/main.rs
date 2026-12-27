@@ -10,6 +10,7 @@ use std::sync::OnceLock;
 use perehod_common::paths::perehod_program_data_dir;
 use perehod_daemon::app::{run_daemon, DaemonHooks, DaemonRunError, ShutdownSignal};
 use perehod_daemon::cli::{parse_args, CliCommand, InstallEnginesOptions, USAGE};
+use perehod_daemon::feed_cli::{apply_feed, install_feed_engines, rollback_feed};
 use perehod_daemon::install_engines::install_engines_from_seed_dir;
 use perehod_daemon::service;
 use windows::core::BOOL;
@@ -42,13 +43,31 @@ fn exit_code_for(error: &DaemonRunError) -> u8 {
     }
 }
 
-fn run_install_engines(options: &InstallEnginesOptions) -> ExitCode {
-    let base = options
-        .data_dir
-        .clone()
+fn resolve_data_root(data_dir: Option<&PathBuf>) -> PathBuf {
+    let base = data_dir
+        .cloned()
         .or_else(|| std::env::var_os("ProgramData").map(PathBuf::from))
         .unwrap_or_else(|| PathBuf::from(r"C:\ProgramData"));
-    let data_root = perehod_program_data_dir(&base);
+    perehod_program_data_dir(&base)
+}
+
+fn run_feed_op(result: Result<String, String>) -> ExitCode {
+    match result {
+        Ok(message) => {
+            if !message.is_empty() {
+                println!("{message}");
+            }
+            ExitCode::SUCCESS
+        }
+        Err(error) => {
+            eprintln!("perehod-daemon: {error}");
+            ExitCode::from(1)
+        }
+    }
+}
+
+fn run_install_engines(options: &InstallEnginesOptions) -> ExitCode {
+    let data_root = resolve_data_root(options.data_dir.as_ref());
     let seed_dir = options
         .seed_dir
         .clone()
@@ -79,6 +98,30 @@ fn main() -> ExitCode {
     let args: Vec<OsString> = std::env::args_os().skip(1).collect();
     match parse_args(args) {
         Ok(CliCommand::InstallEngines(options)) => run_install_engines(&options),
+        Ok(CliCommand::ApplyFeed { path, data_dir }) => {
+            let data_root = resolve_data_root(data_dir.as_ref());
+            let mut buffer = Vec::new();
+            let result = apply_feed(&path, &data_root, &mut buffer)
+                .map(|()| String::from_utf8_lossy(&buffer).into_owned());
+            run_feed_op(result)
+        }
+        Ok(CliCommand::RollbackFeed { data_dir }) => {
+            let data_root = resolve_data_root(data_dir.as_ref());
+            let mut buffer = Vec::new();
+            let result = rollback_feed(&data_root, &mut buffer)
+                .map(|()| String::from_utf8_lossy(&buffer).into_owned());
+            run_feed_op(result)
+        }
+        Ok(CliCommand::InstallFeedEngines { data_dir }) => {
+            let data_root = resolve_data_root(data_dir.as_ref());
+            let mut buffer = Vec::new();
+            let result = install_feed_engines(&data_root, &mut buffer).map(|count| {
+                let mut text = String::from_utf8_lossy(&buffer).into_owned();
+                text.push_str(&format!("Движков из feed установлено/проверено: {count}"));
+                text
+            });
+            run_feed_op(result)
+        }
         Ok(CliCommand::Version) => {
             println!("perehod-daemon {}", env!("CARGO_PKG_VERSION"));
             ExitCode::SUCCESS

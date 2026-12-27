@@ -1008,3 +1008,27 @@ fn rejected_hello_disconnects_with_reason() {
     drop(client);
     drop(server);
 }
+
+#[test]
+fn classify_subscription_inputs_for_ui() {
+    use perehod_common::SubscriptionInput;
+    use perehod_ui::ipc_client::classify_subscription_input;
+    assert_eq!(
+        classify_subscription_input("https://sub.example.com/token").unwrap(),
+        SubscriptionInput::SubscriptionUrl("https://sub.example.com/token".into())
+    );
+    assert_eq!(
+        classify_subscription_input("incy://crypt1/AAAA").unwrap(),
+        SubscriptionInput::IncyKey("incy://crypt1/AAAA".into())
+    );
+    assert!(matches!(
+        classify_subscription_input("{\"outbounds\":[]}").unwrap(),
+        SubscriptionInput::SingBoxJson(_)
+    ));
+    assert_eq!(
+        classify_subscription_input("vless://a@b:443\nhysteria2://c@d:443\n").unwrap(),
+        SubscriptionInput::Links(vec!["vless://a@b:443".into(), "hysteria2://c@d:443".into()])
+    );
+    assert!(classify_subscription_input("   ").is_err());
+    assert!(classify_subscription_input("not a subscription").is_err());
+}

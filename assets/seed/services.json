@@ -86,6 +86,150 @@
         {"kind": "http", "name": "web", "url": "https://store.steampowered.com/", "timeout_ms": 5000}
       ],
       "policy": {"prefer": "dpi", "proxy_fallback": false, "protected": true}
+    },
+    {
+      "id": "instagram",
+      "title": "Instagram",
+      "enabled_default": false,
+      "domains": ["instagram.com", "cdninstagram.com", "fbcdn.net"],
+      "ips": [],
+      "ports": [443, 80],
+      "probes": [
+        {"kind": "http", "name": "web", "url": "https://www.instagram.com/", "timeout_ms": 5000}
+      ],
+      "policy": {"prefer": "dpi", "proxy_fallback": true, "protected": false}
+    },
+    {
+      "id": "facebook",
+      "title": "Facebook",
+      "enabled_default": false,
+      "domains": ["facebook.com", "fb.com", "fbcdn.net", "fbsbx.com"],
+      "ips": [],
+      "ports": [443, 80],
+      "probes": [
+        {"kind": "http", "name": "web", "url": "https://www.facebook.com/", "timeout_ms": 5000}
+      ],
+      "policy": {"prefer": "dpi", "proxy_fallback": true, "protected": false}
+    },
+    {
+      "id": "whatsapp",
+      "title": "WhatsApp",
+      "enabled_default": false,
+      "domains": ["whatsapp.com", "whatsapp.net", "wa.me"],
+      "ips": [],
+      "ports": [443, 80],
+      "probes": [
+        {"kind": "http", "name": "web", "url": "https://web.whatsapp.com/", "timeout_ms": 5000}
+      ],
+      "policy": {"prefer": "dpi", "proxy_fallback": true, "protected": false}
+    },
+    {
+      "id": "telegram",
+      "title": "Telegram",
+      "enabled_default": false,
+      "domains": ["telegram.org", "telegram.me", "t.me", "telegram-cdn.org", "tdesktop.com"],
+      "ips": [],
+      "ports": [443, 80],
+      "probes": [
+        {"kind": "http", "name": "web", "url": "https://telegram.org/", "timeout_ms": 5000}
+      ],
+      "policy": {"prefer": "dpi", "proxy_fallback": true, "protected": false}
+    },
+    {
+      "id": "x",
+      "title": "X (Twitter)",
+      "enabled_default": false,
+      "domains": ["x.com", "twitter.com", "twimg.com", "t.co"],
+      "ips": [],
+      "ports": [443, 80],
+      "probes": [
+        {"kind": "http", "name": "web", "url": "https://x.com/", "timeout_ms": 5000}
+      ],
+      "policy": {"prefer": "dpi", "proxy_fallback": true, "protected": false}
+    },
+    {
+      "id": "spotify",
+      "title": "Spotify",
+      "enabled_default": false,
+      "domains": ["spotify.com", "scdn.co", "spotifycdn.com"],
+      "ips": [],
+      "ports": [443, 80],
+      "probes": [
+        {"kind": "http", "name": "web", "url": "https://open.spotify.com/", "timeout_ms": 5000}
+      ],
+      "policy": {"prefer": "dpi", "proxy_fallback": true, "protected": false}
+    },
+    {
+      "id": "twitch",
+      "title": "Twitch",
+      "enabled_default": false,
+      "domains": ["twitch.tv", "ttvnw.net", "jtvnw.net"],
+      "ips": [],
+      "ports": [443, 80],
+      "probes": [
+        {"kind": "http", "name": "web", "url": "https://www.twitch.tv/", "timeout_ms": 5000}
+      ],
+      "policy": {"prefer": "dpi", "proxy_fallback": true, "protected": false}
+    },
+    {
+      "id": "openai",
+      "title": "ChatGPT / OpenAI",
+      "enabled_default": false,
+      "domains": ["chatgpt.com", "openai.com", "oaistatic.com", "oaiusercontent.com"],
+      "ips": [],
+      "ports": [443, 80],
+      "probes": [
+        {"kind": "http", "name": "web", "url": "https://chatgpt.com/", "timeout_ms": 5000}
+      ],
+      "policy": {"prefer": "dpi", "proxy_fallback": true, "protected": false}
+    },
+    {
+      "id": "anthropic",
+      "title": "Claude / Anthropic",
+      "enabled_default": false,
+      "domains": ["claude.ai", "anthropic.com"],
+      "ips": [],
+      "ports": [443, 80],
+      "probes": [
+        {"kind": "http", "name": "web", "url": "https://claude.ai/", "timeout_ms": 5000}
+      ],
+      "policy": {"prefer": "dpi", "proxy_fallback": true, "protected": false}
+    },
+    {
+      "id": "linkedin",
+      "title": "LinkedIn",
+      "enabled_default": false,
+      "domains": ["linkedin.com", "licdn.com"],
+      "ips": [],
+      "ports": [443, 80],
+      "probes": [
+        {"kind": "http", "name": "web", "url": "https://www.linkedin.com/", "timeout_ms": 5000}
+      ],
+      "policy": {"prefer": "dpi", "proxy_fallback": true, "protected": false}
+    },
+    {
+      "id": "reddit",
+      "title": "Reddit",
+      "enabled_default": false,
+      "domains": ["reddit.com", "redd.it", "redditmedia.com", "redditstatic.com"],
+      "ips": [],
+      "ports": [443, 80],
+      "probes": [
+        {"kind": "http", "name": "web", "url": "https://www.reddit.com/", "timeout_ms": 5000}
+      ],
+      "policy": {"prefer": "dpi", "proxy_fallback": true, "protected": false}
+    },
+    {
+      "id": "proton",
+      "title": "Proton",
+      "enabled_default": false,
+      "domains": ["proton.me", "protonmail.com", "protonvpn.com"],
+      "ips": [],
+      "ports": [443, 80],
+      "probes": [
+        {"kind": "http", "name": "web", "url": "https://proton.me/", "timeout_ms": 5000}
+      ],
+      "policy": {"prefer": "dpi", "proxy_fallback": true, "protected": false}
     }
   ]
 }

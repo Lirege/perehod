@@ -19,6 +19,7 @@
 pub mod app;
 pub mod cli;
 pub mod config;
+pub mod feed_cli;
 pub mod install_engines;
 pub mod ipc_handler;
 pub mod logging;

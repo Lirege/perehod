@@ -8,12 +8,14 @@
 //! - [`proxy`] — адаптер VPN-фолбэка: `sing-box check` и запуск/остановка
 //!   `sing-box.exe`;
 //! - [`telegram`] — адаптер Telegram-моста `tg-ws-proxy` (portable-данные,
-//!   готовность, teardown).
+//!   готовность, teardown);
+//! - [`feed`] — подписанный Ed25519 feed и A/B-слоты с откатом (M3).
 
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
 
 pub mod dpi;
+pub mod feed;
 pub mod install;
 pub mod proxy;
 pub mod telegram;

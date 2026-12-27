@@ -204,11 +204,23 @@ fn console_daemon_smoke() {
     .expect("get_state result");
     assert_eq!(state.mode, Mode::Off);
     assert_eq!(state.core_state, CoreState::Off);
-    assert_eq!(state.services.len(), 7);
-    assert!(state
-        .services
-        .iter()
-        .all(|service| service.runtime == ServiceRuntime::Direct && service.enabled));
+    assert_eq!(state.services.len(), 19);
+    assert_eq!(
+        state
+            .services
+            .iter()
+            .filter(|service| service.enabled)
+            .count(),
+        7
+    );
+    assert!(state.services.iter().all(|service| {
+        let expected = if service.enabled {
+            ServiceRuntime::Direct
+        } else {
+            ServiceRuntime::Disabled
+        };
+        service.runtime == expected
+    }));
     assert_eq!(state.telegram.port, 1443);
     assert!(!state.subscription.configured);
 
@@ -248,10 +260,14 @@ fn console_daemon_smoke() {
     )))
     .expect("get_state result");
     assert_eq!(state.core_state, CoreState::Off);
-    assert!(state
-        .services
-        .iter()
-        .all(|service| service.runtime == ServiceRuntime::Direct));
+    assert!(state.services.iter().all(|service| {
+        let expected = if service.enabled {
+            ServiceRuntime::Direct
+        } else {
+            ServiceRuntime::Disabled
+        };
+        service.runtime == expected
+    }));
 
     // Второй экземпляр, пока первый работает, завершается с кодом 3.
     let second = Command::new(BIN)

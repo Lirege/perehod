@@ -177,6 +177,12 @@ pub enum ProcessError {
         /// Код ошибки Windows.
         code: u32,
     },
+    /// Не удалось перечислить процессы (`CreateToolhelp32Snapshot`).
+    #[error("не удалось перечислить процессы: код Windows {code}")]
+    Enumeration {
+        /// Код ошибки Windows.
+        code: u32,
+    },
 }
 
 /// Владеющий handle процесса с PID.
@@ -1087,4 +1093,53 @@ mod tests {
             n
         ))
     }
+}
+
+/// Перечисляет имена исполняемых файлов всех процессов в нижнем регистре
+/// (`vgc.exe`, `faceitclient.exe`, ...). Используется для автопаузы обхода при
+/// запуске античитов.
+#[allow(clippy::items_after_test_module)]
+pub fn running_process_names() -> Result<Vec<String>, ProcessError> {
+    use windows::Win32::Foundation::CloseHandle;
+    use windows::Win32::System::Diagnostics::ToolHelp::{
+        CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W,
+        TH32CS_SNAPPROCESS,
+    };
+
+    // SAFETY: snapshot — валидный handle снимка (закрывается CloseHandle);
+    // PROCESSENTRY32W инициализирован с dwSize, Process32FirstW/NextW заполняют
+    // его только при успехе; буфер szExeFile ограничен NUL-терминатором.
+    let names = unsafe {
+        let snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0).map_err(|error| {
+            ProcessError::Enumeration {
+                code: error.code().0 as u32,
+            }
+        })?;
+        let mut entry = PROCESSENTRY32W {
+            dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32,
+            ..Default::default()
+        };
+        let mut names: Vec<String> = Vec::new();
+        if Process32FirstW(snapshot, &mut entry).is_ok() {
+            loop {
+                let len = entry
+                    .szExeFile
+                    .iter()
+                    .position(|&ch| ch == 0)
+                    .unwrap_or(entry.szExeFile.len());
+                let name = String::from_utf16_lossy(&entry.szExeFile[..len]).to_ascii_lowercase();
+                if !name.is_empty() {
+                    names.push(name);
+                }
+                if Process32NextW(snapshot, &mut entry).is_err() {
+                    break;
+                }
+            }
+        }
+        let _ = CloseHandle(snapshot);
+        names.sort();
+        names.dedup();
+        names
+    };
+    Ok(names)
 }

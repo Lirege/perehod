@@ -117,7 +117,11 @@ DHCP, уведомление в UI).
 **Смена сети/сон:** события NLM/питания → пауза проверок → перевалидация. Профиль привязан к отпечатку сети
 (OUI шлюза + подсеть + DNS + MTU); история лучших стратегий хранится по отпечатку.
 
-**Античиты/игры (M3):** список процессов (vgc, faceit, ESEA и т.п.) → автопауза с уведомлением.
+**Античиты/игры (M3):** daemon раз в 5 с перечисляет процессы (`perehod_win::running_process_names`,
+Toolhelp32) и ищет `vgc.exe`, `vgtray.exe`, `faceitclient.exe`, `faceit.exe`, `esea.exe`, `eseaclient.exe`. При
+обнаружении и активном обходе — `force_direct()` (движки остановлены, трафик Direct) + toast/лог «Обнаружен
+античит … — обход приостановлен»; повторно не срабатывает, пока процесс запущен. После завершения античита обход
+не включается сам (пользователь запускает заново).
 
 ## 5. DPI-адаптер (winws2, Flowseal 2.0.0)
 
@@ -135,6 +139,9 @@ DHCP, уведомление в UI).
   `--new`), без `--template/--import`, без `--ipset*`. cwd = `<engine>\bin`; пути — абсолютные (или от `bin`).
 - Запуск: `Command::new(<engine>\bin\winws2.exe)` с массивом аргументов (никакого shell/cmd), `CREATE_NO_WINDOW`,
   job object kill-on-close. Готовность: процесс жив + короткая контрольная проба (и/или `--dry-run` в тестах).
+- QUIC-политика (`config.quic_policy`): `fake` — профиль без изменений; `block_udp443` — `apply_quic_policy`
+  заменяет UDP/443-фильтры на `drop` (`--lua-desync=drop`, payload `quic_initial`), TCP/Discord Voice не
+  затрагиваются; применяется `CoreDpiEngine` при каждом старте стратегии.
 - Ошибки/teardown: падение процесса → классификация → рестарт/следующий кандидат/Direct (fail-open ≤ 5 с);
   teardown идемпотентен: kill job → ожидание → проверка отсутствия `winws2.exe`/`winws.exe` → проверка/очистка
   WinDivert-служб (только созданных нами) → восстановление timestamps.
@@ -266,8 +273,13 @@ DHCP, уведомление в UI).
   история по отпечатку сети.
 - **M2**: `proxy` (sing-box + подписка INCY + `crypt1`), Hybrid-маршрутизация (TUN, правила, DoH), fallback
   DPI→VPN, Telegram-адаптер (запуск в user-сессии, `tg://`, watchdog, фолбэк CIDR).
-- **M3**: каталог сервисов и общие списки (Re:filter/geosite), QUIC-политика, IPv6, античиты-пауза, LAN-прокси
-  (опц.), feed/updater (Ed25519, A/B-слоты, откат), установщик для друзей, полировка UI, экспорт отчёта.
+- **M3** (код готов, автономный режим): каталог сервисов расширен до 19 (12 выключенных по умолчанию);
+  QUIC-политика (`apply_quic_policy`, `CoreDpiEngine::with_quic_policy`); автопауза античитов
+  (`anticheat_tick`, Toolhelp32); подписанный Ed25519 feed + A/B-слоты + откат + CLI (`--apply-feed`,
+  `--rollback-feed`, `--install-feed-engines`); установщик/деинсталлятор/`build-release.ps1`/`docs/INSTALL.md`/
+  `README.md`; UI-поля подписки и Telegram. Общие списки Re:filter/geosite и сетевой updater по URL не подключены
+  (нет сети в автономном режиме; инфраструктура слотов/подписи готова); LAN-прокси и IPv6-политика — задел на
+  следующий этап (mixed-inbound 127.0.0.1:2080 уже в конфиге sing-box).
 - **Вне scope**: свой VPN-протокол/серверы, мобильные ОС, macOS/Linux, звонки Telegram и телефон, публичный
   коммерческий сервис, форк/замена zapret или sing-box, встраивание/модификация INCY.
 

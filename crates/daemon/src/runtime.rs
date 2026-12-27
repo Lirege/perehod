@@ -413,6 +413,7 @@ pub struct CoreDpiEngine {
     adapter: DpiAdapter<JobLauncher>,
     profiles: Vec<StrategyProfile>,
     engine_version: String,
+    quic_policy: perehod_common::QuicPolicy,
 }
 
 impl CoreDpiEngine {
@@ -426,7 +427,15 @@ impl CoreDpiEngine {
             adapter: DpiAdapter::new(JobLauncher::new(), engine_root),
             profiles,
             engine_version: engine_version.into(),
+            quic_policy: perehod_common::QuicPolicy::default(),
         }
+    }
+
+    /// Задаёт политику QUIC (`Fake` — профили как есть, `BlockUdp443` — UDP/443
+    /// QUIC Initial заменяется на `drop`, см. [`perehod_core::dpi::apply_quic_policy`]).
+    pub fn with_quic_policy(mut self, policy: perehod_common::QuicPolicy) -> Self {
+        self.quic_policy = policy;
+        self
     }
 
     /// Корень установленного движка.
@@ -473,6 +482,8 @@ impl DpiEngine for CoreDpiEngine {
                 "профиль стратегии «{strategy_id}» не найден"
             )));
         };
+        let profile = perehod_core::dpi::apply_quic_policy(&profile, self.quic_policy)
+            .map_err(|error| CoreEngineError::Start(error.to_string()))?;
         self.adapter
             .start(&profile)
             .map(|_| ())
@@ -611,7 +622,7 @@ mod tests {
         let paths = dir.paths();
         copy_asset_seed(&paths);
         let seed = load_seed(&paths, &Config::default());
-        assert_eq!(seed.services.len(), 7);
+        assert_eq!(seed.services.len(), 19);
         assert_eq!(seed.services, seed_services());
         let ids: Vec<&str> = seed.profiles.iter().map(|p| p.id.as_str()).collect();
         assert_eq!(

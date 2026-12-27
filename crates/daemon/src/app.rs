@@ -27,13 +27,13 @@ use std::time::{Duration, Instant, SystemTime};
 
 use perehod_common::redact::redact_text;
 use perehod_common::{
-    Config, DaemonPaths, DiagnosticsResult, EngineManifest, EngineProcessStatus, EngineStatus,
-    Envelope, ErrorBody, ErrorCode, ExportReportResult, GetStateResult, LogEvent, LogLevel, Mode,
-    PickStrategyResult, ProbeKind, ProbeRecord, ProbeResult, ProbeResultEvent, ProbeServiceResult,
-    ProxySubscriptionResult, ServiceDef, ServiceRoute, SetServiceResult, State, StateEvent,
-    StateResult, StrategyProfile, SubscribeTopic, SubscriptionInput, SubscriptionStatusView,
-    TelegramBridgeState, TelegramGetLinkResult, TelegramStateResult, TelegramStatusView,
-    ToastEvent,
+    Config, CoreState, DaemonPaths, DiagnosticsResult, EngineManifest, EngineProcessStatus,
+    EngineStatus, Envelope, ErrorBody, ErrorCode, ExportReportResult, GetStateResult, LogEvent,
+    LogLevel, Mode, PickStrategyResult, ProbeKind, ProbeRecord, ProbeResult, ProbeResultEvent,
+    ProbeServiceResult, ProxySubscriptionResult, ServiceDef, ServiceRoute, SetServiceResult, State,
+    StateEvent, StateResult, StrategyProfile, SubscribeTopic, SubscriptionInput,
+    SubscriptionStatusView, TelegramBridgeState, TelegramGetLinkResult, TelegramStateResult,
+    TelegramStatusView, ToastEvent,
 };
 use perehod_core::orchestrator::{
     CoreEvent, DpiEngine, HealthTickResult, NetGuardAction, Orchestrator, OrchestratorError,
@@ -69,6 +69,29 @@ pub const TICK_INTERVAL: Duration = Duration::from_millis(500);
 pub const PROXY_HEALTH_INTERVAL_SECS: u64 = 45;
 /// Каждый N-й цикл проверки VPN включает `youtube_video`.
 pub const PROXY_HEALTH_VIDEO_EVERY: u32 = 3;
+/// Интервал проверки процессов античитов (сек).
+pub const ANTICHEAT_CHECK_INTERVAL_SECS: u64 = 5;
+/// Список процессов античитов/игровых защит (нижний регистр): при обнаружении
+/// обход автоматически приостанавливается (Direct).
+pub const ANTICHEAT_PROCESSES: &[&str] = &[
+    "vgc.exe",
+    "vgtray.exe",
+    "faceitclient.exe",
+    "faceit.exe",
+    "esea.exe",
+    "eseaclient.exe",
+];
+
+/// Ищет запущенный процесс античита в списке имён (нижний регистр).
+pub fn detect_anticheat(process_names: &[String]) -> Option<String> {
+    for name in process_names {
+        let lower = name.to_ascii_lowercase();
+        if ANTICHEAT_PROCESSES.contains(&lower.as_str()) {
+            return Some(lower);
+        }
+    }
+    None
+}
 /// Период лёгкой проверки смены сети (отпечаток: маршрут по умолчанию + DNS).
 pub const NETWORK_CHECK_INTERVAL: Duration = Duration::from_secs(15);
 /// Пауза перед остановкой IPC-сервера, чтобы клиентские потоки дописали очередь
@@ -535,12 +558,19 @@ where
     telegram_admin: Option<Arc<dyn TelegramAdmin>>,
     proxy_runtime: Option<RuntimeProxy>,
     proxy_health: Mutex<ProxyProbeHealth>,
+    anticheat: Mutex<AntiCheatState>,
 }
 
 #[derive(Default)]
 struct ProxyProbeHealth {
     last_check: Option<SystemTime>,
     cycle: u32,
+}
+
+#[derive(Default)]
+struct AntiCheatState {
+    last_check: Option<Instant>,
+    paused_for: Option<String>,
 }
 
 #[derive(Clone, Copy)]
@@ -616,6 +646,7 @@ where
             telegram_admin: init.telegram_admin,
             proxy_runtime: init.proxy_runtime,
             proxy_health: Mutex::new(ProxyProbeHealth::default()),
+            anticheat: Mutex::new(AntiCheatState::default()),
         })
     }
 
@@ -1131,6 +1162,9 @@ where
         if self.proxy_health_tick(&mut core, now) {
             changed = true;
         }
+        if self.anticheat_tick(&mut core) {
+            changed = true;
+        }
         if let Some(fingerprint) = network_fingerprint {
             let current = core.orchestrator.state().network.fingerprint.clone();
             if current != fingerprint {
@@ -1344,6 +1378,58 @@ where
             }
         }
         false
+    }
+
+    /// Автопауза обхода при запуске античита (vgc/FACEIT/ESEA): раз в 5 с
+    /// проверяет список процессов; при обнаружении античита и активном обходе
+    /// останавливает движки и переводит всё в Direct (fail-open), уведомляет UI.
+    /// Возвращает `true`, если состояние изменилось.
+    fn anticheat_tick(&self, core: &mut DaemonCore<D, P, X>) -> bool {
+        let should_check = {
+            let mut state = lock_unpoisoned(&self.anticheat);
+            let due = state
+                .last_check
+                .map(|last| last.elapsed().as_secs() >= ANTICHEAT_CHECK_INTERVAL_SECS)
+                .unwrap_or(true);
+            if due {
+                state.last_check = Some(Instant::now());
+            }
+            due
+        };
+        if !should_check {
+            return false;
+        }
+        let process_names = match perehod_win::running_process_names() {
+            Ok(names) => names,
+            Err(error) => {
+                tracing::debug!("античиты: не удалось перечислить процессы: {error}");
+                return false;
+            }
+        };
+        let Some(found) = detect_anticheat(&process_names) else {
+            lock_unpoisoned(&self.anticheat).paused_for = None;
+            return false;
+        };
+        if lock_unpoisoned(&self.anticheat).paused_for.as_deref() == Some(found.as_str()) {
+            return false;
+        }
+        let active = !matches!(core.orchestrator.core_state(), CoreState::Off);
+        let has_proxy = !core.orchestrator.proxy_services().is_empty();
+        if !active && !has_proxy {
+            lock_unpoisoned(&self.anticheat).paused_for = Some(found);
+            return false;
+        }
+        lock_unpoisoned(&self.anticheat).paused_for = Some(found.clone());
+        core.orchestrator.force_direct();
+        let text = format!(
+            "Обнаружен античит «{found}» — обход приостановлен, трафик идёт напрямую (Direct)"
+        );
+        tracing::warn!("{text}");
+        self.bus.publish_core_event(&CoreEvent::Toast(ToastEvent {
+            level: perehod_common::ToastLevel::Warn,
+            text,
+        }));
+        true
     }
 
     fn persist_state(&self, core: &DaemonCore<D, P, X>) {
@@ -1669,7 +1755,8 @@ pub fn run_daemon(
         &seed.engine_root,
         &seed.engine_version,
         seed.profiles.clone(),
-    );
+    )
+    .with_quic_policy(config.quic_policy);
     let probes = ProbeEngine::new(perehod_core::probes::SystemTransport::new());
     let proxy_runtime = RuntimeProxy::for_paths(&paths, seed.services.clone());
     let telegram_runtime = TelegramRuntime::for_paths(&paths, config.telegram.port);
@@ -1858,5 +1945,21 @@ mod tests {
         assert!(summary.contains("WinDivert=отсутствует"));
         assert!(summary.contains("hosts=abcdef012345"));
         assert!(summary.contains("dns=[1.1.1.1]"));
+    }
+
+    #[test]
+    fn detect_anticheat_matches_case_insensitively() {
+        let names = vec![
+            "explorer.exe".to_owned(),
+            "VGC.EXE".to_owned(),
+            "chrome.exe".to_owned(),
+        ];
+        assert_eq!(detect_anticheat(&names).as_deref(), Some("vgc.exe"));
+        assert_eq!(detect_anticheat(&["notepad.exe".to_owned()]), None);
+        assert_eq!(
+            detect_anticheat(&["faceitclient.exe".to_owned()]).as_deref(),
+            Some("faceitclient.exe")
+        );
+        assert!(ANTICHEAT_PROCESSES.contains(&"esea.exe"));
     }
 }

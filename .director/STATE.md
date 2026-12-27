@@ -3,8 +3,9 @@
 Обновлено: 2026-12-28
 
 ## Этап
-M0 — завершён. M1 (код) завершён (T1.1–T1.8). M2 (код) завершён (T2.1–T2.4); ручные проверки M1/M2 — за владельцем
-(`docs/manual-smoke.md`). M3 — в работе в автономном режиме (интернет недоступен; сетевые/ручные проверки отложены).
+M0 — завершён. M1 (код) завершён (T1.1–T1.8). M2 (код) завершён (T2.1–T2.4). M3 — код завершён (T3.1–T3.3, часть
+возможностей отложена из-за отсутствия сети: Re:filter/geosite, сетевой updater, LAN-прокси, IPv6-политика).
+Ручные проверки M1–M3 — за владельцем (`docs/manual-smoke.md`); итоговая оценка — `.director/EVALUATION.md`.
 
 ## Сделано
 - Планирование завершено, план заморожен (`.director/PLAN.md`).
@@ -169,9 +170,37 @@ M1 (код) завершён: все задачи T1.1–T1.8 приняты; ж
 - Документация: architecture.md §6–7, formats.md §8 обновлены (копия exe для portable-режима tg-ws-proxy, DPAPI-записи,
   RuntimeProxy/TelegramRuntime).
 
+## M3 (код готов, автономный режим; часть — задел из-за отсутствия сети)
+- T3.1: каталог сервисов расширен до 19 (12 сервисов каталога с `enabled_default=false`: instagram, facebook,
+  whatsapp, telegram, x, spotify, twitch, openai, anthropic, linkedin, reddit, proton; `assets/seed/services.json`
+  синхронизирован, тесты common/daemon обновлены). QUIC-политика: `core::dpi::apply_quic_policy` (Fake/BlockUdp443
+  → UDP/443 `drop`), `CoreDpiEngine::with_quic_policy`, 3 теста (`tests/quic_policy.rs`, валидатор+компилятор всех 8
+  профилей). Автопауза античитов: `perehod_win::running_process_names` (Toolhelp32, feature
+  `Win32_System_Diagnostics_ToolHelp`), `detect_anticheat` (vgc.exe, vgtray.exe, faceitclient.exe, faceit.exe,
+  esea.exe, eseaclient.exe), `anticheat_tick` в daemon (раз в 5 с; при активном обходе → force_direct + toast).
+  Не сделано: загрузка/встраивание Re:filter и geosite (нет сети; место — `data/lists/` и feed), IPv6-политика
+  (профили `filter_l3` не выделены в схему), LAN-прокси.
+- T3.2: `engines::feed` — Ed25519-проверка (`ring`), конверт `{schema_version, payload, signature}`, `FeedPayload`
+  (feed_version, engines[], revoked_engines[]), `sign_envelope`/`public_key_hex_from_seed`/`verify_envelope`,
+  `FeedStore` A/B-слоты (`feed/slots/{a,b}/feed.json` + `active.json`), `stage_and_activate` (невалидный не меняет
+  указатель), `rollback` (проверяет подпись предыдущего слота), `install_payload_engines`; 6 тестов engines.
+  Публичный ключ `FEED_PUBLIC_KEY_HEX` — ДЕМО (seed [7;32], тесты), заменить у владельца. CLI daemon:
+  `--apply-feed <path>`, `--rollback-feed`, `--install-feed-engines` (2 теста feed_cli + cli тест). Сетевой URL
+  обновлений и `updates.check/apply` через сеть не подключены (IPC по-прежнему NotAvailable — честно, тест M1
+  сохранён). `scripts/build-release.ps1` (release + zip в dist/), `docs/INSTALL.md`, `README.md`.
+- T3.3: UI — рабочие вкладки Telegram и импорт/обновление/удаление подписки (поле password, классификация,
+  `IpcCommand::Proxy*`), кнопка «Открыть в Telegram» (rundll32), тест классификации в UI (35 тестов ui).
+  `docs/manual-smoke.md` §5 описывает ручные шаги M3; `docs/architecture.md`/`formats.md` обновлены (каталог,
+  QUIC, античиты, feed, демо-ключ). Итоговая оценка — `.director/EVALUATION.md`.
+- Автотесты: 417 passed, 0 failed (common 63, core 142, win 62, engines 42, daemon 56, ctl 17, ui 35);
+  `scripts\check.ps1` → ALL CHECKS PASSED.
+- Сборка: `cargo build --release --offline` успешно; `scripts\build-release.ps1 -SkipCheck` собрал
+  `dist\perehod-0.1.0-win64.zip` (10.7 МБ, 19 записей); `dist/` в `.gitignore`.
+
 ## Ждём от владельца
-- Ручные проверки M1/M2 по `docs/manual-smoke.md` (сети Билайн/Ростелеком/ТИС Диалог, ключ INCY, Telegram Desktop);
-  интернет недоступен — сетевые/ручные шаги отложены.
+- Ручные проверки M1/M2/M3 по `docs/manual-smoke.md` (сети Билайн/Ростелеком/ТИС Диалог, ключ INCY, Telegram Desktop,
+  реальные движки); интернет недоступен — сетевые/ручные шаги отложены.
+- Заменить демо-ключ feed на реальный публичный ключ владельца перед выпуском обновлений.
 
 ## Факты окружения
 - Канон: `C:\Users\gents\dev\perehod`.

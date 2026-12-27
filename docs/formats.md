@@ -69,9 +69,29 @@
 | `gosuslugi` | Госуслуги | **да** | `gosuslugi.ru` | `http https://www.gosuslugi.ru/` 5000 мс |
 | `steam` | Steam | **да** | `steampowered.com`, `steamcommunity.com` | `http https://store.steampowered.com/` 5000 мс |
 
-Примечание: `discord_gateway` — GET `https://discord.com/api/v9/gateway` (+ опционально WSS-апгрейд); реализуется
-в T1.5. `enabled_default`: youtube/discord — `true`, protected — `true` (они всегда проверяются, но не
-«обходятся»), остальные — по мере курирования (M3).
+Примечание: `discord_gateway` — GET `https://discord.com/api/v9/gateway` (+ опционально WSS-апгрейд).
+`enabled_default`: youtube/discord — `true`, protected — `true` (они всегда проверяются, но не «обходятся»).
+
+**Каталог M3 (12 сервисов, `enabled_default: false`, по одной http-пробе на главную страницу):**
+
+| id | title | domains |
+|---|---|---|
+| `instagram` | Instagram | `instagram.com`, `cdninstagram.com`, `fbcdn.net` |
+| `facebook` | Facebook | `facebook.com`, `fb.com`, `fbcdn.net`, `fbsbx.com` |
+| `whatsapp` | WhatsApp | `whatsapp.com`, `whatsapp.net`, `wa.me` |
+| `telegram` | Telegram | `telegram.org`, `telegram.me`, `t.me`, `telegram-cdn.org`, `tdesktop.com` |
+| `x` | X (Twitter) | `x.com`, `twitter.com`, `twimg.com`, `t.co` |
+| `spotify` | Spotify | `spotify.com`, `scdn.co`, `spotifycdn.com` |
+| `twitch` | Twitch | `twitch.tv`, `ttvnw.net`, `jtvnw.net` |
+| `openai` | ChatGPT / OpenAI | `chatgpt.com`, `openai.com`, `oaistatic.com`, `oaiusercontent.com` |
+| `anthropic` | Claude / Anthropic | `claude.ai`, `anthropic.com` |
+| `linkedin` | LinkedIn | `linkedin.com`, `licdn.com` |
+| `reddit` | Reddit | `reddit.com`, `redd.it`, `redditmedia.com`, `redditstatic.com` |
+| `proton` | Proton | `proton.me`, `protonmail.com`, `protonvpn.com` |
+
+Политика у всех не-protected: `prefer: dpi`, `proxy_fallback: true`. Всего в `seed/services.json` 19 сервисов
+(7 базовых включены по умолчанию + 12 каталога выключены). Общие списки покрытия (Re:filter/geosite) в автономной
+сборке не загружались — слоты для них зарезервированы в `data/lists/` и feed M3+.
 
 ## 3. `StrategyProfile` и компилятор winws2
 
@@ -357,6 +377,46 @@ Scoring кандидата: 3 прогона; допуск — все целев
 выставить `lists/ipset-all.txt` = `203.0.113.113/32` и сгенерировать `lists/protected-exclude.txt`; для `wintun`
 в M2 — скопировать `wintun.dll` из `engines\wintun\0.14.1\wintun\bin\amd64\wintun.dll` рядом с `sing-box.exe`.
 Идемпотентно: если файл уже есть и совпал SHA-256 — не скачивать.
+
+### 6.1 Подписанный feed и A/B-слоты (M3)
+
+`engines::feed` — обновления движков/отзывов через подписанный Ed25519 конверт:
+
+```json
+{
+  "schema_version": 1,
+  "payload": "<строка: JSON FeedPayload>",
+  "signature": "<hex Ed25519 (64 байта) по точным UTF-8 байтам строки payload>"
+}
+```
+
+`FeedPayload`: `{ "feed_version": 1, "generated_at"?, "min_app_version"?, "engines": [EngineEntry...],
+"revoked_engines": [{ "id", "version", "reason"? }] }`. `engines[]` — тот же формат, что в `engines.json`;
+отозванные `(id, version)` не устанавливаются. Подпись проверяется `ring` (`ED25519`, `UnparsedPublicKey`),
+затем разбирается payload; `feed_version != 1`, невалидный `sha256` движка, отсутствие/несовпадение подписи →
+ошибка (`FeedError`), указатель и активный слот не меняются.
+
+A/B-хранилище: `%ProgramData%\Perehod\feed\slots\{a,b}\feed.json`, указатель `feed\active.json`
+(`{"active":"a","previous":"b"}`). Новая версия пишется в неактивный слот (temp + rename) и активируется
+атомарной заменой указателя; `rollback` переключает указатель на предыдущий слот только после проверки его
+подписи. Движки разных версий лежат в разных каталогах `engines/<id>/<version>/`, поэтому откат указателя
+возвращает и предыдущие движки без переустановки.
+
+CLI: `perehod-daemon --apply-feed <feed.json> [--data-dir ...]`, `--rollback-feed`, `--install-feed-engines`
+(устанавливает движки из активного слота через `SystemCurlFetcher` + SHA-256). Сетевого URL/расписания
+обновлений в автономной сборке нет — файл feed поставляется владельцем.
+
+**Ключ feed:** `FEED_PUBLIC_KEY_HEX` в `crates/engines/src/feed.rs` сейчас содержит **демо-ключ**
+(тестовый seed `[7u8;32]` известен в тестах). Перед реальным использованием владелец генерирует пару ключей
+вне репозитория, заменяет публичный ключ и подписывает feed закрытым ключом (утилита подписи — M3+ или
+временный скрипт на `ed25519`; в репозитории закрытый ключ не хранится).
+
+### 6.2 QUIC-политика
+
+`config.quic_policy` ∈ `fake` (по умолчанию) | `block_udp443`. При запуске DPI-стратегии daemon применяет
+`core::dpi::apply_quic_policy`: для `fake` профиль не меняется; для `block_udp443` UDP/443-фильтры (QUIC)
+заменяются шагом `drop` (`--lua-desync=drop`, payload `quic_initial`), TCP- и Discord Voice-фильтры не
+затрагиваются. Валидатор и golden-тесты покрывают оба варианта для всех 8 seed-профилей.
 
 ## 7. Подписка INCY и sing-box
 

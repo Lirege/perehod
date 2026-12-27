@@ -44,8 +44,8 @@ pub use pipe::{
 };
 pub use process::{
     decode_console_output, is_process_alive, kill_pid, quote_windows_arg, run_capture,
-    spawn_process, CommandError, CommandOutput, CommandRunner, ProcessError, ProcessHandle,
-    ProcessSpec, SystemCommandRunner, WaitStatus,
+    running_process_names, spawn_process, CommandError, CommandOutput, CommandRunner, ProcessError,
+    ProcessHandle, ProcessSpec, SystemCommandRunner, WaitStatus,
 };
 pub use secrets::{LoadedSecrets, SecretStore, SecretsError};
 pub use session::{launch_in_active_user_session, SessionError, SessionProcess};
