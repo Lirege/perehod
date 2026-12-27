@@ -4,7 +4,7 @@
 
 | ID | Этап | Задача | Зависит от | Статус | Примечание |
 |---|---|---|---|---|---|
-| T0.1 | M0 | Тулчейн + скелет Cargo workspace, `scripts/check.ps1`, `.gitignore`, `rust-toolchain.toml` | — | В работе | исполнитель |
+| T0.1 | M0 | Тулчейн + скелет Cargo workspace, `scripts/check.ps1`, `.gitignore`, `rust-toolchain.toml` | — | Готово | принято, `check.ps1` зелёный |
 | T0.2 | M0 | Бутстрап репозитория: AGENTS.md, `.director/*`, скиллы, git init, очистка OpenCode | — | Готово | Директор |
 | T0.3 | M0 | Spike A: zapret/Flowseal (winws2, пресеты, аргументы, teardown, лицензия) → `docs/research/zapret.md` | T0.1 (файлы) | В работе | исполнитель-исследователь |
 | T0.4 | M0 | Spike B: INCY-подписка → sing-box → `docs/research/incy.md` | T0.1 (файлы) | В работе | исполнитель-исследователь |
