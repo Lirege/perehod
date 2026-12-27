@@ -6,7 +6,7 @@
 |---|---|---|---|---|---|
 | T0.1 | M0 | Тулчейн + скелет Cargo workspace, `scripts/check.ps1`, `.gitignore`, `rust-toolchain.toml` | — | Готово | принято, `check.ps1` зелёный |
 | T0.2 | M0 | Бутстрап репозитория: AGENTS.md, `.director/*`, скиллы, git init, очистка OpenCode | — | Готово | Директор |
-| T0.3 | M0 | Spike A: zapret/Flowseal (winws2, пресеты, аргументы, teardown, лицензия) → `docs/research/zapret.md` | T0.1 (файлы) | В работе | исполнитель-исследователь |
+| T0.3 | M0 | Spike A: zapret/Flowseal (winws2, пресеты, аргументы, teardown, лицензия) → `docs/research/zapret.md` | T0.1 (файлы) | Готово | принято; pin 2.0.0, схема StrategyProfile, валидатор |
 | T0.4 | M0 | Spike B: INCY-подписка → sing-box → `docs/research/incy.md` | T0.1 (файлы) | В работе | исполнитель-исследователь |
 | T0.5 | M0 | Spike C: tg-ws-proxy → `docs/research/tg-ws-proxy.md` | T0.1 (файлы) | Готово | принято; v1.12.0, SHA-256, контракт адаптера |
 | T0.6 | M0 | `docs/architecture.md` + `docs/formats.md` + `docs/testing.md` из PLAN | T0.1 | Todo | |

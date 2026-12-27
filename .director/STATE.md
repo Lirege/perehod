@@ -23,8 +23,16 @@ M0 — бутстрап и спайки (в работе).
   данные и логи — `%LocalAppData%\Perehod\tg-ws-proxy\` (ACL user+SYSTEM); `secret` постоянный (хранить в DPAPI,
   ссылка не «протухает»); источник — pinned GitHub URL + SHA-256 из seed, зеркала не пинним (см. DECISIONS 2026-12-27).
 
+- T0.3 принято: `docs/research/zapret.md`. Целевой движок — Flowseal **2.0.0** (winws2 + Lua, MIT), pin с полным
+  манифестом SHA-256; `C:\zapret` (1.10.4) — только справка (в `ipset any` + `game_filter all`, не использовать).
+  Схема `StrategyProfile` (§5): `capture` + `filters[]` с `payload`/`out_range`/`in_range` и упорядоченными `desync[]`;
+  компилятор детерминированно разворачивает Lua/списки, сам выводит `--payload`/`--out-range`, не использует шаблоны
+  и `service.bat`. Решения: Discord Voice — whitelisted L7-исключение (UDP 19294-19344/50000-50100, `discord,stun`);
+  protected-exclude — компилятор сам добавляет Perehod-файл `protected-exclude.txt` (opencode.ai, GitHub, Yandex,
+  Госуслуги, Steam) к каждому hostlist-фильтру и валидатор запрещает protected-домены во включающих списках;
+  YouTube WS и GameFilter в MVP выключены; ipset off; `--wf-tcp-out/--wf-udp-out` только из union портов профиля.
+
 ## В работе
-- T0.3 — Spike A: zapret/Flowseal (исполнитель-исследователь).
 - T0.4 — Spike B: INCY-подписка → sing-box (исполнитель-исследователь).
 
 ## Следующий шаг
