@@ -40,11 +40,20 @@ M0 — бутстрап и спайки (в работе).
   step-level `payload` (переопределяет фазу перед шагом); `capture` — числа или пары `[lo,hi]`; `in_range`/`out_range`
   опциональны; `fake_default_tls` — встроенный blob winws2.
 
-## В работе
-- T0.4 — Spike B: INCY-подписка → sing-box (исполнитель-исследователь).
+- T0.4 принято: `docs/research/incy.md`. «Ключ INCY» = URL подписки (обычный или `incy://crypt1/…`,
+  `incy://add/…`, `incy://import/…`). `crypt1` декодируется: AES-256-GCM, ключ K1=SHA-256(seed с публичными
+  ассетами incy-link-encoder v1.3.0), fingerprint `b6bf7084…c08c`, официальный вектор проверен. Форматы тела:
+  base64/plain ссылки, JSON Xray/outbounds, mixed со спецстроками, `.conf` WG. INCY отдаёт VLESS/VMess/Trojan/SS/
+  Hysteria2/SOCKS/HTTP/WireGuard (TUIC/Hysteria1/SSR не парсит; AWG только мобилки → пропуск). sing-box pin
+  **v1.14.11** (GPLv3+clause), `sing-box check` прошёл; transports http/ws/quic/grpc/httpupgrade, утилиты utls
+  ограничены; WG только `endpoints[]`; `wintun.dll` в архиве отсутствует (пин/поставка в M2); full Xray config
+  в M2 пропускаем. Решения: DPAPI machine scope + ACL SYSTEM+Administrators (`%ProgramData%\Perehod\secrets\`);
+  без `x-hwid` по умолчанию (`HwidRequired` → сообщение владельцу); заголовки INCY-совместимые; HTTPS-only;
+  WG endpoint поддержать, AWG/Premium API/new-url — нет; обновление подписки вручную в M2; INCY Desktop как
+  внешний прокси не используем.
 
 ## Следующий шаг
-- Принять T0.1/T0.3–T0.5, зафиксировать факты в DECISIONS, запустить T0.6/T0.7 и M1.
+- Запустить T0.6 (docs architecture/formats/testing) и T0.8 (THIRD_PARTY + seed feed), затем M1 (T1.1+).
 
 ## Ждём от владельца
 - Пока ничего. Позже: ручные проверки на Билайн/Ростелеком/ТИС Диалог и ввод ключа INCY в UI.
