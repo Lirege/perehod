@@ -1,0 +1,27 @@
+//! Служба Perehod (`perehod-daemon`) и консольный режим `--console`.
+//!
+//! Модули:
+//! - [`cli`] — разбор аргументов (`--console`, `--data-dir`, `--pipe-name`, ...);
+//! - [`config`] — `config.json`/`state.json` с дефолтами, проверкой версий и
+//!   атомарной записью;
+//! - [`logging`] — `tracing`-логгер с redaction и ротацией 5×10 МБ;
+//! - [`runtime`] — загрузка seed, DPI-адаптер поверх Job Object, заготовка proxy;
+//! - [`report`] — zip-отчёт `export_report` без секретов;
+//! - [`app`] — ядро демона: оркестратор, шина событий, фоновый цикл, NetGuard,
+//!   persist, `run_daemon`;
+//! - [`ipc_handler`] — диспетчер IPC-методов M1 поверх named pipe;
+//! - [`service`] — режим службы Windows (`windows-service`);
+//! - [`util`] — форматирование UTC-времени.
+
+#![forbid(unsafe_code)]
+#![warn(missing_docs)]
+
+pub mod app;
+pub mod cli;
+pub mod config;
+pub mod ipc_handler;
+pub mod logging;
+pub mod report;
+pub mod runtime;
+pub mod service;
+pub mod util;

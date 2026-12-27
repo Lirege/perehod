@@ -3,8 +3,31 @@ name = "perehod-daemon"
 version.workspace = true
 edition.workspace = true
 
+[lib]
+name = "perehod_daemon"
+path = "src/lib.rs"
+
+[[bin]]
+name = "perehod-daemon"
+path = "src/main.rs"
+
 [dependencies]
+perehod-common = { path = "../common" }
+perehod-core = { path = "../core" }
+perehod-win = { path = "../win" }
+perehod-engines = { path = "../engines" }
 anyhow.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+windows-service.workspace = true
+zip.workspace = true
+
+[dependencies.windows]
+workspace = true
+features = ["Win32_Foundation", "Win32_System_Console"]
 
 [lints]
 workspace = true

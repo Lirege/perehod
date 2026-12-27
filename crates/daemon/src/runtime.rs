@@ -1,0 +1,668 @@
+//! Проводка рантайма: загрузка seed, DPI-адаптер поверх Job Object, заготовка
+//! proxy и диагностика движка.
+
+use std::fmt;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use perehod_common::{
+    seed_services, Config, DaemonPaths, EngineManifest, EngineProcessStatus, ServicesManifest,
+    StrategyProfile,
+};
+use perehod_core::dpi::{validate_with_stem, ValidationContext, PROTECTED_DOMAINS};
+use perehod_core::orchestrator::{DpiEngine, EngineError as CoreEngineError, ProxyStub};
+use perehod_engines::dpi::{
+    validation_context_from_engine, DpiAdapter, EngineError as DpiEngineError, LaunchError,
+    LaunchSpec, ProcessLauncher, REQUIRED_DPI_FILES,
+};
+use perehod_win::job::{JobSupervisor, ManagedProcess};
+use perehod_win::process::{ProcessSpec, WaitStatus};
+
+/// Идентификатор DPI-движка в `engines.json`.
+pub const ZAPRET_ENGINE_ID: &str = "zapret";
+/// Версия DPI-движка по умолчанию (если манифест seed недоступен).
+pub const DEFAULT_ZAPRET_VERSION: &str = "2.0.0";
+
+/// Загруженные данные seed для запуска демона.
+#[derive(Debug, Clone)]
+pub struct SeedData {
+    /// Сервисы из `seed/services.json` (или встроенные [`seed_services`]).
+    pub services: Vec<perehod_common::ServiceDef>,
+    /// Валидные профили стратегий из `seed/profiles/*.json` в порядке имён файлов.
+    pub profiles: Vec<StrategyProfile>,
+    /// Манифест движков `seed/engines.json` (если прочитан).
+    pub engine_manifest: Option<EngineManifest>,
+    /// Корень установленного DPI-движка (или путь, где он ожидается).
+    pub engine_root: PathBuf,
+    /// Ожидаемая версия DPI-движка.
+    pub engine_version: String,
+    /// Все обязательные файлы движка присутствуют в `engine_root`.
+    pub engine_installed: bool,
+}
+
+/// Загружает seed-сервисы, профили и манифест движков.
+///
+/// - `seed/services.json` отсутствует или повреждён → встроенные [`seed_services`]
+///   с предупреждением в лог;
+/// - `seed/profiles/*.json` отсутствует → пустой список профилей (автоподбор DPI
+///   недоступен) с предупреждением;
+/// - профили валидируются через `core::dpi::validate_with_stem`: если движок
+///   установлен — с [`ValidationContext`] из `validation_context_from_engine`
+///   (проверка файлов списков и protected-доменов), иначе — только структурно
+///   (списки движка считаются доступными без проверки содержимого).
+pub fn load_seed(paths: &DaemonPaths, config: &Config) -> SeedData {
+    let engine_manifest = load_engine_manifest(paths);
+    let zapret_entry = engine_manifest
+        .as_ref()
+        .and_then(|manifest| manifest.find(ZAPRET_ENGINE_ID))
+        .cloned();
+    let engine_version = zapret_entry
+        .as_ref()
+        .map(|entry| entry.version.clone())
+        .unwrap_or_else(|| DEFAULT_ZAPRET_VERSION.to_owned());
+    let engine_root = resolve_engine_root(paths, config, zapret_entry.as_ref(), &engine_version);
+    let engine_installed = REQUIRED_DPI_FILES
+        .iter()
+        .all(|relative| engine_root.join(relative).is_file());
+
+    let services = load_services(paths);
+    let profiles = load_profiles(paths, &engine_root, engine_installed);
+    tracing::info!(
+        "seed: сервисов {}, профилей {}, движок {} {}: {}",
+        services.len(),
+        profiles.len(),
+        ZAPRET_ENGINE_ID,
+        engine_version,
+        if engine_installed {
+            "установлен"
+        } else {
+            "не установлен"
+        }
+    );
+    SeedData {
+        services,
+        profiles,
+        engine_manifest,
+        engine_root,
+        engine_version,
+        engine_installed,
+    }
+}
+
+fn load_engine_manifest(paths: &DaemonPaths) -> Option<EngineManifest> {
+    let path = paths.seed_engines_manifest();
+    if !path.is_file() {
+        tracing::warn!(
+            "seed/engines.json не найден ({}) — список движков пуст",
+            path.display()
+        );
+        return None;
+    }
+    let text = match fs::read_to_string(&path) {
+        Ok(text) => text,
+        Err(error) => {
+            tracing::warn!("не удалось прочитать {}: {error}", path.display());
+            return None;
+        }
+    };
+    match serde_json::from_str::<EngineManifest>(&text) {
+        Ok(manifest) => {
+            if let Err(error) = manifest.validate() {
+                tracing::warn!(
+                    "seed/engines.json не прошёл проверку ({error}) — используются записи как есть"
+                );
+            }
+            Some(manifest)
+        }
+        Err(error) => {
+            tracing::warn!("seed/engines.json повреждён ({error}) — пропущен");
+            None
+        }
+    }
+}
+
+fn resolve_engine_root(
+    paths: &DaemonPaths,
+    config: &Config,
+    zapret_entry: Option<&perehod_common::EngineEntry>,
+    engine_version: &str,
+) -> PathBuf {
+    if let Some(override_path) = config.dev.engine_root_override.as_deref() {
+        let trimmed = override_path.trim();
+        if !trimmed.is_empty() {
+            tracing::info!("движок DPI: используется dev.engine_root_override={trimmed}");
+            return PathBuf::from(trimmed);
+        }
+    }
+    match zapret_entry {
+        Some(entry) if !entry.install_dir.trim().is_empty() => {
+            paths.program_data().join(&entry.install_dir)
+        }
+        _ => paths.engine_dir(ZAPRET_ENGINE_ID, engine_version),
+    }
+}
+
+fn load_services(paths: &DaemonPaths) -> Vec<perehod_common::ServiceDef> {
+    let path = paths.seed_services_file();
+    if !path.is_file() {
+        tracing::warn!(
+            "seed/services.json не найден ({}) — используются встроенные seed-сервисы",
+            path.display()
+        );
+        return seed_services();
+    }
+    let text = match fs::read_to_string(&path) {
+        Ok(text) => text,
+        Err(error) => {
+            tracing::error!(
+                "не удалось прочитать seed/services.json ({error}) — используются встроенные seed-сервисы"
+            );
+            return seed_services();
+        }
+    };
+    match serde_json::from_str::<ServicesManifest>(&text) {
+        Ok(manifest) => match manifest.validate() {
+            Ok(()) => manifest.services,
+            Err(error) => {
+                tracing::error!(
+                    "seed/services.json не прошёл валидацию ({error}) — используются встроенные seed-сервисы"
+                );
+                seed_services()
+            }
+        },
+        Err(error) => {
+            tracing::error!(
+                "seed/services.json повреждён ({error}) — используются встроенные seed-сервисы"
+            );
+            seed_services()
+        }
+    }
+}
+
+fn load_profiles(
+    paths: &DaemonPaths,
+    engine_root: &Path,
+    engine_installed: bool,
+) -> Vec<StrategyProfile> {
+    let dir = paths.seed_profiles_dir();
+    let entries = match fs::read_dir(&dir) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            tracing::warn!(
+                "каталог seed-профилей не найден ({}) — автоподбор DPI будет недоступен",
+                dir.display()
+            );
+            return Vec::new();
+        }
+        Err(error) => {
+            tracing::warn!(
+                "не удалось прочитать каталог seed-профилей ({}): {error} — профили не загружены",
+                dir.display()
+            );
+            return Vec::new();
+        }
+    };
+    let mut files: Vec<PathBuf> = entries
+        .filter_map(|entry| entry.ok().map(|entry| entry.path()))
+        .filter(|path| {
+            path.is_file()
+                && path
+                    .extension()
+                    .and_then(|ext| ext.to_str())
+                    .is_some_and(|ext| ext.eq_ignore_ascii_case("json"))
+        })
+        .collect();
+    // Детерминированный порядок seed: по имени файла без расширения
+    // (general, general-alt, general-alt2, ...).
+    files.sort_by(|left, right| left.file_stem().cmp(&right.file_stem()));
+
+    let engine_ctx = if engine_installed {
+        match validation_context_from_engine(engine_root) {
+            Ok(ctx) => Some(ctx),
+            Err(error) => {
+                tracing::warn!(
+                    "не удалось прочитать списки движка для валидации профилей ({error}) — только структурная проверка"
+                );
+                None
+            }
+        }
+    } else {
+        None
+    };
+
+    let mut profiles = Vec::new();
+    for path in files {
+        let Some(stem) = path.file_stem().and_then(|stem| stem.to_str()) else {
+            tracing::warn!(
+                "пропущен профиль с некорректным именем файла: {}",
+                path.display()
+            );
+            continue;
+        };
+        let text = match fs::read_to_string(&path) {
+            Ok(text) => text,
+            Err(error) => {
+                tracing::warn!("не удалось прочитать профиль {stem}.json: {error}");
+                continue;
+            }
+        };
+        let profile: StrategyProfile = match serde_json::from_str(&text) {
+            Ok(profile) => profile,
+            Err(error) => {
+                tracing::warn!("профиль {stem}.json повреждён ({error}) — пропущен");
+                continue;
+            }
+        };
+        let validation = match &engine_ctx {
+            Some(ctx) => validate_with_stem(&profile, stem, ctx),
+            None => {
+                let ctx = structural_context(&profile);
+                validate_with_stem(&profile, stem, &ctx)
+            }
+        };
+        match validation {
+            Ok(()) => profiles.push(profile),
+            Err(error) => {
+                tracing::warn!("профиль {stem}.json отклонён валидацией: {error}");
+            }
+        }
+    }
+    if profiles.is_empty() {
+        tracing::warn!(
+            "не загружено ни одного валидного профиля стратегий — автоподбор DPI недоступен"
+        );
+    }
+    profiles
+}
+
+/// Структурный контекст валидации без проверки реальных файлов движка: все
+/// списки, на которые ссылается профиль, считаются доступными (содержимое не
+/// проверяется).
+fn structural_context(profile: &StrategyProfile) -> ValidationContext<'static> {
+    let mut ctx = ValidationContext::new(PROTECTED_DOMAINS);
+    for filter in &profile.filters {
+        for path in filter
+            .hostlist
+            .iter()
+            .flatten()
+            .chain(filter.hostlist_exclude.iter().flatten())
+        {
+            ctx.available_lists.insert(path.clone());
+        }
+    }
+    ctx
+}
+
+/// Ошибки настройки движка (безопасные строки для логов/IPC).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EngineSetupError(pub String);
+
+impl fmt::Display for EngineSetupError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for EngineSetupError {}
+
+/// Диагностика DPI-движка для `get_diagnostics`/`export_report`.
+pub trait DpiEngineDiagnostics {
+    /// Текущий статус процесса движка (без секретов).
+    fn process_status(&self) -> EngineProcessStatus;
+}
+
+/// Процесс движка, запущенный в Job Object с `KILL_ON_JOB_CLOSE`.
+pub struct JobProcess {
+    managed: ManagedProcess,
+}
+
+impl JobProcess {
+    /// PID корневого процесса.
+    pub fn pid(&self) -> u32 {
+        self.managed.pid()
+    }
+
+    /// Жив ли корневой процесс.
+    pub fn is_alive(&self) -> bool {
+        self.managed.is_alive()
+    }
+}
+
+impl fmt::Debug for JobProcess {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("JobProcess")
+            .field("pid", &self.managed.pid())
+            .field("alive", &self.managed.is_alive())
+            .finish_non_exhaustive()
+    }
+}
+
+/// Реализация [`ProcessLauncher`] поверх `JobSupervisor` (`perehod-win`):
+/// каждый движок запускается в собственном Job Object с `KILL_ON_JOB_CLOSE`,
+/// остановка завершает всё дерево процессов.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct JobLauncher;
+
+impl JobLauncher {
+    /// Создаёт launcher.
+    pub fn new() -> Self {
+        Self
+    }
+}
+
+impl ProcessLauncher for JobLauncher {
+    type Handle = JobProcess;
+
+    fn launch(&mut self, spec: &LaunchSpec) -> Result<Self::Handle, LaunchError> {
+        let process_spec = ProcessSpec::new(&spec.program)
+            .args(spec.args.clone())
+            .cwd(&spec.cwd);
+        let managed = JobSupervisor::spawn(&process_spec).map_err(|error| LaunchError::Spawn {
+            reason: error.to_string(),
+        })?;
+        Ok(JobProcess { managed })
+    }
+
+    fn is_alive(&self, handle: &Self::Handle) -> bool {
+        handle.managed.is_alive()
+    }
+
+    fn terminate(&mut self, handle: &Self::Handle) -> Result<(), LaunchError> {
+        handle
+            .managed
+            .kill_tree()
+            .map_err(|error| LaunchError::Terminate {
+                reason: error.to_string(),
+            })
+    }
+
+    fn wait_exit(&mut self, handle: &Self::Handle, timeout: Duration) -> bool {
+        matches!(handle.managed.wait(timeout), Ok(WaitStatus::Exited(_)))
+    }
+
+    fn pid(&self, handle: &Self::Handle) -> Option<u32> {
+        Some(handle.managed.pid())
+    }
+}
+
+/// DPI-движок оркестратора поверх [`DpiAdapter`] и [`JobLauncher`].
+pub struct CoreDpiEngine {
+    adapter: DpiAdapter<JobLauncher>,
+    profiles: Vec<StrategyProfile>,
+    engine_version: String,
+}
+
+impl CoreDpiEngine {
+    /// Создаёт движок для `engine_root` с набором валидных профилей.
+    pub fn new(
+        engine_root: impl Into<PathBuf>,
+        engine_version: impl Into<String>,
+        profiles: Vec<StrategyProfile>,
+    ) -> Self {
+        Self {
+            adapter: DpiAdapter::new(JobLauncher::new(), engine_root),
+            profiles,
+            engine_version: engine_version.into(),
+        }
+    }
+
+    /// Корень установленного движка.
+    pub fn engine_root(&self) -> &Path {
+        self.adapter.engine_root()
+    }
+
+    /// Установлен ли движок (все обязательные файлы на месте).
+    pub fn is_installed(&self) -> bool {
+        REQUIRED_DPI_FILES
+            .iter()
+            .all(|relative| self.adapter.engine_root().join(relative).is_file())
+    }
+
+    /// Используется ли профиль движком.
+    pub fn has_profile(&self, strategy_id: &str) -> bool {
+        self.profiles
+            .iter()
+            .any(|profile| profile.id == strategy_id)
+    }
+}
+
+fn map_engine_error(error: DpiEngineError) -> CoreEngineError {
+    match error {
+        DpiEngineError::NotInstalled { path } => {
+            CoreEngineError::Unavailable(format!("движок winws2 не установлен (нет {path})"))
+        }
+        DpiEngineError::AlreadyRunning { strategy_id } => {
+            CoreEngineError::Start(format!("движок уже запущен со стратегией «{strategy_id}»"))
+        }
+        other => CoreEngineError::Start(other.to_string()),
+    }
+}
+
+impl DpiEngine for CoreDpiEngine {
+    fn start(&mut self, strategy_id: &str) -> Result<(), CoreEngineError> {
+        let Some(profile) = self
+            .profiles
+            .iter()
+            .find(|profile| profile.id == strategy_id)
+            .cloned()
+        else {
+            return Err(CoreEngineError::Unavailable(format!(
+                "профиль стратегии «{strategy_id}» не найден"
+            )));
+        };
+        self.adapter
+            .start(&profile)
+            .map(|_| ())
+            .map_err(map_engine_error)
+    }
+
+    fn stop(&mut self) -> Result<(), CoreEngineError> {
+        self.adapter
+            .stop()
+            .map_err(|error| CoreEngineError::Stop(error.to_string()))
+    }
+
+    fn running_strategy(&self) -> Option<&str> {
+        self.adapter.running_strategy()
+    }
+}
+
+impl DpiEngineDiagnostics for CoreDpiEngine {
+    fn process_status(&self) -> EngineProcessStatus {
+        let running = self.adapter.is_running();
+        let installed = self.is_installed();
+        let detail = if running {
+            self.adapter
+                .running_strategy()
+                .map(|strategy| format!("стратегия «{strategy}»"))
+        } else if installed {
+            None
+        } else {
+            Some("движок не установлен".to_owned())
+        };
+        EngineProcessStatus {
+            running,
+            pid: if running {
+                self.adapter.running_pid()
+            } else {
+                None
+            },
+            version: Some(self.engine_version.clone()),
+            detail,
+        }
+    }
+}
+
+/// Заготовка proxy-подсистемы M1: VPN-фолбэк недоступен.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct NoProxy;
+
+impl ProxyStub for NoProxy {
+    fn available(&self) -> bool {
+        false
+    }
+
+    fn group(&self) -> Option<&str> {
+        None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use perehod_common::paths::DaemonPaths;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    struct TempDir {
+        path: PathBuf,
+    }
+
+    impl TempDir {
+        fn new(tag: &str) -> Self {
+            static NEXT: AtomicU64 = AtomicU64::new(0);
+            let n = NEXT.fetch_add(1, Ordering::SeqCst);
+            let path = std::env::temp_dir().join(format!(
+                "perehod-daemon-seed-{tag}-{}-{n}",
+                std::process::id()
+            ));
+            fs::create_dir_all(&path).expect("temp dir");
+            Self { path }
+        }
+
+        fn paths(&self) -> DaemonPaths {
+            DaemonPaths::from_bases(&self.path, &self.path)
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.path);
+        }
+    }
+
+    fn copy_asset_seed(paths: &DaemonPaths) {
+        let repo_seed = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets/seed");
+        let seed_dir = paths.seed_dir();
+        fs::create_dir_all(seed_dir.join("profiles")).unwrap();
+        fs::copy(
+            repo_seed.join("services.json"),
+            seed_dir.join("services.json"),
+        )
+        .unwrap();
+        fs::copy(
+            repo_seed.join("engines.json"),
+            seed_dir.join("engines.json"),
+        )
+        .unwrap();
+        for entry in fs::read_dir(repo_seed.join("profiles")).unwrap() {
+            let entry = entry.unwrap();
+            if entry.path().extension().and_then(|e| e.to_str()) == Some("json") {
+                fs::copy(
+                    entry.path(),
+                    seed_dir.join("profiles").join(entry.file_name()),
+                )
+                .unwrap();
+            }
+        }
+    }
+
+    #[test]
+    fn load_seed_without_files_uses_builtin_services_and_no_profiles() {
+        let dir = TempDir::new("empty");
+        let paths = dir.paths();
+        let seed = load_seed(&paths, &Config::default());
+        assert_eq!(seed.services, seed_services());
+        assert!(seed.profiles.is_empty());
+        assert!(seed.engine_manifest.is_none());
+        assert!(!seed.engine_installed);
+        assert_eq!(seed.engine_version, DEFAULT_ZAPRET_VERSION);
+        assert_eq!(
+            seed.engine_root,
+            paths.engine_dir("zapret", DEFAULT_ZAPRET_VERSION)
+        );
+    }
+
+    #[test]
+    fn load_seed_reads_real_assets_and_validates_profiles() {
+        let dir = TempDir::new("assets");
+        let paths = dir.paths();
+        copy_asset_seed(&paths);
+        let seed = load_seed(&paths, &Config::default());
+        assert_eq!(seed.services.len(), 7);
+        assert_eq!(seed.services, seed_services());
+        let ids: Vec<&str> = seed.profiles.iter().map(|p| p.id.as_str()).collect();
+        assert_eq!(
+            ids,
+            vec![
+                "general",
+                "general-alt",
+                "general-alt2",
+                "general-alt3",
+                "general-fake-tls-auto",
+                "general-fake-tls-auto-alt",
+                "general-simple-fake",
+                "general-simple-fake-alt",
+            ]
+        );
+        let manifest = seed.engine_manifest.expect("engines.json");
+        assert_eq!(manifest.engines.len(), 4);
+        assert!(!seed.engine_installed);
+    }
+
+    #[test]
+    fn invalid_profile_is_skipped_without_breaking_others() {
+        let dir = TempDir::new("badprofile");
+        let paths = dir.paths();
+        copy_asset_seed(&paths);
+        fs::write(
+            paths.seed_profiles_dir().join("broken.json"),
+            br#"{"id":"broken","engine":"winws2","raw_args":["x"]}"#,
+        )
+        .unwrap();
+        fs::write(paths.seed_profiles_dir().join("garbage.json"), b"{oops").unwrap();
+        let seed = load_seed(&paths, &Config::default());
+        assert_eq!(seed.profiles.len(), 8);
+        assert!(seed.profiles.iter().all(|p| p.id != "broken"));
+    }
+
+    #[test]
+    fn corrupt_services_file_falls_back_to_builtin() {
+        let dir = TempDir::new("badservices");
+        let paths = dir.paths();
+        fs::create_dir_all(paths.seed_dir()).unwrap();
+        fs::write(paths.seed_services_file(), b"{broken").unwrap();
+        let seed = load_seed(&paths, &Config::default());
+        assert_eq!(seed.services, seed_services());
+    }
+
+    #[test]
+    fn engine_root_override_is_used() {
+        let dir = TempDir::new("override");
+        let paths = dir.paths();
+        let mut config = Config::default();
+        config.dev.engine_root_override = Some(r"C:\custom\zapret".to_owned());
+        let seed = load_seed(&paths, &config);
+        assert_eq!(seed.engine_root, PathBuf::from(r"C:\custom\zapret"));
+    }
+
+    #[test]
+    fn core_engine_not_installed_reports_unavailable() {
+        let dir = TempDir::new("engine");
+        let paths = dir.paths();
+        copy_asset_seed(&paths);
+        let seed = load_seed(&paths, &Config::default());
+        let mut engine = CoreDpiEngine::new(&seed.engine_root, "2.0.0", seed.profiles);
+        assert!(!engine.is_installed());
+        let status = engine.process_status();
+        assert!(!status.running);
+        assert_eq!(status.version.as_deref(), Some("2.0.0"));
+        assert!(status.detail.is_some());
+        let error = engine.start("general").unwrap_err();
+        assert!(matches!(error, CoreEngineError::Unavailable(_)));
+        assert_eq!(engine.running_strategy(), None);
+        assert!(engine.stop().is_ok());
+        let error = engine.start("no-such-profile").unwrap_err();
+        assert!(matches!(error, CoreEngineError::Unavailable(_)));
+    }
+}

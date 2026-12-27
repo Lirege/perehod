@@ -1,0 +1,1182 @@
+//! Чистая модель представления экранов Perehod UI (без egui и WinAPI).
+//!
+//! Преобразует `GetStateResult`, события и элементы состояния в русские
+//! подписи, строки и цвета статуса; тестируется без открытия окна.
+
+use perehod_common::{
+    CoreState, EngineProcessStatus, EngineStatus, GetStateResult, HealthSummary, LogLevel, Mode,
+    ProbeClass, ProbeRecord, ProbeResult, QuicPolicy, ServiceRoute, ServiceRuntime,
+    ServiceStateView, SubscriptionStatusView, TelegramBridgeState, TelegramStatusView, ToastLevel,
+};
+
+use crate::model::{ConnectionState, LogEntry};
+
+/// Смысловой цвет статуса (зелёный/жёлтый/серый/красный).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum StatusColor {
+    /// Норма (активный обход, успешная проба, подключено).
+    Green,
+    /// Внимание/переключение (пауза, подбор, деградация).
+    Yellow,
+    /// Выключено/нет данных/служба недоступна.
+    Gray,
+    /// Ошибка/нужна проверка (аварийный режим, провал).
+    Red,
+}
+
+impl StatusColor {
+    /// RGB-цвет для egui и программной отрисовки иконки трея.
+    pub fn rgb(self) -> [u8; 3] {
+        match self {
+            Self::Green => [88, 204, 130],
+            Self::Yellow => [245, 190, 70],
+            Self::Gray => [150, 155, 160],
+            Self::Red => [240, 90, 90],
+        }
+    }
+
+    /// RGBA-цвет (непрозрачный).
+    pub fn rgba(self) -> [u8; 4] {
+        let [r, g, b] = self.rgb();
+        [r, g, b, 255]
+    }
+
+    /// Короткое русское описание цвета (для подсказок/тестов).
+    pub fn label_ru(self) -> &'static str {
+        match self {
+            Self::Green => "норма",
+            Self::Yellow => "внимание",
+            Self::Gray => "выключено",
+            Self::Red => "ошибка",
+        }
+    }
+}
+
+/// Вкладка основного окна.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum Tab {
+    /// Статус и основные действия.
+    #[default]
+    Status,
+    /// Карточки сервисов.
+    Services,
+    /// Telegram-мост (заглушка M1, экран зарезервирован для M2).
+    Telegram,
+    /// Пробы, журнал, отчёт.
+    Diagnostics,
+    /// Подписка, QUIC, пауза, автозапуск.
+    Settings,
+}
+
+impl Tab {
+    /// Все вкладки в порядке отображения.
+    pub const ALL: [Tab; 5] = [
+        Tab::Status,
+        Tab::Services,
+        Tab::Telegram,
+        Tab::Diagnostics,
+        Tab::Settings,
+    ];
+
+    /// Русский заголовок вкладки.
+    pub fn title(self) -> &'static str {
+        match self {
+            Self::Status => "Статус",
+            Self::Services => "Сервисы",
+            Self::Telegram => "Telegram",
+            Self::Diagnostics => "Диагностика",
+            Self::Settings => "Настройки",
+        }
+    }
+}
+
+/// Заголовок состояния без службы (требуется по брифу).
+pub const SERVICE_UNAVAILABLE_TEXT: &str = "Служба недоступна — запустите perehod-daemon";
+/// Подсказка про установку/запуск службы.
+pub const SERVICE_INSTALL_HINT: &str =
+    "Установка и запуск службы: scripts\\install.ps1 (от имени администратора)";
+
+/// Цвет индикатора состояния ядра.
+pub fn status_color(state: &CoreState) -> StatusColor {
+    match state {
+        CoreState::Active => StatusColor::Green,
+        CoreState::Paused { .. } => StatusColor::Yellow,
+        CoreState::Off => StatusColor::Gray,
+        CoreState::SafeMode => StatusColor::Red,
+    }
+}
+
+/// Крупный статус для экрана «Статус» и подсказки трея.
+pub fn status_headline(connection: &ConnectionState, snapshot: Option<&GetStateResult>) -> String {
+    match connection {
+        ConnectionState::Connecting => "Подключение к службе…".to_owned(),
+        ConnectionState::Disconnected { .. } => SERVICE_UNAVAILABLE_TEXT.to_owned(),
+        ConnectionState::Connected => match snapshot {
+            None => "Ожидание состояния службы…".to_owned(),
+            Some(snapshot) => match &snapshot.core_state {
+                CoreState::Off => "Обход выключен".to_owned(),
+                CoreState::Active => "Обход активен".to_owned(),
+                CoreState::Paused { until, .. } => {
+                    format!("Пауза до {}", format_rfc3339_time(until))
+                }
+                CoreState::SafeMode => "Аварийный режим — обход выключен".to_owned(),
+            },
+        },
+    }
+}
+
+/// Подпись состояния подключения к службе.
+pub fn connection_label(connection: &ConnectionState) -> &'static str {
+    match connection {
+        ConnectionState::Connecting => "Подключение…",
+        ConnectionState::Connected => "Служба подключена",
+        ConnectionState::Disconnected { .. } => "Служба недоступна",
+    }
+}
+
+/// Цвет индикатора подключения к службе.
+pub fn connection_color(connection: &ConnectionState) -> StatusColor {
+    match connection {
+        ConnectionState::Connecting => StatusColor::Yellow,
+        ConnectionState::Connected => StatusColor::Green,
+        ConnectionState::Disconnected { .. } => StatusColor::Gray,
+    }
+}
+
+/// Цвет иконки трея по подключению и снимку состояния.
+pub fn tray_status_color(
+    connection: &ConnectionState,
+    snapshot: Option<&GetStateResult>,
+) -> StatusColor {
+    match connection {
+        ConnectionState::Connecting => StatusColor::Yellow,
+        ConnectionState::Disconnected { .. } => StatusColor::Gray,
+        ConnectionState::Connected => match snapshot {
+            None => StatusColor::Yellow,
+            Some(snapshot) => match &snapshot.core_state {
+                CoreState::Off => StatusColor::Gray,
+                CoreState::Paused { .. } => StatusColor::Yellow,
+                CoreState::SafeMode => StatusColor::Red,
+                CoreState::Active => {
+                    if health_is_green(&snapshot.health) {
+                        StatusColor::Green
+                    } else {
+                        StatusColor::Yellow
+                    }
+                }
+            },
+        },
+    }
+}
+
+/// Русская подпись режима.
+pub fn mode_label(mode: Mode) -> &'static str {
+    match mode {
+        Mode::Auto => "Авто",
+        Mode::Dpi => "Только DPI",
+        Mode::Off => "Выкл",
+    }
+}
+
+/// Русская подпись маршрута сервиса.
+pub fn route_label(route: ServiceRoute) -> &'static str {
+    match route {
+        ServiceRoute::Auto => "Авто",
+        ServiceRoute::Dpi => "DPI",
+        ServiceRoute::Vpn => "VPN",
+        ServiceRoute::Direct => "Напрямую",
+        ServiceRoute::Telegram => "Telegram-мост",
+    }
+}
+
+/// Человекочитаемое название сервиса по id (неизвестные id показываются как есть).
+pub fn service_title(id: &str) -> String {
+    match id {
+        "youtube" => "YouTube".to_owned(),
+        "discord" => "Discord".to_owned(),
+        "opencode" => "OpenCode".to_owned(),
+        "github" => "GitHub".to_owned(),
+        "yandex" => "Яндекс".to_owned(),
+        "gosuslugi" => "Госуслуги".to_owned(),
+        "steam" => "Steam".to_owned(),
+        "telegram" => "Telegram".to_owned(),
+        other => other.to_owned(),
+    }
+}
+
+/// Подпись runtime-состояния сервиса.
+pub fn runtime_label(runtime: &ServiceRuntime) -> String {
+    match runtime {
+        ServiceRuntime::Disabled => "Выключен".to_owned(),
+        ServiceRuntime::Direct => "Напрямую".to_owned(),
+        ServiceRuntime::Probing => "Проверка…".to_owned(),
+        ServiceRuntime::Dpi { strategy_id } => {
+            if strategy_id.trim().is_empty() {
+                "DPI".to_owned()
+            } else {
+                format!("DPI ({strategy_id})")
+            }
+        }
+        ServiceRuntime::Proxy { group } => {
+            if group.trim().is_empty() {
+                "VPN".to_owned()
+            } else {
+                format!("VPN ({group})")
+            }
+        }
+        ServiceRuntime::TelegramBridge => "Telegram-мост".to_owned(),
+        ServiceRuntime::Degraded => "Деградация".to_owned(),
+        ServiceRuntime::Failed { reason } => {
+            if reason.trim().is_empty() {
+                "Ошибка".to_owned()
+            } else {
+                format!("Ошибка: {reason}")
+            }
+        }
+    }
+}
+
+/// Цвет runtime-состояния сервиса.
+pub fn runtime_color(runtime: &ServiceRuntime) -> StatusColor {
+    match runtime {
+        ServiceRuntime::Disabled => StatusColor::Gray,
+        ServiceRuntime::Direct
+        | ServiceRuntime::Dpi { .. }
+        | ServiceRuntime::Proxy { .. }
+        | ServiceRuntime::TelegramBridge => StatusColor::Green,
+        ServiceRuntime::Probing | ServiceRuntime::Degraded => StatusColor::Yellow,
+        ServiceRuntime::Failed { .. } => StatusColor::Red,
+    }
+}
+
+/// Цвет статуса сервиса с учётом флага `enabled`.
+pub fn service_status_color(service: &ServiceStateView) -> StatusColor {
+    if service.enabled {
+        runtime_color(&service.runtime)
+    } else {
+        StatusColor::Gray
+    }
+}
+
+/// Строка сервиса для списка активных маршрутов: имя, статус/стратегия, маршрут.
+pub fn service_summary(service: &ServiceStateView) -> String {
+    let state = if service.enabled {
+        runtime_label(&service.runtime)
+    } else {
+        "Выключен".to_owned()
+    };
+    format!(
+        "{}: {} · маршрут {}",
+        service_title(&service.id),
+        state,
+        route_label(service.route)
+    )
+}
+
+/// Строки активных (включённых) сервисов для экрана «Статус».
+pub fn active_service_summaries(snapshot: &GetStateResult) -> Vec<String> {
+    snapshot
+        .services
+        .iter()
+        .filter(|service| service.enabled)
+        .map(service_summary)
+        .collect()
+}
+
+/// Русская подпись класса сбоя пробы.
+pub fn probe_class_label(class: ProbeClass) -> &'static str {
+    match class {
+        ProbeClass::Dns => "DNS",
+        ProbeClass::TcpReset => "сброс TCP",
+        ProbeClass::Timeout => "таймаут",
+        ProbeClass::Tls => "ошибка TLS",
+        ProbeClass::Http => "HTTP-ошибка",
+        ProbeClass::Throttled => "низкая скорость",
+        ProbeClass::Udp => "нет ответа UDP",
+        ProbeClass::Engine => "движок недоступен",
+        _ => "неизвестная ошибка",
+    }
+}
+
+/// Подпись результата пробы (успех/сбой/неизвестно, задержка, скорость).
+pub fn probe_result_label(result: &ProbeResult) -> String {
+    match result {
+        ProbeResult::Ok { latency_ms, mbps } => match mbps {
+            Some(mbps) if mbps.is_finite() => {
+                format!("Успех · {latency_ms} мс · {mbps:.1} Мбит/с")
+            }
+            _ => format!("Успех · {latency_ms} мс"),
+        },
+        ProbeResult::Fail { class, latency_ms } => {
+            format!("Сбой: {} · {latency_ms} мс", probe_class_label(*class))
+        }
+        ProbeResult::Unknown => "Нет данных".to_owned(),
+    }
+}
+
+/// Цвет результата пробы.
+pub fn probe_result_color(result: &ProbeResult) -> StatusColor {
+    match result {
+        ProbeResult::Ok { .. } => StatusColor::Green,
+        ProbeResult::Fail { .. } => StatusColor::Red,
+        ProbeResult::Unknown => StatusColor::Gray,
+    }
+}
+
+/// Форматирует время из RFC3339-строки как `ЧЧ:ММ:СС` (без пересчёта часового пояса).
+///
+/// Если строка не похожа на RFC3339 — возвращает её как есть; пустую строку — `—`.
+pub fn format_rfc3339_time(value: &str) -> String {
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        return "—".to_owned();
+    }
+    let time_part = trimmed
+        .split_once(['T', 't', ' '])
+        .map(|(_, rest)| rest)
+        .unwrap_or(trimmed);
+    let bytes = time_part.as_bytes();
+    if bytes.len() >= 8
+        && bytes[0].is_ascii_digit()
+        && bytes[1].is_ascii_digit()
+        && bytes[2] == b':'
+        && bytes[3].is_ascii_digit()
+        && bytes[4].is_ascii_digit()
+        && bytes[5] == b':'
+        && bytes[6].is_ascii_digit()
+        && bytes[7].is_ascii_digit()
+    {
+        time_part[..8].to_owned()
+    } else {
+        trimmed.to_owned()
+    }
+}
+
+/// Строка последней пробы для списка диагностики.
+pub fn format_probe_record(record: &ProbeRecord) -> String {
+    let mut parts = vec![
+        service_title(&record.service_id),
+        record.probe.clone(),
+        probe_result_label(&record.result),
+    ];
+    if let Some(at) = record.at.as_deref() {
+        let time = format_rfc3339_time(at);
+        if time != "—" {
+            parts.push(time);
+        }
+    }
+    parts.join(" · ")
+}
+
+/// Короткая подпись уровня журнала.
+pub fn log_level_label(level: LogLevel) -> &'static str {
+    match level {
+        LogLevel::Debug => "DEBUG",
+        LogLevel::Info => "INFO",
+        LogLevel::Warn => "WARN",
+        LogLevel::Error => "ERROR",
+    }
+}
+
+/// Цвет уровня журнала.
+pub fn log_level_color(level: LogLevel) -> StatusColor {
+    match level {
+        LogLevel::Debug => StatusColor::Gray,
+        LogLevel::Info => StatusColor::Green,
+        LogLevel::Warn => StatusColor::Yellow,
+        LogLevel::Error => StatusColor::Red,
+    }
+}
+
+/// Строка записи журнала: `[LEVEL] target: message`.
+pub fn format_log_entry(entry: &LogEntry) -> String {
+    format!(
+        "[{}] {}: {}",
+        log_level_label(entry.level),
+        entry.target,
+        entry.message
+    )
+}
+
+/// Подпись уровня уведомления.
+pub fn toast_level_label(level: ToastLevel) -> &'static str {
+    match level {
+        ToastLevel::Info => "Информация",
+        ToastLevel::Warn => "Предупреждение",
+        ToastLevel::Error => "Ошибка",
+    }
+}
+
+/// Цвет уровня уведомления.
+pub fn toast_level_color(level: ToastLevel) -> StatusColor {
+    match level {
+        ToastLevel::Info => StatusColor::Green,
+        ToastLevel::Warn => StatusColor::Yellow,
+        ToastLevel::Error => StatusColor::Red,
+    }
+}
+
+fn health_is_green(health: &HealthSummary) -> bool {
+    health.healthy || (health.last_check_at.is_none() && health.last_failure.is_none())
+}
+
+/// Цвет индикатора здоровья.
+pub fn health_color(health: &HealthSummary) -> StatusColor {
+    if health.healthy {
+        StatusColor::Green
+    } else if health.last_check_at.is_none() && health.last_failure.is_none() {
+        StatusColor::Gray
+    } else {
+        StatusColor::Yellow
+    }
+}
+
+/// Текстовая сводка здоровья для экрана «Статус».
+pub fn health_summary(health: &HealthSummary) -> String {
+    if health.last_check_at.is_none() && health.last_failure.is_none() && !health.healthy {
+        return "Проверок здоровья ещё не было".to_owned();
+    }
+    let base = if health.healthy {
+        "Всё в порядке".to_owned()
+    } else if let Some(class) = health.last_failure {
+        format!("Есть сбои: {}", probe_class_label(class))
+    } else {
+        "Обнаружены проблемы".to_owned()
+    };
+    match health
+        .last_check_at
+        .as_deref()
+        .map(format_rfc3339_time)
+        .filter(|time| time != "—")
+    {
+        Some(time) => format!("{base} (проверка: {time})"),
+        None => base,
+    }
+}
+
+/// Подпись состояния Telegram-моста.
+pub fn telegram_state_label(state: &TelegramBridgeState) -> String {
+    match state {
+        TelegramBridgeState::Stopped => "Остановлен".to_owned(),
+        TelegramBridgeState::Starting => "Запускается…".to_owned(),
+        TelegramBridgeState::Running { port, .. } => format!("Работает (порт {port})"),
+        TelegramBridgeState::Degraded { reason } => {
+            if reason.trim().is_empty() {
+                "Деградация".to_owned()
+            } else {
+                format!("Деградация: {reason}")
+            }
+        }
+        TelegramBridgeState::Stopping => "Останавливается…".to_owned(),
+        TelegramBridgeState::Failed { reason } => {
+            if reason.trim().is_empty() {
+                "Ошибка".to_owned()
+            } else {
+                format!("Ошибка: {reason}")
+            }
+        }
+    }
+}
+
+/// Цвет состояния Telegram-моста.
+pub fn telegram_color(state: &TelegramBridgeState) -> StatusColor {
+    match state {
+        TelegramBridgeState::Stopped => StatusColor::Gray,
+        TelegramBridgeState::Starting | TelegramBridgeState::Stopping => StatusColor::Yellow,
+        TelegramBridgeState::Running { .. } => StatusColor::Green,
+        TelegramBridgeState::Degraded { .. } => StatusColor::Yellow,
+        TelegramBridgeState::Failed { .. } => StatusColor::Red,
+    }
+}
+
+/// Сводка Telegram для экрана (без ссылки и секрета).
+pub fn telegram_status_text(status: &TelegramStatusView) -> String {
+    format!(
+        "{} · порт {} · {}",
+        telegram_state_label(&status.state),
+        status.port,
+        if status.secret_configured {
+            "секрет сохранён"
+        } else {
+            "секрет не настроен"
+        }
+    )
+}
+
+/// Сводка подписки для экрана «Настройки» (только маска, без секрета).
+pub fn subscription_summary(subscription: &SubscriptionStatusView) -> String {
+    if !subscription.configured {
+        return "Подписка не настроена".to_owned();
+    }
+    let name = subscription
+        .display_name
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .unwrap_or("Подписка");
+    let source = subscription
+        .masked_source
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .unwrap_or("••••");
+    let mut summary = format!(
+        "{name} · {source} · серверов: {}",
+        subscription.servers_count
+    );
+    if let Some(updated) = subscription.updated_at.as_deref() {
+        let time = format_rfc3339_time(updated);
+        if time != "—" {
+            summary.push_str(&format!(" · обновлено {time}"));
+        }
+    }
+    summary
+}
+
+/// Подпись политики QUIC.
+pub fn quic_policy_label(policy: QuicPolicy) -> &'static str {
+    match policy {
+        QuicPolicy::Fake => "Fake QUIC (подмена)",
+        QuicPolicy::BlockUdp443 => "Блокировать UDP/443",
+    }
+}
+
+fn engine_line(label: &str, status: Option<&EngineProcessStatus>) -> String {
+    let Some(status) = status else {
+        return format!("{label}: нет данных");
+    };
+    let mut line = if status.running {
+        format!("{label}: работает")
+    } else {
+        format!("{label}: не запущен")
+    };
+    if let Some(pid) = status.pid {
+        if status.running {
+            line.push_str(&format!(", PID {pid}"));
+        }
+    }
+    if let Some(version) = status.version.as_deref().filter(|v| !v.trim().is_empty()) {
+        line.push_str(&format!(", версия {version}"));
+    }
+    if let Some(detail) = status.detail.as_deref().filter(|d| !d.trim().is_empty()) {
+        line.push_str(&format!(" — {detail}"));
+    }
+    line
+}
+
+/// Строки статусов движков для экрана «Диагностика».
+pub fn engine_status_lines(status: &EngineStatus) -> Vec<String> {
+    vec![
+        engine_line("DPI (winws2)", status.dpi.as_ref()),
+        engine_line("VPN (sing-box)", status.proxy.as_ref()),
+        engine_line("Telegram (tg-ws-proxy)", status.telegram.as_ref()),
+    ]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use perehod_common::{
+        EngineProcessStatus, HealthSummary, ProbeClass, ProbeRecord, ProbeResult, ServiceRoute,
+        ServiceRuntime, ServiceStateView, SubscriptionStatusView, TelegramBridgeState,
+        TelegramStatusView,
+    };
+
+    fn sample_snapshot(core_state: CoreState, healthy: bool) -> GetStateResult {
+        GetStateResult {
+            core_state,
+            mode: Mode::Auto,
+            services: vec![
+                ServiceStateView {
+                    id: "youtube".to_owned(),
+                    enabled: true,
+                    route: ServiceRoute::Auto,
+                    runtime: ServiceRuntime::Dpi {
+                        strategy_id: "general".to_owned(),
+                    },
+                },
+                ServiceStateView {
+                    id: "discord".to_owned(),
+                    enabled: true,
+                    route: ServiceRoute::Auto,
+                    runtime: ServiceRuntime::Failed {
+                        reason: "engine exited".to_owned(),
+                    },
+                },
+                ServiceStateView {
+                    id: "opencode".to_owned(),
+                    enabled: false,
+                    route: ServiceRoute::Direct,
+                    runtime: ServiceRuntime::Disabled,
+                },
+            ],
+            health: HealthSummary {
+                healthy,
+                last_check_at: Some("2026-12-27T10:00:00Z".to_owned()),
+                last_failure: if healthy {
+                    None
+                } else {
+                    Some(ProbeClass::Timeout)
+                },
+            },
+            telegram: TelegramStatusView {
+                state: TelegramBridgeState::Stopped,
+                port: 1443,
+                secret_configured: false,
+            },
+            subscription: SubscriptionStatusView::default(),
+        }
+    }
+
+    #[test]
+    fn tab_titles_cover_all_tabs() {
+        let titles: Vec<&str> = Tab::ALL.iter().map(|tab| tab.title()).collect();
+        assert_eq!(
+            titles,
+            vec!["Статус", "Сервисы", "Telegram", "Диагностика", "Настройки"]
+        );
+        assert_eq!(Tab::default(), Tab::Status);
+    }
+
+    #[test]
+    fn mode_route_quic_labels_are_russian() {
+        assert_eq!(mode_label(Mode::Auto), "Авто");
+        assert_eq!(mode_label(Mode::Dpi), "Только DPI");
+        assert_eq!(mode_label(Mode::Off), "Выкл");
+
+        assert_eq!(route_label(ServiceRoute::Auto), "Авто");
+        assert_eq!(route_label(ServiceRoute::Dpi), "DPI");
+        assert_eq!(route_label(ServiceRoute::Vpn), "VPN");
+        assert_eq!(route_label(ServiceRoute::Direct), "Напрямую");
+        assert_eq!(route_label(ServiceRoute::Telegram), "Telegram-мост");
+
+        assert_eq!(quic_policy_label(QuicPolicy::Fake), "Fake QUIC (подмена)");
+        assert_eq!(
+            quic_policy_label(QuicPolicy::BlockUdp443),
+            "Блокировать UDP/443"
+        );
+    }
+
+    #[test]
+    fn core_state_colors_and_headlines() {
+        assert_eq!(status_color(&CoreState::Active), StatusColor::Green);
+        assert_eq!(
+            status_color(&CoreState::Paused {
+                until: "2026-12-27T12:00:00Z".to_owned(),
+                reason: "user".to_owned()
+            }),
+            StatusColor::Yellow
+        );
+        assert_eq!(status_color(&CoreState::Off), StatusColor::Gray);
+        assert_eq!(status_color(&CoreState::SafeMode), StatusColor::Red);
+
+        let connected = ConnectionState::Connected;
+        assert_eq!(
+            status_headline(&connected, None),
+            "Ожидание состояния службы…"
+        );
+        assert_eq!(
+            status_headline(&connected, Some(&sample_snapshot(CoreState::Off, true))),
+            "Обход выключен"
+        );
+        assert_eq!(
+            status_headline(&connected, Some(&sample_snapshot(CoreState::Active, true))),
+            "Обход активен"
+        );
+        assert_eq!(
+            status_headline(
+                &connected,
+                Some(&sample_snapshot(
+                    CoreState::Paused {
+                        until: "2026-12-27T12:00:00Z".to_owned(),
+                        reason: "user".to_owned()
+                    },
+                    true
+                ))
+            ),
+            "Пауза до 12:00:00"
+        );
+        assert_eq!(
+            status_headline(
+                &connected,
+                Some(&sample_snapshot(CoreState::SafeMode, false))
+            ),
+            "Аварийный режим — обход выключен"
+        );
+
+        let disconnected = ConnectionState::Disconnected {
+            reason: "нет".to_owned(),
+        };
+        assert_eq!(
+            status_headline(
+                &disconnected,
+                Some(&sample_snapshot(CoreState::Active, true))
+            ),
+            "Служба недоступна — запустите perehod-daemon"
+        );
+        assert_eq!(
+            status_headline(&ConnectionState::Connecting, None),
+            "Подключение к службе…"
+        );
+        assert!(SERVICE_UNAVAILABLE_TEXT.contains("perehod-daemon"));
+        assert!(SERVICE_INSTALL_HINT.contains("install.ps1"));
+    }
+
+    #[test]
+    fn connection_labels_and_colors() {
+        assert_eq!(
+            connection_label(&ConnectionState::Connecting),
+            "Подключение…"
+        );
+        assert_eq!(
+            connection_label(&ConnectionState::Connected),
+            "Служба подключена"
+        );
+        assert_eq!(
+            connection_label(&ConnectionState::Disconnected {
+                reason: String::new()
+            }),
+            "Служба недоступна"
+        );
+        assert_eq!(
+            connection_color(&ConnectionState::Connecting),
+            StatusColor::Yellow
+        );
+        assert_eq!(
+            connection_color(&ConnectionState::Connected),
+            StatusColor::Green
+        );
+        assert_eq!(
+            connection_color(&ConnectionState::Disconnected {
+                reason: String::new()
+            }),
+            StatusColor::Gray
+        );
+    }
+
+    #[test]
+    fn tray_color_matrix() {
+        let disconnected = ConnectionState::Disconnected {
+            reason: "нет службы".to_owned(),
+        };
+        assert_eq!(
+            tray_status_color(
+                &disconnected,
+                Some(&sample_snapshot(CoreState::Active, true))
+            ),
+            StatusColor::Gray
+        );
+        assert_eq!(
+            tray_status_color(&ConnectionState::Connecting, None),
+            StatusColor::Yellow
+        );
+        let connected = ConnectionState::Connected;
+        assert_eq!(tray_status_color(&connected, None), StatusColor::Yellow);
+        assert_eq!(
+            tray_status_color(&connected, Some(&sample_snapshot(CoreState::Off, true))),
+            StatusColor::Gray
+        );
+        assert_eq!(
+            tray_status_color(&connected, Some(&sample_snapshot(CoreState::Active, true))),
+            StatusColor::Green
+        );
+        assert_eq!(
+            tray_status_color(&connected, Some(&sample_snapshot(CoreState::Active, false))),
+            StatusColor::Yellow
+        );
+        assert_eq!(
+            tray_status_color(
+                &connected,
+                Some(&sample_snapshot(
+                    CoreState::Paused {
+                        until: "2026-12-27T12:00:00Z".to_owned(),
+                        reason: "user".to_owned()
+                    },
+                    true
+                ))
+            ),
+            StatusColor::Yellow
+        );
+        assert_eq!(
+            tray_status_color(
+                &connected,
+                Some(&sample_snapshot(CoreState::SafeMode, false))
+            ),
+            StatusColor::Red
+        );
+    }
+
+    #[test]
+    fn service_titles_runtimes_and_summaries() {
+        assert_eq!(service_title("youtube"), "YouTube");
+        assert_eq!(service_title("gosuslugi"), "Госуслуги");
+        assert_eq!(service_title("custom"), "custom");
+
+        assert_eq!(runtime_label(&ServiceRuntime::Disabled), "Выключен");
+        assert_eq!(runtime_label(&ServiceRuntime::Direct), "Напрямую");
+        assert_eq!(runtime_label(&ServiceRuntime::Probing), "Проверка…");
+        assert_eq!(
+            runtime_label(&ServiceRuntime::Dpi {
+                strategy_id: "general".to_owned()
+            }),
+            "DPI (general)"
+        );
+        assert_eq!(
+            runtime_label(&ServiceRuntime::Dpi {
+                strategy_id: String::new()
+            }),
+            "DPI"
+        );
+        assert_eq!(
+            runtime_label(&ServiceRuntime::Proxy {
+                group: "sub-1".to_owned()
+            }),
+            "VPN (sub-1)"
+        );
+        assert_eq!(
+            runtime_label(&ServiceRuntime::TelegramBridge),
+            "Telegram-мост"
+        );
+        assert_eq!(runtime_label(&ServiceRuntime::Degraded), "Деградация");
+        assert_eq!(
+            runtime_label(&ServiceRuntime::Failed {
+                reason: "engine exited".to_owned()
+            }),
+            "Ошибка: engine exited"
+        );
+        assert_eq!(
+            runtime_label(&ServiceRuntime::Failed {
+                reason: String::new()
+            }),
+            "Ошибка"
+        );
+
+        assert_eq!(runtime_color(&ServiceRuntime::Disabled), StatusColor::Gray);
+        assert_eq!(runtime_color(&ServiceRuntime::Direct), StatusColor::Green);
+        assert_eq!(runtime_color(&ServiceRuntime::Probing), StatusColor::Yellow);
+        assert_eq!(
+            runtime_color(&ServiceRuntime::Dpi {
+                strategy_id: "general".to_owned()
+            }),
+            StatusColor::Green
+        );
+        assert_eq!(
+            runtime_color(&ServiceRuntime::Proxy {
+                group: "sub-1".to_owned()
+            }),
+            StatusColor::Green
+        );
+        assert_eq!(
+            runtime_color(&ServiceRuntime::TelegramBridge),
+            StatusColor::Green
+        );
+        assert_eq!(
+            runtime_color(&ServiceRuntime::Degraded),
+            StatusColor::Yellow
+        );
+        assert_eq!(
+            runtime_color(&ServiceRuntime::Failed {
+                reason: "x".to_owned()
+            }),
+            StatusColor::Red
+        );
+
+        let youtube = ServiceStateView {
+            id: "youtube".to_owned(),
+            enabled: true,
+            route: ServiceRoute::Auto,
+            runtime: ServiceRuntime::Dpi {
+                strategy_id: "general".to_owned(),
+            },
+        };
+        assert_eq!(
+            service_summary(&youtube),
+            "YouTube: DPI (general) · маршрут Авто"
+        );
+        assert_eq!(service_status_color(&youtube), StatusColor::Green);
+        let disabled = ServiceStateView {
+            id: "youtube".to_owned(),
+            enabled: false,
+            route: ServiceRoute::Direct,
+            runtime: ServiceRuntime::Dpi {
+                strategy_id: "general".to_owned(),
+            },
+        };
+        assert_eq!(
+            service_summary(&disabled),
+            "YouTube: Выключен · маршрут Напрямую"
+        );
+        assert_eq!(service_status_color(&disabled), StatusColor::Gray);
+
+        let snapshot = sample_snapshot(CoreState::Active, true);
+        assert_eq!(
+            active_service_summaries(&snapshot),
+            vec![
+                "YouTube: DPI (general) · маршрут Авто",
+                "Discord: Ошибка: engine exited · маршрут Авто"
+            ]
+        );
+    }
+
+    #[test]
+    fn probe_formatting_and_colors() {
+        assert_eq!(
+            probe_result_label(&ProbeResult::Ok {
+                latency_ms: 120,
+                mbps: Some(12.5)
+            }),
+            "Успех · 120 мс · 12.5 Мбит/с"
+        );
+        assert_eq!(
+            probe_result_label(&ProbeResult::Ok {
+                latency_ms: 80,
+                mbps: None
+            }),
+            "Успех · 80 мс"
+        );
+        assert_eq!(
+            probe_result_label(&ProbeResult::Fail {
+                class: ProbeClass::Timeout,
+                latency_ms: 4000
+            }),
+            "Сбой: таймаут · 4000 мс"
+        );
+        assert_eq!(probe_result_label(&ProbeResult::Unknown), "Нет данных");
+
+        assert_eq!(
+            probe_result_color(&ProbeResult::Ok {
+                latency_ms: 1,
+                mbps: None
+            }),
+            StatusColor::Green
+        );
+        assert_eq!(
+            probe_result_color(&ProbeResult::Fail {
+                class: ProbeClass::Dns,
+                latency_ms: 1
+            }),
+            StatusColor::Red
+        );
+        assert_eq!(probe_result_color(&ProbeResult::Unknown), StatusColor::Gray);
+
+        assert_eq!(probe_class_label(ProbeClass::Dns), "DNS");
+        assert_eq!(probe_class_label(ProbeClass::TcpReset), "сброс TCP");
+        assert_eq!(probe_class_label(ProbeClass::Timeout), "таймаут");
+        assert_eq!(probe_class_label(ProbeClass::Tls), "ошибка TLS");
+        assert_eq!(probe_class_label(ProbeClass::Http), "HTTP-ошибка");
+        assert_eq!(probe_class_label(ProbeClass::Throttled), "низкая скорость");
+        assert_eq!(probe_class_label(ProbeClass::Udp), "нет ответа UDP");
+        assert_eq!(probe_class_label(ProbeClass::Engine), "движок недоступен");
+
+        let record = ProbeRecord {
+            service_id: "youtube".to_owned(),
+            probe: "web".to_owned(),
+            result: ProbeResult::Ok {
+                latency_ms: 100,
+                mbps: None,
+            },
+            at: Some("2026-12-27T10:00:00Z".to_owned()),
+        };
+        assert_eq!(
+            format_probe_record(&record),
+            "YouTube · web · Успех · 100 мс · 10:00:00"
+        );
+        assert_eq!(
+            format_probe_record(&ProbeRecord { at: None, ..record }),
+            "YouTube · web · Успех · 100 мс"
+        );
+    }
+
+    #[test]
+    fn time_formatting() {
+        assert_eq!(format_rfc3339_time("2026-12-27T10:00:00Z"), "10:00:00");
+        assert_eq!(
+            format_rfc3339_time("2026-12-27T10:00:00.123+03:00"),
+            "10:00:00"
+        );
+        assert_eq!(format_rfc3339_time("2026-12-27 10:00:00"), "10:00:00");
+        assert_eq!(format_rfc3339_time("не время"), "не время");
+        assert_eq!(format_rfc3339_time(""), "—");
+    }
+
+    #[test]
+    fn health_summary_and_colors() {
+        let no_checks = HealthSummary::default();
+        assert_eq!(health_summary(&no_checks), "Проверок здоровья ещё не было");
+        assert_eq!(health_color(&no_checks), StatusColor::Gray);
+
+        let healthy = HealthSummary {
+            healthy: true,
+            last_check_at: Some("2026-12-27T10:00:00Z".to_owned()),
+            last_failure: None,
+        };
+        assert_eq!(
+            health_summary(&healthy),
+            "Всё в порядке (проверка: 10:00:00)"
+        );
+        assert_eq!(health_color(&healthy), StatusColor::Green);
+
+        let failing = HealthSummary {
+            healthy: false,
+            last_check_at: Some("2026-12-27T10:00:00Z".to_owned()),
+            last_failure: Some(ProbeClass::Timeout),
+        };
+        assert_eq!(
+            health_summary(&failing),
+            "Есть сбои: таймаут (проверка: 10:00:00)"
+        );
+        assert_eq!(health_color(&failing), StatusColor::Yellow);
+
+        let unknown_failure = HealthSummary {
+            healthy: false,
+            last_check_at: None,
+            last_failure: None,
+        };
+        assert_eq!(
+            health_summary(&unknown_failure),
+            "Проверок здоровья ещё не было"
+        );
+        assert_eq!(health_color(&unknown_failure), StatusColor::Gray);
+    }
+
+    #[test]
+    fn log_and_toast_formatting() {
+        let entry = LogEntry {
+            level: LogLevel::Warn,
+            target: "core".to_owned(),
+            message: "redacted".to_owned(),
+        };
+        assert_eq!(format_log_entry(&entry), "[WARN] core: redacted");
+        assert_eq!(log_level_label(LogLevel::Debug), "DEBUG");
+        assert_eq!(log_level_label(LogLevel::Info), "INFO");
+        assert_eq!(log_level_label(LogLevel::Error), "ERROR");
+        assert_eq!(log_level_color(LogLevel::Error), StatusColor::Red);
+        assert_eq!(log_level_color(LogLevel::Warn), StatusColor::Yellow);
+        assert_eq!(log_level_color(LogLevel::Info), StatusColor::Green);
+        assert_eq!(log_level_color(LogLevel::Debug), StatusColor::Gray);
+
+        assert_eq!(toast_level_label(ToastLevel::Info), "Информация");
+        assert_eq!(toast_level_label(ToastLevel::Warn), "Предупреждение");
+        assert_eq!(toast_level_label(ToastLevel::Error), "Ошибка");
+        assert_eq!(toast_level_color(ToastLevel::Info), StatusColor::Green);
+        assert_eq!(toast_level_color(ToastLevel::Warn), StatusColor::Yellow);
+        assert_eq!(toast_level_color(ToastLevel::Error), StatusColor::Red);
+    }
+
+    #[test]
+    fn telegram_and_subscription_summaries() {
+        assert_eq!(
+            telegram_state_label(&TelegramBridgeState::Stopped),
+            "Остановлен"
+        );
+        assert_eq!(
+            telegram_state_label(&TelegramBridgeState::Starting),
+            "Запускается…"
+        );
+        assert_eq!(
+            telegram_state_label(&TelegramBridgeState::Running { pid: 1, port: 1443 }),
+            "Работает (порт 1443)"
+        );
+        assert_eq!(
+            telegram_state_label(&TelegramBridgeState::Degraded {
+                reason: "watchdog".to_owned()
+            }),
+            "Деградация: watchdog"
+        );
+        assert_eq!(
+            telegram_state_label(&TelegramBridgeState::Stopping),
+            "Останавливается…"
+        );
+        assert_eq!(
+            telegram_state_label(&TelegramBridgeState::Failed {
+                reason: "port busy".to_owned()
+            }),
+            "Ошибка: port busy"
+        );
+
+        assert_eq!(
+            telegram_color(&TelegramBridgeState::Stopped),
+            StatusColor::Gray
+        );
+        assert_eq!(
+            telegram_color(&TelegramBridgeState::Running { pid: 1, port: 1443 }),
+            StatusColor::Green
+        );
+        assert_eq!(
+            telegram_color(&TelegramBridgeState::Starting),
+            StatusColor::Yellow
+        );
+        assert_eq!(
+            telegram_color(&TelegramBridgeState::Degraded {
+                reason: String::new()
+            }),
+            StatusColor::Yellow
+        );
+        assert_eq!(
+            telegram_color(&TelegramBridgeState::Failed {
+                reason: String::new()
+            }),
+            StatusColor::Red
+        );
+
+        let status = TelegramStatusView {
+            state: TelegramBridgeState::Stopped,
+            port: 1443,
+            secret_configured: false,
+        };
+        assert_eq!(
+            telegram_status_text(&status),
+            "Остановлен · порт 1443 · секрет не настроен"
+        );
+        let running = TelegramStatusView {
+            state: TelegramBridgeState::Running { pid: 5, port: 1444 },
+            port: 1444,
+            secret_configured: true,
+        };
+        assert_eq!(
+            telegram_status_text(&running),
+            "Работает (порт 1444) · порт 1444 · секрет сохранён"
+        );
+
+        let empty = SubscriptionStatusView::default();
+        assert_eq!(subscription_summary(&empty), "Подписка не настроена");
+        let configured = SubscriptionStatusView {
+            configured: true,
+            display_name: Some("Provider".to_owned()),
+            masked_source: Some("https://sub.example.com/••••".to_owned()),
+            updated_at: Some("2026-12-27T10:00:00Z".to_owned()),
+            servers_count: 3,
+        };
+        assert_eq!(
+            subscription_summary(&configured),
+            "Provider · https://sub.example.com/•••• · серверов: 3 · обновлено 10:00:00"
+        );
+    }
+
+    #[test]
+    fn engine_status_lines_format() {
+        let status = EngineStatus {
+            dpi: Some(EngineProcessStatus {
+                running: true,
+                pid: Some(1234),
+                version: Some("2.0.0".to_owned()),
+                detail: None,
+            }),
+            proxy: Some(EngineProcessStatus {
+                running: false,
+                pid: None,
+                version: None,
+                detail: Some("не установлен".to_owned()),
+            }),
+            telegram: None,
+        };
+        assert_eq!(
+            engine_status_lines(&status),
+            vec![
+                "DPI (winws2): работает, PID 1234, версия 2.0.0".to_owned(),
+                "VPN (sing-box): не запущен — не установлен".to_owned(),
+                "Telegram (tg-ws-proxy): нет данных".to_owned(),
+            ]
+        );
+    }
+}

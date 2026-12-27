@@ -1,0 +1,1197 @@
+//! Интеграционные тесты IPC-проводки демона на mock-движке/пробах/NetGuard
+//! через реальный named pipe (без службы, без сети и без изменения системы).
+
+use std::collections::{HashMap, VecDeque};
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::{Duration, Instant};
+
+use perehod_common::ipc::methods;
+use perehod_common::{
+    seed_services, ClientKind, Config, CoreState, DaemonPaths, DiagnosticsResult,
+    EngineProcessStatus, Envelope, EnvelopeKind, ExportReportResult, GetStateResult, HelloParams,
+    HelloResult, Mode, PauseParams, PickStrategyParams, PickStrategyResult, ProbeDef, ProbeResult,
+    ProbeResultEvent, ProbeServiceParams, ProbeServiceResult, ServiceRoute, ServiceRuntime,
+    SetModeParams, SetServiceParams, SetServiceResult, State, StateResult, StopDaemonParams,
+    StrategyProfile, SubscribeParams, SubscribeTopic,
+};
+use perehod_core::orchestrator::{DpiEngine, EngineError, ProbeExecutor};
+use perehod_daemon::app::{DaemonInit, DaemonShared, NetGuardBackend};
+use perehod_daemon::ipc_handler::start_ipc_server;
+use perehod_daemon::runtime::{DpiEngineDiagnostics, NoProxy};
+use perehod_win::netguard::{NetSnapshot, ScState, ServiceSnapshot};
+use perehod_win::pipe::{PipeClient, PipeError, PipeServer};
+use serde_json::{json, Value};
+
+const WAIT: Duration = Duration::from_secs(5);
+
+fn unique_pipe(tag: &str) -> String {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let n = NEXT.fetch_add(1, Ordering::SeqCst);
+    format!("perehod-daemon-it-{tag}-{}-{n}", std::process::id())
+}
+
+struct TempDir {
+    path: PathBuf,
+}
+
+impl TempDir {
+    fn new(tag: &str) -> Self {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let n = NEXT.fetch_add(1, Ordering::SeqCst);
+        let path = std::env::temp_dir().join(format!(
+            "perehod-daemon-it-{tag}-{}-{n}",
+            std::process::id()
+        ));
+        fs::create_dir_all(path.join("pd").join("Perehod").join("logs")).expect("temp dir");
+        fs::create_dir_all(path.join("lad")).expect("temp dir");
+        Self { path }
+    }
+
+    fn paths(&self) -> DaemonPaths {
+        DaemonPaths::from_bases(&self.path.join("pd"), &self.path.join("lad"))
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.path);
+    }
+}
+
+#[derive(Default)]
+struct EngineObserved {
+    starts: Vec<String>,
+    stops: usize,
+}
+
+struct MockEngine {
+    running: Option<String>,
+    observed: Arc<Mutex<EngineObserved>>,
+}
+
+impl MockEngine {
+    fn new(observed: Arc<Mutex<EngineObserved>>) -> Self {
+        Self {
+            running: None,
+            observed,
+        }
+    }
+}
+
+impl DpiEngine for MockEngine {
+    fn start(&mut self, strategy_id: &str) -> Result<(), EngineError> {
+        self.running = Some(strategy_id.to_owned());
+        self.observed
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .starts
+            .push(strategy_id.to_owned());
+        Ok(())
+    }
+
+    fn stop(&mut self) -> Result<(), EngineError> {
+        self.observed
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .stops += 1;
+        self.running = None;
+        Ok(())
+    }
+
+    fn running_strategy(&self) -> Option<&str> {
+        self.running.as_deref()
+    }
+}
+
+impl DpiEngineDiagnostics for MockEngine {
+    fn process_status(&self) -> EngineProcessStatus {
+        EngineProcessStatus {
+            running: self.running.is_some(),
+            pid: if self.running.is_some() {
+                Some(4242)
+            } else {
+                None
+            },
+            version: Some("2.0.0-test".to_owned()),
+            detail: self
+                .running
+                .as_ref()
+                .map(|strategy| format!("стратегия «{strategy}»")),
+        }
+    }
+}
+
+struct GateState {
+    blocking: bool,
+    entered: bool,
+    released: bool,
+}
+
+struct ProbeGate {
+    state: Mutex<GateState>,
+    condvar: Condvar,
+}
+
+impl ProbeGate {
+    fn new(blocking: bool) -> Arc<Self> {
+        Arc::new(Self {
+            state: Mutex::new(GateState {
+                blocking,
+                entered: false,
+                released: false,
+            }),
+            condvar: Condvar::new(),
+        })
+    }
+
+    fn wait_entered(&self, timeout: Duration) -> bool {
+        let deadline = Instant::now() + timeout;
+        let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        loop {
+            if state.entered {
+                return true;
+            }
+            let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+                return false;
+            };
+            if remaining.is_zero() {
+                return false;
+            }
+            let (guard, _) = self
+                .condvar
+                .wait_timeout(state, remaining)
+                .unwrap_or_else(|p| p.into_inner());
+            state = guard;
+        }
+    }
+
+    fn release(&self) {
+        let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        state.released = true;
+        self.condvar.notify_all();
+    }
+}
+
+struct MockProbes {
+    default: ProbeResult,
+    overrides: HashMap<(String, String), ProbeResult>,
+    calls: Arc<Mutex<Vec<(String, String)>>>,
+    gate: Option<Arc<ProbeGate>>,
+}
+
+impl MockProbes {
+    fn new(default: ProbeResult) -> Self {
+        Self {
+            default,
+            overrides: HashMap::new(),
+            calls: Arc::new(Mutex::new(Vec::new())),
+            gate: None,
+        }
+    }
+
+    fn with_override(mut self, service: &str, probe: &str, result: ProbeResult) -> Self {
+        self.overrides
+            .insert((service.to_owned(), probe.to_owned()), result);
+        self
+    }
+
+    fn with_gate(mut self, gate: Arc<ProbeGate>) -> Self {
+        self.gate = Some(gate);
+        self
+    }
+
+    fn calls_handle(&self) -> Arc<Mutex<Vec<(String, String)>>> {
+        Arc::clone(&self.calls)
+    }
+}
+
+impl ProbeExecutor for MockProbes {
+    fn run(&mut self, service_id: &str, probe: &ProbeDef) -> ProbeResult {
+        self.calls
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .push((service_id.to_owned(), probe.name.clone()));
+        if let Some(gate) = &self.gate {
+            let mut state = gate.state.lock().unwrap_or_else(|p| p.into_inner());
+            state.entered = true;
+            gate.condvar.notify_all();
+            while state.blocking && !state.released {
+                state = gate.condvar.wait(state).unwrap_or_else(|p| p.into_inner());
+            }
+        }
+        self.overrides
+            .get(&(service_id.to_owned(), probe.name.clone()))
+            .cloned()
+            .unwrap_or_else(|| self.default.clone())
+    }
+}
+
+#[derive(Default)]
+struct NetGuardLog {
+    captures: usize,
+    restores: usize,
+}
+
+struct MockNetGuard {
+    log: Arc<Mutex<NetGuardLog>>,
+}
+
+impl MockNetGuard {
+    fn new(log: Arc<Mutex<NetGuardLog>>) -> Self {
+        Self { log }
+    }
+}
+
+fn test_snapshot() -> NetSnapshot {
+    NetSnapshot {
+        tcp_timestamps_enabled: Some(true),
+        win_divert_services: vec![ServiceSnapshot {
+            name: "WinDivert".to_owned(),
+            state: ScState::Absent,
+        }],
+        hosts_hash: Some("abcdef0123456789".to_owned()),
+        default_route: Some("0.0.0.0/0 via 192.168.1.1".to_owned()),
+        dns_servers: vec!["1.1.1.1".to_owned()],
+    }
+}
+
+impl NetGuardBackend for MockNetGuard {
+    fn capture(&mut self) -> Result<NetSnapshot, String> {
+        self.log.lock().unwrap_or_else(|p| p.into_inner()).captures += 1;
+        Ok(test_snapshot())
+    }
+
+    fn restore(&mut self, _snapshot: &NetSnapshot) -> Result<(), String> {
+        self.log.lock().unwrap_or_else(|p| p.into_inner()).restores += 1;
+        Ok(())
+    }
+}
+
+struct TestEnv {
+    shared: Arc<DaemonShared<MockEngine, MockProbes, NoProxy>>,
+    server: Option<PipeServer>,
+    pipe: String,
+    _dir: TempDir,
+    engine_observed: Arc<Mutex<EngineObserved>>,
+    probe_calls: Arc<Mutex<Vec<(String, String)>>>,
+    netguard_log: Arc<Mutex<NetGuardLog>>,
+}
+
+impl TestEnv {
+    fn start(
+        tag: &str,
+        mode: Mode,
+        profiles: Vec<StrategyProfile>,
+        probes: MockProbes,
+        is_service: bool,
+    ) -> Self {
+        let dir = TempDir::new(tag);
+        let paths = dir.paths();
+        let pipe = unique_pipe(tag);
+        let engine_observed = Arc::new(Mutex::new(EngineObserved::default()));
+        let netguard_log = Arc::new(Mutex::new(NetGuardLog::default()));
+        let probe_calls = probes.calls_handle();
+        let config = Config {
+            mode,
+            ..Config::default()
+        };
+        let init = DaemonInit::new(paths, pipe.clone(), is_service);
+        let shared = DaemonShared::new(
+            init,
+            config,
+            State::default(),
+            seed_services(),
+            profiles,
+            MockEngine::new(Arc::clone(&engine_observed)),
+            probes,
+            NoProxy,
+            Box::new(MockNetGuard::new(Arc::clone(&netguard_log))),
+        );
+        shared.initialize_startup(None);
+        let server = start_ipc_server(&pipe, Arc::clone(&shared)).expect("IPC сервер");
+        Self {
+            shared,
+            server: Some(server),
+            pipe,
+            _dir: dir,
+            engine_observed,
+            probe_calls,
+            netguard_log,
+        }
+    }
+
+    fn client(&self) -> TestClient {
+        TestClient::connect(&self.pipe)
+    }
+}
+
+impl Drop for TestEnv {
+    fn drop(&mut self) {
+        if let Some(mut server) = self.server.take() {
+            server.stop();
+        }
+    }
+}
+
+struct TestClient {
+    client: PipeClient,
+    pending: VecDeque<Envelope>,
+}
+
+impl TestClient {
+    fn connect(pipe: &str) -> Self {
+        let client = PipeClient::connect_with_timeout(pipe, WAIT).expect("подключение к pipe");
+        Self {
+            client,
+            pending: VecDeque::new(),
+        }
+    }
+
+    fn send_raw(&mut self, line: &str) {
+        self.client.send_line(line).expect("отправка строки");
+    }
+
+    fn send_cmd(&mut self, id: &str, method: &str, params: Value) {
+        let envelope = Envelope::command(id, method, params);
+        self.send_raw(&serde_json::to_string(&envelope).expect("json"));
+    }
+
+    fn read_pipe(&mut self, timeout: Duration) -> Option<Envelope> {
+        match self.client.recv_line(timeout) {
+            Ok(Some(line)) => Some(serde_json::from_str(&line).expect("конверт события/ответа")),
+            Ok(None) | Err(PipeError::Disconnected) => None,
+            Err(error) => panic!("ошибка pipe: {error}"),
+        }
+    }
+
+    fn wait_for<F>(&mut self, timeout: Duration, predicate: F) -> Option<Envelope>
+    where
+        F: Fn(&Envelope) -> bool,
+    {
+        let deadline = Instant::now() + timeout;
+        loop {
+            if let Some(index) = self.pending.iter().position(&predicate) {
+                return self.pending.remove(index);
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return None;
+            }
+            let envelope = self.read_pipe(remaining)?;
+            if predicate(&envelope) {
+                return Some(envelope);
+            }
+            self.pending.push_back(envelope);
+        }
+    }
+
+    fn request(&mut self, id: &str, method: &str, params: Value) -> Envelope {
+        self.send_cmd(id, method, params);
+        let id_owned = id.to_owned();
+        self.wait_for(WAIT, |env| {
+            env.kind == EnvelopeKind::Resp && env.id == id_owned
+        })
+        .unwrap_or_else(|| panic!("нет ответа на {method} (id={id})"))
+    }
+
+    fn wait_event(&mut self, topic: &str, timeout: Duration) -> Option<Envelope> {
+        self.wait_for(timeout, |env| {
+            env.kind == EnvelopeKind::Evt && env.method == topic
+        })
+    }
+
+    fn wait_event_matching<F>(
+        &mut self,
+        topic: &str,
+        timeout: Duration,
+        predicate: F,
+    ) -> Option<Envelope>
+    where
+        F: Fn(&Envelope) -> bool,
+    {
+        self.wait_for(timeout, |env| {
+            env.kind == EnvelopeKind::Evt && env.method == topic && predicate(env)
+        })
+    }
+}
+
+fn ok_result(envelope: &Envelope) -> Value {
+    assert_eq!(
+        envelope.params.get("ok"),
+        Some(&json!(true)),
+        "ожидался ok: {envelope:?}"
+    );
+    envelope
+        .params
+        .get("result")
+        .cloned()
+        .unwrap_or(Value::Null)
+}
+
+fn error_body(envelope: &Envelope) -> Value {
+    assert_eq!(
+        envelope.params.get("ok"),
+        Some(&json!(false)),
+        "ожидалась ошибка: {envelope:?}"
+    );
+    envelope.params.get("error").cloned().unwrap_or(Value::Null)
+}
+
+fn err_code(envelope: &Envelope) -> String {
+    error_body(envelope)["code"]
+        .as_str()
+        .unwrap_or_default()
+        .to_owned()
+}
+
+fn load_general_profile() -> StrategyProfile {
+    let path =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets/seed/profiles/general.json");
+    let text = fs::read_to_string(path).expect("general.json");
+    serde_json::from_str(&text).expect("профиль general")
+}
+
+fn hello_params() -> Value {
+    serde_json::to_value(HelloParams {
+        client: ClientKind::Ctl,
+        version: "0.1.0".to_owned(),
+    })
+    .unwrap()
+}
+
+#[test]
+fn hello_state_subscriptions_and_errors() {
+    let env = TestEnv::start(
+        "basic",
+        Mode::Off,
+        Vec::new(),
+        MockProbes::new(ProbeResult::Ok {
+            latency_ms: 25,
+            mbps: None,
+        }),
+        false,
+    );
+    let mut a = env.client();
+
+    // hello
+    let hello: HelloResult =
+        serde_json::from_value(ok_result(&a.request("h1", methods::HELLO, hello_params())))
+            .unwrap();
+    assert_eq!(hello.daemon_version, env!("CARGO_PKG_VERSION"));
+    assert_eq!(hello.protocol, 1);
+    assert!(!hello.service);
+
+    // get_state в Off
+    let state: GetStateResult =
+        serde_json::from_value(ok_result(&a.request("g1", methods::GET_STATE, json!({})))).unwrap();
+    assert_eq!(state.mode, Mode::Off);
+    assert_eq!(state.core_state, CoreState::Off);
+    assert_eq!(state.services.len(), 7);
+    assert!(state
+        .services
+        .iter()
+        .all(|service| service.runtime == ServiceRuntime::Direct && service.enabled));
+    assert_eq!(state.telegram.port, 1443);
+    assert!(!state.subscription.configured);
+
+    // Неизвестный метод / неверные параметры / невалидный конверт.
+    assert_eq!(
+        err_code(&a.request("u1", "no.such.method", json!({}))),
+        "unknown_method"
+    );
+    assert_eq!(
+        err_code(&a.request("u2", methods::SET_MODE, json!({"mode": "warp"}))),
+        "bad_request"
+    );
+    assert_eq!(
+        err_code(&a.request("u3", methods::STOP_DAEMON, json!({}))),
+        "bad_request"
+    );
+    assert_eq!(
+        err_code(&a.request("u4", methods::STOP_DAEMON, json!({"confirm": false}))),
+        "bad_request"
+    );
+    // Методы M2/M3 → NotAvailable.
+    assert_eq!(
+        err_code(&a.request("m2a", methods::TELEGRAM_STATUS, json!({}))),
+        "not_available"
+    );
+    assert_eq!(
+        err_code(&a.request("m2b", methods::TELEGRAM_GET_LINK, json!({}))),
+        "not_available"
+    );
+    assert_eq!(
+        err_code(&a.request(
+            "m2c",
+            methods::PROXY_IMPORT_SUBSCRIPTION,
+            json!({"secret": {"kind": "subscription_url", "value": "https://example.invalid/secret"}})
+        )),
+        "not_available"
+    );
+    assert_eq!(
+        err_code(&a.request("m3a", methods::UPDATES_CHECK, json!({}))),
+        "not_available"
+    );
+
+    // Мусорная строка → BadRequest, соединение остаётся живым.
+    a.send_raw("{это не json");
+    let bad = a
+        .wait_for(WAIT, |env| {
+            env.kind == EnvelopeKind::Resp && err_code(env) == "bad_request"
+        })
+        .expect("ответ на мусор");
+    assert!(bad.params["error"]["message"]
+        .as_str()
+        .unwrap()
+        .contains("JSON"));
+    // Конверт с неподдерживаемой версией → BadRequest с тем же id.
+    a.send_raw(r#"{"v":2,"id":"v2","kind":"cmd","method":"hello","params":{}}"#);
+    let v2 = a
+        .wait_for(WAIT, |env| env.kind == EnvelopeKind::Resp && env.id == "v2")
+        .expect("ответ на v=2");
+    assert_eq!(err_code(&v2), "bad_request");
+
+    // Подписки: A — все темы, B — только toast.
+    let sub_all: Vec<SubscribeTopic> = vec![
+        SubscribeTopic::State,
+        SubscribeTopic::ServiceStatus,
+        SubscribeTopic::ProbeResult,
+        SubscribeTopic::Log,
+        SubscribeTopic::Toast,
+    ];
+    let resp = a.request(
+        "s1",
+        methods::SUBSCRIBE,
+        serde_json::to_value(SubscribeParams { topics: sub_all }).unwrap(),
+    );
+    assert_eq!(ok_result(&resp), json!({"ok": true}));
+    // Сразу после подписки приходит событие state.
+    let initial_state = a.wait_event("state", WAIT).expect("state после subscribe");
+    assert_eq!(initial_state.params["core_state"], json!({"state": "off"}));
+    assert_eq!(initial_state.params["mode"], json!("off"));
+
+    let mut b = env.client();
+    let resp = b.request(
+        "s2",
+        methods::SUBSCRIBE,
+        serde_json::to_value(SubscribeParams {
+            topics: vec![SubscribeTopic::Toast],
+        })
+        .unwrap(),
+    );
+    assert_eq!(ok_result(&resp), json!({"ok": true}));
+    // B не подписан на state → событие state ему не приходит.
+    assert!(b.wait_event("state", Duration::from_millis(150)).is_none());
+
+    // set_mode(dpi): A получает state + log; B (только toast) — ничего.
+    let result: StateResult = serde_json::from_value(ok_result(&a.request(
+        "m1",
+        methods::SET_MODE,
+        serde_json::to_value(SetModeParams { mode: Mode::Dpi }).unwrap(),
+    )))
+    .unwrap();
+    assert_eq!(result.state, CoreState::Active);
+    let state_event = a
+        .wait_event_matching("state", WAIT, |env| env.params["mode"] == json!("dpi"))
+        .expect("state event mode=dpi");
+    assert_eq!(state_event.params["core_state"], json!({"state": "active"}));
+    let log_event = a
+        .wait_event_matching("log", WAIT, |env| {
+            env.params["message"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("режим")
+        })
+        .expect("log event смены режима");
+    assert!(log_event.params["message"]
+        .as_str()
+        .unwrap()
+        .contains("dpi"));
+    assert!(b.wait_event("state", Duration::from_millis(150)).is_none());
+    assert!(b.wait_event("log", Duration::from_millis(50)).is_none());
+
+    // set_service(youtube, enabled=false) → service_status и config.json на диске.
+    let set_service: SetServiceResult = serde_json::from_value(ok_result(
+        &a.request(
+            "svc1",
+            methods::SET_SERVICE,
+            serde_json::to_value(SetServiceParams {
+                id: "youtube".to_owned(),
+                enabled: Some(false),
+                route: None,
+            })
+            .unwrap(),
+        ),
+    ))
+    .unwrap();
+    assert!(!set_service.service.enabled);
+    assert_eq!(set_service.service.runtime, ServiceRuntime::Disabled);
+    let event = a
+        .wait_event_matching("service_status", WAIT, |env| {
+            env.params["id"] == json!("youtube")
+        })
+        .expect("service_status youtube");
+    assert_eq!(event.params["runtime"], json!("disabled"));
+    let config_text = fs::read_to_string(env.shared.paths().config_file()).expect("config.json");
+    let config: Config = serde_json::from_str(&config_text).unwrap();
+    assert_eq!(config.mode, Mode::Dpi);
+    assert!(!config.services["youtube"].enabled);
+    assert_eq!(config.services["youtube"].route, ServiceRoute::Auto);
+    assert_eq!(
+        err_code(
+            &a.request(
+                "svc2",
+                methods::SET_SERVICE,
+                serde_json::to_value(SetServiceParams {
+                    id: "nope".to_owned(),
+                    enabled: None,
+                    route: Some(ServiceRoute::Direct),
+                })
+                .unwrap()
+            )
+        ),
+        "not_found"
+    );
+
+    // pause в Active: состояние Paused; pause(0) снимает паузу → Active
+    // (активной стратегии нет, поэтому перевалидация не запускает пробы).
+    let paused: StateResult = serde_json::from_value(ok_result(&a.request(
+        "p1",
+        methods::PAUSE,
+        serde_json::to_value(PauseParams { minutes: 30 }).unwrap(),
+    )))
+    .unwrap();
+    assert!(matches!(paused.state, CoreState::Paused { .. }));
+    let resumed: StateResult = serde_json::from_value(ok_result(&a.request(
+        "p2",
+        methods::PAUSE,
+        serde_json::to_value(PauseParams { minutes: 0 }).unwrap(),
+    )))
+    .unwrap();
+    assert_eq!(resumed.state, CoreState::Active);
+    assert!(env.probe_calls.lock().unwrap().is_empty());
+
+    // probe_service: события probe_result + диагностика + агрегат.
+    let probe: ProbeServiceResult = serde_json::from_value(ok_result(
+        &a.request(
+            "pr1",
+            methods::PROBE_SERVICE,
+            serde_json::to_value(ProbeServiceParams {
+                id: "youtube".to_owned(),
+            })
+            .unwrap(),
+        ),
+    ))
+    .unwrap();
+    assert_eq!(
+        probe.result,
+        ProbeResult::Ok {
+            latency_ms: 25,
+            mbps: None
+        }
+    );
+    for probe_name in ["web", "video"] {
+        let event = a
+            .wait_event_matching("probe_result", WAIT, |env| {
+                env.params["service_id"] == json!("youtube")
+                    && env.params["probe"] == json!(probe_name)
+            })
+            .unwrap_or_else(|| panic!("нет события probe_result для {probe_name}"));
+        let parsed: ProbeResultEvent = serde_json::from_value(event.params.clone()).unwrap();
+        assert_eq!(parsed.probe, probe_name);
+        assert!(parsed.result.is_ok());
+    }
+    assert_eq!(
+        err_code(
+            &a.request(
+                "pr2",
+                methods::PROBE_SERVICE,
+                serde_json::to_value(ProbeServiceParams {
+                    id: "nope".to_owned(),
+                })
+                .unwrap()
+            )
+        ),
+        "not_found"
+    );
+    let diagnostics: DiagnosticsResult = serde_json::from_value(ok_result(&a.request(
+        "d1",
+        methods::GET_DIAGNOSTICS,
+        json!({}),
+    )))
+    .unwrap();
+    assert_eq!(diagnostics.last_probes.len(), 2);
+    assert_eq!(diagnostics.last_probes[0].service_id, "youtube");
+    let dpi = diagnostics.engine_status.dpi.expect("статус dpi");
+    assert!(!dpi.running);
+    assert_eq!(dpi.version.as_deref(), Some("2.0.0-test"));
+    assert!(diagnostics.netguard_snapshot_summary.is_none());
+
+    // export_report создаёт zip в reports/.
+    let report: ExportReportResult = serde_json::from_value(ok_result(&a.request(
+        "rep1",
+        methods::EXPORT_REPORT,
+        json!({}),
+    )))
+    .unwrap();
+    let report_path = PathBuf::from(&report.path);
+    assert!(report_path.is_file(), "отчёт не создан: {}", report.path);
+    assert!(report_path.starts_with(env.shared.paths().reports_dir()));
+
+    // set_mode(off) возвращает Off; в Off пауза игнорируется.
+    let off: StateResult = serde_json::from_value(ok_result(&a.request(
+        "m2",
+        methods::SET_MODE,
+        serde_json::to_value(SetModeParams { mode: Mode::Off }).unwrap(),
+    )))
+    .unwrap();
+    assert_eq!(off.state, CoreState::Off);
+    let paused_off: StateResult = serde_json::from_value(ok_result(&a.request(
+        "p3",
+        methods::PAUSE,
+        serde_json::to_value(PauseParams { minutes: 30 }).unwrap(),
+    )))
+    .unwrap();
+    assert_eq!(paused_off.state, CoreState::Off);
+
+    // stop_daemon в консольном режиме: ok + через задержку сигнал shutdown.
+    let stop = ok_result(&a.request(
+        "stop1",
+        methods::STOP_DAEMON,
+        serde_json::to_value(StopDaemonParams { confirm: true }).unwrap(),
+    ));
+    assert_eq!(stop, json!({"ok": true}));
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while !env.shared.shutdown_signal().is_requested() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(env.shared.shutdown_signal().is_requested());
+}
+
+#[test]
+fn stop_daemon_in_service_mode_is_not_available() {
+    let env = TestEnv::start(
+        "service",
+        Mode::Off,
+        Vec::new(),
+        MockProbes::new(ProbeResult::Unknown),
+        true,
+    );
+    let mut client = env.client();
+    let hello: HelloResult = serde_json::from_value(ok_result(&client.request(
+        "h",
+        methods::HELLO,
+        hello_params(),
+    )))
+    .unwrap();
+    assert!(hello.service);
+    let response = client.request(
+        "stop",
+        methods::STOP_DAEMON,
+        serde_json::to_value(StopDaemonParams { confirm: true }).unwrap(),
+    );
+    assert_eq!(err_code(&response), "not_available");
+    std::thread::sleep(Duration::from_millis(200));
+    assert!(!env.shared.shutdown_signal().is_requested());
+}
+
+#[test]
+fn pick_strategy_runs_in_background_with_events_and_netguard() {
+    let gate = ProbeGate::new(true);
+    let probes = MockProbes::new(ProbeResult::Ok {
+        latency_ms: 20,
+        mbps: Some(12.0),
+    })
+    .with_gate(Arc::clone(&gate));
+    let env = TestEnv::start(
+        "pick",
+        Mode::Dpi,
+        vec![load_general_profile()],
+        probes,
+        false,
+    );
+    let mut client = env.client();
+    let mut observer = env.client();
+
+    let subscribe_topics = vec![
+        SubscribeTopic::State,
+        SubscribeTopic::ServiceStatus,
+        SubscribeTopic::ProbeResult,
+        SubscribeTopic::Log,
+        SubscribeTopic::Toast,
+    ];
+    assert_eq!(
+        ok_result(
+            &client.request(
+                "sub",
+                methods::SUBSCRIBE,
+                serde_json::to_value(SubscribeParams {
+                    topics: subscribe_topics.clone(),
+                })
+                .unwrap()
+            )
+        ),
+        json!({"ok": true})
+    );
+    // Начальное state-событие (Active/Dpi, сервисы Direct).
+    let initial = client.wait_event("state", WAIT).expect("начальный state");
+    assert_eq!(initial.params["core_state"], json!({"state": "active"}));
+    assert_eq!(initial.params["mode"], json!("dpi"));
+    // Заполняем кэш представления до старта подбора.
+    let before: GetStateResult = serde_json::from_value(ok_result(&observer.request(
+        "g0",
+        methods::GET_STATE,
+        json!({}),
+    )))
+    .unwrap();
+    assert_eq!(
+        before
+            .services
+            .iter()
+            .find(|s| s.id == "youtube")
+            .unwrap()
+            .runtime,
+        ServiceRuntime::Direct
+    );
+
+    // pick_strategy возвращается сразу, пробы заблокированы gate.
+    let pick: PickStrategyResult = serde_json::from_value(ok_result(&client.request(
+        "pick1",
+        methods::PICK_STRATEGY,
+        serde_json::to_value(PickStrategyParams::default()).unwrap(),
+    )))
+    .unwrap();
+    assert!(pick.job_id.starts_with("job-"));
+    assert!(gate.wait_entered(WAIT), "проба не началась");
+
+    // Пока подбор держит мьютекс, get_state/get_diagnostics отвечают из кэша.
+    let started = Instant::now();
+    let during: GetStateResult = serde_json::from_value(ok_result(&observer.request(
+        "g1",
+        methods::GET_STATE,
+        json!({}),
+    )))
+    .unwrap();
+    assert!(
+        started.elapsed() < Duration::from_secs(1),
+        "get_state заблокировался на {:?}",
+        started.elapsed()
+    );
+    assert_eq!(during.mode, Mode::Dpi);
+    let started = Instant::now();
+    let diag: DiagnosticsResult = serde_json::from_value(ok_result(&observer.request(
+        "d1",
+        methods::GET_DIAGNOSTICS,
+        json!({}),
+    )))
+    .unwrap();
+    assert!(started.elapsed() < Duration::from_secs(1));
+    assert!(diag.engine_status.dpi.is_some());
+
+    // Второй pick во время выполнения → Conflict.
+    let conflict = observer.request(
+        "pick2",
+        methods::PICK_STRATEGY,
+        serde_json::to_value(PickStrategyParams::default()).unwrap(),
+    );
+    assert_eq!(err_code(&conflict), "conflict");
+
+    // Отпускаем пробы: подбор завершается, движок запускается, события идут.
+    gate.release();
+    let dpi_event = client
+        .wait_event_matching("service_status", Duration::from_secs(10), |env| {
+            env.params["id"] == json!("youtube")
+                && env.params["runtime"] == json!("dpi")
+                && env.params["strategy_id"] == json!("general")
+        })
+        .expect("событие service_status youtube=dpi");
+    assert_eq!(dpi_event.params["strategy_id"], json!("general"));
+    let probe_event = client
+        .wait_event_matching("probe_result", Duration::from_secs(5), |env| {
+            env.params["service_id"] == json!("youtube")
+        })
+        .expect("событие probe_result");
+    assert!(probe_event.params["result"]["status"] == json!("ok"));
+
+    // Ждём, пока фоновый поток завершит мутацию (кэш обновится).
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut final_state: Option<GetStateResult> = None;
+    while Instant::now() < deadline {
+        let state: GetStateResult = serde_json::from_value(ok_result(&observer.request(
+            "g2",
+            methods::GET_STATE,
+            json!({}),
+        )))
+        .unwrap();
+        let youtube_dpi = state
+            .services
+            .iter()
+            .find(|s| s.id == "youtube")
+            .map(|s| {
+                s.runtime
+                    == ServiceRuntime::Dpi {
+                        strategy_id: "general".to_owned(),
+                    }
+            })
+            .unwrap_or(false);
+        if youtube_dpi && state.core_state == CoreState::Active && !env.shared.is_pick_running() {
+            final_state = Some(state);
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let final_state = final_state.expect("подбор не завершился");
+    let discord = final_state
+        .services
+        .iter()
+        .find(|s| s.id == "discord")
+        .unwrap();
+    assert_eq!(
+        discord.runtime,
+        ServiceRuntime::Dpi {
+            strategy_id: "general".to_owned()
+        }
+    );
+    let protected = final_state
+        .services
+        .iter()
+        .find(|s| s.id == "opencode")
+        .unwrap();
+    assert_eq!(protected.runtime, ServiceRuntime::Direct);
+    assert!(final_state.health.healthy);
+
+    // Движок запускался (запуск на проверку кандидата + финальный запуск
+    // выбранной стратегии), NetGuard снял ровно один снапшот и пока не восстанавливал.
+    {
+        let observed = env.engine_observed.lock().unwrap();
+        assert_eq!(
+            observed.starts,
+            vec!["general".to_owned(), "general".to_owned()]
+        );
+    }
+    {
+        let log = env.netguard_log.lock().unwrap();
+        assert_eq!(log.captures, 1);
+        assert_eq!(log.restores, 0);
+    }
+
+    let diagnostics: DiagnosticsResult = serde_json::from_value(ok_result(&observer.request(
+        "d2",
+        methods::GET_DIAGNOSTICS,
+        json!({}),
+    )))
+    .unwrap();
+    let dpi = diagnostics.engine_status.dpi.expect("dpi status");
+    assert!(dpi.running);
+    assert_eq!(dpi.pid, Some(4242));
+    let summary = diagnostics
+        .netguard_snapshot_summary
+        .expect("сводка NetGuard");
+    assert!(summary.contains("timestamps=enabled"));
+    assert!(!diagnostics.last_probes.is_empty());
+
+    // state.json сохранён: история стратегий для сети/сервиса youtube.
+    let state_text = fs::read_to_string(env.shared.paths().state_file()).expect("state.json");
+    let persisted: State = serde_json::from_str(&state_text).unwrap();
+    assert_eq!(
+        persisted
+            .network
+            .history
+            .get("youtube")
+            .and_then(|h| h.best_strategy.as_deref()),
+        Some("general")
+    );
+
+    // set_mode(off) останавливает движок и восстанавливает NetGuard.
+    let off: StateResult = serde_json::from_value(ok_result(&client.request(
+        "off",
+        methods::SET_MODE,
+        serde_json::to_value(SetModeParams { mode: Mode::Off }).unwrap(),
+    )))
+    .unwrap();
+    assert_eq!(off.state, CoreState::Off);
+    assert!(env.engine_observed.lock().unwrap().stops >= 1);
+    assert_eq!(env.netguard_log.lock().unwrap().restores, 1);
+    let off_state: GetStateResult = serde_json::from_value(ok_result(&observer.request(
+        "g3",
+        methods::GET_STATE,
+        json!({}),
+    )))
+    .unwrap();
+    assert_eq!(off_state.core_state, CoreState::Off);
+    assert!(off_state
+        .services
+        .iter()
+        .all(|s| s.runtime == ServiceRuntime::Direct || s.runtime == ServiceRuntime::Disabled));
+    let diagnostics: DiagnosticsResult = serde_json::from_value(ok_result(&observer.request(
+        "d3",
+        methods::GET_DIAGNOSTICS,
+        json!({}),
+    )))
+    .unwrap();
+    assert!(diagnostics.netguard_snapshot_summary.is_none());
+
+    // pick в Off → задача создаётся и завершается Skipped (job очищается).
+    let pick_off: PickStrategyResult = serde_json::from_value(ok_result(&observer.request(
+        "pick3",
+        methods::PICK_STRATEGY,
+        json!({}),
+    )))
+    .unwrap();
+    assert!(!pick_off.job_id.is_empty());
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while env.shared.is_pick_running() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(!env.shared.is_pick_running(), "задача pick не завершилась");
+    // Неизвестный сервис в pick_strategy → NotFound.
+    assert_eq!(
+        err_code(&observer.request(
+            "pick4",
+            methods::PICK_STRATEGY,
+            json!({"services": ["nope"]})
+        )),
+        "not_found"
+    );
+}
+
+#[test]
+fn probe_service_aggregates_failure_and_records() {
+    let probes = MockProbes::new(ProbeResult::Ok {
+        latency_ms: 15,
+        mbps: None,
+    })
+    .with_override(
+        "youtube",
+        "video",
+        ProbeResult::Fail {
+            class: perehod_common::ProbeClass::Throttled,
+            latency_ms: 5000,
+        },
+    );
+    let env = TestEnv::start("probe-agg", Mode::Off, Vec::new(), probes, false);
+    let mut client = env.client();
+    let subscribe_topics = vec![SubscribeTopic::ProbeResult];
+    assert_eq!(
+        ok_result(
+            &client.request(
+                "sub",
+                methods::SUBSCRIBE,
+                serde_json::to_value(SubscribeParams {
+                    topics: subscribe_topics,
+                })
+                .unwrap()
+            )
+        ),
+        json!({"ok": true})
+    );
+    let probe: ProbeServiceResult = serde_json::from_value(ok_result(
+        &client.request(
+            "pr",
+            methods::PROBE_SERVICE,
+            serde_json::to_value(ProbeServiceParams {
+                id: "youtube".to_owned(),
+            })
+            .unwrap(),
+        ),
+    ))
+    .unwrap();
+    assert_eq!(
+        probe.result,
+        ProbeResult::Fail {
+            class: perehod_common::ProbeClass::Throttled,
+            latency_ms: 5000
+        }
+    );
+    let events = [
+        client.wait_event("probe_result", WAIT).expect("web"),
+        client.wait_event("probe_result", WAIT).expect("video"),
+    ];
+    let names: Vec<String> = events
+        .iter()
+        .map(|event| event.params["probe"].as_str().unwrap().to_owned())
+        .collect();
+    assert_eq!(names, vec!["web".to_owned(), "video".to_owned()]);
+    let diagnostics = env.shared.op_get_diagnostics();
+    assert_eq!(diagnostics.last_probes.len(), 2);
+    assert_eq!(
+        diagnostics.last_probes[1].result,
+        ProbeResult::Fail {
+            class: perehod_common::ProbeClass::Throttled,
+            latency_ms: 5000
+        }
+    );
+}
+
+#[test]
+fn tick_detects_network_change_and_does_not_probe_in_off() {
+    let env = TestEnv::start(
+        "tick",
+        Mode::Off,
+        Vec::new(),
+        MockProbes::new(ProbeResult::Ok {
+            latency_ms: 10,
+            mbps: None,
+        }),
+        false,
+    );
+    let now = std::time::SystemTime::now();
+    env.shared
+        .tick_once(now, Some("route:0.0.0.0/0 via 10.0.0.1|dns:1.1.1.1"));
+    let state_text = fs::read_to_string(env.shared.paths().state_file()).expect("state.json");
+    let state: State = serde_json::from_str(&state_text).unwrap();
+    assert_eq!(
+        state.network.fingerprint,
+        "route:0.0.0.0/0 via 10.0.0.1|dns:1.1.1.1"
+    );
+    // В Off health-тик не запускает пробы.
+    assert!(env.probe_calls.lock().unwrap().is_empty());
+    assert_eq!(env.netguard_log.lock().unwrap().captures, 0);
+    assert_eq!(env.netguard_log.lock().unwrap().restores, 0);
+
+    // Тот же отпечаток — без изменений.
+    env.shared
+        .tick_once(now, Some("route:0.0.0.0/0 via 10.0.0.1|dns:1.1.1.1"));
+    let state_text = fs::read_to_string(env.shared.paths().state_file()).expect("state.json");
+    let state: State = serde_json::from_str(&state_text).unwrap();
+    assert_eq!(
+        state.network.fingerprint,
+        "route:0.0.0.0/0 via 10.0.0.1|dns:1.1.1.1"
+    );
+
+    // Новый отпечаток — история для новой сети пуста, fingerprint обновлён.
+    let mut client = env.client();
+    assert_eq!(
+        ok_result(
+            &client.request(
+                "sub",
+                methods::SUBSCRIBE,
+                serde_json::to_value(SubscribeParams {
+                    topics: vec![SubscribeTopic::Toast],
+                })
+                .unwrap()
+            )
+        ),
+        json!({"ok": true})
+    );
+    env.shared
+        .tick_once(now, Some("route:0.0.0.0/0 via 10.0.0.2|dns:8.8.8.8"));
+    let toast = client
+        .wait_event("toast", WAIT)
+        .expect("toast о смене сети");
+    assert!(toast.params["text"]
+        .as_str()
+        .unwrap()
+        .contains("Сеть изменилась"));
+    let state_text = fs::read_to_string(env.shared.paths().state_file()).expect("state.json");
+    let state: State = serde_json::from_str(&state_text).unwrap();
+    assert_eq!(
+        state.network.fingerprint,
+        "route:0.0.0.0/0 via 10.0.0.2|dns:8.8.8.8"
+    );
+    assert!(state.network.history.is_empty());
+    assert_eq!(state.last_mode, Mode::Off);
+}

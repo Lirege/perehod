@@ -325,7 +325,10 @@ impl ClientSink {
                 bytes: 0,
                 disconnected: false,
             }),
-            data_event: OwnedEvent::new(false, false)?,
+            // Ручной сброс: событие означает «очередь не пуста» и сбрасывается
+            // только в `pop_line`, когда очередь опустела (автосброс терял
+            // сигнал, если в очереди оставались ещё строки).
+            data_event: OwnedEvent::new(true, false)?,
         })
     }
 
@@ -1018,9 +1021,20 @@ fn client_io_loop(
             }
 
             // 3. Ожидание события: stop, данные для записи, завершение чтения/записи.
+            // `data_event` — level-triggered «очередь не пуста». Если сейчас уже идёт
+            // запись (write_buf/write_pending), включать его в ожидание нельзя:
+            // очередь может содержать ещё элементы, и событие останется сигнальным,
+            // из-за чего WaitForMultipleObjects будет возвращать его немедленно и
+            // никогда не обработает завершение записи/чтения (busy-loop).
+            let can_take_next = write_buf.is_none() && !write_pending;
             let mut handles: Vec<HANDLE> = Vec::with_capacity(4);
             handles.push(inner.stop.raw());
-            handles.push(sink.data_event.raw());
+            let data_index = if can_take_next {
+                handles.push(sink.data_event.raw());
+                Some(handles.len() - 1)
+            } else {
+                None
+            };
             let read_index = if read_pending {
                 handles.push(read_event.raw());
                 Some(handles.len() - 1)
@@ -1046,7 +1060,7 @@ fn client_io_loop(
                 // stop_event
                 break;
             }
-            if raw_index == 1 {
+            if Some(raw_index as usize) == data_index {
                 // data_event: цикл подхватит элемент очереди на шаге 2.
                 continue;
             }
@@ -1706,6 +1720,40 @@ mod tests {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .is_empty());
+        drop(server);
+    }
+
+    #[test]
+    fn handler_can_queue_multiple_lines_for_same_client() {
+        // Регрессия: несколько строк, поставленных в очередь одному клиенту из
+        // обработчика (события + ответ), должны быть записаны без busy-loop на
+        // level-triggered data_event.
+        let name = unique_pipe_name("multi");
+        let server = PipeServer::start(&name, move |event, handle| {
+            if let PipeEvent::Message { client, line } = event {
+                if line == "multi" {
+                    for index in 0..5 {
+                        let _ = handle.send_to(client, &format!("evt-{index}"));
+                    }
+                    let _ = handle.send_to(client, "resp");
+                }
+            }
+        })
+        .expect("server");
+        let mut client = PipeClient::connect(&name).expect("connect");
+        client.send_line("multi").expect("send");
+        let mut received = Vec::new();
+        for _ in 0..6 {
+            let line = client
+                .recv_line(Duration::from_secs(5))
+                .expect("recv")
+                .expect("строка не пришла вовремя");
+            received.push(line);
+        }
+        assert_eq!(
+            received,
+            vec!["evt-0", "evt-1", "evt-2", "evt-3", "evt-4", "resp"]
+        );
         drop(server);
     }
 

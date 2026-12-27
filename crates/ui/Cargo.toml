@@ -5,6 +5,13 @@ edition.workspace = true
 
 [dependencies]
 anyhow.workspace = true
+serde_json.workspace = true
+perehod-common = { path = "../common" }
+perehod-win = { path = "../win" }
+eframe.workspace = true
+egui.workspace = true
+tray-icon.workspace = true
+image.workspace = true
 
 [lints]
 workspace = true

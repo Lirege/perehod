@@ -1,0 +1,19 @@
+//! Perehod UI: нативное окно egui/eframe, иконка в трее и IPC-клиент к службе.
+//!
+//! - [`model`] — [`model::UiModel`]: модель состояния, обновляемая из событий IPC;
+//! - [`ipc_client`] — фоновый IPC-клиент named pipe (`hello`/`subscribe`/команды);
+//! - [`view_model`] — чистые преобразования состояния в русские подписи и цвета;
+//! - [`tray`] — иконка и меню системного трея (`tray-icon`);
+//! - [`app`] — окно eframe и экраны (Статус/Сервисы/Telegram/Диагностика/Настройки);
+//! - [`cli`] — разбор аргументов (`--pipe-name`, `--version`, `--help`).
+//!
+//! GUI создаётся только в бинарной точке входа (`main.rs`); тесты работают без окна и трея.
+
+#![warn(missing_docs)]
+
+pub mod app;
+pub mod cli;
+pub mod ipc_client;
+pub mod model;
+pub mod tray;
+pub mod view_model;

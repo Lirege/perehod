@@ -1,0 +1,1010 @@
+//! Интеграционные тесты IPC-клиента UI против реального `PipeServer`
+//! (`perehod-win`) на уникальном имени канала. Без GUI и без сети.
+
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use perehod_common::ipc::{events, methods};
+use perehod_common::{
+    CoreState, DiagnosticsResult, EngineProcessStatus, EngineStatus, Envelope, EnvelopeKind,
+    ErrorBody, ErrorCode, ExportReportResult, GetStateResult, HealthSummary, HelloResult, LogEvent,
+    LogLevel, Mode, OkResult, PauseParams, PickStrategyParams, PickStrategyResult, ProbeRecord,
+    ProbeResult, ProbeResultEvent, ProbeServiceParams, ProbeServiceResult, ResponseError,
+    ServiceRoute, ServiceRuntime, ServiceStateView, ServiceStatusEvent, SetModeParams,
+    SetServiceParams, SetServiceResult, StateEvent, StateResult, StopDaemonParams, SubscribeParams,
+    TelegramBridgeState, TelegramGetLinkResult, TelegramStateResult, TelegramStatusView,
+    ToastEvent, ToastLevel,
+};
+use perehod_win::{PipeEvent, PipeServer, PipeServerHandle};
+
+use perehod_ui::ipc_client::{IpcClient, IpcClientConfig, IpcCommand, RepaintCallback};
+use perehod_ui::model::{ConnectionState, UiModel, MANUAL_PROBE_NAME};
+
+const FAKE_TG_LINK: &str =
+    "tg://proxy?server=127.0.0.1&port=1443&secret=dd00112233445566778899aabbccddeeff";
+const FAKE_TG_SECRET: &str = "00112233445566778899aabbccddeeff";
+
+struct MockState {
+    daemon_version: String,
+    requests: Mutex<Vec<Envelope>>,
+    ignore_methods: Mutex<Vec<String>>,
+    reject_hello: bool,
+    telegram_unavailable: bool,
+}
+
+impl MockState {
+    fn new(daemon_version: &str) -> Self {
+        Self {
+            daemon_version: daemon_version.to_owned(),
+            requests: Mutex::new(Vec::new()),
+            ignore_methods: Mutex::new(Vec::new()),
+            reject_hello: false,
+            telegram_unavailable: false,
+        }
+    }
+
+    fn request_methods(&self) -> Vec<String> {
+        self.requests
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|envelope| envelope.method.clone())
+            .collect()
+    }
+}
+
+fn sample_state() -> GetStateResult {
+    GetStateResult {
+        core_state: CoreState::Off,
+        mode: Mode::Auto,
+        services: vec![
+            ServiceStateView {
+                id: "youtube".to_owned(),
+                enabled: true,
+                route: ServiceRoute::Auto,
+                runtime: ServiceRuntime::Dpi {
+                    strategy_id: "general".to_owned(),
+                },
+            },
+            ServiceStateView {
+                id: "discord".to_owned(),
+                enabled: true,
+                route: ServiceRoute::Auto,
+                runtime: ServiceRuntime::Direct,
+            },
+        ],
+        health: HealthSummary {
+            healthy: true,
+            last_check_at: Some("2026-12-27T10:00:00Z".to_owned()),
+            last_failure: None,
+        },
+        telegram: TelegramStatusView {
+            state: TelegramBridgeState::Stopped,
+            port: 1443,
+            secret_configured: false,
+        },
+        subscription: Default::default(),
+    }
+}
+
+fn build_reply(state: &MockState, envelope: &Envelope) -> Result<Envelope, serde_json::Error> {
+    let id = envelope.id.clone();
+    let method = envelope.method.clone();
+    match envelope.method.as_str() {
+        methods::HELLO => {
+            if state.reject_hello {
+                return Envelope::response_error(
+                    id,
+                    method,
+                    ResponseError::new(ErrorBody::new(ErrorCode::NotAvailable, "Служба занята")),
+                );
+            }
+            let result =
+                serde_json::to_value(HelloResult::new(state.daemon_version.clone(), true))?;
+            Envelope::response_ok(id, method, &result)
+        }
+        methods::SUBSCRIBE => {
+            let params: SubscribeParams =
+                serde_json::from_value(envelope.params.clone()).expect("subscribe params");
+            assert!(!params.topics.is_empty());
+            let result = serde_json::to_value(OkResult::ok())?;
+            Envelope::response_ok(id, method, &result)
+        }
+        methods::GET_STATE => {
+            let result = serde_json::to_value(sample_state())?;
+            Envelope::response_ok(id, method, &result)
+        }
+        methods::SET_MODE => {
+            let params: SetModeParams =
+                serde_json::from_value(envelope.params.clone()).expect("set_mode params");
+            let state = if params.mode == Mode::Dpi {
+                CoreState::Active
+            } else {
+                CoreState::Off
+            };
+            let result = serde_json::to_value(StateResult { state })?;
+            Envelope::response_ok(id, method, &result)
+        }
+        methods::SET_SERVICE => {
+            let params: SetServiceParams =
+                serde_json::from_value(envelope.params.clone()).expect("set_service params");
+            let enabled = params.enabled.unwrap_or(true);
+            let runtime = if enabled {
+                ServiceRuntime::Dpi {
+                    strategy_id: "general".to_owned(),
+                }
+            } else {
+                ServiceRuntime::Disabled
+            };
+            let service = ServiceStateView {
+                id: params.id,
+                enabled,
+                route: params.route.unwrap_or(ServiceRoute::Auto),
+                runtime,
+            };
+            let result = serde_json::to_value(SetServiceResult { service })?;
+            Envelope::response_ok(id, method, &result)
+        }
+        methods::PICK_STRATEGY => {
+            let _: PickStrategyParams =
+                serde_json::from_value(envelope.params.clone()).expect("pick_strategy params");
+            let result = serde_json::to_value(PickStrategyResult {
+                job_id: "job-42".to_owned(),
+            })?;
+            Envelope::response_ok(id, method, &result)
+        }
+        methods::PROBE_SERVICE => {
+            let _: ProbeServiceParams =
+                serde_json::from_value(envelope.params.clone()).expect("probe_service params");
+            let result = serde_json::to_value(ProbeServiceResult {
+                result: ProbeResult::Ok {
+                    latency_ms: 80,
+                    mbps: None,
+                },
+            })?;
+            Envelope::response_ok(id, method, &result)
+        }
+        methods::PAUSE => {
+            let params: PauseParams =
+                serde_json::from_value(envelope.params.clone()).expect("pause params");
+            let state = if params.minutes == 0 {
+                CoreState::Off
+            } else {
+                CoreState::Paused {
+                    until: "2026-12-27T12:00:00Z".to_owned(),
+                    reason: "user".to_owned(),
+                }
+            };
+            let result = serde_json::to_value(StateResult { state })?;
+            Envelope::response_ok(id, method, &result)
+        }
+        methods::GET_DIAGNOSTICS => {
+            let diagnostics = DiagnosticsResult {
+                last_probes: vec![ProbeRecord {
+                    service_id: "youtube".to_owned(),
+                    probe: "web".to_owned(),
+                    result: ProbeResult::Ok {
+                        latency_ms: 100,
+                        mbps: None,
+                    },
+                    at: Some("2026-12-27T10:00:00Z".to_owned()),
+                }],
+                engine_status: EngineStatus {
+                    dpi: Some(EngineProcessStatus {
+                        running: true,
+                        pid: Some(1234),
+                        version: Some("2.0.0".to_owned()),
+                        detail: None,
+                    }),
+                    ..Default::default()
+                },
+                netguard_snapshot_summary: Some("ok".to_owned()),
+            };
+            let result = serde_json::to_value(diagnostics)?;
+            Envelope::response_ok(id, method, &result)
+        }
+        methods::EXPORT_REPORT => {
+            let result = serde_json::to_value(ExportReportResult {
+                path: r"C:\PD\Perehod\reports\report.zip".to_owned(),
+            })?;
+            Envelope::response_ok(id, method, &result)
+        }
+        methods::STOP_DAEMON => {
+            let params: StopDaemonParams =
+                serde_json::from_value(envelope.params.clone()).expect("stop_daemon params");
+            assert!(params.confirm);
+            let result = serde_json::to_value(OkResult::ok())?;
+            Envelope::response_ok(id, method, &result)
+        }
+        methods::TELEGRAM_CONNECT => {
+            if state.telegram_unavailable {
+                Envelope::response_error(
+                    id,
+                    method,
+                    ResponseError::new(ErrorBody::new(
+                        ErrorCode::NotAvailable,
+                        "Telegram-мост пока недоступен",
+                    )),
+                )
+            } else {
+                let result = serde_json::to_value(TelegramStateResult {
+                    state: TelegramBridgeState::Running { pid: 7, port: 1443 },
+                })?;
+                Envelope::response_ok(id, method, &result)
+            }
+        }
+        methods::TELEGRAM_DISCONNECT => {
+            let result = serde_json::to_value(TelegramStateResult {
+                state: TelegramBridgeState::Stopped,
+            })?;
+            Envelope::response_ok(id, method, &result)
+        }
+        methods::TELEGRAM_GET_LINK => {
+            let result = serde_json::to_value(TelegramGetLinkResult {
+                link: FAKE_TG_LINK.to_owned(),
+                port: 1443,
+                state: TelegramBridgeState::Stopped,
+            })?;
+            Envelope::response_ok(id, method, &result)
+        }
+        other => Envelope::response_error(
+            id,
+            method,
+            ResponseError::new(ErrorBody::new(
+                ErrorCode::UnknownMethod,
+                format!("Неизвестный метод: {other}"),
+            )),
+        ),
+    }
+}
+
+fn spawn_mock_server(pipe_name: &str, state: Arc<MockState>) -> PipeServer {
+    let handler_state = state.clone();
+    PipeServer::start(pipe_name, move |event, handle| {
+        if let PipeEvent::Message { client, line } = event {
+            let Ok(envelope) = serde_json::from_str::<Envelope>(&line) else {
+                return;
+            };
+            handler_state
+                .requests
+                .lock()
+                .unwrap()
+                .push(envelope.clone());
+            if envelope.kind != EnvelopeKind::Cmd {
+                return;
+            }
+            if handler_state
+                .ignore_methods
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|method| method == &envelope.method)
+            {
+                return;
+            }
+            match build_reply(&handler_state, &envelope) {
+                Ok(reply) => {
+                    if let Ok(text) = serde_json::to_string(&reply) {
+                        let _ = handle.send_to(client, &text);
+                    }
+                }
+                Err(err) => eprintln!("mock: ошибка сериализации ответа: {err}"),
+            }
+        }
+    })
+    .expect("запуск mock PipeServer")
+}
+
+fn unique_pipe(tag: &str) -> String {
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    format!(
+        "perehod-ui-test-{}-{}-{}",
+        std::process::id(),
+        tag,
+        COUNTER.fetch_add(1, Ordering::SeqCst)
+    )
+}
+
+fn fast_config(pipe_name: &str) -> IpcClientConfig {
+    IpcClientConfig {
+        pipe_name: pipe_name.to_owned(),
+        request_timeout: Duration::from_millis(500),
+        connect_timeout: Duration::from_millis(80),
+        reconnect_delays: vec![
+            Duration::from_millis(20),
+            Duration::from_millis(30),
+            Duration::from_millis(40),
+        ],
+        poll_interval: Duration::from_millis(5),
+        ..IpcClientConfig::default()
+    }
+}
+
+fn with_model<R>(model: &Arc<Mutex<UiModel>>, f: impl FnOnce(&UiModel) -> R) -> R {
+    let guard = model
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    f(&guard)
+}
+
+fn wait_for<F>(timeout: Duration, label: &str, mut condition: F)
+where
+    F: FnMut() -> bool,
+{
+    let deadline = Instant::now() + timeout;
+    loop {
+        if condition() {
+            return;
+        }
+        if Instant::now() >= deadline {
+            panic!("не дождались за {timeout:?}: {label}");
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+fn broadcast_event(handle: &PipeServerHandle, method: &str, params: serde_json::Value) {
+    static EVENT_COUNTER: AtomicU64 = AtomicU64::new(1);
+    let id = format!("evt-{}", EVENT_COUNTER.fetch_add(1, Ordering::SeqCst));
+    let event = Envelope::event(id, method, params);
+    handle
+        .broadcast(&serde_json::to_string(&event).expect("сериализация события"))
+        .expect("broadcast события");
+}
+
+fn find_request(state: &MockState, method: &str) -> Envelope {
+    state
+        .requests
+        .lock()
+        .unwrap()
+        .iter()
+        .find(|envelope| envelope.method == method && envelope.kind == EnvelopeKind::Cmd)
+        .cloned()
+        .unwrap_or_else(|| panic!("запрос {method} не найден"))
+}
+
+#[test]
+fn connects_handshakes_and_applies_events() {
+    let pipe = unique_pipe("connect");
+    let state = Arc::new(MockState::new("0.1.0-test"));
+    let server = spawn_mock_server(&pipe, state.clone());
+
+    let model = Arc::new(Mutex::new(UiModel::new()));
+    let repaints = Arc::new(AtomicUsize::new(0));
+    let counter = repaints.clone();
+    let repaint: RepaintCallback = Arc::new(move || {
+        counter.fetch_add(1, Ordering::SeqCst);
+    });
+    let client = IpcClient::start(fast_config(&pipe), model.clone(), Some(repaint));
+
+    wait_for(Duration::from_secs(3), "Connected", || {
+        with_model(&model, |m| m.connection == ConnectionState::Connected)
+    });
+    wait_for(Duration::from_secs(3), "снимок get_state", || {
+        with_model(&model, |m| m.snapshot.is_some())
+    });
+
+    // Порядок рукопожатия: hello → subscribe → get_state.
+    let methods_seen = state.request_methods();
+    assert!(methods_seen.len() >= 3, "запросы: {methods_seen:?}");
+    assert_eq!(&methods_seen[..3], &["hello", "subscribe", "get_state"]);
+
+    let hello = find_request(&state, "hello");
+    assert_eq!(hello.v, 1);
+    assert!(!hello.id.trim().is_empty());
+    assert_eq!(hello.kind, EnvelopeKind::Cmd);
+    assert_eq!(
+        hello.params,
+        serde_json::json!({"client": "ui", "version": env!("CARGO_PKG_VERSION")})
+    );
+
+    let subscribe = find_request(&state, "subscribe");
+    assert_eq!(
+        subscribe.params,
+        serde_json::json!({
+            "topics": ["state", "service_status", "probe_result", "log", "toast"]
+        })
+    );
+    let get_state = find_request(&state, "get_state");
+    assert_eq!(get_state.params, serde_json::json!({}));
+
+    with_model(&model, |m| {
+        assert_eq!(m.daemon_version.as_deref(), Some("0.1.0-test"));
+        assert_eq!(m.service_available, Some(true));
+        let snapshot = m.snapshot.as_ref().expect("снимок");
+        assert_eq!(snapshot.mode, Mode::Auto);
+        assert_eq!(snapshot.core_state, CoreState::Off);
+        assert_eq!(snapshot.services.len(), 2);
+    });
+
+    let handle = server.handle();
+    // Битый JSON и неизвестное событие не должны ломать соединение.
+    handle.broadcast("{not-json").expect("broadcast мусора");
+    std::thread::sleep(Duration::from_millis(15));
+    broadcast_event(&handle, "unknown_event", serde_json::json!({"x": 1}));
+    std::thread::sleep(Duration::from_millis(15));
+    broadcast_event(
+        &handle,
+        events::STATE,
+        serde_json::to_value(StateEvent {
+            core_state: CoreState::Active,
+            mode: Mode::Dpi,
+        })
+        .unwrap(),
+    );
+    wait_for(Duration::from_secs(3), "событие state", || {
+        with_model(&model, |m| {
+            m.snapshot
+                .as_ref()
+                .is_some_and(|s| s.core_state == CoreState::Active && s.mode == Mode::Dpi)
+        })
+    });
+
+    broadcast_event(
+        &handle,
+        events::SERVICE_STATUS,
+        serde_json::to_value(ServiceStatusEvent {
+            id: "youtube".to_owned(),
+            runtime: ServiceRuntime::Probing,
+        })
+        .unwrap(),
+    );
+    wait_for(
+        Duration::from_secs(3),
+        "событие service_status",
+        || {
+            with_model(&model, |m| {
+                m.service("youtube")
+                    .is_some_and(|s| s.runtime == ServiceRuntime::Probing)
+            })
+        },
+    );
+
+    broadcast_event(
+        &handle,
+        events::PROBE_RESULT,
+        serde_json::to_value(ProbeResultEvent {
+            service_id: "youtube".to_owned(),
+            probe: "web".to_owned(),
+            result: ProbeResult::Ok {
+                latency_ms: 50,
+                mbps: None,
+            },
+        })
+        .unwrap(),
+    );
+    wait_for(
+        Duration::from_secs(3),
+        "событие probe_result",
+        || {
+            with_model(&model, |m| {
+                m.last_probes.first().is_some_and(|record| {
+                    record.service_id == "youtube"
+                        && record.probe == "web"
+                        && record.result
+                            == (ProbeResult::Ok {
+                                latency_ms: 50,
+                                mbps: None,
+                            })
+                })
+            })
+        },
+    );
+
+    broadcast_event(
+        &handle,
+        events::LOG,
+        serde_json::to_value(LogEvent {
+            level: LogLevel::Warn,
+            target: "core".to_owned(),
+            message: "redacted message".to_owned(),
+        })
+        .unwrap(),
+    );
+    wait_for(Duration::from_secs(3), "событие log", || {
+        with_model(&model, |m| {
+            m.logs.front().is_some_and(|entry| {
+                entry.level == LogLevel::Warn
+                    && entry.target == "core"
+                    && entry.message == "redacted message"
+            })
+        })
+    });
+
+    broadcast_event(
+        &handle,
+        events::TOAST,
+        serde_json::to_value(ToastEvent {
+            level: ToastLevel::Error,
+            text: "Тестовое уведомление".to_owned(),
+        })
+        .unwrap(),
+    );
+    wait_for(Duration::from_secs(3), "событие toast", || {
+        with_model(&model, |m| {
+            m.toasts
+                .front()
+                .is_some_and(|toast| toast.text == "Тестовое уведомление")
+        })
+    });
+
+    with_model(&model, |m| {
+        assert_eq!(m.connection, ConnectionState::Connected);
+    });
+    assert!(
+        repaints.load(Ordering::SeqCst) > 0,
+        "колбэк перерисовки вызывался"
+    );
+
+    drop(client);
+    drop(server);
+}
+
+#[test]
+fn reconnects_after_server_restart() {
+    let pipe = unique_pipe("reconnect");
+    let state_one = Arc::new(MockState::new("1.0.0"));
+    let server_one = spawn_mock_server(&pipe, state_one.clone());
+
+    let model = Arc::new(Mutex::new(UiModel::new()));
+    let client = IpcClient::start(fast_config(&pipe), model.clone(), None);
+
+    wait_for(
+        Duration::from_secs(3),
+        "первое подключение",
+        || {
+            with_model(&model, |m| {
+                m.connection == ConnectionState::Connected
+                    && m.daemon_version.as_deref() == Some("1.0.0")
+                    && m.snapshot.is_some()
+            })
+        },
+    );
+
+    drop(server_one);
+    wait_for(
+        Duration::from_secs(3),
+        "отключение после остановки сервера",
+        || with_model(&model, |m| !m.connection.is_connected()),
+    );
+    with_model(&model, |m| {
+        assert!(matches!(
+            &m.connection,
+            ConnectionState::Disconnected { reason } if !reason.is_empty()
+        ));
+        assert_eq!(m.daemon_version, None);
+    });
+
+    // Перезапускаем сервер на том же канале с новой версией.
+    let state_two = Arc::new(MockState::new("2.0.0"));
+    let server_two = spawn_mock_server(&pipe, state_two.clone());
+    wait_for(
+        Duration::from_secs(3),
+        "переподключение",
+        || {
+            with_model(&model, |m| {
+                m.connection == ConnectionState::Connected
+                    && m.daemon_version.as_deref() == Some("2.0.0")
+            })
+        },
+    );
+    // После переподключения снова выполняются hello/subscribe/get_state.
+    wait_for(
+        Duration::from_secs(3),
+        "get_state после переподключения",
+        || {
+            state_two
+                .request_methods()
+                .iter()
+                .any(|method| method == "get_state")
+        },
+    );
+    let methods_two = state_two.request_methods();
+    assert!(methods_two.iter().any(|method| method == "hello"));
+    assert!(methods_two.iter().any(|method| method == "subscribe"));
+    assert!(methods_two.iter().any(|method| method == "get_state"));
+
+    drop(client);
+    drop(server_two);
+}
+
+#[test]
+fn commands_reach_server_with_methods_and_params() {
+    let pipe = unique_pipe("commands");
+    let mut mock = MockState::new("0.1.0-cmd");
+    mock.telegram_unavailable = true;
+    let state = Arc::new(mock);
+    let server = spawn_mock_server(&pipe, state.clone());
+
+    let model = Arc::new(Mutex::new(UiModel::new()));
+    let captured_link: Arc<Mutex<Option<TelegramGetLinkResult>>> = Arc::new(Mutex::new(None));
+    let link_slot = captured_link.clone();
+    let mut config = fast_config(&pipe);
+    config.on_telegram_link = Some(Arc::new(move |result| {
+        *link_slot.lock().unwrap() = Some(result);
+    }));
+    let client = IpcClient::start(config, model.clone(), None);
+
+    wait_for(Duration::from_secs(3), "подключение", || {
+        with_model(&model, |m| {
+            m.connection == ConnectionState::Connected && m.snapshot.is_some()
+        })
+    });
+
+    client
+        .send(IpcCommand::SetMode(Mode::Dpi))
+        .expect("set_mode");
+    client
+        .send(IpcCommand::SetService {
+            id: "youtube".to_owned(),
+            enabled: Some(false),
+            route: Some(ServiceRoute::Vpn),
+        })
+        .expect("set_service");
+    client
+        .send(IpcCommand::ProbeService {
+            id: "discord".to_owned(),
+        })
+        .expect("probe_service");
+    client
+        .send(IpcCommand::Pause { minutes: 30 })
+        .expect("pause");
+    // Подбор отправляем последним: явные set_mode/pause сбрасывают признак подбора.
+    client
+        .send(IpcCommand::PickStrategy {
+            services: Some(vec!["youtube".to_owned()]),
+        })
+        .expect("pick_strategy");
+
+    wait_for(
+        Duration::from_secs(3),
+        "ответы на команды",
+        || {
+            with_model(&model, |m| {
+                let service_ok = m.service("youtube").is_some_and(|service| {
+                    !service.enabled
+                        && service.route == ServiceRoute::Vpn
+                        && service.runtime == ServiceRuntime::Disabled
+                });
+                let probe_ok = m.last_probes.first().is_some_and(|record| {
+                    record.service_id == "discord"
+                        && record.probe == MANUAL_PROBE_NAME
+                        && record.result
+                            == (ProbeResult::Ok {
+                                latency_ms: 80,
+                                mbps: None,
+                            })
+                });
+                let paused = matches!(m.core_state(), Some(CoreState::Paused { .. }));
+                service_ok
+                    && probe_ok
+                    && paused
+                    && m.job_id.as_deref() == Some("job-42")
+                    && m.picking
+            })
+        },
+    );
+
+    // Проверяем методы и параметры запросов, дошедших до сервера.
+    assert_eq!(
+        find_request(&state, "set_mode").params,
+        serde_json::json!({"mode": "dpi"})
+    );
+    assert_eq!(
+        find_request(&state, "set_service").params,
+        serde_json::json!({"id": "youtube", "enabled": false, "route": "vpn"})
+    );
+    assert_eq!(
+        find_request(&state, "pick_strategy").params,
+        serde_json::json!({"services": ["youtube"]})
+    );
+    assert_eq!(
+        find_request(&state, "probe_service").params,
+        serde_json::json!({"id": "discord"})
+    );
+    assert_eq!(
+        find_request(&state, "pause").params,
+        serde_json::json!({"minutes": 30})
+    );
+
+    client
+        .send(IpcCommand::GetDiagnostics)
+        .expect("get_diagnostics");
+    wait_for(Duration::from_secs(3), "диагностика", || {
+        with_model(&model, |m| {
+            m.engine_status
+                .dpi
+                .as_ref()
+                .is_some_and(|dpi| dpi.running && dpi.pid == Some(1234))
+                && m.netguard_summary.as_deref() == Some("ok")
+                && m.last_probes.len() == 1
+                && m.last_probes[0].service_id == "youtube"
+        })
+    });
+    assert_eq!(
+        find_request(&state, "get_diagnostics").params,
+        serde_json::json!({})
+    );
+
+    client
+        .send(IpcCommand::ExportReport)
+        .expect("export_report");
+    wait_for(Duration::from_secs(3), "отчёт", || {
+        with_model(&model, |m| {
+            m.report_path.as_deref() == Some(r"C:\PD\Perehod\reports\report.zip")
+        })
+    });
+    assert_eq!(
+        find_request(&state, "export_report").params,
+        serde_json::json!({})
+    );
+
+    client.send(IpcCommand::StopDaemon).expect("stop_daemon");
+    wait_for(Duration::from_secs(3), "stop_daemon", || {
+        state
+            .request_methods()
+            .iter()
+            .any(|method| method == "stop_daemon")
+    });
+    assert_eq!(
+        find_request(&state, "stop_daemon").params,
+        serde_json::json!({"confirm": true})
+    );
+    wait_for(
+        Duration::from_secs(3),
+        "уведомление об остановке",
+        || {
+            with_model(&model, |m| {
+                m.toasts
+                    .iter()
+                    .any(|toast| toast.text.contains("остановки службы"))
+            })
+        },
+    );
+
+    // M2: telegram.connect возвращает NotAvailable — показываем ошибку, связь жива.
+    client
+        .send(IpcCommand::TelegramConnect)
+        .expect("telegram.connect");
+    wait_for(
+        Duration::from_secs(3),
+        "ошибка telegram.connect",
+        || {
+            with_model(&model, |m| {
+                m.toasts
+                    .iter()
+                    .any(|toast| toast.text.contains("Telegram-мост пока недоступен"))
+            })
+        },
+    );
+    assert_eq!(
+        find_request(&state, "telegram.connect").params,
+        serde_json::json!({})
+    );
+    with_model(&model, |m| {
+        assert_eq!(m.connection, ConnectionState::Connected);
+    });
+
+    // telegram.get_link: результат уходит в колбэк, но не в модель/логи.
+    client
+        .send(IpcCommand::TelegramGetLink)
+        .expect("telegram.get_link");
+    wait_for(Duration::from_secs(3), "telegram.get_link", || {
+        captured_link.lock().unwrap().is_some()
+    });
+    assert_eq!(
+        find_request(&state, "telegram.get_link").params,
+        serde_json::json!({})
+    );
+    let link = captured_link.lock().unwrap().clone().expect("ссылка");
+    assert_eq!(link.link, FAKE_TG_LINK);
+    assert_eq!(link.port, 1443);
+    with_model(&model, |m| {
+        let debug = format!("{m:?}");
+        assert!(!debug.contains(FAKE_TG_SECRET));
+        assert!(!debug.contains("tg://proxy"));
+        assert!(m
+            .toasts
+            .iter()
+            .all(|toast| !toast.text.contains(FAKE_TG_SECRET)));
+    });
+
+    // telegram.disconnect обновляет состояние Telegram в снимке.
+    client
+        .send(IpcCommand::TelegramDisconnect)
+        .expect("telegram.disconnect");
+    wait_for(Duration::from_secs(3), "telegram.disconnect", || {
+        state
+            .request_methods()
+            .iter()
+            .any(|method| method == "telegram.disconnect")
+    });
+    assert_eq!(
+        find_request(&state, "telegram.disconnect").params,
+        serde_json::json!({})
+    );
+    with_model(&model, |m| {
+        let snapshot = m.snapshot.as_ref().expect("снимок");
+        assert_eq!(snapshot.telegram.state, TelegramBridgeState::Stopped);
+    });
+
+    drop(client);
+    drop(server);
+}
+
+#[test]
+fn request_timeout_shows_notice_and_keeps_connection() {
+    let pipe = unique_pipe("timeout");
+    let state = Arc::new(MockState::new("0.1.0-timeout"));
+    state
+        .ignore_methods
+        .lock()
+        .unwrap()
+        .push(methods::SET_MODE.to_owned());
+    let server = spawn_mock_server(&pipe, state.clone());
+
+    let model = Arc::new(Mutex::new(UiModel::new()));
+    let mut config = fast_config(&pipe);
+    config.request_timeout = Duration::from_millis(120);
+    let client = IpcClient::start(config, model.clone(), None);
+
+    wait_for(Duration::from_secs(3), "подключение", || {
+        with_model(&model, |m| {
+            m.connection == ConnectionState::Connected && m.snapshot.is_some()
+        })
+    });
+
+    client
+        .send(IpcCommand::SetMode(Mode::Dpi))
+        .expect("set_mode");
+    wait_for(Duration::from_secs(3), "таймаут set_mode", || {
+        with_model(&model, |m| {
+            m.toasts.iter().any(|toast| {
+                toast.level == ToastLevel::Error
+                    && toast.text.contains("смена режима")
+                    && toast.text.contains("таймаут")
+            })
+        })
+    });
+    with_model(&model, |m| {
+        assert_eq!(m.connection, ConnectionState::Connected);
+        // Ответа не было — состояние ядра не изменилось.
+        assert_eq!(m.core_state(), Some(&CoreState::Off));
+    });
+
+    // Соединение продолжает работать после таймаута.
+    client
+        .send(IpcCommand::ExportReport)
+        .expect("export_report");
+    wait_for(
+        Duration::from_secs(3),
+        "отчёт после таймаута",
+        || with_model(&model, |m| m.report_path.is_some()),
+    );
+
+    drop(client);
+    drop(server);
+}
+
+#[test]
+fn disconnected_service_reports_error_then_connects_when_started() {
+    let pipe = unique_pipe("late-server");
+    let model = Arc::new(Mutex::new(UiModel::new()));
+    let mut config = fast_config(&pipe);
+    config.connect_timeout = Duration::from_millis(60);
+    config.reconnect_delays = vec![Duration::from_millis(20)];
+    let client = IpcClient::start(config, model.clone(), None);
+
+    wait_for(
+        Duration::from_secs(3),
+        "Disconnected без службы",
+        || {
+            with_model(&model, |m| {
+                matches!(m.connection, ConnectionState::Disconnected { .. })
+            })
+        },
+    );
+    with_model(&model, |m| {
+        assert!(matches!(m.connection, ConnectionState::Disconnected { .. }));
+    });
+
+    client
+        .send(IpcCommand::SetMode(Mode::Off))
+        .expect("команда в очереди");
+    wait_for(
+        Duration::from_secs(3),
+        "уведомление о недоступности",
+        || {
+            with_model(&model, |m| {
+                m.toasts.iter().any(|toast| {
+                    toast.level == ToastLevel::Error
+                        && toast.text.contains("Служба недоступна")
+                        && toast.text.contains("смена режима")
+                })
+            })
+        },
+    );
+
+    // Запускаем службу — клиент должен подключиться сам.
+    let server_state = Arc::new(MockState::new("0.9.0-late"));
+    let server = spawn_mock_server(&pipe, server_state.clone());
+    wait_for(
+        Duration::from_secs(3),
+        "подключение к запущенной службе",
+        || {
+            with_model(&model, |m| {
+                m.connection == ConnectionState::Connected
+                    && m.daemon_version.as_deref() == Some("0.9.0-late")
+                    && m.snapshot.is_some()
+            })
+        },
+    );
+
+    // Telegram connect → Running, disconnect → Stopped.
+    client
+        .send(IpcCommand::TelegramConnect)
+        .expect("telegram.connect");
+    wait_for(Duration::from_secs(3), "Telegram Running", || {
+        with_model(&model, |m| {
+            m.snapshot.as_ref().is_some_and(|snapshot| {
+                snapshot.telegram.state == TelegramBridgeState::Running { pid: 7, port: 1443 }
+            })
+        })
+    });
+    client
+        .send(IpcCommand::TelegramDisconnect)
+        .expect("telegram.disconnect");
+    wait_for(Duration::from_secs(3), "Telegram Stopped", || {
+        with_model(&model, |m| {
+            m.snapshot
+                .as_ref()
+                .is_some_and(|snapshot| snapshot.telegram.state == TelegramBridgeState::Stopped)
+        })
+    });
+
+    drop(client);
+    drop(server);
+}
+
+#[test]
+fn rejected_hello_disconnects_with_reason() {
+    let pipe = unique_pipe("reject-hello");
+    let mut mock = MockState::new("0.1.0-reject");
+    mock.reject_hello = true;
+    let state = Arc::new(mock);
+    let server = spawn_mock_server(&pipe, state.clone());
+
+    let model = Arc::new(Mutex::new(UiModel::new()));
+    let mut config = fast_config(&pipe);
+    config.reconnect_delays = vec![Duration::from_millis(50)];
+    let client = IpcClient::start(config, model.clone(), None);
+
+    wait_for(Duration::from_secs(3), "отказ hello", || {
+        with_model(&model, |m| {
+            matches!(
+                &m.connection,
+                ConnectionState::Disconnected { reason } if reason.contains("отклонила")
+            )
+        })
+    });
+    wait_for(
+        Duration::from_secs(3),
+        "повторные попытки hello",
+        || {
+            state
+                .request_methods()
+                .iter()
+                .filter(|method| method.as_str() == "hello")
+                .count()
+                >= 2
+        },
+    );
+    with_model(&model, |m| {
+        assert!(!m.connection.is_connected());
+        assert!(m.snapshot.is_none());
+    });
+
+    drop(client);
+    drop(server);
+}

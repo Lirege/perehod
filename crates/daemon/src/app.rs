@@ -1,0 +1,1429 @@
+//! Ядро демона: разделяемое состояние, фоновый цикл, очередь NetGuard,
+//! persist `state.json`/`config.json`, шина событий IPC и запуск `run_daemon`.
+//!
+//! Потоки:
+//! - главный поток (служба/консоль) ждёт завершения фонового цикла по
+//!   [`ShutdownSignal`], затем выполняет graceful shutdown;
+//! - фоновый цикл `perehod-daemon-loop` каждые 500 мс вызывает
+//!   `health_tick` (оркестратор сам гейтит 45 с и в Off/Paused/SafeMode ничего
+//!   не делает), раз в 15 с пересчитывает лёгкий отпечаток сети
+//!   (`default_route` + `dns_servers`, только read-only WinAPI) и при смене
+//!   вызывает `on_network_change_with_history`;
+//! - потоки IPC-клиентов (`perehod-win::pipe`) диспетчеризуют команды;
+//! - поток задачи `pick_strategy` (возвращает `job_id` сразу).
+//!
+//! Мьютекс [`DaemonCore`] удерживается на время долгих операций (пробы,
+//! автоподбор). `get_state`/`get_diagnostics` не блокируются: при занятом
+//! мьютексе они отдают последний кэш [`CachedView`], обновляемый после каждой
+//! мутации и каждого значимого тика.
+
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::fmt;
+use std::fs;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, TryLockError};
+use std::thread;
+use std::time::{Duration, Instant, SystemTime};
+
+use perehod_common::redact::redact_text;
+use perehod_common::{
+    Config, DaemonPaths, DiagnosticsResult, EngineManifest, EngineStatus, Envelope, ErrorBody,
+    ErrorCode, ExportReportResult, GetStateResult, LogEvent, LogLevel, Mode, PickStrategyResult,
+    ProbeRecord, ProbeResult, ProbeResultEvent, ProbeServiceResult, ServiceDef, ServiceRoute,
+    SetServiceResult, State, StateEvent, StateResult, StrategyProfile, SubscribeTopic,
+    SubscriptionStatusView, TelegramBridgeState, TelegramStatusView, ToastEvent,
+};
+use perehod_core::orchestrator::{
+    CoreEvent, DpiEngine, HealthTickResult, NetGuardAction, Orchestrator, OrchestratorError,
+    PickOutcome, ProbeExecutor, ProxyStub,
+};
+use perehod_core::probes::ProbeEngine;
+use perehod_win::mutex::{AcquireError, SingleInstance};
+use perehod_win::netguard::{
+    capture_default_route, capture_dns_servers, capture_system_snapshot, cleanup_our_windivert,
+    restore_timestamps, NetSnapshot,
+};
+use perehod_win::pipe::{ClientId, PipeServerHandle};
+use perehod_win::process::SystemCommandRunner;
+use serde_json::{Map, Value};
+use thiserror::Error;
+use tracing_subscriber::filter::LevelFilter;
+
+use crate::cli::RunOptions;
+use crate::config::{resolve_paths, ConfigStore};
+use crate::logging::{init_logging, parse_log_level, read_log_tail, LOG_LEVEL_ENV};
+use crate::report::{engine_report_entries, write_report, ReportData, REPORT_LOG_TAIL_BYTES};
+use crate::runtime::{load_seed, CoreDpiEngine, DpiEngineDiagnostics, NoProxy};
+use crate::util::format_rfc3339;
+
+/// Ёмкость кольцевого буфера последних проб для диагностики.
+pub const PROBE_LOG_CAPACITY: usize = 200;
+/// Период фонового цикла (health-тик и проверка shutdown).
+pub const TICK_INTERVAL: Duration = Duration::from_millis(500);
+/// Период лёгкой проверки смены сети (отпечаток: маршрут по умолчанию + DNS).
+pub const NETWORK_CHECK_INTERVAL: Duration = Duration::from_secs(15);
+/// Пауза перед остановкой IPC-сервера, чтобы клиентские потоки дописали очередь
+/// ответов (в частности `stop_daemon`).
+pub const SHUTDOWN_RESPONSE_GRACE: Duration = Duration::from_millis(100);
+/// Задержка запроса shutdown после отправки ответа `stop_daemon`.
+pub const STOP_DAEMON_DELAY: Duration = Duration::from_millis(80);
+
+/// Имя single-instance мьютекса для штатного режима службы.
+pub const SERVICE_MUTEX_NAME: &str = "Global\\PerehodDaemon";
+
+/// Ошибка запуска демона (`run_daemon`).
+#[derive(Debug, Error)]
+pub enum DaemonRunError {
+    /// Другой экземпляр демона уже запущен.
+    #[error("экземпляр perehod-daemon уже запущен")]
+    AlreadyRunning,
+    /// Не удалось инициализировать логирование или создать каталог логов.
+    #[error("не удалось инициализировать логирование: {0}")]
+    Logging(String),
+    /// Не удалось запустить IPC-сервер.
+    #[error("не удалось запустить IPC-сервер: {0}")]
+    Ipc(String),
+    /// Прочая ошибка запуска.
+    #[error("ошибка запуска демона: {0}")]
+    Startup(String),
+}
+
+/// Сигнал остановки (SCM Stop/Shutdown, Ctrl+C, `stop_daemon`).
+#[derive(Debug, Clone)]
+pub struct ShutdownSignal {
+    inner: Arc<(Mutex<bool>, Condvar)>,
+}
+
+impl ShutdownSignal {
+    /// Создаёт сигнал в неактивном состоянии.
+    pub fn new() -> Self {
+        Self {
+            inner: Arc::new((Mutex::new(false), Condvar::new())),
+        }
+    }
+
+    /// Запрашивает остановку и будит ожидающих.
+    pub fn request(&self) {
+        let (lock, condvar) = &*self.inner;
+        let mut requested = lock_unpoisoned(lock);
+        *requested = true;
+        condvar.notify_all();
+    }
+
+    /// Был ли запрошен останов.
+    pub fn is_requested(&self) -> bool {
+        *lock_unpoisoned(&self.inner.0)
+    }
+
+    /// Ждёт запроса остановки не дольше `timeout`; возвращает `true`, если останов запрошен.
+    pub fn wait_timeout(&self, timeout: Duration) -> bool {
+        let (lock, condvar) = &*self.inner;
+        let guard = lock_unpoisoned(lock);
+        if *guard {
+            return true;
+        }
+        let (guard, _timeout_result) = condvar
+            .wait_timeout(guard, timeout)
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *guard
+    }
+
+    /// Блокирующе ждёт запроса остановки.
+    pub fn wait(&self) {
+        let (lock, condvar) = &*self.inner;
+        let mut guard = lock_unpoisoned(lock);
+        while !*guard {
+            guard = condvar
+                .wait(guard)
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+        }
+    }
+}
+
+impl Default for ShutdownSignal {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+fn lock_unpoisoned<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// Хуки жизненного цикла для режима службы Windows (обновление статуса SCM).
+#[derive(Default)]
+pub struct DaemonHooks {
+    /// Вызывается после полной инициализации (IPC-сервер и фоновый цикл запущены).
+    pub on_ready: Option<Box<dyn FnOnce() + Send>>,
+    /// Вызывается в начале graceful shutdown (перед остановкой движка).
+    pub on_stopping: Option<Box<dyn FnOnce() + Send>>,
+}
+
+impl fmt::Debug for DaemonHooks {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("DaemonHooks")
+            .field("on_ready", &self.on_ready.is_some())
+            .field("on_stopping", &self.on_stopping.is_some())
+            .finish()
+    }
+}
+
+/// Бэкенд NetGuard: снимок и восстановление сети/служб. Инъектируется для тестов.
+pub trait NetGuardBackend: Send {
+    /// Снимает снапшот (только чтение).
+    fn capture(&mut self) -> Result<NetSnapshot, String>;
+    /// Восстанавливает timestamps и удаляет наши службы WinDivert.
+    fn restore(&mut self, snapshot: &NetSnapshot) -> Result<(), String>;
+}
+
+/// Реальный бэкенд NetGuard (`perehod-win::netguard`).
+#[derive(Debug, Default, Clone, Copy)]
+pub struct SystemNetGuard;
+
+impl SystemNetGuard {
+    /// Создаёт бэкенд.
+    pub fn new() -> Self {
+        Self
+    }
+}
+
+impl NetGuardBackend for SystemNetGuard {
+    fn capture(&mut self) -> Result<NetSnapshot, String> {
+        capture_system_snapshot().map_err(|error| error.to_string())
+    }
+
+    fn restore(&mut self, snapshot: &NetSnapshot) -> Result<(), String> {
+        let runner = SystemCommandRunner::new(Duration::from_secs(10));
+        let mut errors: Vec<String> = Vec::new();
+        match restore_timestamps(&runner, snapshot) {
+            Ok(true) => tracing::info!("NetGuard: TCP timestamps восстановлены по снапшоту"),
+            Ok(false) => {
+                tracing::debug!("NetGuard: TCP timestamps уже соответствуют снапшоту");
+            }
+            Err(error) => {
+                tracing::warn!("NetGuard: не удалось восстановить TCP timestamps: {error}");
+                errors.push(format!("timestamps: {error}"));
+            }
+        }
+        match cleanup_our_windivert(&runner, snapshot, true) {
+            Ok(report) => {
+                let removed = report.removed_names();
+                if removed.is_empty() {
+                    tracing::info!("NetGuard: новых служб WinDivert для удаления нет");
+                } else {
+                    tracing::info!(
+                        "NetGuard: удалены наши службы WinDivert: {}",
+                        removed.join(", ")
+                    );
+                }
+            }
+            Err(error) => {
+                tracing::warn!("NetGuard: ошибка очистки служб WinDivert: {error}");
+                errors.push(format!("windivert: {error}"));
+            }
+        }
+        if errors.is_empty() {
+            Ok(())
+        } else {
+            Err(errors.join("; "))
+        }
+    }
+}
+
+/// Человекочитаемая сводка снапшота NetGuard (без секретов).
+pub fn summarize_netguard(snapshot: &NetSnapshot) -> String {
+    let timestamps = match snapshot.tcp_timestamps_enabled {
+        Some(true) => "enabled",
+        Some(false) => "disabled",
+        None => "unknown",
+    };
+    let services = snapshot
+        .win_divert_services
+        .iter()
+        .map(|service| format!("{}={}", service.name, service.state))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let hosts = snapshot
+        .hosts_hash
+        .as_deref()
+        .map(|hash| hash.chars().take(12).collect::<String>())
+        .unwrap_or_else(|| "unknown".to_owned());
+    let route = snapshot.default_route.as_deref().unwrap_or("unknown");
+    let dns = if snapshot.dns_servers.is_empty() {
+        "none".to_owned()
+    } else {
+        snapshot.dns_servers.join(",")
+    };
+    format!("timestamps={timestamps}; winDivert=[{services}]; hosts={hosts}; route={route}; dns=[{dns}]")
+}
+
+/// Лёгкий отпечаток сети для детекта смены: маршрут по умолчанию + DNS-серверы
+/// (read-only WinAPI `GetIpForwardTable2`/`GetAdaptersAddresses`, без netsh/sc).
+pub fn system_network_fingerprint() -> String {
+    let route = capture_default_route().unwrap_or_else(|| "none".to_owned());
+    let dns = capture_dns_servers();
+    let dns_text = if dns.is_empty() {
+        "none".to_owned()
+    } else {
+        dns.join(",")
+    };
+    format!("route:{route}|dns:{dns_text}")
+}
+
+/// Шина событий IPC: подписки клиентов по темам и отправка только подписанным.
+#[derive(Default)]
+pub struct EventBus {
+    subscriptions: Mutex<HashMap<ClientId, HashSet<SubscribeTopic>>>,
+    handle: OnceLock<PipeServerHandle>,
+    next_event_id: AtomicU64,
+}
+
+impl EventBus {
+    /// Создаёт пустую шину.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Привязывает ручку pipe-сервера (вызывается после `PipeServer::start`).
+    pub fn set_handle(&self, handle: PipeServerHandle) {
+        let _ = self.handle.set(handle);
+    }
+
+    /// Регистрирует подключившегося клиента (пока без тем).
+    pub fn client_connected(&self, client: ClientId) {
+        lock_unpoisoned(&self.subscriptions)
+            .entry(client)
+            .or_default();
+    }
+
+    /// Удаляет подписки отключившегося клиента.
+    pub fn client_disconnected(&self, client: ClientId) {
+        lock_unpoisoned(&self.subscriptions).remove(&client);
+    }
+
+    /// Заменяет набор тем подписки клиента.
+    pub fn subscribe(&self, client: ClientId, topics: &[SubscribeTopic]) {
+        let mut map = lock_unpoisoned(&self.subscriptions);
+        let set = map.entry(client).or_default();
+        set.clear();
+        for topic in topics {
+            set.insert(*topic);
+        }
+    }
+
+    /// Темы, на которые подписан клиент (для тестов/диагностики).
+    pub fn topics(&self, client: ClientId) -> HashSet<SubscribeTopic> {
+        lock_unpoisoned(&self.subscriptions)
+            .get(&client)
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    /// Следующий идентификатор события (`evt-N`).
+    pub fn next_event_id(&self) -> String {
+        let next = self.next_event_id.fetch_add(1, Ordering::Relaxed) + 1;
+        format!("evt-{next}")
+    }
+
+    /// Публикует событие только подписанным на `topic` клиентам.
+    pub fn publish(&self, topic: SubscribeTopic, envelope: &Envelope) {
+        let Some(handle) = self.handle.get() else {
+            return;
+        };
+        let line = match serde_json::to_string(envelope) {
+            Ok(line) => line,
+            Err(error) => {
+                tracing::error!("IPC: ошибка сериализации события: {error}");
+                return;
+            }
+        };
+        let clients: Vec<ClientId> = {
+            let map = lock_unpoisoned(&self.subscriptions);
+            map.iter()
+                .filter(|(_, topics)| topics.contains(&topic))
+                .map(|(client, _)| *client)
+                .collect()
+        };
+        for client in clients {
+            if let Err(error) = handle.send_to(client, &line) {
+                tracing::debug!(
+                    "IPC: не удалось отправить событие {topic:?} клиенту {client}: {error}"
+                );
+            }
+        }
+    }
+
+    /// Отправляет конверт конкретному клиенту.
+    pub fn send_to(&self, client: ClientId, envelope: &Envelope) {
+        let Some(handle) = self.handle.get() else {
+            return;
+        };
+        let line = match serde_json::to_string(envelope) {
+            Ok(line) => line,
+            Err(error) => {
+                tracing::error!("IPC: ошибка сериализации события: {error}");
+                return;
+            }
+        };
+        if let Err(error) = handle.send_to(client, &line) {
+            tracing::debug!("IPC: не удалось отправить событие клиенту {client}: {error}");
+        }
+    }
+
+    /// Преобразует [`CoreEvent`] в конверт `evt` и публикует по его теме.
+    pub fn publish_core_event(&self, event: &CoreEvent) {
+        match event.to_envelope(self.next_event_id()) {
+            Ok(envelope) => self.publish(event.topic(), &envelope),
+            Err(error) => tracing::error!("IPC: ошибка сериализации события: {error}"),
+        }
+    }
+}
+
+/// Параметры инициализации [`DaemonShared`].
+#[derive(Debug, Clone)]
+pub struct DaemonInit {
+    /// Пути службы.
+    pub paths: DaemonPaths,
+    /// Имя IPC-канала.
+    pub pipe_name: String,
+    /// Демон запущен как служба Windows (не `--console`).
+    pub is_service: bool,
+    /// Неизвестные поля `config.json`, сохраняемые при записи.
+    pub config_extras: Map<String, Value>,
+    /// Манифест движков из seed (для отчёта).
+    pub engine_manifest: Option<EngineManifest>,
+    /// Установлен ли DPI-движок (для отчёта/диагностики).
+    pub engine_installed: bool,
+    /// Сигнал остановки, общий с `run_daemon` (SCM/консоль/`stop_daemon`).
+    pub shutdown: ShutdownSignal,
+}
+
+impl DaemonInit {
+    /// Создаёт параметры с пустыми extras/манифестом и новым сигналом остановки.
+    pub fn new(paths: DaemonPaths, pipe_name: impl Into<String>, is_service: bool) -> Self {
+        Self {
+            paths,
+            pipe_name: pipe_name.into(),
+            is_service,
+            config_extras: Map::new(),
+            engine_manifest: None,
+            engine_installed: false,
+            shutdown: ShutdownSignal::new(),
+        }
+    }
+
+    /// Привязывает внешний сигнал остановки (используется `run_daemon`).
+    pub fn with_shutdown(mut self, shutdown: ShutdownSignal) -> Self {
+        self.shutdown = shutdown;
+        self
+    }
+}
+
+/// Внутреннее состояние демона под общим мьютексом.
+pub struct DaemonCore<D, P, X>
+where
+    D: DpiEngine + DpiEngineDiagnostics,
+    P: ProbeExecutor,
+    X: ProxyStub,
+{
+    /// Оркестратор (единственный владелец DPI-движка и маршрутов).
+    pub orchestrator: Orchestrator<D, P, X>,
+    /// Загруженные seed-сервисы (для `probe_service`).
+    pub services: Vec<ServiceDef>,
+    /// Манифест движков из seed (для отчёта).
+    pub engines_manifest: Option<EngineManifest>,
+    /// Установлен ли DPI-движок.
+    pub engine_installed: bool,
+    /// Неизвестные поля `config.json`.
+    pub config_extras: Map<String, Value>,
+    /// Бэкенд NetGuard.
+    pub netguard: Box<dyn NetGuardBackend>,
+    /// Активный снапшот NetGuard (пока обход активен).
+    pub netguard_snapshot: Option<NetSnapshot>,
+    /// Хранилище config/state.
+    pub store: ConfigStore,
+}
+
+/// Снимок представления для неблокирующих `get_state`/`get_diagnostics`.
+#[derive(Debug, Clone)]
+struct CachedView {
+    state: GetStateResult,
+    engine_status: EngineStatus,
+    netguard_summary: Option<String>,
+}
+
+struct ProbeLog {
+    records: VecDeque<ProbeRecord>,
+    capacity: usize,
+}
+
+impl ProbeLog {
+    fn new(capacity: usize) -> Self {
+        Self {
+            records: VecDeque::new(),
+            capacity: capacity.max(1),
+        }
+    }
+
+    fn push(&mut self, record: ProbeRecord) {
+        if self.records.len() >= self.capacity {
+            self.records.pop_front();
+        }
+        self.records.push_back(record);
+    }
+
+    fn snapshot(&self) -> Vec<ProbeRecord> {
+        self.records.iter().cloned().collect()
+    }
+}
+
+/// Разделяемое состояние демона (оркестратор, шина событий, диагностика).
+pub struct DaemonShared<D, P, X>
+where
+    D: DpiEngine + DpiEngineDiagnostics + Send + 'static,
+    P: ProbeExecutor + Send + 'static,
+    X: ProxyStub + Send + 'static,
+{
+    core: Mutex<DaemonCore<D, P, X>>,
+    bus: EventBus,
+    paths: DaemonPaths,
+    pipe_name: String,
+    is_service: bool,
+    shutdown: ShutdownSignal,
+    pick_job: Mutex<Option<String>>,
+    cached: Mutex<Option<CachedView>>,
+    probe_log: Mutex<ProbeLog>,
+    job_counter: AtomicU64,
+    service_ids: Vec<String>,
+    daemon_version: String,
+}
+
+#[derive(Clone, Copy)]
+struct PersistFlags {
+    state: bool,
+    config: bool,
+}
+
+impl PersistFlags {
+    const STATE: Self = Self {
+        state: true,
+        config: false,
+    };
+    const STATE_AND_CONFIG: Self = Self {
+        state: true,
+        config: true,
+    };
+}
+
+impl<D, P, X> DaemonShared<D, P, X>
+where
+    D: DpiEngine + DpiEngineDiagnostics + Send + 'static,
+    P: ProbeExecutor + Send + 'static,
+    X: ProxyStub + Send + 'static,
+{
+    /// Создаёт разделяемое состояние демона (без запуска IPC/фонового цикла).
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        init: DaemonInit,
+        config: Config,
+        state: State,
+        services: Vec<ServiceDef>,
+        profiles: Vec<StrategyProfile>,
+        engine: D,
+        probes: P,
+        proxy: X,
+        netguard: Box<dyn NetGuardBackend>,
+    ) -> Arc<Self> {
+        let store = ConfigStore::new(init.paths.clone());
+        let orchestrator = Orchestrator::new(
+            config,
+            services.clone(),
+            profiles,
+            state,
+            engine,
+            probes,
+            proxy,
+        );
+        let service_ids = services.iter().map(|service| service.id.clone()).collect();
+        Arc::new(Self {
+            core: Mutex::new(DaemonCore {
+                orchestrator,
+                services,
+                engines_manifest: init.engine_manifest,
+                engine_installed: init.engine_installed,
+                config_extras: init.config_extras,
+                netguard,
+                netguard_snapshot: None,
+                store,
+            }),
+            bus: EventBus::new(),
+            paths: init.paths,
+            pipe_name: init.pipe_name,
+            is_service: init.is_service,
+            shutdown: init.shutdown,
+            pick_job: Mutex::new(None),
+            cached: Mutex::new(None),
+            probe_log: Mutex::new(ProbeLog::new(PROBE_LOG_CAPACITY)),
+            job_counter: AtomicU64::new(0),
+            service_ids,
+            daemon_version: env!("CARGO_PKG_VERSION").to_owned(),
+        })
+    }
+
+    /// Пути службы.
+    pub fn paths(&self) -> &DaemonPaths {
+        &self.paths
+    }
+
+    /// Имя IPC-канала.
+    pub fn pipe_name(&self) -> &str {
+        &self.pipe_name
+    }
+
+    /// Работает ли демон как служба Windows.
+    pub fn is_service(&self) -> bool {
+        self.is_service
+    }
+
+    /// Версия демона.
+    pub fn daemon_version(&self) -> &str {
+        &self.daemon_version
+    }
+
+    /// Шина событий IPC.
+    pub fn bus(&self) -> &EventBus {
+        &self.bus
+    }
+
+    /// Сигнал остановки демона.
+    pub fn shutdown_signal(&self) -> &ShutdownSignal {
+        &self.shutdown
+    }
+
+    /// Текущее runtime-состояние ядра (из кэша/оркестратора).
+    pub fn op_get_state(&self) -> GetStateResult {
+        self.cached_view_or_compute().state
+    }
+
+    /// Диагностика: последние пробы, статус движка, сводка NetGuard.
+    pub fn op_get_diagnostics(&self) -> DiagnosticsResult {
+        let last_probes = lock_unpoisoned(&self.probe_log).snapshot();
+        let view = self.cached_view_or_compute();
+        DiagnosticsResult {
+            last_probes,
+            engine_status: view.engine_status,
+            netguard_snapshot_summary: view.netguard_summary,
+        }
+    }
+
+    /// `set_mode`: меняет режим, выполняет NetGuard-действия, сохраняет state/config.
+    pub fn op_set_mode(&self, mode: Mode) -> StateResult {
+        let mut core = lock_unpoisoned(&self.core);
+        core.orchestrator.set_mode(mode);
+        let now = SystemTime::now();
+        self.finish_mutation(&mut core, now, PersistFlags::STATE_AND_CONFIG);
+        StateResult {
+            state: core.orchestrator.core_state().clone(),
+        }
+    }
+
+    /// `set_service`: меняет включение/маршрут сервиса и сохраняет config/state.
+    pub fn op_set_service(
+        &self,
+        id: &str,
+        enabled: Option<bool>,
+        route: Option<ServiceRoute>,
+    ) -> Result<SetServiceResult, ErrorBody> {
+        let mut core = lock_unpoisoned(&self.core);
+        let service =
+            core.orchestrator
+                .set_service(id, enabled, route)
+                .map_err(|error| match error {
+                    OrchestratorError::UnknownService { id } => {
+                        ErrorBody::new(ErrorCode::NotFound, format!("сервис «{id}» не найден"))
+                    }
+                })?;
+        let now = SystemTime::now();
+        self.finish_mutation(&mut core, now, PersistFlags::STATE_AND_CONFIG);
+        Ok(SetServiceResult { service })
+    }
+
+    /// `pause`: ставит/снимает паузу (`minutes = 0` — снять).
+    pub fn op_pause(&self, minutes: u32) -> StateResult {
+        let mut core = lock_unpoisoned(&self.core);
+        let now = SystemTime::now();
+        core.orchestrator.pause(minutes, now);
+        self.finish_mutation(&mut core, now, PersistFlags::STATE);
+        StateResult {
+            state: core.orchestrator.core_state().clone(),
+        }
+    }
+
+    /// `probe_service`: выполняет все пробы сервиса, пишет их в диагностику и
+    /// публикует события `probe_result`. Агрегат: первый `Fail`; иначе `Unknown`,
+    /// если он встретился; иначе `Ok` с максимальной задержкой.
+    pub fn op_probe_service(&self, id: &str) -> Result<ProbeServiceResult, ErrorBody> {
+        let mut core = lock_unpoisoned(&self.core);
+        let Some(service) = core
+            .services
+            .iter()
+            .find(|service| service.id == id)
+            .cloned()
+        else {
+            return Err(ErrorBody::new(
+                ErrorCode::NotFound,
+                format!("сервис «{id}» не найден"),
+            ));
+        };
+        if service.probes.is_empty() {
+            return Ok(ProbeServiceResult {
+                result: ProbeResult::Unknown,
+            });
+        }
+        let mut aggregate: Option<ProbeResult> = None;
+        for probe in &service.probes {
+            let result = core
+                .orchestrator
+                .probe_executor_mut()
+                .run(&service.id, probe);
+            self.push_probe_record(ProbeRecord {
+                service_id: service.id.clone(),
+                probe: probe.name.clone(),
+                result: result.clone(),
+                at: Some(format_rfc3339(SystemTime::now())),
+            });
+            self.bus
+                .publish_core_event(&CoreEvent::ProbeResult(ProbeResultEvent {
+                    service_id: service.id.clone(),
+                    probe: probe.name.clone(),
+                    result: result.clone(),
+                }));
+            aggregate = Some(match aggregate {
+                None => result,
+                Some(previous) => merge_probe_results(previous, result),
+            });
+        }
+        Ok(ProbeServiceResult {
+            result: aggregate.unwrap_or(ProbeResult::Unknown),
+        })
+    }
+
+    /// `pick_strategy`: запускает автоподбор в отдельном потоке и сразу
+    /// возвращает `job_id`. Повторный вызов во время подбора → `Conflict`.
+    pub fn op_pick_strategy(
+        self: &Arc<Self>,
+        services: Option<Vec<String>>,
+    ) -> Result<PickStrategyResult, ErrorBody> {
+        let targets = services.unwrap_or_default();
+        if let Some(unknown) = targets
+            .iter()
+            .find(|id| !self.service_ids.iter().any(|known| known == *id))
+        {
+            return Err(ErrorBody::new(
+                ErrorCode::NotFound,
+                format!("сервис «{unknown}» не найден"),
+            ));
+        }
+        let job_id = {
+            let mut slot = lock_unpoisoned(&self.pick_job);
+            if let Some(existing) = slot.as_deref() {
+                return Err(ErrorBody::new(
+                    ErrorCode::Conflict,
+                    format!("подбор стратегии уже выполняется ({existing})"),
+                ));
+            }
+            let counter = self.job_counter.fetch_add(1, Ordering::Relaxed) + 1;
+            let job_id = format!("job-{}-{counter}", std::process::id());
+            *slot = Some(job_id.clone());
+            job_id
+        };
+        let shared = Arc::clone(self);
+        let thread_job_id = job_id.clone();
+        let spawn_result = thread::Builder::new()
+            .name(format!("perehod-pick-{thread_job_id}"))
+            .spawn(move || {
+                let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    let mut core = lock_unpoisoned(&shared.core);
+                    let now = SystemTime::now();
+                    let outcome = core
+                        .orchestrator
+                        .pick_and_enable_strategy(&targets, None, now);
+                    shared.finish_mutation(&mut core, now, PersistFlags::STATE);
+                    outcome
+                }));
+                match outcome {
+                    Ok(outcome) => tracing::info!(
+                        "pick_strategy {thread_job_id}: итог: {}",
+                        describe_pick_outcome(&outcome)
+                    ),
+                    Err(_) => tracing::error!(
+                        "pick_strategy {thread_job_id}: внутренняя ошибка (panic) — задача прервана"
+                    ),
+                }
+                *lock_unpoisoned(&shared.pick_job) = None;
+            });
+        if let Err(error) = spawn_result {
+            *lock_unpoisoned(&self.pick_job) = None;
+            tracing::error!("не удалось запустить поток подбора стратегии: {error}");
+            return Err(ErrorBody::new(
+                ErrorCode::Internal,
+                "не удалось запустить задачу подбора стратегии",
+            ));
+        }
+        Ok(PickStrategyResult { job_id })
+    }
+
+    /// `export_report`: собирает zip-отчёт в `reports/` (без секретов).
+    pub fn op_export_report(&self) -> Result<ExportReportResult, ErrorBody> {
+        let now = SystemTime::now();
+        let data = {
+            let core = lock_unpoisoned(&self.core);
+            let view = build_cached_view(&core);
+            let diagnostics = DiagnosticsResult {
+                last_probes: lock_unpoisoned(&self.probe_log).snapshot(),
+                engine_status: view.engine_status,
+                netguard_snapshot_summary: view.netguard_summary,
+            };
+            let engines = engine_report_entries(
+                core.engines_manifest.as_ref(),
+                self.paths.program_data(),
+                core.engine_installed,
+            );
+            ReportData {
+                generated_at: format_rfc3339(now),
+                daemon_version: self.daemon_version.clone(),
+                service: self.is_service,
+                os: std::env::consts::OS.to_owned(),
+                arch: std::env::consts::ARCH.to_owned(),
+                state: core.orchestrator.state().clone(),
+                config: core.orchestrator.config().clone(),
+                diagnostics,
+                engines,
+            }
+        };
+        let log_tail = read_log_tail(&self.paths.daemon_log_file(), REPORT_LOG_TAIL_BYTES);
+        let path =
+            write_report(&self.paths.reports_dir(), &data, &log_tail, now).map_err(|error| {
+                tracing::warn!("export_report: {error}");
+                ErrorBody::new(
+                    ErrorCode::Internal,
+                    format!("не удалось собрать отчёт: {error}"),
+                )
+            })?;
+        tracing::info!("отчёт собран: {}", path.display());
+        Ok(ExportReportResult {
+            path: path.to_string_lossy().into_owned(),
+        })
+    }
+
+    /// Отправляет клиенту событие `state` с текущим состоянием (после `subscribe`).
+    pub fn send_state_event_to(&self, client: ClientId) {
+        let view = self.cached_view_or_compute();
+        let event = CoreEvent::State(StateEvent {
+            core_state: view.state.core_state,
+            mode: view.state.mode,
+        });
+        if let Ok(envelope) = event.to_envelope(self.bus.next_event_id()) {
+            self.bus.send_to(client, &envelope);
+        }
+    }
+
+    /// Начальная инициализация после создания: отпечаток сети, сброс событий в
+    /// лог, сохранение state и заполнение кэша представления.
+    pub fn initialize_startup(&self, fingerprint: Option<&str>) {
+        let now = SystemTime::now();
+        let mut core = lock_unpoisoned(&self.core);
+        if let Some(fingerprint) = fingerprint {
+            let current = core.orchestrator.state().network.fingerprint.clone();
+            if current != fingerprint {
+                let history = if current.is_empty() {
+                    core.orchestrator.state().network.history.clone()
+                } else {
+                    BTreeMap::new()
+                };
+                core.orchestrator
+                    .on_network_change_with_history(fingerprint, history);
+            }
+        }
+        self.process_netguard_actions(&mut core);
+        self.flush_events(&mut core, now);
+        self.persist_state(&core);
+        self.refresh_cached_state(&core);
+    }
+
+    /// Один тик фонового цикла: health, смена сети, NetGuard-очередь, события,
+    /// persist. `network_fingerprint = Some(fp)` — свежий отпечаток сети.
+    pub fn tick_once(&self, now: SystemTime, network_fingerprint: Option<&str>) {
+        let mut core = lock_unpoisoned(&self.core);
+        let tick_result = core.orchestrator.health_tick(now);
+        let mut changed = !matches!(tick_result, HealthTickResult::Skipped(_));
+        if let HealthTickResult::Unhealthy { class } = &tick_result {
+            tracing::debug!("health: провал ({class})");
+        }
+        if let Some(fingerprint) = network_fingerprint {
+            let current = core.orchestrator.state().network.fingerprint.clone();
+            if current != fingerprint {
+                let history = if current.is_empty() {
+                    core.orchestrator.state().network.history.clone()
+                } else {
+                    BTreeMap::new()
+                };
+                core.orchestrator
+                    .on_network_change_with_history(fingerprint, history);
+                changed = true;
+            }
+        }
+        self.process_netguard_actions(&mut core);
+        let events = self.flush_events(&mut core, now);
+        if changed || events > 0 {
+            self.persist_state(&core);
+            self.refresh_cached_state(&core);
+        }
+    }
+
+    /// Graceful shutdown: `stop_all()` (остановка движка + Restore NetGuard),
+    /// сброс событий в лог, сохранение state.
+    pub fn shutdown(&self) {
+        let now = SystemTime::now();
+        let mut core = lock_unpoisoned(&self.core);
+        core.orchestrator.stop_all();
+        self.process_netguard_actions(&mut core);
+        self.flush_events(&mut core, now);
+        self.persist_state(&core);
+        self.refresh_cached_state(&core);
+    }
+
+    /// Есть ли активная задача подбора стратегии (для логов shutdown).
+    pub fn is_pick_running(&self) -> bool {
+        lock_unpoisoned(&self.pick_job).is_some()
+    }
+
+    fn cached_view_or_compute(&self) -> CachedView {
+        match self.core.try_lock() {
+            Ok(core) => {
+                let view = build_cached_view(&core);
+                *lock_unpoisoned(&self.cached) = Some(view.clone());
+                view
+            }
+            Err(TryLockError::Poisoned(poisoned)) => {
+                let core = poisoned.into_inner();
+                let view = build_cached_view(&core);
+                *lock_unpoisoned(&self.cached) = Some(view.clone());
+                view
+            }
+            Err(TryLockError::WouldBlock) => {
+                if let Some(view) = lock_unpoisoned(&self.cached).clone() {
+                    return view;
+                }
+                let core = lock_unpoisoned(&self.core);
+                build_cached_view(&core)
+            }
+        }
+    }
+
+    fn finish_mutation(
+        &self,
+        core: &mut DaemonCore<D, P, X>,
+        now: SystemTime,
+        persist: PersistFlags,
+    ) {
+        self.process_netguard_actions(core);
+        self.flush_events(core, now);
+        if persist.state {
+            self.persist_state(core);
+        }
+        if persist.config {
+            self.persist_config(core);
+        }
+        self.refresh_cached_state(core);
+    }
+
+    fn refresh_cached_state(&self, core: &DaemonCore<D, P, X>) {
+        let view = build_cached_view(core);
+        *lock_unpoisoned(&self.cached) = Some(view);
+    }
+
+    fn persist_state(&self, core: &DaemonCore<D, P, X>) {
+        if let Err(error) = core.store.save_state(core.orchestrator.state()) {
+            tracing::warn!("не удалось сохранить state.json: {error}");
+        }
+    }
+
+    fn persist_config(&self, core: &DaemonCore<D, P, X>) {
+        if let Err(error) = core
+            .store
+            .save_config(core.orchestrator.config(), &core.config_extras)
+        {
+            tracing::warn!("не удалось сохранить config.json: {error}");
+        }
+    }
+
+    fn push_probe_record(&self, record: ProbeRecord) {
+        lock_unpoisoned(&self.probe_log).push(record);
+    }
+
+    fn flush_events(&self, core: &mut DaemonCore<D, P, X>, now: SystemTime) -> usize {
+        let events = core.orchestrator.drain_events();
+        let count = events.len();
+        for event in events {
+            match event {
+                CoreEvent::Log(log_event) => {
+                    let message = redact_text(&log_event.message);
+                    let target = log_event.target.clone();
+                    match log_event.level {
+                        LogLevel::Debug => tracing::debug!(target: "perehod_core", "{message}"),
+                        LogLevel::Info => tracing::info!(target: "perehod_core", "{message}"),
+                        LogLevel::Warn => tracing::warn!(target: "perehod_core", "{message}"),
+                        LogLevel::Error => tracing::error!(target: "perehod_core", "{message}"),
+                    }
+                    self.bus.publish_core_event(&CoreEvent::Log(LogEvent {
+                        level: log_event.level,
+                        target,
+                        message,
+                    }));
+                }
+                CoreEvent::Toast(toast) => {
+                    self.bus.publish_core_event(&CoreEvent::Toast(ToastEvent {
+                        level: toast.level,
+                        text: redact_text(&toast.text),
+                    }));
+                }
+                CoreEvent::ProbeResult(probe_event) => {
+                    self.push_probe_record(ProbeRecord {
+                        service_id: probe_event.service_id.clone(),
+                        probe: probe_event.probe.clone(),
+                        result: probe_event.result.clone(),
+                        at: Some(format_rfc3339(now)),
+                    });
+                    self.bus
+                        .publish_core_event(&CoreEvent::ProbeResult(probe_event));
+                }
+                other => self.bus.publish_core_event(&other),
+            }
+        }
+        count
+    }
+
+    fn process_netguard_actions(&self, core: &mut DaemonCore<D, P, X>) {
+        let actions = core.orchestrator.drain_netguard_actions();
+        for action in actions {
+            match action {
+                NetGuardAction::Snapshot => {
+                    if core.netguard_snapshot.is_some() {
+                        tracing::debug!("NetGuard: снапшот уже снят — повторный запрос пропущен");
+                        continue;
+                    }
+                    match core.netguard.capture() {
+                        Ok(snapshot) => {
+                            tracing::info!(
+                                "NetGuard: снапшот снят ({})",
+                                summarize_netguard(&snapshot)
+                            );
+                            core.netguard_snapshot = Some(snapshot);
+                        }
+                        Err(error) => {
+                            tracing::error!("NetGuard: не удалось снять снапшот: {error}");
+                        }
+                    }
+                }
+                NetGuardAction::Restore => match core.netguard_snapshot.take() {
+                    Some(snapshot) => match core.netguard.restore(&snapshot) {
+                        Ok(()) => tracing::info!("NetGuard: состояние сети восстановлено"),
+                        Err(error) => {
+                            tracing::warn!(
+                                "NetGuard: восстановление завершилось с ошибками: {error}"
+                            );
+                        }
+                    },
+                    None => {
+                        tracing::debug!("NetGuard: restore без активного снапшота — пропуск");
+                    }
+                },
+            }
+        }
+    }
+}
+
+/// Строит `GetStateResult` из текущего состояния оркестратора.
+pub fn build_get_state<D, P, X>(core: &DaemonCore<D, P, X>) -> GetStateResult
+where
+    D: DpiEngine + DpiEngineDiagnostics,
+    P: ProbeExecutor,
+    X: ProxyStub,
+{
+    let config = core.orchestrator.config();
+    let state = core.orchestrator.state();
+    GetStateResult {
+        core_state: core.orchestrator.core_state().clone(),
+        mode: core.orchestrator.mode(),
+        services: core.orchestrator.service_views(),
+        health: core.orchestrator.health_summary(),
+        telegram: TelegramStatusView {
+            state: TelegramBridgeState::Stopped,
+            port: config.telegram.port,
+            secret_configured: state.telegram.secret_configured,
+        },
+        subscription: SubscriptionStatusView {
+            configured: config.subscription.configured,
+            display_name: config.subscription.display_name.clone(),
+            masked_source: config.subscription.masked_source.clone(),
+            updated_at: state.subscription.updated_at.clone(),
+            servers_count: state.subscription.servers_count,
+        },
+    }
+}
+
+fn build_cached_view<D, P, X>(core: &DaemonCore<D, P, X>) -> CachedView
+where
+    D: DpiEngine + DpiEngineDiagnostics,
+    P: ProbeExecutor,
+    X: ProxyStub,
+{
+    CachedView {
+        state: build_get_state(core),
+        engine_status: EngineStatus {
+            dpi: Some(core.orchestrator.dpi_engine().process_status()),
+            proxy: None,
+            telegram: None,
+        },
+        netguard_summary: core.netguard_snapshot.as_ref().map(summarize_netguard),
+    }
+}
+
+/// Агрегирует результаты нескольких проб сервиса: первый `Fail`; иначе первый
+/// `Unknown`; иначе `Ok` с наибольшей задержкой.
+pub fn merge_probe_results(previous: ProbeResult, next: ProbeResult) -> ProbeResult {
+    let keep_previous = match (&previous, &next) {
+        (ProbeResult::Fail { .. }, _) => true,
+        (_, ProbeResult::Fail { .. }) => false,
+        (ProbeResult::Unknown, _) => true,
+        (_, ProbeResult::Unknown) => false,
+        _ => previous.latency().unwrap_or(0) >= next.latency().unwrap_or(0),
+    };
+    if keep_previous {
+        previous
+    } else {
+        next
+    }
+}
+
+fn describe_pick_outcome(outcome: &PickOutcome) -> String {
+    match outcome {
+        PickOutcome::Dpi { strategy_id, score } => {
+            format!("выбрана стратегия «{strategy_id}» (score {score:.3})")
+        }
+        PickOutcome::ProxyFallback { services } => {
+            format!("proxy-фолбэк для сервисов: {}", services.join(", "))
+        }
+        PickOutcome::Failed { services, reason } => {
+            format!("DPI недоступно ({}): {reason}", services.join(", "))
+        }
+        PickOutcome::RolledBack {
+            strategy_id,
+            reason,
+        } => {
+            let strategy = strategy_id.as_deref().unwrap_or("нет");
+            format!("откат (стратегия {strategy}): {reason}")
+        }
+        PickOutcome::Skipped { reason } => format!("пропущено: {reason}"),
+    }
+}
+
+fn single_instance_name(options: &RunOptions) -> String {
+    let standard = options.pipe_name == perehod_common::PIPE_NAME
+        && options.data_dir.is_none()
+        && options.local_data_dir.is_none();
+    if standard {
+        return SERVICE_MUTEX_NAME.to_owned();
+    }
+    let mut tag = String::new();
+    let data_text = options
+        .data_dir
+        .as_ref()
+        .map(|path| path.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    for ch in options
+        .pipe_name
+        .chars()
+        .chain(std::iter::once('|'))
+        .chain(data_text.chars())
+    {
+        if ch.is_ascii_alphanumeric() || ch == '-' || ch == '_' {
+            tag.push(ch);
+        } else {
+            tag.push('_');
+        }
+        if tag.len() >= 80 {
+            break;
+        }
+    }
+    format!("Local\\PerehodDaemon-dev-{tag}")
+}
+
+/// Запускает демон: логирование, single instance, конфиг/состояние/seed, IPC,
+/// фоновый цикл и ожидание остановки с graceful shutdown.
+///
+/// В консольном режиме (`options.console`) работает без SCM; в режиме службы
+/// вызывается из `service::service_main`, а `hooks` обновляют статус SCM.
+pub fn run_daemon(
+    options: &RunOptions,
+    shutdown: ShutdownSignal,
+    mut hooks: DaemonHooks,
+) -> Result<(), DaemonRunError> {
+    let paths = resolve_paths(options);
+    fs::create_dir_all(paths.logs_dir()).map_err(|error| {
+        DaemonRunError::Logging(format!(
+            "не удалось создать каталог логов {}: {error}",
+            paths.logs_dir().display()
+        ))
+    })?;
+    let store = ConfigStore::new(paths.clone());
+    let level_text = options
+        .log_level
+        .clone()
+        .or_else(|| std::env::var(LOG_LEVEL_ENV).ok())
+        .or_else(|| store.peek_log_level());
+    let mut invalid_level: Option<String> = None;
+    let level = match level_text.as_deref() {
+        Some(text) => match parse_log_level(text) {
+            Some(level) => level,
+            None => {
+                invalid_level = Some(text.to_owned());
+                LevelFilter::INFO
+            }
+        },
+        None => LevelFilter::INFO,
+    };
+    init_logging(&paths.logs_dir(), level, options.console)
+        .map_err(|error| DaemonRunError::Logging(error.to_string()))?;
+    if let Some(text) = invalid_level {
+        tracing::warn!("неизвестный уровень логирования «{text}» — используется info");
+    }
+    tracing::info!(
+        "perehod-daemon {} запуск: {} (данные: {})",
+        env!("CARGO_PKG_VERSION"),
+        if options.console {
+            "консольный режим"
+        } else {
+            "служба"
+        },
+        paths.program_data().display()
+    );
+    if options.pipe_name != perehod_common::PIPE_NAME {
+        tracing::info!("IPC: используется dev-канал {}", options.pipe_name);
+    }
+
+    let instance_name = single_instance_name(options);
+    let instance = match SingleInstance::acquire(&instance_name) {
+        Ok(instance) => instance,
+        Err(AcquireError::AlreadyRunning) => {
+            tracing::warn!("perehod-daemon уже запущен (мьютекс {instance_name}) — выход");
+            return Err(DaemonRunError::AlreadyRunning);
+        }
+        Err(AcquireError::CreateFailed { code }) => {
+            tracing::error!(
+                "не удалось захватить single-instance мьютекс {instance_name}: код Windows {code}"
+            );
+            return Err(DaemonRunError::Startup(format!(
+                "single instance: код Windows {code}"
+            )));
+        }
+    };
+
+    let config_load = store.load_config();
+    for notice in &config_load.notices {
+        tracing::warn!("{notice}");
+    }
+    let state_load = store.load_state();
+    for notice in &state_load.notices {
+        tracing::warn!("{notice}");
+    }
+    let config = config_load.config;
+    let state = state_load.state;
+    tracing::debug!(
+        "конфиг: mode={}, сервисов в config={}, сеть={:?}",
+        config.mode.as_str(),
+        config.services.len(),
+        state.network.fingerprint
+    );
+
+    let seed = load_seed(&paths, &config);
+    let engine = CoreDpiEngine::new(
+        &seed.engine_root,
+        &seed.engine_version,
+        seed.profiles.clone(),
+    );
+    let probes = ProbeEngine::new(perehod_core::probes::SystemTransport::new());
+    let init = DaemonInit {
+        paths: paths.clone(),
+        pipe_name: options.pipe_name.clone(),
+        is_service: !options.console,
+        config_extras: config_load.extras,
+        engine_manifest: seed.engine_manifest.clone(),
+        engine_installed: seed.engine_installed,
+        shutdown: shutdown.clone(),
+    };
+    let shared = DaemonShared::new(
+        init,
+        config,
+        state,
+        seed.services.clone(),
+        seed.profiles.clone(),
+        engine,
+        probes,
+        NoProxy,
+        Box::new(SystemNetGuard::new()),
+    );
+    let fingerprint = system_network_fingerprint();
+    shared.initialize_startup(Some(&fingerprint));
+
+    let pipe_server = match crate::ipc_handler::start_ipc_server(&options.pipe_name, shared.clone())
+    {
+        Ok(server) => server,
+        Err(error) => {
+            tracing::error!(
+                "не удалось запустить IPC-сервер на {}: {error}",
+                options.pipe_name
+            );
+            return Err(DaemonRunError::Ipc(error.to_string()));
+        }
+    };
+    tracing::info!("IPC-сервер запущен: {}", options.pipe_name);
+    let mut pipe_server = Some(pipe_server);
+
+    let loop_shared = shared.clone();
+    let loop_shutdown = shutdown.clone();
+    let loop_thread = thread::Builder::new()
+        .name("perehod-daemon-loop".to_owned())
+        .spawn(move || {
+            tracing::debug!("фоновый цикл запущен");
+            let mut last_network_check: Option<Instant> = None;
+            while !loop_shutdown.is_requested() {
+                let now_instant = Instant::now();
+                let fingerprint = match last_network_check {
+                    Some(last) if now_instant.duration_since(last) < NETWORK_CHECK_INTERVAL => None,
+                    _ => {
+                        last_network_check = Some(now_instant);
+                        Some(system_network_fingerprint())
+                    }
+                };
+                loop_shared.tick_once(SystemTime::now(), fingerprint.as_deref());
+                if loop_shutdown.wait_timeout(TICK_INTERVAL) {
+                    break;
+                }
+            }
+            tracing::debug!("фоновый цикл остановлен");
+        });
+    let loop_thread = match loop_thread {
+        Ok(handle) => handle,
+        Err(error) => {
+            tracing::error!("не удалось запустить фоновый поток: {error}");
+            if let Some(mut server) = pipe_server.take() {
+                server.stop();
+            }
+            return Err(DaemonRunError::Startup(format!("фоновый поток: {error}")));
+        }
+    };
+
+    if let Some(on_ready) = hooks.on_ready.take() {
+        on_ready();
+    }
+    if loop_thread.join().is_err() {
+        tracing::error!("фоновый цикл завершился с ошибкой (panic)");
+    }
+    if let Some(on_stopping) = hooks.on_stopping.take() {
+        on_stopping();
+    }
+    tracing::info!("остановка perehod-daemon: остановка движка и восстановление сети");
+    if shared.is_pick_running() {
+        tracing::warn!("подбор стратегии ещё выполняется — shutdown дождётся завершения задачи");
+    }
+    shared.shutdown();
+    // Даём клиентским потокам IPC дописать очередь ответов (например, stop_daemon).
+    thread::sleep(SHUTDOWN_RESPONSE_GRACE);
+    if let Some(mut server) = pipe_server.take() {
+        server.stop();
+    }
+    tracing::info!("perehod-daemon остановлен");
+    drop(instance);
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use perehod_common::ProbeClass;
+
+    #[test]
+    fn merge_probe_results_prefers_fail_then_unknown_then_latency() {
+        let ok_fast = ProbeResult::Ok {
+            latency_ms: 10,
+            mbps: None,
+        };
+        let ok_slow = ProbeResult::Ok {
+            latency_ms: 90,
+            mbps: Some(5.0),
+        };
+        let fail = ProbeResult::Fail {
+            class: ProbeClass::Timeout,
+            latency_ms: 4000,
+        };
+        let unknown = ProbeResult::Unknown;
+        assert_eq!(
+            merge_probe_results(ok_fast.clone(), ok_slow.clone()),
+            ok_slow
+        );
+        assert_eq!(
+            merge_probe_results(ok_slow.clone(), ok_fast.clone()),
+            ok_slow
+        );
+        assert_eq!(merge_probe_results(fail.clone(), ok_slow.clone()), fail);
+        assert_eq!(merge_probe_results(ok_fast.clone(), fail.clone()), fail);
+        assert_eq!(
+            merge_probe_results(unknown.clone(), ok_fast.clone()),
+            unknown
+        );
+        assert_eq!(
+            merge_probe_results(ok_fast.clone(), unknown.clone()),
+            unknown
+        );
+        assert_eq!(merge_probe_results(fail.clone(), unknown.clone()), fail);
+    }
+
+    #[test]
+    fn shutdown_signal_requests_and_wakes() {
+        let signal = ShutdownSignal::new();
+        assert!(!signal.is_requested());
+        assert!(!signal.wait_timeout(Duration::from_millis(10)));
+        let clone = signal.clone();
+        let handle = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(30));
+            clone.request();
+        });
+        assert!(signal.wait_timeout(Duration::from_secs(2)));
+        assert!(signal.is_requested());
+        handle.join().unwrap();
+    }
+
+    #[test]
+    fn summarize_netguard_has_no_secrets() {
+        use perehod_win::netguard::{ScState, ServiceSnapshot};
+        let snapshot = NetSnapshot {
+            tcp_timestamps_enabled: Some(false),
+            win_divert_services: vec![ServiceSnapshot {
+                name: "WinDivert".to_owned(),
+                state: ScState::Absent,
+            }],
+            hosts_hash: Some("abcdef0123456789".to_owned()),
+            default_route: Some("0.0.0.0/0 via 192.168.1.1".to_owned()),
+            dns_servers: vec!["1.1.1.1".to_owned()],
+        };
+        let summary = summarize_netguard(&snapshot);
+        assert!(summary.contains("timestamps=disabled"));
+        assert!(summary.contains("WinDivert=отсутствует"));
+        assert!(summary.contains("hosts=abcdef012345"));
+        assert!(summary.contains("dns=[1.1.1.1]"));
+    }
+}

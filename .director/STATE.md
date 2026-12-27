@@ -77,9 +77,24 @@ M0 — завершён (T0.1–T0.8 приняты). Дальше M1.
   в T1.6 polling отпечатка сети/таймера (или отдельная задача позже). Замечания: PIPE_SECURITY_SDDL базовый +
   динамический FA; реальный restore/cleanup и session под SYSTEM — ручной смоук.
 
-## В работе
-- T1.6 — `daemon`: служба + `--console`, конфиг, логи, wire всего (исполнитель).
-- T1.7 — `ui`: egui + tray, IPC-клиент (исполнитель).
+- T1.7 `ui` принято: `perehod-ui` — egui/eframe 0.38 (default features → wgpu), трей tray-icon 0.29 (иконка-цвет
+  статуса, меню Открыть/Пауза 30/60/Выкл/Выход, закрытие в трей), IPC-клиент с реконнектом 1→2→5 с, команды
+  (set_mode/set_service/pick_strategy/probe_service/pause/get_state/get_diagnostics/export_report/stop_daemon/
+  telegram.*), `UiModel`, view_model (русские подписи), экраны Статус/Сервисы/Telegram(заглушка M2)/Диагностика/
+  Настройки; dev `--pipe-name`/env `PEREHOD_PIPE_NAME`. 34 теста (28 unit + 6 IPC против PipeServer). Замечания:
+  визуально окно/трей не запускались; файловый лог UI (`%LocalAppData%\Perehod\logs\ui.log`) не реализован (только
+  stderr + журнал на экране); wgpu тяжелее glow — проверить RAM на приёмке; в release `--version` без консоли.
+- T1.6 `daemon` принято (субагент оборвался по ECONNRESET, но код и тесты дописаны; Директор проверил):
+  `perehod-daemon` — служба Windows (`windows-service`, имя `perehod-daemon`, Stop/Shutdown → graceful) +
+  `--console`; dev-флаги `--data-dir`, `--local-data-dir`, `--pipe-name`, `--log-level`; `ConfigStore`
+  (config.json/state.json, атомарная запись, повреждённые → дефолты + notice), логи `tracing` + ротация 5×10 МБ +
+  redaction, `DaemonCore<D,P,X>`/`DaemonShared`, `EventBus` (per-client подписки), IPC-диспетчер всех M1-методов
+  (M2/M3 → NotAvailable), `pick_strategy` в фоне (job_id + события), `probe_service`, `export_report` (zip,
+  redaction), `get_diagnostics`, NetGuard backend (snapshot/restore timestamps + cleanup WinDivert), polling
+  отпечатка сети 15 с, persist state, single instance `Global\PerehodDaemon`, `JobLauncher` поверх `win::job` для
+  `DpiAdapter`, начальное состояние Off/Direct. 38 тестов (31 unit + 2 console_smoke реального процесса +
+  5 ipc_pipeline). Попутно исправлен busy-loop в `crates/win/src/pipe.rs` (level-triggered data_event +
+  регрессионный тест).
 
 ## Сделано в M1 (продолжение)
 - T1.3 `core` принято: `scoring` (формула, evaluate_candidate/rank, probe_pass, flaky), `policy` (decide_route,
