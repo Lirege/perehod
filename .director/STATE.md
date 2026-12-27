@@ -3,7 +3,7 @@
 Обновлено: 2026-12-27
 
 ## Этап
-M0 — бутстрап и спайки (в работе).
+M0 — завершён (T0.1–T0.8 приняты). Дальше M1.
 
 ## Сделано
 - Планирование завершено, план заморожен (`.director/PLAN.md`).
@@ -52,8 +52,17 @@ M0 — бутстрап и спайки (в работе).
   WG endpoint поддержать, AWG/Premium API/new-url — нет; обновление подписки вручную в M2; INCY Desktop как
   внешний прокси не используем.
 
+- T0.6/T0.8 выполнены Директором (субагенты упали: «OpenCode Go is active. Switch to an OpenCode Go model» —
+  лимит модели субагентов; впредь при таком сбое писать самим или просить владельца сменить модель):
+  `docs/architecture.md`, `docs/formats.md`, `docs/testing.md`, `docs/THIRD_PARTY.md`, `assets/seed/engines.json`.
+  Wintun 0.14.1 проверен локально: zip 750 540 B sha256 `07c25618…ef51`, `wintun/bin/amd64/wintun.dll` 427 552 B
+  sha256 `e5da8447…afce`, Prebuilt Binaries License (WireGuard LLC).
+  Пины: zapret 2.0.0 commit `7c8937de…`, sing-box v1.14.11 commit `dd41fd80…`, tg-ws-proxy v1.12.0 commit
+  `3fc8b9ee…`, wintun 0.14.1. M0 завершён — следующий этап M1.
+
 ## Следующий шаг
-- Запустить T0.6 (docs architecture/formats/testing) и T0.8 (THIRD_PARTY + seed feed), затем M1 (T1.1+).
+- M1: запустить T1.1 (`common`: модели, IPC, форматы + тесты), затем T1.3/T1.5 (core), T1.2 (win), T1.4 (dpi),
+  T1.6 (daemon), T1.7 (ui), T1.8 (ctl/install/manual-smoke).
 
 ## Ждём от владельца
 - Пока ничего. Позже: ручные проверки на Билайн/Ростелеком/ТИС Диалог и ввод ключа INCY в UI.

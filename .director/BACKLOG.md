@@ -9,9 +9,9 @@
 | T0.3 | M0 | Spike A: zapret/Flowseal (winws2, пресеты, аргументы, teardown, лицензия) → `docs/research/zapret.md` | T0.1 (файлы) | Готово | принято; pin 2.0.0, схема StrategyProfile, валидатор |
 | T0.4 | M0 | Spike B: INCY-подписка → sing-box → `docs/research/incy.md` | T0.1 (файлы) | Готово | принято; crypt1 декодируется, sing-box v1.14.11, pin/решения |
 | T0.5 | M0 | Spike C: tg-ws-proxy → `docs/research/tg-ws-proxy.md` | T0.1 (файлы) | Готово | принято; v1.12.0, SHA-256, контракт адаптера |
-| T0.6 | M0 | `docs/architecture.md` + `docs/formats.md` + `docs/testing.md` из PLAN | T0.1 | Todo | |
+| T0.6 | M0 | `docs/architecture.md` + `docs/formats.md` + `docs/testing.md` из PLAN | T0.1 | Готово | Директор (субагент упал по лимиту модели); сведено из PLAN/DECISIONS/research |
 | T0.7 | M0 | Seed-профили M1 из пресетов Flowseal (ipset off) | T0.3 | Готово | принято; 8 профилей + SCHEMA-NOTES, сверка с bat 2.0.0 |
-| T0.8 | M0 | `docs/THIRD_PARTY.md` (лицензии и пины движков/списков) | T0.3–T0.5 | Todo | |
+| T0.8 | M0 | `docs/THIRD_PARTY.md` (лицензии и пины движков/списков) + `assets/seed/engines.json` | T0.3–T0.5 | Готово | Директор; wintun 0.14.1 проверен локально, пины 4 движков |
 | T1.1 | M1 | `common`: модели, форматы, IPC-сообщения + тесты | T0.6 | Todo | |
 | T1.2 | M1 | `win`: job supervisor, pipe-сервер, NetGuard, DPAPI, NLM-события | T1.1 | Todo | |
 | T1.3 | M1 | `core`: state machine, policy, classifier, scoring (mock-движки) | T1.1 | Todo | |

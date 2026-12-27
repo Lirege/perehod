@@ -1,0 +1,66 @@
+{
+  "schema_version": 1,
+  "updated_at": "2026-12-27",
+  "engines": [
+    {
+      "id": "zapret",
+      "version": "2.0.0",
+      "url": "https://github.com/Flowseal/zapret-discord-youtube/releases/download/2.0.0/zapret-discord-youtube-2.0.0.zip",
+      "size": 1795254,
+      "sha256": "d684dd566ff286a4c4fc5615e06455058859f01e98142e2853468a9509ac3d70",
+      "license": "MIT (bol-van 2016-2026, Flowseal 2024-2026); bundled WinDivert LGPLv3/GPLv2",
+      "archive": "zip",
+      "archive_root": "zapret-discord-youtube-2.0.0",
+      "install_dir": "engines/zapret/2.0.0",
+      "entry": "bin/winws2.exe",
+      "source": "https://github.com/Flowseal/zapret-discord-youtube",
+      "commit": "7c8937de28e0cf6534e565f2ee3820450018e7f0",
+      "notes": "winws2 + Lua (blobs.lua, zapret-lib.lua, zapret-antidpi.lua и др.), WinDivert, списки. В release zip нет LICENSE.txt — положить рядом копию LICENSE.txt из репозитория (MIT + оговорка WinDivert). При установке ipset-all.txt заменить на 203.0.113.113/32 (none); GameFilter и YouTube WS выключены (profiles/ не используют их)."
+    },
+    {
+      "id": "sing-box",
+      "version": "1.14.11",
+      "url": "https://github.com/SagerNet/sing-box/releases/download/v1.14.11/sing-box-1.14.11-windows-amd64.zip",
+      "size": 31399608,
+      "sha256": "8cccfc8e6c8f1fe5c52095f62140b86c0b507a94b94010db4281b7dec7c27405",
+      "license": "GPL-3.0 + additional clause (no use of name/association)",
+      "archive": "zip",
+      "archive_root": "sing-box-1.14.11-windows-amd64",
+      "install_dir": "engines/sing-box/1.14.11",
+      "entry": "sing-box.exe",
+      "source": "https://github.com/SagerNet/sing-box",
+      "commit": "dd41fd809165ededc39f55d8017713cc7a223b30",
+      "notes": "В архиве sing-box.exe, libcronet.dll, LICENSE (wintun.dll отсутствует — ставится отдельной записью wintun). Сохранить LICENSE рядом; исходники по тегу v1.14.11."
+    },
+    {
+      "id": "wintun",
+      "version": "0.14.1",
+      "url": "https://www.wintun.net/builds/wintun-0.14.1.zip",
+      "size": 750540,
+      "sha256": "07c256185d6ee3652e09fa55c0b673e2624b565e02c4b9091c79ca7d2f24ef51",
+      "license": "Prebuilt Binaries License (WireGuard LLC; см. LICENSE.txt в архиве); исходники GPL-2.0",
+      "archive": "zip",
+      "archive_root": "wintun",
+      "install_dir": "engines/wintun/0.14.1",
+      "entry": "wintun/bin/amd64/wintun.dll",
+      "source": "https://www.wintun.net/",
+      "commit": null,
+      "notes": "Для TUN sing-box (M2): скопировать wintun/bin/amd64/wintun.dll (427552 байт, sha256 e5da8447dc2c320edc0fc52fa01885c103de8c118481f683643cacc3220dafce) рядом с sing-box.exe при установке; LICENSE.txt положить рядом. Официальные подписанные DLL — единственный поддерживаемый способ распространения."
+    },
+    {
+      "id": "tg-ws-proxy",
+      "version": "1.12.0",
+      "url": "https://github.com/Flowseal/tg-ws-proxy/releases/download/v1.12.0/TgWsProxy_windows.exe",
+      "size": 21843941,
+      "sha256": "859575ced24c65fadfa189bef8c75611f3f0a149633e553320434625fa84d67a",
+      "license": "MIT (c) 2026 Flowseal",
+      "archive": "exe",
+      "archive_root": null,
+      "install_dir": "engines/tg-ws-proxy/1.12.0",
+      "entry": "TgWsProxy_windows.exe",
+      "source": "https://github.com/Flowseal/tg-ws-proxy",
+      "commit": "3fc8b9ee984fc36f52d59b2323735dc8d681864d",
+      "notes": "PyInstaller onefile tray-GUI, без CLI/API. Запасной ассет при AV-детекте: TgWsProxy_windows_7_64bit.exe (17833293 байт, sha256 da923b8834e51304cdf70d4bd34da6f6ffad0ed8dfab500c9b3489b42bc55b4a). Сохранить LICENSE (MIT) рядом. Запуск — в пользовательской сессии (WTSQueryUserToken), portable-данные в %LocalAppData%\\Perehod\\tg-ws-proxy\\."
+    }
+  ]
+}

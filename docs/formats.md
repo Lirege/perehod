@@ -1,0 +1,553 @@
+# Perehod — форматы и контракты
+
+Канон форматов данных, файлов, IPC и валидации. Согласовано с `docs/architecture.md`, `.director/DECISIONS.md`,
+`docs/research/*.md` и `assets/seed/profiles/SCHEMA-NOTES.md`. Версии форматов — целые числа; при несовместимом
+изменении поле `*_version`/`schema_version` увеличивается, миграции идемпотентны.
+
+## 1. Пути и версии
+
+| Что | Путь | Примечание |
+|---|---|---|
+| Данные службы | `%ProgramData%\Perehod\` | ACL: SYSTEM + Administrators (без записи для Users) |
+| Конфиг/состояние | `%ProgramData%\Perehod\config.json`, `state.json` | Без секретов |
+| Секреты | `%ProgramData%\Perehod\secrets\subscriptions.bin` | DPAPI machine scope, ACL SYSTEM+Administrators |
+| Движки | `%ProgramData%\Perehod\engines\<id>\<version>\` | Бинари + LICENSE + списки; ASCII-путь |
+| Временные конфиги движков | `%ProgramData%\Perehod\run\` | Удаляются после остановки движка |
+| Списки/пользовательские данные | `%ProgramData%\Perehod\data\lists\` | Переопределения/обновления списков (M3) |
+| Логи службы | `%ProgramData%\Perehod\logs\` | 5×10 МБ, redaction |
+| Отчёты | `%ProgramData%\Perehod\reports\` | zip от `export_report` |
+| Seed (установка) | `assets/seed/` → копируется в `%ProgramData%\Perehod\seed\` | `engines.json`, `services.json`, `profiles/*.json` |
+| Данные tg-ws-proxy | `%LocalAppData%\Perehod\tg-ws-proxy\` | ACL: пользователь + SYSTEM + Administrators; `TgWsProxy_data` |
+| Логи UI | `%LocalAppData%\Perehod\logs\` | UI-процесс |
+| Канал IPC | `\\.\pipe\perehod-daemon-v1` | named pipe, JSON-lines |
+
+Версии схем: `config_version = 1`, `state_version = 1`, `schema_version = 1` (seed/feed), `envelope v = 1`.
+`engines.json` — `schema_version: 1`.
+
+## 2. `ServiceDef` (seed `services.json`)
+
+Файл: `assets/seed/services.json` → `%ProgramData%\Perehod\seed\services.json`.
+Схема: `{ "schema_version": 1, "services": [ServiceDef, ...] }`.
+
+```json
+{
+  "id": "youtube",
+  "title": "YouTube",
+  "enabled_default": true,
+  "domains": ["youtube.com", "youtu.be", "googlevideo.com", "ytimg.com", "ggpht.com"],
+  "ips": [],
+  "ports": [443, 80],
+  "probes": [
+    {"kind": "http", "name": "web", "url": "https://www.youtube.com/", "timeout_ms": 4000},
+    {"kind": "youtube_video", "name": "video", "timeout_ms": 10000, "min_mbps": 2.0}
+  ],
+  "policy": {"prefer": "dpi", "proxy_fallback": true, "protected": false}
+}
+```
+
+Правила:
+- `id`: `[a-z0-9-]+`, уникален; `title` — человекочитаемый (русский/латиница).
+- `domains` — суффиксы доменов без схемы/пути (можно `^dns.google`-нотацию hostlist только в списках, не здесь);
+  `ips` — CIDR (для M2/M3); `ports` — TCP/UDP порты сервиса (для подсказок/списков).
+- `probes`: `kind` ∈ `http | youtube_video | discord_gateway | udp_stun | tcp_connect | dns`;
+  `name` уникален в сервисе; остальные поля зависят от `kind` (см. §4).
+- `policy`: `prefer` ∈ `dpi | proxy` (по умолчанию в M1 у всех `dpi`); `proxy_fallback` — можно ли уводить в VPN
+  при неудаче DPI; `protected: true` — сервис **никогда** не попадает под desync и его пробы обязательны для
+  любой активной стратегии (контрольные).
+- Валидатор: `protected=true` запрещает `prefer:"proxy"` и требует `proxy_fallback=false`; как минимум один
+  protected-сервис с пробой обязателен; `id` и `name` уникальны.
+
+**Seed-сервисы M1:**
+
+| id | title | protected | domains / url проб | probes |
+|---|---|---|---|---|
+| `youtube` | YouTube | нет | `youtube.com`, `youtu.be`, `googlevideo.com`, `ytimg.com`, `ggpht.com` | `http https://www.youtube.com/` 4000 мс; `youtube_video` 10000 мс `min_mbps: 2.0` |
+| `discord` | Discord | нет | `discord.com`, `discord.gg`, `discord.media`, `discordapp.net` | `discord_gateway https://discord.com/api/v9/gateway` 4000 мс; `udp_stun stun.l.google.com:19302` 3000 мс (голос — L7-профиль Discord Voice) |
+| `opencode` | OpenCode | **да** | `opencode.ai` | `http https://opencode.ai/` 5000 мс |
+| `github` | GitHub | **да** | `github.com`, `api.github.com`, `raw.githubusercontent.com` | `http https://github.com/` 5000 мс |
+| `yandex` | Яндекс | **да** | `yandex.ru`, `ya.ru` | `http https://ya.ru/` 5000 мс |
+| `gosuslugi` | Госуслуги | **да** | `gosuslugi.ru` | `http https://www.gosuslugi.ru/` 5000 мс |
+| `steam` | Steam | **да** | `steampowered.com`, `steamcommunity.com` | `http https://store.steampowered.com/` 5000 мс |
+
+Примечание: `discord_gateway` — GET `https://discord.com/api/v9/gateway` (+ опционально WSS-апгрейд); реализуется
+в T1.5. `enabled_default`: youtube/discord — `true`, protected — `true` (они всегда проверяются, но не
+«обходятся»), остальные — по мере курирования (M3).
+
+## 3. `StrategyProfile` и компилятор winws2
+
+Файлы: `assets/seed/profiles/<id>.json` (8 шт., M1). В feed M3 — те же файлы с подписью; `raw_args` в feed
+запрещён. Движок: Flowseal zapret-discord-youtube **2.0.0** (`winws2.exe` + Lua).
+
+### 3.1 Схема JSON
+
+```json
+{
+  "id": "general",
+  "engine": "winws2",
+  "title": "General: fake QUIC и split TLS (hostlist)",
+  "for_services": ["youtube", "discord", "general"],
+  "isp_hints": [],
+  "capture": {
+    "tcp_out": [80, 443, 2053, 2083, 2087, 2096, 8443],
+    "udp_out": [443, [19294, 19344], [50000, 50100]]
+  },
+  "filters": [
+    {
+      "proto": "udp",
+      "ports": [443],
+      "hostlist": ["lists/list-general.txt"],
+      "hostlist_domains": null,
+      "hostlist_exclude": ["lists/list-exclude.txt"],
+      "filter_l7": null,
+      "ipset": null,
+      "payload": ["quic_initial"],
+      "desync": [
+        { "type": "fake", "opts": { "blob": "quic_google", "repeats": 6 } }
+      ]
+    },
+    {
+      "proto": "udp",
+      "ports": [[19294, 19344], [50000, 50100]],
+      "hostlist": null,
+      "hostlist_domains": null,
+      "hostlist_exclude": null,
+      "filter_l7": ["discord", "stun"],
+      "ipset": null,
+      "payload": ["discord_ip_discovery", "stun"],
+      "desync": [
+        { "type": "fake", "opts": { "blob": "ACTIVE_DISCORD", "repeats": 6 } }
+      ]
+    },
+    {
+      "proto": "tcp",
+      "ports": [80, 443],
+      "hostlist": ["lists/list-general.txt"],
+      "hostlist_domains": null,
+      "hostlist_exclude": ["lists/list-exclude.txt"],
+      "filter_l7": null,
+      "ipset": null,
+      "payload": ["tls_client_hello"],
+      "desync": [
+        { "type": "fake", "opts": { "blob": "tls_google", "tcp_ts": -600000, "repeats": 6 } },
+        { "type": "fake", "payload": ["http_req"], "opts": { "blob": "tls_sferum", "tcp_ts": -600000, "repeats": 6 } }
+      ]
+    }
+  ],
+  "raw_args": null
+}
+```
+
+Поля:
+- `id` (= имя файла без `.json`), `engine` всегда `"winws2"`, `title`, `for_services` (подмножество id сервисов +
+  `general`), `isp_hints` (подсказки ISP, `[]` пока нет проверенных), `raw_args` всегда `null`.
+- `capture.tcp_out`/`capture.udp_out`: массив элементов «порт» (число 1..65535) или «диапазон» `[lo, hi]`.
+  Обязан совпадать с union `filters[].ports` (валидатор сверяет; компилятор может считать union сам).
+- `filters[]`:
+  - `proto`: `"tcp" | "udp"`.
+  - `ports`: та же нотация (`число | [lo, hi]`), непусто.
+  - `hostlist`: массив путей относительно корня движка (`lists/...`) или `null`; `hostlist_domains`: массив доменов
+    или `null`; `hostlist_exclude`: массив путей или `null`; `filter_l7`: массив из whitelist
+    `http|tls|quic|wireguard|dht|discord|stun|unknown` или `null`; `ipset`: **всегда `null`** (в M1/M2 не
+    поддерживается; ненулевое — ошибка валидации).
+  - `payload`: непустой массив из `tls_client_hello | http_req | quic_initial | discord_ip_discovery | stun |
+    unknown | known | all` (для seed-профилей — без `all`).
+  - `out_range` / `in_range` (опционально, отсутствуют в seed-профилях): строка в синтаксисе winws2
+    (`-n2|-n3|-n4|...`, `-s1`, `x`, `a`); если заданы — выводятся явно перед шагами.
+  - `desync[]`: упорядоченные шаги `{ "type": <whitelisted>, "payload"?: [...], "out_range"?: "...",
+    "in_range"?: "...", "opts": { ... } }`. Step-level `payload`/`out_range`/`in_range` действуют на этот шаг
+    (и до следующего переопределения в порядке вывода; в seed-профилях payload повторяется на каждом шаге фазы).
+- `opts`: JSON-объект; значения: число (включая отрицательные), строка, boolean `true` (флаг без `=value`),
+  массив скаляров (через запятую), вложенных объектов нет. `false`/`null` не выводятся.
+
+### 3.2 Компиляция в argv
+
+Вход: путь `<engine>\` (например `C:\ProgramData\Perehod\engines\zapret\2.0.0`), профиль, флаги (завсегда
+`with_protected_exclude = true`). cwd процесса = `<engine>\bin`. Аргументы передаются массивом (без shell).
+
+1. **Глобальный префикс (до первого профиля):**
+   - `--wf-tcp-out=<union tcp_out>` и `--wf-udp-out=<union udp_out>` (диапазоны `lo-hi`, через запятую, по
+     возрастанию; только если union непуст). Синтаксис 1.x (`--wf-tcp/--wf-udp`) не используется.
+   - Если в любом `opts` (в полях `blob` или `pattern`) встречается `zero4` → `--blob=zero4:0x00000000`
+     (один раз, до `--lua-init`).
+   - `--lua-init=@<engine>\lua\blobs.lua` → `--lua-init=@<engine>\lua\zapret-lib.lua` →
+     `--lua-init=@<engine>\lua\zapret-antidpi.lua` (строго в этом порядке; версии EXE и Lua — из одного релиза,
+     `NFQWS2_COMPAT_VER=6`). `wssize*`/`quic-upgrade.lua` не подключаются (YouTube WS выключен, ALT4 не в seed).
+2. **Для каждого фильтра** (в порядке `filters[]`):
+   - `--name=<id>` (уникальное ASCII-имя внутри профиля; компилятор генерирует `<profile-id>-<n>` или
+     семантическое `Domain_Quic`/`Discord_Voice`/… — без пробелов/кавычек; допускается `--new=<name>`).
+   - `--filter-tcp=<ports>` или `--filter-udp=<ports>`.
+   - `--filter-l7=<список>` если `filter_l7` не null.
+   - `--hostlist=<engine>\<path>` для каждого элемента `hostlist`; `--hostlist-domains=<d1,d2,...>` если
+     `hostlist_domains`; `--hostlist-exclude=<engine>\<path>` для каждого `hostlist_exclude`.
+   - Для фильтров с `hostlist` или `hostlist_domains` **компилятор добавляет**
+     `--hostlist-exclude=<engine>\lists\protected-exclude.txt` (Perehod-файл с protected-доменами; валидатор
+     проверяет его наличие при установке движка). Шаблоны `--template`/`--import` не выводятся.
+   - `--ipset`, `--ipset-exclude` **не выводятся никогда** (ipset off).
+   - `--payload=<a,b>` (всегда явно; из фильтра или шага) → `--out-range=<...>` (если задан; для `payload=all`
+     обязателен) → `--in-range=<...>` (если задан).
+   - Для каждого шага `desync[]` по порядку: при смене step-level `payload`/`out_range`/`in_range` выводится
+     соответствующая опция; затем `--lua-desync=<type>[:<k>=<v>|:<flag>]...`:
+     - `opts` в порядке ключей JSON: скаляр → `:k=v`; `true` → `:k`; массив → `:k=v1,v2,...`;
+     - `blob`/`seqovl_pattern`/`pattern` (у `udplen`) — имя blob из whitelist;
+     - `tls_mod` — значение с запятыми и внутренним `=` (например `rnd,dupsid,sni=www.google.com`).
+   - Профиль завершается `--new` (между/после профилей; последний `--new` допустим).
+3. **Whitelisted `type` desync:** `fake`, `multisplit`, `multidisorder`, `fakedsplit`, `fakeddisorder`,
+   `hostfakesplit`, `udplen`, `syndata`, `send`, `drop`, `rst`, `quic_upgrade` (последний — только если появится
+   явная поддержка `quic-upgrade.lua`; в seed не используется). `wssize*` запрещены в M1.
+4. **Whitelisted `opts`-ключи** (значения по типам): `blob`, `seqovl_pattern`, `pattern`, `host`, `tls_mod`
+   (строки); `repeats` (1..12), `seqovl` (1..65535), `tcp_seq`, `tcp_ack`, `tcp_ts`, `increment` (целые),
+   `min`, `max` (целые 1..65535); `pos` (число или массив чисел/маркеров из whitelist: `host`, `endhost`, `midhost`,
+   `midsld`, `sld+N`, `endhost-N`, `midsld±N`, где N 0..64); `ip_id` ∈ `seq|rnd|zero|none`; `dir` ∈ `in|out`;
+   boolean-флаги `nofake4` (и `nofake1..4` при необходимости), `tcp_ts_up`. Неизвестный ключ/тип → ошибка
+   валидации.
+5. **Blob-имена**: имена из `lua/blobs.lua` релиза 2.0.0 (`quic_google`, `quic_google2`, `quic_google3`,
+   `ACTIVE_DISCORD`, `ACTIVE_GAME`, `tls_google`, `tls_google2`, `tls_google3`, `tls_sferum`, `tls_4pda`, `stun`,
+   `stun2`, `quic_4pda`, `quic_5ka`, `quic_lemana`, `quic_rutube`, `quic_steam_*`, `tls_steam_*`, `tls_teamspeak`
+   и т.п. — точный список из `blobs.lua`) + встроенные `fake_default_tls`, `fake_default_http` + специальный
+   `zero4` (только вместе с глобальным `--blob=zero4:0x00000000`). `quic_upgrade`-специфичные имена не в whitelist.
+
+**Пример argv (seed `general.json`, cwd `...\2.0.0\bin`, фрагмент):**
+
+```
+winws2.exe
+  --wf-tcp-out=80,443,2053,2083,2087,2096,8443
+  --wf-udp-out=443,19294-19344,50000-50100
+  --lua-init=@C:\ProgramData\Perehod\engines\zapret\2.0.0\lua\blobs.lua
+  --lua-init=@C:\ProgramData\Perehod\engines\zapret\2.0.0\lua\zapret-lib.lua
+  --lua-init=@C:\ProgramData\Perehod\engines\zapret\2.0.0\lua\zapret-antidpi.lua
+  --name=general-1 --filter-udp=443
+    --hostlist=C:\ProgramData\Perehod\engines\zapret\2.0.0\lists\list-general.txt
+    --hostlist-exclude=C:\ProgramData\Perehod\engines\zapret\2.0.0\lists\list-exclude.txt
+    --hostlist-exclude=C:\ProgramData\Perehod\engines\zapret\2.0.0\lists\protected-exclude.txt
+    --payload=quic_initial --lua-desync=fake:blob=quic_google:repeats=6
+  --new
+  ...
+```
+
+### 3.3 Валидатор профиля
+
+Ошибка (не Warning) при любом из:
+- `id` не совпадает с именем файла / не `[a-z0-9-]+`; `engine != "winws2"`; `raw_args != null` в feed/M1;
+  `filters` пуст; `for_services` пуст или содержит неизвестный id.
+- `capture` не совпадает с union `filters[].ports`; порт вне 1..65535; диапазон `lo > hi`; пустой `capture` при
+  непустых фильтрах.
+- `ipset != null`; любой `--ipset`/`--ipset-exclude` в профиле (поля нет вообще — только `null`).
+- Фильтр без `hostlist` и без `hostlist_domains`, **кроме** whitelisted Discord Voice: `proto=udp`,
+  `ports == [[19294,19344],[50000,50100]]`, `filter_l7 == ["discord","stun"]`, `hostlist/hostlist_domains/hostlist_exclude`
+  null, `ipset` null, `payload == ["discord_ip_discovery","stun"]`.
+- Protected-домены (opencode.ai, github.com, api.github.com, raw.githubusercontent.com, yandex.ru, ya.ru,
+  gosuslugi.ru, steampowered.com, steamcommunity.com) встречаются во включающих `hostlist` (эффективное содержимое
+  файла с учётом `^`/`!`-префиксов) или в `hostlist_domains`; либо в профиле отсутствует
+  `hostlist_exclude`-ссылка на `lists/list-exclude.txt` у hostlist-фильтра (компилятор всё равно добавит
+  protected-exclude, но seed-профили обязаны иметь базовый exclude).
+- Неизвестный `type`/`opts`-ключ/blob/транспорт; `repeats` вне 1..12; `seqovl` вне 1..65535; `pos` вне whitelist;
+  `payload` пуст или содержит неизвестный тип; `payload=all` без `out_range` (для широких профилей; в M1/M2
+  запрещён и сам `payload=all`).
+- Пути `hostlist`/`hostlist_exclude` с `..`, абсолютные, с `:`/`%`/`#`/кавычками/переводом строки, не `lists/*.txt`,
+  не существуют в `engines\zapret\<ver>\`; ссылки на `lua`/`bin` в списках.
+- Значения `opts` с `:`/`@`/`%`/`#`/`"`/пробелом/переводом строки (кроме `tls_mod`, где разрешены `,` и `=`; regex
+  безопасного значения `^[A-Za-z0-9_.+,=:/\-]+$` для `tls_mod`, для остальных — без `:` и `=`); `host` только
+  `[A-Za-z0-9.-]+`.
+- Суммарная длина собранного argv > 30000 символов (лимит Windows ~32767) или число фильтров > 32.
+- `lua-init`-файлы/`winws2.exe` отсутствуют в движке (проверка при компиляции на машине).
+
+## 4. Пробы, health, scoring
+
+```rust
+enum ProbeKind { Http, YoutubeVideo, DiscordGateway, UdpStun, TcpConnect, Dns }
+enum ProbeClass { Dns, TcpReset, Timeout, Tls, Http, Throttled, Udp, Engine }
+enum ProbeResult {
+    Ok { latency_ms: u32, mbps: Option<f32> },
+    Fail { class: ProbeClass, latency_ms: u32 },
+    Unknown,
+}
+```
+
+- `http`: TLS-хендшейк + HTTP GET, успех — статус ≤ 499; `url`, `timeout_ms` (по умолчанию connect 3 с,
+  total 8 с; из `ServiceDef.probes[].timeout_ms`).
+- `youtube_video`: получить `videoplayback` URL тестового ролика и скачать Range 2 МиБ; `pass ≥ 2.0 Мбит/с`,
+  `degraded 0.5–2.0`, `fail < 0.5`/таймаут; `mbps` в `Ok`. `min_mbps` по умолчанию 2.0.
+- `discord_gateway`: GET `https://discord.com/api/v9/gateway` (+ опционально WSS-апгрейд).
+- `udp_stun`: STUN Binding Request/Response (`stun.l.google.com:19302`), класс `Udp` при провале.
+- `tcp_connect`: TCP-connect ≤ 3 с; `dns`: внутренний резолв.
+- Пробы без переиспользования соединений; в `cargo test` сеть не используется (mock/ignored).
+- Классификация провала: `Dns` (ошибка резолва), `TcpReset` (RST), `Timeout`, `Tls` (ошибка хендшейка),
+  `Http` (статус ≥ 500/неожиданный), `Throttled` (скорость ниже порога/деградация), `Udp` (STUN нет ответа),
+  `Engine` (движок не готов/умер).
+
+Health: период 45 с (лёгкие пробы активных целей + контрольные), `youtube_video` — каждый 3-й цикл. Провал →
+немедленный ретрай (1 раз) → классификация → действие (ре-подбор, proxy-фолбэк если `proxy_fallback`, Direct).
+2 провала контроля подряд → немедленный откат стратегии + SafeMode-проверка Direct.
+
+Scoring кандидата: 3 прогона; допуск — все целевые и все контрольные зелёные; `score = 0.5·pass_rate +
+0.3·min(1, mbps/10) + 0.2·(1 − min(1, latency_ms/1000))`, где `pass_rate` — доля успешных целевых проб,
+`mbps` — измеренная скорость (0 если нет), `latency_ms` — средняя задержка успешных проб. «Моргающие» (провал
+в одном из 3) не выигрывают. 2 провала подряд на цели → стратегия «плохая для этой сети».
+
+## 5. `config.json` и `state.json`
+
+`%ProgramData%\Perehod\config.json` (без секретов):
+
+```json
+{
+  "config_version": 1,
+  "mode": "auto",
+  "services": {
+    "youtube": {"enabled": true, "route": "auto"},
+    "discord": {"enabled": true, "route": "auto"},
+    "opencode": {"enabled": true, "route": "direct"}
+  },
+  "quic_policy": "fake",
+  "paused_until": null,
+  "telegram": {"enabled": false, "port": 1443},
+  "subscription": {"configured": false, "display_name": null, "masked_source": null},
+  "autostart_ui": false,
+  "dev": {"engine_root_override": null, "console": false}
+}
+```
+- `mode` ∈ `auto | dpi | off`; `route` сервиса ∈ `auto | dpi | vpn | direct | telegram`;
+  `quic_policy` ∈ `fake | block_udp443` (M1: `fake`);
+- `subscription` — только метаданные (факт наличия, имя, маска), сам секрет — в §7.
+- `dev.engine_root_override` — путь для разработки (вместо `%ProgramData%\Perehod\engines`).
+- Миграции: по `config_version` (пока 1); неизвестные поля сохраняются/игнорируются с предупреждением.
+
+`state.json` (персистентное состояние между запусками; runtime-состояние — в памяти):
+
+```json
+{
+  "state_version": 1,
+  "last_mode": "off",
+  "network": {
+    "fingerprint": "gw-oui:aa-bb-cc|subnet:192.168.1.0/24|dns:1.1.1.1,8.8.8.8|mtu:1500",
+    "history": {
+      "youtube": {"best_strategy": "general", "bad_strategies": ["general-simple-fake"]}
+    }
+  },
+  "subscription": {"updated_at": "2026-12-27T10:00:00Z", "servers_count": 0},
+  "telegram": {"secret_configured": false, "port": 1443}
+}
+```
+- `network.fingerprint` — OUI шлюза + подсеть + DNS + MTU (хэш/строка); `history` — по отпечатку сети.
+- `safe_mode`/`paused` — только runtime (`CoreState`), не персистентны (после рестарта — Off/Direct + проверка
+  чистоты NetGuard'ом).
+
+## 6. Seed/feed движков (`engines.json`)
+
+Файл: `assets/seed/engines.json` (`schema_version: 1`, `updated_at: YYYY-MM-DD`, `engines: [...]`).
+
+| Поле | Тип | Обязательное | Описание |
+|---|---|---|---|
+| `id` | string | да | `zapret`, `sing-box`, `wintun`, `tg-ws-proxy` |
+| `version` | string | да | SemVer/тег без `v` (`2.0.0`, `1.14.11`, `0.14.1`, `1.12.0`) |
+| `url` | string | да | Pinned HTTPS URL загрузки |
+| `size` | u64 | да | Точный размер файла в байтах |
+| `sha256` | string | да | hex нижнего регистра, 64 символа |
+| `license` | string | да | Краткая лицензия |
+| `archive` | string | да | `zip` или `exe` (сырой бинарь) |
+| `archive_root` | string\|null | да | Верхняя папка внутри архива (для `exe` — `null`) |
+| `install_dir` | string | да | Относительно `%ProgramData%\Perehod\` (`engines/<id>/<version>`) |
+| `entry` | string | да | Относительный путь точки входа внутри `install_dir` |
+| `source` | string | да | Репозиторий/сайт-источник |
+| `commit` | string\|null | да | Commit тега (если есть) |
+| `notes` | string | нет | Примечания/оговорки |
+
+Установка движка (`engines::install`): скачать во временный файл → сверить `size` и `sha256` (несовпадение →
+`HashMismatch`, удалить temp) → распаковать `zip` с защитой от path traversal в `engines\<id>\<version>\`
+(`archive_root` отбрасывается; для `exe` — положить файл как `entry`) → положить `LICENSE` рядом → для `zapret`
+выставить `lists/ipset-all.txt` = `203.0.113.113/32` и сгенерировать `lists/protected-exclude.txt`; для `wintun`
+в M2 — скопировать `wintun.dll` из `engines\wintun\0.14.1\wintun\bin\amd64\wintun.dll` рядом с `sing-box.exe`.
+Идемпотентно: если файл уже есть и совпал SHA-256 — не скачивать.
+
+## 7. Подписка INCY и sing-box
+
+### 7.1 Вход (`SubscriptionInput`) и результат (`SubscriptionView`)
+
+```rust
+#[derive(Serialize, Deserialize)]
+#[serde(tag = "kind", content = "value", rename_all = "snake_case")]
+pub enum SubscriptionInput {
+    SubscriptionUrl(String), // https://host/path?token=…
+    IncyKey(String),         // incy://crypt1/… | incy://add/… | incy://import/…
+    Links(Vec<String>),      // vless://, vmess://, trojan://, ss://, hysteria2://, …
+    SingBoxJson(String),     // JSON sing-box (outbounds/endpoints)
+}
+
+pub struct SubscriptionView {
+    pub id: String,                    // стабильный id (не содержит секрета; напр. sha256(host)[..8] + счётчик)
+    pub display_name: String,          // из crypt1.n / profile-title / profile-name / host
+    pub masked_source: String,         // "https://sub.example.com/••••" | "incy://crypt1/••••" | "vless://••••@host:443"
+    pub source_kind: SourceKind,       // SubscriptionUrl | Crypt1 | Links | SingBoxJson
+    pub imported_via_crypt1: bool,
+    pub hide_url: bool,
+    pub servers: Vec<ServerView>,      // name, protocol, transport, security, tag — БЕЗ uuid/паролей
+    pub servers_count: usize,
+    pub skipped: Vec<SkippedServer>,   // { index, name?, reason: SkippedReason }
+    pub update_interval_hours: Option<u32>,
+    pub userinfo: Option<SubscriptionUserInfo>, // upload/download/total/expire (не секрет)
+    pub updated_at: Option<String>,    // RFC3339 UTC
+}
+```
+`SkippedReason`: `UnsupportedTransport{name}` (`xhttp`, `kcp`, …), `UnsupportedProtocol{name}` (`ssr`, `tuic`,
+`hysteria`), `UnsupportedTlsOption{name}` (`ech`, `vcn`, `fm`, `spx`), `AmneziaWg`, `FullXrayConfigUnsupported`,
+`MalformedLink`, `HwidRequired`, `TooManyServers`.
+Правило: частичный успех — битые/неподдерживаемые серверы в `skipped[]`, остальные импортируются; если
+поддерживаемых 0 — ошибка `NoSupportedServers`.
+
+### 7.2 Ошибки (`SubscriptionError`)
+
+`EmptyInput`, `InvalidScheme`, `UnsupportedDeepLink{action}`, `UnsupportedCryptScheme{host}`,
+`Crypt1Malformed{reason}`, `Crypt1AuthFailed`, `Crypt1PayloadInvalid{reason}`, `UrlInvalid`, `InsecureScheme`,
+`TooLarge{limit}`, `HttpTimeout`, `HttpTransport`, `HttpStatus{status}`, `SubscriptionGone` (404/410),
+`BodyDecode{reason}`, `JsonInvalid{reason}`, `NoSupportedServers`, `HwidRequired`, `Storage`, `Dpapi`,
+`UnsupportedInput`. `Display` — безопасный текст без URL/токенов/payload; для UI — русские сообщения; для логов —
+код + безопасные детали (хост, статус).
+
+### 7.3 Декодер `incy://crypt1/`
+
+- Wire: `incy://crypt1/<base64url_nopad(iv(12) || ct || tag(16))>`; хвостовые `/` снимаются; минимум 29 байт
+  (иначе `Crypt1Malformed{short}`); префикс строго `incy://crypt1/` (регистрозависим).
+- KDF: `seed = b"incy" + b"deep" + b"crypt1" + b"v2026.06" + A[1024..1056] + B[2048..2080]` (86 байт),
+  `K1 = SHA-256(seed)`; `fingerprint = SHA-256(K1) = b6bf708471cc90043232967660aade86a50b4e57929db2e53c5fa34db624c08c`.
+  Ассеты `incy_assets_a.bin` (`29047e8c…d8f7`) и `incy_assets_b.bin` (`0cc7e650…10ec`) из incy-link-encoder
+  v1.3.0; в коде хранить только нужные 64 байта/seed + fingerprint (проверка fingerprint в тесте/при старте).
+- Шифр: AES-256-GCM (IV 12, tag 16, AAD пусто). Plaintext — UTF-8 JSON: `{"url":"https://…","v":1}` и
+  опционально `"n":"<имя ≤128>"`. `v` при наличии обязан быть `1` (`Crypt1PayloadInvalid{v}`). `url` — абсолютный
+  `https://`, без `user:pass@`, без управляющих символов, не `incy://`; иначе `Crypt1PayloadInvalid`/`UrlInvalid`.
+- Реестр схем (`SCHEMES`): `crypt1` сейчас; неизвестная `incy://cryptN/…` → `UnsupportedCryptScheme`.
+- `incy://add/<url>` / `incy://import/<url>`: принять только http(s)-URL (иначе `UnsupportedDeepLink{action}`);
+  прочие deep links (`connect`, `open`, `routing`, `autorouting`, `onadd`, …) → `UnsupportedDeepLink`.
+- Pinned тест-вектор (incy-link-encoder `test/index.test.ts`):
+  IV `000102030405060708090a0b`, URL `https://sub.example.com/test-vector` →
+  `incy://crypt1/AAECAwQFBgcICQoLNyIQL3rDwRZqnyoD8pGKSLXP6o8NdSXQVSSALNbbUyIr__tWGFUexdIfKvvmDnuDGbmBvuppfNef6aKNZUwOm4c-Sg`.
+
+### 7.4 HTTP-клиент подписки
+
+- Только HTTPS; редиректы ≤ 5, каждый target — https, без downgrade; `user:pass@` запрещён.
+- Таймауты: connect ≤ 10 с, total ≤ 20 с; размер тела ≤ 4 МиБ (ранний обрыв), серверов ≤ 500.
+- Заголовки запроса (INCY-совместимые): `User-Agent: INCY/<ver>/Windows`, `x-client: INCY`, `Accept: */*`,
+  `Accept-Encoding: gzip`, `Accept-Language: ru-RU`. `x-hwid`/`X-Device-ID` **не отправляются** по умолчанию;
+  при 403/401 или явном требовании — `HwidRequired` (владелец решает сам; HWID INCY-клиента не использовать).
+- Ответ: заголовки `profile-title`, `profile-description`, `profile-update-interval`, `subscription-userinfo`,
+  `hide-url`, `new-url`/`new-domain` (M2: игнорировать с предупреждением); тело — base64/plain ссылки, JSON-массив
+  или одиночный Xray (`inbounds`+`outbounds`), объект `outbounds`, mixed со спецстроками/`#`-метаданными, сырой
+  WG/AmneziaWG `.conf`. Шифрованные/неизвестные форматы → `BodyDecode`/`JsonInvalid`.
+- Обновление в M2 — вручную (`proxy.refresh_subscription`); при ошибке прежний список серверов не затирается;
+  `404/410` → `SubscriptionGone`.
+
+### 7.5 Маппинг в outbounds sing-box 1.14.11
+
+Транспорты: `tcp` (нет `transport`), `ws`, `http` (h2), `quic`, `grpc`, `httpupgrade`; `xhttp`/`splithttp`/`kcp` →
+`SkippedServer{UnsupportedTransport}`.
+uTLS (`tls.utls.fingerprint`): точные `chrome|firefox|edge|safari|360|qq|ios|android|random|randomized`; Xray-значения:
+`hellochrome_*→chrome`, `hellofirefox_*→firefox`, `helloios_*→ios`, `helloedge_*→edge`, `hellosafari_*→safari`,
+`hello360_*→360`, `helloqq_*→qq`, `hellogolang→utls disabled` (или `randomized`), `unsafe→disabled`, прочее →
+`chrome` + предупреждение.
+TLS: `security=none` — без `tls`; `tls` — `tls.enabled=true, server_name=sni, alpn[]`, utls; `reality` — плюс
+`tls.reality{enabled,public_key=pbk,short_id=sid}` (`spx` игнорируется с предупреждением). `insecure=1` — только
+Hysteria2 (`tls.insecure:true`). Пины (`pcs`/`pinSHA256`) → `tls.certificate_public_key_sha256` в standard base64
+(пересчитать при необходимости; семантика Xray-cert vs SPKI — проверить в M2); ECH/`vcn`/`fm` → игнорировать с
+предупреждением.
+
+| Протокол | Outbound |
+|---|---|
+| VLESS | `{type:"vless",server,server_port,uuid,flow?,tls?,transport?}` |
+| VMess | `{type:"vmess",server,server_port,uuid,security:"auto"\|…,alter_id,tls?,transport?}` (`net`: tcp/ws/grpc/h2→http/quic; kcp/xhttp — skip) |
+| Trojan | `{type:"trojan",server,server_port,password,tls?,transport?}` (TLS по умолчанию) |
+| Shadowsocks | `{type:"shadowsocks",server,server_port,method,password,plugin?}` (только `obfs-local`/`v2ray-plugin`) |
+| Hysteria2 | `{type:"hysteria2",server,server_port?,server_ports?,password,tls,obfs?{type,password},up_mbps?,down_mbps?,hop_interval?}` |
+| SOCKS5 | `{type:"socks",server,server_port,version:"5",username?,password?}` |
+| HTTP-proxy | `{type:"http",server,server_port,username?,password?,tls?}` (только при `@` в URL) |
+| WireGuard | **`endpoints[]`**: `{type:"wireguard",tag,address[],private_key,mtu,peers:[{address,port,public_key,pre_shared_key?,allowed_ips:["0.0.0.0/0","::/0"],reserved[]?,persistent_keepalive_interval?}]}` |
+| AmneziaWG | `SkippedServer{AmneziaWg}` |
+| ssr/TUIC/Hysteria1 | `SkippedServer{UnsupportedProtocol}` |
+| full Xray config | `SkippedServer{FullXrayConfigUnsupported}` |
+
+Теги: `srv-<NNN>` (уникальные); display-name хранится отдельно в `ServerView.name`. Полный конфиг sing-box
+(шаблон M2): `log`, `dns` (`https` DoH + `local`, `domain_resolver`), `inbounds` (`tun`: `interface_name
+"perehod-tun"`, `address`, `mtu 1500`, `auto_route`, `strict_route`, `stack:"system"`, `dns_mode:"hijack"`; `mixed`
+127.0.0.1 для диагностики), `outbounds`/`endpoints` + `direct`, `route` (`auto_detect_interface:true`,
+`default_domain_resolver`, `rules`: DPI-цели/protected/RU → `direct`, proxy-цели → `srv-*`/endpoints, `final`).
+Перед запуском — `sing-box check`.
+
+### 7.6 DPAPI-хранилище секретов
+
+Файл: `%ProgramData%\Perehod\secrets\subscriptions.bin` (ACL SYSTEM+Administrators). Формат:
+`magic "PRHD" | версия u16 = 1 | count u16 | записи [id_len u16, id utf8, blob_len u32, dpapi_blob]`.
+DPAPI: `CryptProtectData` с `CRYPTPROTECT_LOCAL_MACHINE | CRYPTPROTECT_UI_FORBIDDEN` (machine scope); при
+необходимости `CRYPTPROTECT_AUDIT`. Внутри blob — JSON: `{source_kind, url?, crypt_name?, servers:[ProxyServer…]}`
+(секреты: URL подписки, uuid, пароли, private_key). Ошибка расшифровки → запись помечается повреждённой, UI
+просит вставить ключ заново; падений нет. Маска UI — `https://host/••••`, `incy://crypt1/••••`,
+`vless://••••@host:port`.
+
+## 8. Telegram (tg-ws-proxy 1.12.0)
+
+- Seed-запись — в `assets/seed/engines.json` (`id: tg-ws-proxy`); установка в
+  `engines\tg-ws-proxy\1.12.0\TgWsProxy_windows.exe` + `LICENSE`.
+- Данные: `%LocalAppData%\Perehod\tg-ws-proxy\TgWsProxy_data\` (ACL: пользователь, SYSTEM, Administrators):
+  `config.json`, `proxy.log`, `.first_run_done_mtproto`, `.ipv6_warned`; `secret` — постоянный, хранится в DPAPI
+  (`secrets/tg-ws-proxy.bin`), 32 hex-символа (`[u8;16]` hex).
+- `config.json` tg-ws-proxy (все ключи явно; значения по умолчанию): `host:"127.0.0.1"`, `port:1443`,
+  `secret:"<32hex>"`, `dc_ip:["2:149.154.167.220","4:149.154.167.220"]`, `verbose:false`, `check_updates:false`,
+  `log_max_mb:5`, `buf_kb:256`, `pool_size:4`, `cfproxy:true`, `h2:true`, `cfproxy_user_domain_enabled:false`,
+  `cfproxy_user_domain:[]`, `cfproxy_worker_enabled:false`, `cfproxy_worker_domain:[]`, `force_test_dc:false`,
+  `no_secure:false`, `appearance:"auto"`, `language:"ru"`, `autostart:false`.
+- Ссылка: `tg://proxy?server=127.0.0.1&port=<port>&secret=dd<32hex>`. Вычисляется из конфига; в лог/отчёт не пишется.
+- `TelegramConfig { install_dir, data_dir, host, port, secret_ref, options }`;
+  `TelegramBridgeState = Stopped | Starting | Running { pid, port } | Degraded { reason } | Stopping | Failed { reason }`.
+- Ошибки адаптера: `EngineNotInstalled`, `HashMismatch`, `ConfigWriteFailed`, `PortBusy`, `AlreadyRunning`,
+  `SessionUnavailable`, `StartTimeout`, `ProcessExited { code, log_tail_redacted }`, `StopTimeout`.
+- Запуск: в пользовательской сессии (`WTSQueryUserToken`+`CreateProcessAsUser`), `CREATE_NO_WINDOW`, cwd =
+  `install_dir`, аргумент `--portable` (или наличие `TgWsProxy_data`). Готовность: процесс жив + TCP-connect
+  `127.0.0.1:<port>` ≤ 8–10 с + `Listening on` в `proxy.log`. Watchdog 15–30 с; рестарты с backoff (1/2/5/10 с,
+  ≤ 5 за 5 мин), затем `Failed`.
+- Teardown (идемпотентно): снять watchdog → kill процесса (проверить, что путь = наш exe) → ждать ≤ 3–5 с →
+  проверить порт/процессы → удалить протухший `<pid>.lock`; `TgWsProxy_data` при обычной остановке оставить
+  (секрет/быстрый рестарт), при деинсталляции/смене версии — удалить каталог целиком.
+
+## 9. IPC (`\\.\pipe\perehod-daemon-v1`)
+
+- Транспорт: named pipe, ACL: SYSTEM, Administrators, интерактивные пользователи (rw); при подключении — проверка
+  целостности клиента/сессии по возможности; сообщения — JSON-lines UTF-8, ≤ 1 МиБ.
+- Конверт: `{"v":1,"id":"<uuid/строка>","kind":"cmd"|"resp"|"evt","method":"<имя>","params":{...}}`.
+  `resp`: `params: {"ok": true, "result": {...}}` или `{"ok": false, "error": {"code":"<ErrorCode>","message":"..."}}`.
+- Методы (★ — M1, ☆ — M2, ◇ — M3):
+
+| Метод | Params | Result | Этап |
+|---|---|---|---|
+| `hello` | `{client:"ui"\|"ctl", version}` | `{daemon_version, protocol:1, service:true}` | ★ |
+| `get_state` | `{}` | `{core_state, mode, services:[...], health:{...}, telegram:{...}, subscription:{...}}` | ★ |
+| `subscribe` | `{topics:["state","service_status","probe_result","log","toast"]}` | `{ok:true}` | ★ |
+| `set_mode` | `{mode:"auto"\|"dpi"\|"off"}` | `{state}` | ★ |
+| `set_service` | `{id, enabled?, route?}` | `{service}` | ★ |
+| `pick_strategy` | `{services?:[...]}` | `{job_id}` (события `probe_result`/`service_status`) | ★ |
+| `probe_service` | `{id}` | `{result: ProbeResult}` | ★ |
+| `pause` | `{minutes: 0\|30\|60\|...}` | `{state}` | ★ |
+| `get_diagnostics` | `{}` | `{last_probes:[...], engine_status, netguard_snapshot_summary}` | ★ |
+| `export_report` | `{}` | `{path}` (zip в reports, без секретов) | ★ |
+| `telegram.connect` / `telegram.disconnect` | `{}` | `{state}` | ☆ |
+| `telegram.get_link` | `{}` | `{link, port, state}` (только UI, не логируется) | ☆ |
+| `telegram.status` | `{}` | `{state}` | ☆ |
+| `proxy.import_subscription` | `{secret: SubscriptionInput}` | `{view: SubscriptionView}` | ☆ |
+| `proxy.remove_subscription` | `{id?}` | `{ok:true}` | ☆ |
+| `proxy.refresh_subscription` | `{id?}` | `{view: SubscriptionView}` | ☆ |
+| `updates.check` / `updates.apply` | `{}` | `{available, version?}` / `{ok}` | ◇ |
+| `stop_daemon` | `{confirm:true}` | `{ok:true}` (dev/ctl) | ★ (ctl) |
+
+- События (`evt`): `state {core_state, mode}`, `service_status {id, runtime, strategy_id?, reason?}`,
+  `probe_result {service_id, probe, result}`, `log {level, target, message}` (после redaction), `toast {level, text}`.
+- Коды ошибок: `BadRequest`, `UnknownMethod`, `NotFound`, `NotAvailable` (этап/служба не готова),
+  `Conflict` (транзакция идёт), `EngineError{code}`, `SubscriptionError{code}`, `Internal`.
+- Секреты: `proxy.import_subscription` принимает секрет только внутрь; обратно — `SubscriptionView` (маска).
+  `telegram.get_link` — единственный метод, возвращающий `tg://`-ссылку (UI); в события/логи она не попадает.
+
+## 10. Логи и отчёты
+
+- `tracing` JSON/текст с полями `ts, level, target, message`, ротация 5×10 МБ (служба — `logs\daemon.log`,
+  UI — `%LocalAppData%\Perehod\logs\ui.log`).
+- Обязательный redaction-фильтр (до записи в файл/событие/отчёт): URL с query/токеном (`https?://…` в полях
+  подписки), `incy://crypt1/[A-Za-z0-9_-]+`, `tg://proxy?…`, `secret(=|":\\s*")[0-9a-fA-F]{32}`, `dd<32hex>`,
+  `ee<32hex>…`, поля `uuid`, `password`, `private_key`, `public_key`, `x-hwid`, `Authorization`.
+- В `export_report` (zip): `state.json` (без секретов), `config.json` (без секретов), сводка проб/классификаций,
+  версии движков/ОС, хвост логов (redaction), список установленных движков и их SHA-256. **Не включать**:
+  `secrets\*`, `config.json`/`proxy.log` tg-ws-proxy и `TgWsProxy_data` целиком, `sing-box-*.json` из `run\`,
+  переменные окружения, ключ/подписку INCY. Автотест: фиктивные секреты не встречаются в zip.
