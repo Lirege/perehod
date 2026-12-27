@@ -1,0 +1,180 @@
+{
+  "id": "general-fake-tls-auto-alt",
+  "engine": "winws2",
+  "title": "General FAKE TLS AUTO ALT: fake-фейки и fakedsplit",
+  "for_services": ["youtube", "discord", "general"],
+  "isp_hints": [],
+  "capture": {
+    "tcp_out": [80, 443, 2053, 2083, 2087, 2096, 8443],
+    "udp_out": [443, [19294, 19344], [50000, 50100]]
+  },
+  "filters": [
+    {
+      "proto": "udp",
+      "ports": [443],
+      "hostlist": ["lists/list-general.txt"],
+      "hostlist_domains": null,
+      "hostlist_exclude": ["lists/list-exclude.txt"],
+      "filter_l7": null,
+      "ipset": null,
+      "payload": ["quic_initial"],
+      "desync": [
+        { "type": "fake", "opts": { "blob": "quic_google2", "repeats": 3, "ip_id": "zero" } },
+        { "type": "fake", "opts": { "blob": "quic_google3", "repeats": 2, "ip_id": "zero" } },
+        { "type": "send", "opts": { "repeats": 1, "dir": "out", "ip_id": "zero" } }
+      ]
+    },
+    {
+      "proto": "udp",
+      "ports": [[19294, 19344], [50000, 50100]],
+      "hostlist": null,
+      "hostlist_domains": null,
+      "hostlist_exclude": null,
+      "filter_l7": ["discord", "stun"],
+      "ipset": null,
+      "payload": ["discord_ip_discovery", "stun"],
+      "desync": [
+        { "type": "fake", "opts": { "blob": "ACTIVE_DISCORD", "repeats": 6 } }
+      ]
+    },
+    {
+      "proto": "tcp",
+      "ports": [2053, 2083, 2087, 2096, 8443],
+      "hostlist": null,
+      "hostlist_domains": ["discord.media"],
+      "hostlist_exclude": ["lists/list-exclude.txt"],
+      "filter_l7": null,
+      "ipset": null,
+      "payload": ["tls_client_hello"],
+      "desync": [
+        {
+          "type": "fake",
+          "opts": {
+            "blob": "fake_default_tls",
+            "tls_mod": "rnd,dupsid,sni=www.google.com",
+            "tcp_seq": 2,
+            "tcp_ack": -66000,
+            "tcp_ts_up": true,
+            "repeats": 8
+          }
+        },
+        {
+          "type": "fakedsplit",
+          "opts": {
+            "pos": [1, "sld+2", "midsld-1"],
+            "nofake4": true,
+            "tcp_seq": 2,
+            "tcp_ack": -66000,
+            "tcp_ts_up": true,
+            "repeats": 8
+          }
+        }
+      ]
+    },
+    {
+      "proto": "tcp",
+      "ports": [443],
+      "hostlist": ["lists/list-google.txt"],
+      "hostlist_domains": null,
+      "hostlist_exclude": ["lists/list-exclude.txt"],
+      "filter_l7": null,
+      "ipset": null,
+      "payload": ["tls_client_hello"],
+      "desync": [
+        {
+          "type": "fake",
+          "opts": {
+            "blob": "zero4",
+            "tcp_seq": 2,
+            "tcp_ack": -66000,
+            "tcp_ts_up": true,
+            "ip_id": "zero",
+            "repeats": 5
+          }
+        },
+        {
+          "type": "fake",
+          "opts": {
+            "blob": "fake_default_tls",
+            "tls_mod": "rnd,dupsid,sni=www.google.com",
+            "tcp_seq": 2,
+            "tcp_ack": -66000,
+            "tcp_ts_up": true,
+            "ip_id": "zero",
+            "repeats": 8
+          }
+        },
+        {
+          "type": "fakedsplit",
+          "opts": {
+            "pos": [1, "sld+2", "midsld-1"],
+            "nofake4": true,
+            "tcp_seq": 2,
+            "tcp_ack": -66000,
+            "tcp_ts_up": true,
+            "ip_id": "zero",
+            "repeats": 6
+          }
+        }
+      ]
+    },
+    {
+      "proto": "tcp",
+      "ports": [80, 443],
+      "hostlist": ["lists/list-general.txt"],
+      "hostlist_domains": null,
+      "hostlist_exclude": ["lists/list-exclude.txt"],
+      "filter_l7": null,
+      "ipset": null,
+      "payload": ["tls_client_hello"],
+      "desync": [
+        {
+          "type": "fake",
+          "opts": {
+            "blob": "fake_default_tls",
+            "tls_mod": "rnd,dupsid,sni=www.google.com",
+            "tcp_seq": 2,
+            "tcp_ack": -66000,
+            "tcp_ts_up": true,
+            "repeats": 8
+          }
+        },
+        {
+          "type": "fakedsplit",
+          "opts": {
+            "pos": [1, "sld+2", "midsld-1"],
+            "nofake4": true,
+            "tcp_seq": 2,
+            "tcp_ack": -66000,
+            "tcp_ts_up": true,
+            "repeats": 8
+          }
+        },
+        {
+          "type": "fake",
+          "payload": ["http_req"],
+          "opts": {
+            "blob": "tls_sferum",
+            "tcp_seq": 2,
+            "tcp_ack": -66000,
+            "tcp_ts_up": true,
+            "repeats": 8
+          }
+        },
+        {
+          "type": "fakedsplit",
+          "payload": ["http_req"],
+          "opts": {
+            "pos": [1, "sld+2", "midsld-1"],
+            "nofake4": true,
+            "tcp_seq": 2,
+            "tcp_ack": -66000,
+            "tcp_ts_up": true,
+            "repeats": 8
+          }
+        }
+      ]
+    }
+  ],
+  "raw_args": null
+}

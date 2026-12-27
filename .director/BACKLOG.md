@@ -10,7 +10,7 @@
 | T0.4 | M0 | Spike B: INCY-подписка → sing-box → `docs/research/incy.md` | T0.1 (файлы) | В работе | исполнитель-исследователь |
 | T0.5 | M0 | Spike C: tg-ws-proxy → `docs/research/tg-ws-proxy.md` | T0.1 (файлы) | Готово | принято; v1.12.0, SHA-256, контракт адаптера |
 | T0.6 | M0 | `docs/architecture.md` + `docs/formats.md` + `docs/testing.md` из PLAN | T0.1 | Todo | |
-| T0.7 | M0 | Seed-профили M1 из пресетов Flowseal (ipset off) | T0.3 | Todo | |
+| T0.7 | M0 | Seed-профили M1 из пресетов Flowseal (ipset off) | T0.3 | Готово | принято; 8 профилей + SCHEMA-NOTES, сверка с bat 2.0.0 |
 | T0.8 | M0 | `docs/THIRD_PARTY.md` (лицензии и пины движков/списков) | T0.3–T0.5 | Todo | |
 | T1.1 | M1 | `common`: модели, форматы, IPC-сообщения + тесты | T0.6 | Todo | |
 | T1.2 | M1 | `win`: job supervisor, pipe-сервер, NetGuard, DPAPI, NLM-события | T1.1 | Todo | |

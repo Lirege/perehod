@@ -32,6 +32,14 @@ M0 — бутстрап и спайки (в работе).
   Госуслуги, Steam) к каждому hostlist-фильтру и валидатор запрещает protected-домены во включающих списках;
   YouTube WS и GameFilter в MVP выключены; ipset off; `--wf-tcp-out/--wf-udp-out` только из union портов профиля.
 
+- T0.7 принято: `assets/seed/profiles/` — 8 профилей (`general`, `general-alt`, `general-alt2`, `general-alt3`,
+  `general-fake-tls-auto`, `general-fake-tls-auto-alt`, `general-simple-fake`, `general-simple-fake-alt`) +
+  `SCHEMA-NOTES.md`. В каждом 5 фильтров (Domain Quic, Discord Voice, Discord Media, Youtube, Domain TLS); ipset/
+  GameFilter/YouTube WS выброшены, шаблоны развёрнуты, `raw_args:null`. Требования к компилятору M1 (T1.4):
+  глобальный `--blob=zero4:0x00000000` при использовании `zero4` в opts; `tls_mod` допускает `=` внутри значения;
+  step-level `payload` (переопределяет фазу перед шагом); `capture` — числа или пары `[lo,hi]`; `in_range`/`out_range`
+  опциональны; `fake_default_tls` — встроенный blob winws2.
+
 ## В работе
 - T0.4 — Spike B: INCY-подписка → sing-box (исполнитель-исследователь).
 
