@@ -31,11 +31,9 @@ powershell -ExecutionPolicy Bypass -File scripts\check.ps1   # fmt + clippy -D w
 
 ## Установка (для владельца/друзей)
 
-См. `docs/INSTALL.md`. Кратко (PowerShell от администратора):
-
-```powershell
-powershell -ExecutionPolicy Bypass -File scripts\install.ps1 -InstallEngines
-```
+**Дважды кликните `install.cmd`** — Windows сама запросит права администратора, установщик поставит службу,
+движки (из локального кэша или скачает) и откроет окно Perehod. Удаление — `uninstall.cmd`.
+Подробнее — `docs/INSTALL.md`. Из PowerShell: `powershell -ExecutionPolicy Bypass -File scripts\install.ps1`.
 
 Движки скачиваются по pinned URL с проверкой SHA-256 из `assets/seed/engines.json`:
 `zapret 2.0.0`, `sing-box 1.14.11`, `wintun 0.14.1`, `tg-ws-proxy 1.12.0` (MIT/BSD/GPL — см. `docs/THIRD_PARTY.md`).

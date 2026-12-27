@@ -197,6 +197,21 @@ M1 (код) завершён: все задачи T1.1–T1.8 приняты; ж
 - Сборка: `cargo build --release --offline` успешно; `scripts\build-release.ps1 -SkipCheck` собрал
   `dist\perehod-0.1.0-win64.zip` (10.7 МБ, 19 записей); `dist/` в `.gitignore`.
 
+## Упрощение установки (по запросу владельца)
+- `scripts/install.ps1` / `uninstall.ps1` теперь сами запрашивают UAC (self-elevation через `Start-Process -Verb RunAs`
+  с пробросом аргументов, `-NoElevate` для служебного использования), `-Pause` держит окно.
+- Корневые `install.cmd` / `uninstall.cmd` — запуск двойным кликом (зовут ps1 с `-Pause`).
+- `install.ps1` без флагов: каталоги+ACL → seed → бинарники → движки (если уже стоят — пропуск; иначе оффлайн-кэш
+  `prepare-offline-engines.ps1`; иначе `--install-engines` по сети; tg-ws-proxy — по сети, ошибка не фатальна) →
+  служба (запуск) → открывает UI (`explorer.exe <ui>`). Флаги: `-NoUi`, `-NoStart`, `-SkipTelegram`,
+  `-ForceDownload`, `-NoElevate`, `-Pause`, `-BinDir`, `-SeedDir`, `-CacheRoot`.
+- `scripts/install.rs`/`install.cmd` проверены AST-парсером (0 ошибок) и smoke `-NoElevate` (корректный отказ без
+  админа); реальный UAC-запуск не выполнялся (нельзя подтвердить за владельца). `build-release.ps1` собирает
+  stage во временном каталоге (не конфликтует с запущенным UI из dist) и кладёт `install.cmd`/`uninstall.cmd` в
+  корень zip; `dist\perehod-0.1.0-win64.zip` пересобран (22 записи).
+- Исправлено по пути: установщик движков (`install_manifest`, `install_and_report`, `install_payload_engines`)
+  копирует `wintun.dll` и `wintun-LICENSE.txt` рядом с `sing-box.exe` (иначе TUN-адаптер не находил wintun.dll).
+
 ## Ждём от владельца
 - Ручные проверки M1/M2/M3 по `docs/manual-smoke.md` (сети Билайн/Ростелеком/ТИС Диалог, ключ INCY, Telegram Desktop,
   реальные движки); интернет недоступен — сетевые/ручные шаги отложены.

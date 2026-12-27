@@ -8,42 +8,42 @@
 - Для владельца подписка INCY (ключ/ссылка) — по желанию, для VPN-фолбэка.
 - Telegram Desktop — по желанию, для Telegram-моста.
 
-## Установка из готовой сборки
+## Установка из готовой сборки — в один клик
 
 1. Распакуйте архив `perehod-<версия>-win64.zip` в любую папку (например `C:\Perehod`).
-2. Откройте PowerShell **от имени администратора** и выполните:
+2. **Дважды кликните `install.cmd`** (или в уже открытой PowerShell выполните
+   `powershell -ExecutionPolicy Bypass -File .\scripts\install.ps1`).
+   Windows сама покажет запрос UAC «Запустить от имени администратора?» — нажмите «Да».
+3. Дальше всё автоматически:
+   - создаст `C:\ProgramData\Perehod\` (ACL: SYSTEM + Administrators) и скопирует seed/бинарники в
+     `C:\ProgramData\Perehod\bin\`;
+   - зарегистрирует и запустит службу `perehod-daemon` (автозапуск, восстановление при сбоях);
+   - установит движки: если уже есть локальный кэш (`%LOCALAPPDATA%\Temp\opencode`: zapret 2.0.0, sing-box 1.14.11,
+     wintun 0.14.1) — возьмёт их без интернета; иначе скачает по pinned URL с проверкой SHA-256; `tg-ws-proxy`
+     (Telegram) скачается, если есть интернет (без него — просто предупреждение, остальное работает);
+   - откроет окно Perehod.
+4. В окне выберите режим **«Авто»** и нажмите **«Подобрать и включить»**.
+
+Повторный запуск `install.cmd` безопасен — он обновит файлы/службу и не тронет уже установленные движки.
+Флаги на случай ручного запуска: `-NoUi` (не открывать окно), `-NoStart` (не запускать службу),
+`-SkipTelegram` (не пытаться скачать tg-ws-proxy), `-ForceDownload` (скачать движки заново),
+`-NoElevate` (не запрашивать UAC — если уже запущено от администратора).
+
+Консольные команды (после установки):
 
 ```powershell
-powershell -ExecutionPolicy Bypass -File .\scripts\install.ps1 -InstallEngines
+& "$env:ProgramData\Perehod\bin\perehod-ctl.exe" status
+& "$env:ProgramData\Perehod\bin\perehod-ctl.exe" mode auto
+& "$env:ProgramData\Perehod\bin\perehod-ctl.exe" pick
 ```
 
-   Скрипт создаст `C:\ProgramData\Perehod\` (ACL: SYSTEM + Administrators), скопирует seed и бинарники в
-   `C:\ProgramData\Perehod\bin\`, зарегистрирует службу `perehod-daemon` (автозапуск, восстановление при сбоях),
-   скачает и проверит движки. Если интернета сейчас нет — запустите установку без `-InstallEngines`, а движки
-   поставьте позже:
+Если движки не установились автоматически (например, не было интернета и кэша), позже выполните:
 
 ```powershell
 & "$env:ProgramData\Perehod\bin\perehod-daemon.exe" --install-engines
 ```
 
-   (можно выборочно: `--only zapret`, `--only sing-box,wintun`, `--only tg-ws-proxy`).
-
-   Если интернета нет, но движки уже лежат в локальном кэше исследований
-   (`%LOCALAPPDATA%\Temp\opencode`: zapret 2.0.0, sing-box 1.14.11, wintun 0.14.1), их можно поставить оффлайн:
-
-```powershell
-powershell -ExecutionPolicy Bypass -File .\scripts\prepare-offline-engines.ps1
-```
-
-   (для `tg-ws-proxy` нужен интернет: `perehod-daemon.exe --install-engines --only tg-ws-proxy`).
-
-3. Запустите интерфейс (без прав администратора):
-
-```powershell
-& "$env:ProgramData\Perehod\bin\perehod-ui.exe"
-```
-
-   Или из PowerShell: `perehod-ctl.exe status` / `mode` / `pick` и т.д.
+(выборочно: `--only zapret`, `--only sing-box,wintun`, `--only tg-ws-proxy`).
 
 ## Сборка из исходников
 
@@ -73,9 +73,11 @@ powershell -ExecutionPolicy Bypass -File scripts\build-release.ps1   # dist\pere
 
 ## Удаление
 
+Дважды кликните `uninstall.cmd` (сам запросит права администратора; снимет службу, данные оставит). Чтобы удалить
+и данные:
+
 ```powershell
-powershell -ExecutionPolicy Bypass -File .\scripts\uninstall.ps1              # снять службу, данные оставить
-powershell -ExecutionPolicy Bypass -File .\scripts\uninstall.ps1 -RemoveData  # + удалить C:\ProgramData\Perehod
+powershell -ExecutionPolicy Bypass -File .\scripts\uninstall.ps1 -RemoveData
 ```
 
 ## Безопасность и антивирус
