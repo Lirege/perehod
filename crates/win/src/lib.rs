@@ -27,6 +27,7 @@ pub mod mutex;
 pub mod netguard;
 pub mod pipe;
 pub mod process;
+pub mod secrets;
 pub mod session;
 
 pub use dpapi::{protect_machine, unprotect_machine, DpapiError};
@@ -46,4 +47,5 @@ pub use process::{
     spawn_process, CommandError, CommandOutput, CommandRunner, ProcessError, ProcessHandle,
     ProcessSpec, SystemCommandRunner, WaitStatus,
 };
+pub use secrets::{LoadedSecrets, SecretStore, SecretsError};
 pub use session::{launch_in_active_user_session, SessionError, SessionProcess};

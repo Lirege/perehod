@@ -4,10 +4,13 @@
 //! - [`install`] — загрузка, проверка размера/SHA-256, безопасная распаковка zip
 //!   и post-install движка zapret;
 //! - [`dpi`] — компиляция профиля стратегии и запуск/остановка `winws2.exe`
-//!   через абстракцию процесса [`dpi::ProcessLauncher`].
+//!   через абстракцию процесса [`dpi::ProcessLauncher`];
+//! - [`proxy`] — адаптер VPN-фолбэка: `sing-box check` и запуск/остановка
+//!   `sing-box.exe`.
 
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
 
 pub mod dpi;
 pub mod install;
+pub mod proxy;

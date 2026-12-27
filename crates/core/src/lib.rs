@@ -9,6 +9,7 @@ pub mod orchestrator;
 pub mod policy;
 pub mod probes;
 pub mod scoring;
+pub mod subscription;
 
 pub use orchestrator::{
     CoreEvent, DpiEngine, EngineError, HealthTickResult, NetGuardAction, Orchestrator,
