@@ -69,11 +69,15 @@ M0 — завершён (T0.1–T0.8 приняты). Дальше M1.
 
 ## В работе
 - T1.2 — `win`: pipe-сервер, job supervisor, NetGuard, DPAPI, NLM, single instance (исполнитель).
-- T1.3d — `core::dpi`: валидатор `StrategyProfile` + компилятор argv winws2 + golden-тесты (исполнитель).
+- T1.3 — `core`: state machine, policy, classifier, scoring (mock-движки) (исполнитель).
+- T1.4 — `engines`: установщик движков (SHA-256) + супервизор winws2 (исполнитель).
+
+## Сделано в M1
+- T1.1 `common` (63 теста), T1.3d `core::dpi` (24 теста, golden argv 8 профилей: `--name=<id>-<n>`, `zero4` blob,
+  `protected-exclude.txt` добавляется компилятором, union портов сливает смежные диапазоны).
 
 ## Следующий шаг
-- Затем T1.3 (core state machine/policy/scoring), T1.5 (probes), T1.4 (engines::dpi supervisor + installer),
-  T1.6 (daemon), T1.7 (ui), T1.8 (ctl/install/manual-smoke).
+- После T1.2–T1.4: T1.5 probes, T1.6 daemon, T1.7 ui, T1.8 ctl/install/manual-smoke.
 
 ## Ждём от владельца
 - Пока ничего. Позже: ручные проверки на Билайн/Ростелеком/ТИС Диалог и ввод ключа INCY в UI.
