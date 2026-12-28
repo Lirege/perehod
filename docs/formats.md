@@ -61,15 +61,17 @@
 
 | id | title | protected | domains / url проб | probes |
 |---|---|---|---|---|
-| `youtube` | YouTube | нет | `youtube.com`, `youtu.be`, `googlevideo.com`, `ytimg.com`, `ggpht.com` | `http https://www.youtube.com/` 4000 мс; `youtube_video` 10000 мс `min_mbps: 2.0` |
-| `discord` | Discord | нет | `discord.com`, `discord.gg`, `discord.media`, `discordapp.net` | `discord_gateway https://discord.com/api/v9/gateway` 4000 мс; `udp_stun stun.l.google.com:19302` 3000 мс (голос — L7-профиль Discord Voice) |
+| `youtube` | YouTube | нет | `youtube.com`, `youtu.be`, `googlevideo.com`, `ytimg.com`, `ggpht.com` | `http https://www.youtube.com/` 4000 мс; `youtube_video` 15000 мс `min_mbps: 2.0` |
+| `discord` | Discord | нет | `discord.com`, `discord.gg`, `discord.media`, `discordapp.net` | `discord_gateway https://discord.com/api/v9/gateway` 4000 мс; `http https://cdn.discordapp.com/` 4000 мс; `udp_stun stun.l.google.com:19302` 3000 мс (голос — L7-профиль Discord Voice) |
 | `opencode` | OpenCode | **да** | `opencode.ai` | `http https://opencode.ai/` 5000 мс |
 | `github` | GitHub | **да** | `github.com`, `api.github.com`, `raw.githubusercontent.com` | `http https://github.com/` 5000 мс |
 | `yandex` | Яндекс | **да** | `yandex.ru`, `ya.ru` | `http https://ya.ru/` 5000 мс |
 | `gosuslugi` | Госуслуги | **да** | `gosuslugi.ru` | `http https://www.gosuslugi.ru/` 5000 мс |
 | `steam` | Steam | **да** | `steampowered.com`, `steamcommunity.com` | `http https://store.steampowered.com/` 5000 мс |
 
-Примечание: `discord_gateway` — GET `https://discord.com/api/v9/gateway` (+ опционально WSS-апгрейд).
+Примечание: `discord_gateway` — GET `https://discord.com/api/v9/gateway`; успех — HTTP 200, JSON-объект с
+полем `url`, строкой `wss://...` (HTML-заглушка/капча провайдера → `Fail(Http)`). WSS-апгрейд не выполняется
+(текст/голос в клиенте проверяются вручную); `cdn` покрывает статику/медиа Discord.
 `enabled_default`: youtube/discord — `true`, protected — `true` (они всегда проверяются, но не «обходятся»).
 
 **Каталог M3 (12 сервисов, `enabled_default: false`, по одной http-пробе на главную страницу):**
@@ -285,9 +287,16 @@ enum ProbeResult {
 
 - `http`: TLS-хендшейк + HTTP GET, успех — статус ≤ 499; `url`, `timeout_ms` (по умолчанию connect 3 с,
   total 8 с; из `ServiceDef.probes[].timeout_ms`).
-- `youtube_video`: получить `videoplayback` URL тестового ролика и скачать Range 2 МиБ; `pass ≥ 2.0 Мбит/с`,
-  `degraded 0.5–2.0`, `fail < 0.5`/таймаут; `mbps` в `Ok`. `min_mbps` по умолчанию 2.0.
-- `discord_gateway`: GET `https://discord.com/api/v9/gateway` (+ опционально WSS-апгрейд).
+- `youtube_video`: получить прямой подписанный (`sig`/`lsig`) `videoplayback` URL тестового ролика
+  через InnerTube `youtubei/v1/player` (клиент `ANDROID_VR`; публичный ключ, не секрет) и скачать Range 2 МиБ;
+  фолбэк — HTML watch-страницы (URL из `signatureCipher` без подписи отклоняется); `pass ≥ 2.0 Мбит/с`,
+  `fail < 2.0`/таймаут — `Throttled` (отдельного класса «деградация» нет); `mbps` в `Ok`. `min_mbps` по
+  умолчанию 2.0; таймаут запроса плеера ограничен 5 с. Если player API вернул HTTP 200 с валидной структурой
+  (`streamingData`/`playabilityStatus`), но без прямого URL, и HTML-фолбэк не дал подписанной ссылки —
+  результат `Unknown` (смена API YouTube, не сети), а не `Fail`/`Throttled`.
+- `discord_gateway`: GET `https://discord.com/api/v9/gateway`; успех только HTTP 200 и JSON-объект с `url`
+  строкой `wss://…` (HTML/капча → `Fail(Http)`); WSS-апгрейд не выполняется. Дополнительно у сервиса `discord`
+  есть `http`-проба `cdn` (`https://cdn.discordapp.com/`, 4000 мс) и `udp_stun` `voice`.
 - `udp_stun`: STUN Binding Request/Response (`stun.l.google.com:19302`), класс `Udp` при провале.
 - `tcp_connect`: TCP-connect ≤ 3 с; `dns`: внутренний резолв.
 - Пробы без переиспользования соединений; в `cargo test` сеть не используется (mock/ignored).
@@ -296,13 +305,21 @@ enum ProbeResult {
   `Engine` (движок не готов/умер).
 
 Health: период 45 с (лёгкие пробы активных целей + контрольные), `youtube_video` — каждый 3-й цикл. Провал →
-немедленный ретрай (1 раз) → классификация → действие (ре-подбор, proxy-фолбэк если `proxy_fallback`, Direct).
-2 провала контроля подряд → немедленный откат стратегии + SafeMode-проверка Direct.
+немедленный ретрай (1 раз) → классификация → действие (ре-подбор с cooldown 300 с на сеть, proxy-фолбэк если
+`proxy_fallback`, Direct). 2 провала контроля подряд → немедленный откат стратегии + SafeMode-проверка Direct.
+`Unknown` не считается провалом цели/контроля и не увеличивает streak; повторные одинаковые тосты/логи
+дедуплицируются. Сон/пробуждение (аномальный скачок времени между циклами > 90 с) не считается провалом:
+счётчики сбрасываются, выполняется немедленная перевалидация 1 циклом (при потерянном движке — восстановление).
 
-Scoring кандидата: 3 прогона; допуск — все целевые и все контрольные зелёные; `score = 0.5·pass_rate +
-0.3·min(1, mbps/10) + 0.2·(1 − min(1, latency_ms/1000))`, где `pass_rate` — доля успешных целевых проб,
-`mbps` — измеренная скорость (0 если нет), `latency_ms` — средняя задержка успешных проб. «Моргающие» (провал
-в одном из 3) не выигрывают. 2 провала подряд на цели → стратегия «плохая для этой сети».
+Scoring кандидата: до 2 прогонов (`SCORING_RUNS = 2`); первый провал/`Unknown` цели сразу отклоняет кандидата
+(ранний выход: оставшиеся пробы сервиса и целевые сервисы не выполняются, контрольные — выполняются), первый
+зелёный прогон требует подтверждающего второго; допуск — все целевые и все контрольные зелёные; `score =
+0.5·pass_rate + 0.3·min(1, mbps/10) + 0.2·(1 − min(1, latency_ms/1000))`, где `pass_rate` — доля успешных
+целевых проб, `mbps` — измеренная скорость (0 если нет), `latency_ms` — средняя задержка успешных проб.
+«Моргающие» (провал подтверждающего прогона) не выигрывают. Подбор идёт в порядке: `best_strategy` из истории
+текущей сети первым, затем seed-порядок; первый кандидат, прошедший все прогоны, сразу включается (ранний
+останов, остальные не проверяются). `Unknown` не инкрементит streak и не помечает стратегию «плохой»; 2
+провала подряд на цели → стратегия «плохая для этой сети».
 
 ## 5. `config.json` и `state.json`
 
@@ -341,13 +358,17 @@ Scoring кандидата: 3 прогона; допуск — все целев
     "fingerprint": "gw-oui:aa-bb-cc|subnet:192.168.1.0/24|dns:1.1.1.1,8.8.8.8|mtu:1500",
     "history": {
       "youtube": {"best_strategy": "general", "bad_strategies": ["general-simple-fake"]}
-    }
+    },
+    "history_version": 2
   },
   "subscription": {"updated_at": "2026-12-27T10:00:00Z", "servers_count": 0},
   "telegram": {"secret_configured": false, "port": 1443}
 }
 ```
 - `network.fingerprint` — OUI шлюза + подсеть + DNS + MTU (хэш/строка); `history` — по отпечатку сети.
+- `network.history_version` — версия формата истории стратегий (текущая — `2`); отсутствие поля в старом
+  `state.json` читается как `0` и при загрузке мигрируется: `bad_strategies` очищаются (могли быть накоплены
+  из-за прежней пробы `youtube_video`), `best_strategy` сохраняется, выставляется `2` (с notice в лог).
 - `safe_mode`/`paused` — только runtime (`CoreState`), не персистентны (после рестарта — Off/Direct + проверка
   чистоты NetGuard'ом).
 
@@ -577,11 +598,12 @@ DPAPI: `CryptProtectData` с `CRYPTPROTECT_LOCAL_MACHINE | CRYPTPROTECT_UI_FORBI
 | Метод | Params | Result | Этап |
 |---|---|---|---|
 | `hello` | `{client:"ui"\|"ctl", version}` | `{daemon_version, protocol:1, service:true}` | ★ |
-| `get_state` | `{}` | `{core_state, mode, services:[...], health:{...}, telegram:{...}, subscription:{...}}` | ★ |
+| `get_state` | `{}` | `{core_state, mode, services:[...], health:{...}, telegram:{...}, subscription:{...}, pick?: PickProgress}` | ★ |
 | `subscribe` | `{topics:["state","service_status","probe_result","log","toast"]}` | `{ok:true}` | ★ |
-| `set_mode` | `{mode:"auto"\|"dpi"\|"off"}` | `{state}` | ★ |
+| `set_mode` | `{mode:"auto"\|"dpi"\|"off"}` | `{state}` (во время подбора отменяет его) | ★ |
 | `set_service` | `{id, enabled?, route?}` | `{service}` | ★ |
-| `pick_strategy` | `{services?:[...]}` | `{job_id}` (события `probe_result`/`service_status`) | ★ |
+| `pick_strategy` | `{services?:[...]}` | `{job_id}` (события `probe_result`/`service_status`; прогресс — `get_state.pick`) | ★ |
+| `cancel_pick` | `{}` | `{cancelled: bool}` (отменяет активный подбор, режим не меняет) | M4 |
 | `probe_service` | `{id}` | `{result: ProbeResult}` | ★ |
 | `pause` | `{minutes: 0\|30\|60\|...}` | `{state}` | ★ |
 | `get_diagnostics` | `{}` | `{last_probes:[...], engine_status, netguard_snapshot_summary}` | ★ |
@@ -595,6 +617,11 @@ DPAPI: `CryptProtectData` с `CRYPTPROTECT_LOCAL_MACHINE | CRYPTPROTECT_UI_FORBI
 | `updates.check` / `updates.apply` | `{}` | `{available, version?}` / `{ok}` | ◇ |
 | `stop_daemon` | `{confirm:true}` | `{ok:true}` (dev/ctl) | ★ (ctl) |
 
+- `PickProgress` (аддитивное поле `get_state.pick`, отсутствует вне подбора, `skip_serializing_if=None`):
+  `{job_id, state: "running"|"done"|"cancelled"|"failed", candidate_id?, candidate_index, candidate_total,
+  run, runs_total, service_id?, probe_name?, started_at, finished_at?, message?}`; обновляется во время подбора
+  без блокировки `get_state` (в т.ч. когда ядро занято подбором). `done`/`cancelled`/`failed` остаются до
+  следующего подбора; `message` — краткий итог.
 - События (`evt`): `state {core_state, mode}`, `service_status {id, runtime, strategy_id?, reason?}`,
   `probe_result {service_id, probe, result}`, `log {level, target, message}` (после redaction), `toast {level, text}`.
 - Коды ошибок: `BadRequest`, `UnknownMethod`, `NotFound`, `NotAvailable` (этап/служба не готова),

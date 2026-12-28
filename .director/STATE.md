@@ -5,7 +5,10 @@
 ## Этап
 M0 — завершён. M1 (код) завершён (T1.1–T1.8). M2 (код) завершён (T2.1–T2.4). M3 — код завершён (T3.1–T3.3, часть
 возможностей отложена из-за отсутствия сети: Re:filter/geosite, сетевой updater, LAN-прокси, IPv6-политика).
-Ручные проверки M1–M3 — за владельцем (`docs/manual-smoke.md`); итоговая оценка — `.director/EVALUATION.md`.
+**M4 — доводка на живой сети владельца (в работе, план `.director/AUTONOMOUS_PLAN.md`)**: реально проверены
+YouTube/Discord через DPI и Telegram-мост в сессии пользователя; UI переработан; идёт T4.8 (health/сон/авто-старт)
+и UI-прогресс подбора. Ручные проверки M1–M3 — за владельцем (`docs/manual-smoke.md`); итоговая оценка —
+`.director/EVALUATION.md`.
 
 ## Сделано
 - Планирование завершено, план заморожен (`.director/PLAN.md`).
@@ -222,3 +225,115 @@ M1 (код) завершён: все задачи T1.1–T1.8 приняты; ж
 - `C:\zapret` — установленный дистрибутив Flowseal (general*.bat, bin, lists) — образец для Spike A.
 - `C:\Happ` — сторонний клиент, не трогаем.
 - Для cargo в командах: `$env:Path = "$env:USERPROFILE\.cargo\bin;$env:Path"`.
+
+## M4 — доводка (2026-12-28, в работе)
+План: `.director/AUTONOMOUS_PLAN.md` (составлен Главным планировщиком с мастер-промтом и скиллами). Владелец дал
+полную свободу (можно менять/добавлять фичи, скачивать с GitHub) и указание: **по завершении работ выключить ПК
+командой** (после финального отчёта, коммитов и памяти).
+
+### Сделано и закоммичено
+- `f84f8a5` — `network.history_version=2` + миграция: при загрузке старого `state.json` очищаются
+  `bad_strategies` (лечит «отравленную» историю владельца — все 8 стратегий были bad для youtube).
+- `d82bdbb` — проба `youtube_video`: InnerTube `youtubei/v1/player` (ANDROID_VR, прямой подписанный URL) +
+  HTML-фолбэк с обязательным `sig`/`lsig` (URL из `signatureCipher` отклоняется); `POST` в `ProbeTransport`
+  (`curl --data-binary @-`); `Unknown` при HTTP 200 JSON без прямого URL и без фолбэка; Discord: gateway
+  проверяет `wss://`-JSON, добавлена проба `cdn` `https://cdn.discordapp.com/`; `youtube_video` timeout 15000 мс;
+  dev-пример `crates/core/examples/probe_debug.rs`.
+- `38edff2` — Telegram: `active_user_profile_dir()` (`WTSQueryUserToken` + `GetUserProfileDirectoryW`),
+  `TelegramRuntime::for_runtime`, каталог данных в профиле пользователя, предпроверка движка без создания секрета,
+  понятные русские причины `Failed`, redaction-safe `Display`.
+- `2819754` — оркестратор/daemon: ранний выход при провале цели, отмена (`pick_and_enable_strategy_cancellable`,
+  `pick_cancel`, `SetMode(off)` не ждёт), NetGuard-снапшот ДО старта движка, трекинг времени проб;
+  строка `TelegramRuntime::for_runtime(..., !options.console)` в `app.rs`.
+- `8060b95` — скрипты: остановка старой службы/UI перед заменой файлов, повторы копирования, ACL: `Users` получает
+  traverse корня и RX на `bin\` (UI/ctl запускаются обычным пользователем), данные/секреты закрыты; `uninstall`
+  чистит службу/UI/движки; `build-release.ps1` чистит stage и кладёт все нужные файлы.
+- `b112da4` — полный редизайн `perehod-ui`: тёмная тема, сайдбар с иконками, 5 экранов, «by Lirege»
+  (сайдбар/заголовок окна/About/`--version`), single-instance `Local\PerehodUi` + named event
+  `Local\PerehodUiShow` (повторный запуск показывает окно), toast при сворачивании в трей; 46 тестов ui.
+- `6b55660` — быстрый подбор: `SCORING_RUNS=2`, порядок `best_strategy` первым, ранний останов после первого
+  прошедшего кандидата, `Unknown` не штрафует streak/bad; IPC: `PickProgress` в `GetStateResult.pick`,
+  `cancel_pick {cancelled}`, прогресс-колбэк оркестратора, `perehod-ctl cancel`/строка прогресса; UI compile-fix;
+  для `youtube_video` добавлен `Unknown` при деградации API.
+- `2c00b18` — DPI-профили используют `lists/list-general-user.txt` (как Flowseal `general*.bat`); установщик
+  создаёт/дополняет его строкой `co.uk` (CF-прокси `tg-ws-proxy` в зоне `.co.uk`; без этого ТСПУ рвёт TLS —
+  см. Flowseal issue #1775). Golden argv обновлены; `engines::install` пишет `list-general-user.txt`.
+- `d5b4352` — Telegram: kill дерева процессов PyInstaller (`descendant_pids`+`kill_pid`), `list-general-user.txt`
+  в `prepare-offline-engines.ps1`/`install.ps1`, корректный `sc config` (раздельные аргументы).
+- `620d785` — жизненный цикл Telegram: `shutdown()` службы отключает мост (иначе процесс переживает перезапуск и
+  занимает порт 1443); `cleanup_stale_bridge` при старте/connect/disconnect убивает осиротевшие процессы только
+  по точному пути нашего exe (`win::process::pids_for_executable`).
+
+### Живая проверка на машине владельца (Windows 11, сеть с блокировкой YouTube/Discord/Telegram)
+- Установка/обновление `install.ps1 -NoElevate -NoUi` поверх работающей службы: exit 0, служба Running, старый UI
+  закрыт, `bin\perehod-ctl.exe` запускается обычным пользователем.
+- Подбор (после миграции истории): **8.4–8.5 с**, выбрана `general-simple-fake` (score 0.933), прогресс виден в
+  `perehod-ctl status`; в логе NetGuard-снапшот снят до старта движка; миграция истории отработала (notice).
+- Через активный DPI: YouTube 200 (0.65 с), Discord gateway 200 (0.17 с), CDN 403 (достижим), контрольные 200;
+  проба `youtube_video` Ok ~460 мс, 25–36 Мбит/с; `kws2.pclead.co.uk` (CF-прокси) — TLS 404/101 WS после фикса
+  `co.uk` в `list-general-user.txt`.
+- Telegram: мост запущен из службы в сессии пользователя (SessionId 1), путь
+  `%LocalAppData%\Perehod\tg-ws-proxy\TgWsProxy_windows.exe`, порт 1443 LISTENING; `telegram status/link/
+  disconnect/connect` работают; после disconnect процессов 0, порт свободен; ссылка стабильна (постоянный DPAPI
+  secret); в логах службы/отчётах секретов нет (в `proxy.log` самого движка секрет пишется — в отчёт не входит).
+  Осиротевшие процессы от старого перезапуска службы новый daemon убивает автоматически при старте.
+- UI: один процесс `perehod-ui.exe`, второй запуск выходит за 82 мс (ExitCode 0), окно/интерфейс сняты
+  скриншотами (физ. 1343×947, DPI 125%): заголовок «Perehod — Переход · by Lirege», тёмная тема, экраны
+  Статус/Сервисы/Telegram/Диагностика/Настройки читаемые, без обрезки. RAM UI ~178 МБ (wgpu) — кандидат на
+  переход на glow/оптимизацию в P2/P3.
+
+### В работе / запущенные исполнители
+- UI follow-up (сессия `ses_d46058945ffe8bhtczXnMBSsR2`): прогресс подбора + «Отменить подбор» в UI, мелкие
+  тексты (дубль ошибки Telegram, подзаголовок статуса).
+- T4.8 (сессия `ses_d45d07fa6ffesrqCkfHD2do71h`): health cooldown/дедуп тостов, сон/пробуждение без ложных
+  провалов, авто-применение `best_strategy` при старте службы в `auto`, грязный старт (остатки winws2).
+- T4.9–T4.11: приёмка UI, надёжность/крайние случаи, релиз 0.2.0/zip/доки, P3 по остатку.
+
+### Ждём от владельца
+- Проверить вживую: YouTube-видео и Discord (текст/голос) в браузере/клиенте при активном обходе; Telegram
+  Desktop — подтвердить прокси и отправить текст/медиа (ссылка в UI «Telegram → Показать ссылку»).
+- Опционально: ключ INCY в UI «Настройки → Подписка» (не в чат!) для проверки VPN/TUN; проверка на других сетях.
+- В конце работ ПК будет выключен командой по указанию владельца.
+
+### M4 — завершение P1/P2 (после T4.8)
+- `a24dde6` (T4.8): health cooldown 300 с + дедуп тостов/Unknown-логов; детект сна/скачка времени >90 с
+  (сброс streak + одна немедленная перевалидация/восстановление движка); `startup_best_candidate` +
+  `apply_candidate_with_progress` (только best из истории, без полного перебора; при провале Failed+Direct);
+  авто-старт в `run_daemon` после IPC (только `mode=auto`); очистка оставшихся `winws2.exe` по точному пути
+  движка при старте; +11 тестов оркестратора и `daemon/tests/auto_start.rs` (3).
+- `57ea50b` (T4.7B): UI — карточка «Подбор стратегии» с прогресс-баром/процентом, строка «Подбираем: стратегия
+  N из M · проба Сервис / проба · прогон R из T», кнопка «Отменить подбор» (`cancel_pick`, флаг «Отмена…»),
+  поллинг 5 с в покое / 400 мс во время подбора (без накопления запросов), один toast по завершении; исправлены
+  дубль ошибки Telegram и подзаголовок статуса (учитывает `subscription.configured`/режим).
+- Живая проверка T4.8 на машине владельца: `Stop-Service` → daemon=0, TgWsProxy=0, winws2=0 (shutdown отключает
+  мост, Job убивает движок); `Start-Service` в `mode=auto` с `best_strategy=general-simple-fake` → авто-подбор
+  сам поднял DPI за ~9 с без команд (в `status` прогресс «кандидат 1/1, проба github/web…», затем «выбрана
+  стратегия general-simple-fake»); Telegram автоматически перезапущен, YouTube/Discord 200.
+- Kill `winws2.exe` при активном DPI: Direct-интернет (GitHub 200) не пропал; health обнаружил и восстановил
+  DPI за 23.7 с (порог health 45 с); YouTube снова 200.
+- UI финальные скриншоты (после прогресса): `ui_progress2.png` (карточка подбора 20%, проба Discord/gateway,
+  прогон 2/2, кнопка отмены), `ui_final_telegram.png` (Мост работает, порт 1443, кнопки), `ui3_*.png`,
+  `ui4_*.png` — читаемо, без обрезки (DPI 125%).
+- Рендерер UI: `eframe` переключён на `glow` (OpenGL, default-features=false, features: accesskit, clipboard,
+  default_fonts, links, system_fonts, glow). Причина: wgpu держал ~167 МБ WS / 369 МБ private; glow — ~144 МБ WS /
+  131 МБ private, отрисовка идентична (проверено скриншотом). Сборка release offline успешна.
+- Отчёт `perehod-ctl report` проверен: 4 файла (config/state/daemon.log/diagnostics.json), без `proxy.log`,
+  `secrets`, `tg://proxy`, `dd<32hex>` (единственное совпадение `dd`+32hex — фрагмент sha256 движка в diagnostics).
+- Проверены AST/BOM всех `scripts\*.ps1` (5/5, 0 ошибок); `build-release.ps1` переведён на `cargo build --release
+  --offline`.
+
+## Финальная приёмка M4 (2026-12-28)
+- Гейты: `scripts\check.ps1` → `ALL CHECKS PASSED`; автотестов **498** (0 failed, 0 ignored; было 417).
+- Release: `scripts\build-release.ps1` (offline) → `dist\perehod-0.1.0-win64.zip` (8.06 МБ, 31 запись, все
+  обязательные файлы на месте); установка **из распакованного zip** прошла (exit 0), служба Running.
+- Живые проверки после финальной установки: авто-применение `best_strategy` (`general-simple-fake`) за ~9 с без
+  команд; YouTube 200, Discord gateway 200, CDN достижим, контрольные 200; `kws2.pclead.co.uk` через DPI — TLS/WS
+  ok; Telegram-мост Running в сессии пользователя (порт 1443), `disconnect/connect` чистые; `Stop-Service` →
+  daemon/TgWsProxy/winws2 = 0; `kill winws2` → Direct работает, восстановление 23.7 с; `cancel` откат ~1 с;
+  `mode off` fail-open; `report` zip без секретов.
+- UI: установленный `C:\ProgramData\Perehod\bin\perehod-ui.exe` (glow) — 1 процесс, второй запуск exit 0 за
+  <100 мс, заголовок «Perehod — Переход · by Lirege», RAM WS ~74.5 МБ / private ~77.4 МБ (было ~167/369 на wgpu);
+  прогресс-бар/отмена подбора и экраны сняты на скриншотах (`%LOCALAPPDATA%\Temp\perehod-diag\ui_final_*`,
+  `ui_progress2.png`, `ui3_*`, `ui4_*`).
+- Версия оставлена **0.1.0**. P3 (ручной выбор стратегии и т.п.) — опционально, не блокирует готовность.
+- В конце работ ПК выключается командой по указанию владельца.

@@ -3,7 +3,7 @@
     Сборка релизного архива Perehod для Windows x64.
 
 .DESCRIPTION
-    Запускает `cargo build --release`, гейты `scripts\check.ps1` (если не указан -SkipCheck) и
+    Запускает `cargo build --release --offline`, гейты `scripts\check.ps1` (если не указан -SkipCheck) и
     собирает `dist\perehod-<версия>-win64.zip`:
       * install.cmd / uninstall.cmd (запуск в один клик, сами запрашивают права администратора)
       * bin\perehod-daemon.exe, perehod-ui.exe, perehod-ctl.exe
@@ -33,9 +33,9 @@ if (-not $SkipCheck) {
     }
 }
 
-& cargo build --release
+& cargo build --release --offline
 if ($LASTEXITCODE -ne 0) {
-    throw "cargo build --release завершился с кодом $LASTEXITCODE"
+    throw "cargo build --release --offline завершился с кодом $LASTEXITCODE"
 }
 
 $version = '0.1.0'
