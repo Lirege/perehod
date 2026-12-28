@@ -63,7 +63,7 @@ pub use service::{
 pub use state::{
     Config, CoreState, DevConfig, HealthSummary, Mode, NetworkState, QuicPolicy, ServiceConfig,
     ServiceHistory, ServiceRoute, ServiceRuntime, State, SubscriptionMeta, SubscriptionStateMeta,
-    TelegramPrefs, TelegramStateMeta,
+    TelegramPrefs, TelegramStateMeta, HISTORY_VERSION,
 };
 pub use subscription::{
     HttpProxyServer, Hysteria2Obfs, Hysteria2Options, Hysteria2Server, ProxyProtocol, ProxyServer,

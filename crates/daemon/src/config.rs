@@ -287,7 +287,15 @@ impl ConfigStore {
             }
         }
         match serde_json::from_value::<State>(value) {
-            Ok(state) => StateLoad { state, notices },
+            Ok(mut state) => {
+                if state.network.migrate_history() {
+                    notices.push(
+                        "state.json: история стратегий сброшена после обновления проб (bad_strategies очищены)"
+                            .to_owned(),
+                    );
+                }
+                StateLoad { state, notices }
+            }
             Err(error) => {
                 notices.push(format!(
                     "state.json некорректен ({error}) — используется состояние по умолчанию"

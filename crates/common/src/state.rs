@@ -237,14 +237,53 @@ pub struct ServiceHistory {
     pub bad_strategies: Vec<String>,
 }
 
+/// Версия формата истории стратегий в `state.json`.
+///
+/// `0` — старая схема без поля `history_version` (могла содержать `bad_strategies`,
+/// ошибочно накопленные из-за прежней пробы `youtube_video`); `2` — актуальная.
+pub const HISTORY_VERSION: u32 = 2;
+
 /// Сетевая секция `state.json`.
-#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
-#[serde(default)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NetworkState {
     /// Отпечаток сети (OUI шлюза + подсеть + DNS + MTU).
+    #[serde(default)]
     pub fingerprint: String,
     /// История стратегий по id сервиса.
+    #[serde(default)]
     pub history: BTreeMap<String, ServiceHistory>,
+    /// Версия формата истории; отсутствие поля в старом JSON даёт `0`.
+    #[serde(default)]
+    pub history_version: u32,
+}
+
+impl Default for NetworkState {
+    fn default() -> Self {
+        Self {
+            fingerprint: String::new(),
+            history: BTreeMap::new(),
+            history_version: HISTORY_VERSION,
+        }
+    }
+}
+
+impl NetworkState {
+    /// Мигрирует историю стратегий к актуальной [`HISTORY_VERSION`].
+    ///
+    /// Для состояния старой схемы (`history_version < HISTORY_VERSION`) очищает
+    /// `bad_strategies` у всех сервисов (они могли быть помечены ошибочно до
+    /// исправления пробы `youtube_video`), сохраняет `best_strategy` и выставляет
+    /// актуальную версию. Возвращает `true`, если миграция выполнена.
+    pub fn migrate_history(&mut self) -> bool {
+        if self.history_version >= HISTORY_VERSION {
+            return false;
+        }
+        for history in self.history.values_mut() {
+            history.bad_strategies.clear();
+        }
+        self.history_version = HISTORY_VERSION;
+        true
+    }
 }
 
 /// Метаданные подписки в `state.json`.
@@ -406,6 +445,7 @@ mod tests {
         assert_eq!(state.last_mode, Mode::Off);
         assert_eq!(state.network.fingerprint, "");
         assert!(state.network.history.is_empty());
+        assert_eq!(state.network.history_version, HISTORY_VERSION);
         assert_eq!(state.subscription.servers_count, 0);
         assert!(!state.telegram.secret_configured);
         assert_eq!(state.telegram.port, 1443);
@@ -423,7 +463,9 @@ mod tests {
             "subscription": {"updated_at": "2026-12-27T10:00:00Z", "servers_count": 0},
             "telegram": {"secret_configured": false, "port": 1443}
         }"#;
-        let state: State = serde_json::from_str(sample).unwrap();
+        let mut state: State = serde_json::from_str(sample).unwrap();
+        // Старый JSON без history_version читается как версия 0 (нужна миграция).
+        assert_eq!(state.network.history_version, 0);
         assert_eq!(
             state.network.history["youtube"].best_strategy.as_deref(),
             Some("general")
@@ -435,6 +477,28 @@ mod tests {
         assert_eq!(
             serde_json::from_str::<State>(&serde_json::to_string(&state).unwrap()).unwrap(),
             state
+        );
+
+        // Миграция очищает bad, сохраняет best и выставляет версию.
+        assert!(state.network.migrate_history());
+        assert_eq!(state.network.history_version, HISTORY_VERSION);
+        assert_eq!(
+            state.network.history["youtube"].best_strategy.as_deref(),
+            Some("general")
+        );
+        assert!(state.network.history["youtube"].bad_strategies.is_empty());
+        // Повторный вызов идемпотентен; новые bad не сбрасываются.
+        state
+            .network
+            .history
+            .get_mut("youtube")
+            .unwrap()
+            .bad_strategies
+            .push("general-alt".to_owned());
+        assert!(!state.network.migrate_history());
+        assert_eq!(
+            state.network.history["youtube"].bad_strategies,
+            vec!["general-alt".to_owned()]
         );
     }
 
