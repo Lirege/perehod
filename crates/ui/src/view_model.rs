@@ -942,6 +942,7 @@ mod tests {
                 secret_configured: false,
             },
             subscription: SubscriptionStatusView::default(),
+            pick: None,
         }
     }
 

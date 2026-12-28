@@ -16,10 +16,10 @@ use perehod_common::ipc::{methods, ExportReportParams};
 use perehod_common::redact::redact_text;
 use perehod_common::{
     validate_envelope, EmptyParams, Envelope, EnvelopeKind, ErrorBody, ErrorCode,
-    GetDiagnosticsParams, HelloParams, HelloResult, OkResult, PauseParams, PickStrategyParams,
-    ProbeServiceParams, ProxyImportSubscriptionParams, ProxyRefreshSubscriptionParams,
-    ProxyRemoveSubscriptionParams, ResponseError, SetModeParams, SetServiceParams,
-    StopDaemonParams, SubscribeParams, SubscribeTopic, TelegramConnectParams,
+    GetDiagnosticsParams, HelloParams, HelloResult, OkResult, PauseParams, PickCancelParams,
+    PickStrategyParams, ProbeServiceParams, ProxyImportSubscriptionParams,
+    ProxyRefreshSubscriptionParams, ProxyRemoveSubscriptionParams, ResponseError, SetModeParams,
+    SetServiceParams, StopDaemonParams, SubscribeParams, SubscribeTopic, TelegramConnectParams,
     TelegramDisconnectParams, TelegramGetLinkParams, TelegramStatusParams,
 };
 use perehod_core::orchestrator::{DpiEngine, ProbeExecutor, ProxyStub};
@@ -308,6 +308,9 @@ where
         methods::PICK_STRATEGY => with_params::<PickStrategyParams, _, _>(params, |parsed| {
             shared.op_pick_strategy(parsed.services)
         }),
+        methods::CANCEL_PICK => {
+            with_params::<PickCancelParams, _, _>(params, |_| Ok(shared.op_cancel_pick()))
+        }
         methods::PROBE_SERVICE => with_params::<ProbeServiceParams, _, _>(params, |parsed| {
             shared.op_probe_service(&parsed.id)
         }),

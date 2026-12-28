@@ -7,14 +7,15 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use perehod_common::{
-    seed_services, Config, CoreState, Mode, ProbeClass, ProbeDef, ProbeResult, ServiceHistory,
-    ServiceRoute, ServiceRuntime, State, StrategyProfile, SubscribeTopic, ToastLevel,
+    seed_services, Config, CoreState, LogLevel, Mode, PickProgressState, ProbeClass, ProbeDef,
+    ProbeResult, ServiceHistory, ServiceRoute, ServiceRuntime, State, StrategyProfile,
+    SubscribeTopic, ToastLevel,
 };
 use perehod_core::orchestrator::{
     CoreEvent, DpiEngine, EngineError, HealthTickResult, NetGuardAction, PickOutcome,
-    ProbeExecutor, ProxyStub,
+    PickProgressUpdate, ProbeExecutor, ProxyStub,
 };
-use perehod_core::Orchestrator;
+use perehod_core::{Orchestrator, SCORING_RUNS};
 
 fn t0() -> SystemTime {
     UNIX_EPOCH + Duration::from_secs(1_798_365_600)
@@ -307,7 +308,7 @@ fn pick_selects_best_candidate_and_marks_bad_after_two_failures() {
             strategy_id: "beta".to_owned()
         }
     );
-    // alpha провалился, но и beta тоже оценивался (evaluate-all + rank).
+    // alpha провалился, beta прошла и сразу выбрана (ранний останов).
     let starts_list = starts(&orch);
     assert!(starts_list.iter().any(|id| id == "alpha"));
     assert!(starts_list.iter().any(|id| id == "beta"));
@@ -332,8 +333,13 @@ fn pick_selects_best_candidate_and_marks_bad_after_two_failures() {
     let actions = orch.drain_netguard_actions();
     assert_eq!(actions, vec![NetGuardAction::Snapshot]);
 
-    // Второй провал alpha подряд → стратегия помечается плохой для сети.
-    let outcome = orch.pick_and_enable_strategy(&targets(&["youtube"]), None, t0());
+    // Второй провал alpha подряд (явный порядок кандидатов, т.к. best_strategy beta
+    // теперь пробуется первой) → стратегия помечается плохой для сети.
+    let outcome = orch.pick_and_enable_strategy(
+        &targets(&["youtube"]),
+        Some(&targets(&["alpha", "beta"])),
+        t0(),
+    );
     assert!(
         matches!(outcome, PickOutcome::Dpi { ref strategy_id, .. } if strategy_id == "beta"),
         "ожидался Dpi beta, получено {outcome:?}"
@@ -392,9 +398,14 @@ fn two_consecutive_failed_picks_mark_bad() {
         .map(|history| history.bad_strategies.contains(&"alpha".to_owned()))
         .unwrap_or(false));
 
-    // Первый провал не пометил alpha плохой — она участвует во втором подборе и
-    // получает второй инкремент счётчика → «плохая для этой сети».
-    let second = orch.pick_and_enable_strategy(&targets(&["youtube"]), None, t0());
+    // Первый провал не пометил alpha плохой — во втором подборе явно пробуем
+    // alpha, beta (best_strategy beta иначе остановил бы перебор на beta) и получаем
+    // второй инкремент счётчика → «плохая для этой сети».
+    let second = orch.pick_and_enable_strategy(
+        &targets(&["youtube"]),
+        Some(&targets(&["alpha", "beta"])),
+        t0(),
+    );
     assert!(matches!(second, PickOutcome::Dpi { ref strategy_id, .. } if strategy_id == "beta"));
     let history = orch.history_for("youtube").expect("история youtube");
     assert!(
@@ -423,7 +434,7 @@ fn failed_target_probe_skips_remaining_probes_of_service() {
         "после провала youtube/web youtube/video не должна вызываться"
     );
     // Не зелёный прогон прекращает оценку кандидата: контрольные пробы выполнены
-    // один раз (не 3 прогона).
+    // один раз (не 2 прогона).
     for control in ["opencode", "github", "yandex", "gosuslugi", "steam"] {
         assert_eq!(
             orch.probe_executor().count_calls("alpha", control, "web"),
@@ -695,9 +706,9 @@ fn cancelled_pick_without_previous_restores_direct_and_restores_netguard() {
 fn cancelled_after_last_probe_does_not_start_selected_strategy() {
     let mut orch = setup(vec![profile("alpha")], false);
     let cancel = Rc::new(AtomicBool::new(false));
-    // 3 прогона × (2 пробы youtube + 5 контрольных проб) = 21 вызов пробы.
+    // 2 прогона × (2 пробы youtube + 5 контрольных проб) = 14 вызовов проб.
     orch.probe_executor_mut()
-        .cancel_after_call(21, cancel.clone());
+        .cancel_after_call(14, cancel.clone());
 
     let outcome =
         orch.pick_and_enable_strategy_cancellable(&targets(&["youtube"]), None, t0(), &cancel);
@@ -922,6 +933,357 @@ fn failed_repick_restores_previous_working_strategy() {
         .unwrap_or(false));
 }
 
+#[test]
+fn pick_orders_best_strategy_first_and_skips_bad() {
+    let mut state = State::default();
+    state.network.fingerprint = "net-a".to_owned();
+    state.network.history.insert(
+        "youtube".to_owned(),
+        ServiceHistory {
+            best_strategy: Some("beta".to_owned()),
+            bad_strategies: vec!["alpha".to_owned()],
+        },
+    );
+    let mut orch = setup_with(
+        vec![profile("alpha"), profile("beta"), profile("gamma")],
+        false,
+        config_auto(),
+        state,
+    );
+    assert_eq!(
+        orch.eligible_candidates(&targets(&["youtube"])),
+        vec!["beta".to_owned(), "gamma".to_owned()]
+    );
+    let outcome = orch.pick_and_enable_strategy(&targets(&["youtube"]), None, t0());
+    assert!(
+        matches!(outcome, PickOutcome::Dpi { ref strategy_id, .. } if strategy_id == "beta"),
+        "ожидался Dpi beta, получено {outcome:?}"
+    );
+    // beta первая и прошла с первого кандидата: alpha (bad) и gamma не запускались.
+    assert_eq!(starts(&orch), vec!["beta".to_owned(), "beta".to_owned()]);
+    assert_eq!(
+        orch.probe_executor().count_calls("gamma", "youtube", "web"),
+        0
+    );
+    assert_eq!(
+        orch.probe_executor().count_calls("alpha", "youtube", "web"),
+        0
+    );
+}
+
+#[test]
+fn pick_prioritizes_best_for_any_target_and_ignores_best_bad_for_other() {
+    // beta — best для youtube, но плохая для discord; gamma — best для discord.
+    let mut state = State::default();
+    state.network.fingerprint = "net-a".to_owned();
+    state.network.history.insert(
+        "youtube".to_owned(),
+        ServiceHistory {
+            best_strategy: Some("beta".to_owned()),
+            bad_strategies: vec![],
+        },
+    );
+    state.network.history.insert(
+        "discord".to_owned(),
+        ServiceHistory {
+            best_strategy: Some("gamma".to_owned()),
+            bad_strategies: vec!["beta".to_owned()],
+        },
+    );
+    let mut orch = setup_with(
+        vec![profile("alpha"), profile("beta"), profile("gamma")],
+        false,
+        config_auto(),
+        state,
+    );
+    assert_eq!(
+        orch.eligible_candidates(&targets(&["youtube", "discord"])),
+        vec!["gamma".to_owned(), "alpha".to_owned()]
+    );
+    let outcome = orch.pick_and_enable_strategy(&targets(&["youtube", "discord"]), None, t0());
+    assert!(
+        matches!(outcome, PickOutcome::Dpi { ref strategy_id, .. } if strategy_id == "gamma"),
+        "ожидался Dpi gamma, получено {outcome:?}"
+    );
+}
+
+#[test]
+fn pick_stops_early_without_starting_remaining_candidates() {
+    let mut orch = setup(
+        vec![profile("alpha"), profile("beta"), profile("gamma")],
+        false,
+    );
+    let outcome = orch.pick_and_enable_strategy(&targets(&["youtube"]), None, t0());
+    assert!(matches!(outcome, PickOutcome::Dpi { ref strategy_id, .. } if strategy_id == "alpha"));
+    // alpha: старт для проверки + финальный старт; beta/gamma не стартовали.
+    assert_eq!(starts(&orch), vec!["alpha".to_owned(), "alpha".to_owned()]);
+    assert_eq!(
+        orch.probe_executor().count_calls("beta", "youtube", "web"),
+        0
+    );
+    assert_eq!(
+        orch.probe_executor().count_calls("gamma", "youtube", "web"),
+        0
+    );
+
+    // Если первый кандидат провалился, проверяется второй и перебор сразу
+    // останавливается на первом прошедшем (gamma не стартует).
+    let mut orch = setup(
+        vec![profile("alpha"), profile("beta"), profile("gamma")],
+        false,
+    );
+    orch.probe_executor_mut()
+        .enqueue_fail("alpha", "youtube", "web", 1, ProbeClass::Timeout);
+    let outcome = orch.pick_and_enable_strategy(&targets(&["youtube"]), None, t0());
+    assert!(
+        matches!(outcome, PickOutcome::Dpi { ref strategy_id, .. } if strategy_id == "beta"),
+        "ожидался Dpi beta, получено {outcome:?}"
+    );
+    assert_eq!(
+        starts(&orch),
+        vec!["alpha".to_owned(), "beta".to_owned(), "beta".to_owned()]
+    );
+    assert_eq!(
+        orch.probe_executor().count_calls("gamma", "youtube", "web"),
+        0
+    );
+}
+
+#[test]
+fn scoring_runs_two_green_passes_and_flaky_second_run_rejected() {
+    assert_eq!(SCORING_RUNS, 2);
+
+    // Два зелёных прогона: youtube/web и youtube/video и контрольные — по 2 раза.
+    let mut orch = setup(vec![profile("alpha")], false);
+    let outcome = orch.pick_and_enable_strategy(&targets(&["youtube"]), None, t0());
+    assert!(matches!(outcome, PickOutcome::Dpi { .. }));
+    assert_eq!(
+        orch.probe_executor().count_calls("alpha", "youtube", "web"),
+        2
+    );
+    assert_eq!(
+        orch.probe_executor()
+            .count_calls("alpha", "youtube", "video"),
+        2
+    );
+    assert_eq!(
+        orch.probe_executor()
+            .count_calls("alpha", "opencode", "web"),
+        2
+    );
+
+    // Моргающий кандидат: 1-й прогон зелёный, 2-й подтверждающий провален → не выигрывает.
+    let mut orch = setup(vec![profile("alpha"), profile("beta")], false);
+    orch.probe_executor_mut()
+        .enqueue("alpha", "youtube", "web", [ok(40, None), timeout()]);
+    let outcome = orch.pick_and_enable_strategy(&targets(&["youtube"]), None, t0());
+    assert!(
+        matches!(outcome, PickOutcome::Dpi { ref strategy_id, .. } if strategy_id == "beta"),
+        "моргающий alpha не должен выигрывать, получено {outcome:?}"
+    );
+    assert_eq!(
+        orch.probe_executor().count_calls("alpha", "youtube", "web"),
+        2
+    );
+    assert_eq!(
+        orch.history_for("youtube")
+            .and_then(|h| h.best_strategy.as_deref()),
+        Some("beta")
+    );
+}
+
+#[test]
+fn unknown_target_probe_does_not_penalize_history_and_does_not_pass() {
+    let mut orch = setup(vec![profile("alpha")], false);
+    orch.probe_executor_mut()
+        .enqueue("alpha", "youtube", "web", [ProbeResult::Unknown]);
+    let first = orch.pick_and_enable_strategy(&targets(&["youtube"]), None, t0());
+    assert!(matches!(first, PickOutcome::Failed { .. }));
+    assert!(!orch
+        .history_for("youtube")
+        .map(|history| history.bad_strategies.contains(&"alpha".to_owned()))
+        .unwrap_or(false));
+    assert_eq!(
+        orch.probe_executor().count_calls("alpha", "youtube", "web"),
+        1
+    );
+    // Контрольные пробы всё равно выполнены.
+    for control in ["opencode", "github", "yandex", "gosuslugi", "steam"] {
+        assert_eq!(
+            orch.probe_executor().count_calls("alpha", control, "web"),
+            1
+        );
+    }
+
+    // Повторный Unknown не накапливает провалы подряд → не «плохая».
+    orch.probe_executor_mut()
+        .enqueue("alpha", "youtube", "web", [ProbeResult::Unknown]);
+    let second = orch.pick_and_enable_strategy(&targets(&["youtube"]), None, t0());
+    assert!(matches!(second, PickOutcome::Failed { .. }));
+    assert!(!orch
+        .history_for("youtube")
+        .map(|history| history.bad_strategies.contains(&"alpha".to_owned()))
+        .unwrap_or(false));
+
+    let events = orch.drain_events();
+    assert!(events.iter().any(|event| matches!(
+        event,
+        CoreEvent::Log(log)
+            if log.level == LogLevel::Warn
+                && log.message.contains("youtube/web")
+                && log.message.contains("Unknown")
+    )));
+}
+
+#[test]
+fn unknown_target_does_not_make_candidate_pass_but_next_candidate_works() {
+    let mut orch = setup(vec![profile("alpha"), profile("beta")], false);
+    orch.probe_executor_mut()
+        .enqueue("alpha", "youtube", "web", [ProbeResult::Unknown]);
+    let outcome = orch.pick_and_enable_strategy(&targets(&["youtube"]), None, t0());
+    assert!(
+        matches!(outcome, PickOutcome::Dpi { ref strategy_id, .. } if strategy_id == "beta"),
+        "alpha с Unknown не прошёл, ожидался beta: {outcome:?}"
+    );
+    assert_eq!(
+        starts(&orch),
+        vec!["alpha".to_owned(), "beta".to_owned(), "beta".to_owned()]
+    );
+    assert_eq!(
+        orch.probe_executor().count_calls("alpha", "youtube", "web"),
+        1
+    );
+    assert!(!orch
+        .history_for("youtube")
+        .map(|history| history.bad_strategies.contains(&"alpha".to_owned()))
+        .unwrap_or(false));
+}
+
+#[test]
+fn unknown_between_real_failures_does_not_increment_streak() {
+    let mut orch = setup(vec![profile("alpha")], false);
+    orch.probe_executor_mut().enqueue(
+        "alpha",
+        "youtube",
+        "web",
+        [timeout(), ProbeResult::Unknown, timeout()],
+    );
+    // 1-й реальный Fail: streak=1, ещё не bad.
+    assert!(matches!(
+        orch.pick_and_enable_strategy(&targets(&["youtube"]), None, t0()),
+        PickOutcome::Failed { .. }
+    ));
+    assert!(!orch
+        .history_for("youtube")
+        .map(|history| history.bad_strategies.contains(&"alpha".to_owned()))
+        .unwrap_or(false));
+    // Unknown: streak не увеличивается и не сбрасывается.
+    assert!(matches!(
+        orch.pick_and_enable_strategy(&targets(&["youtube"]), None, t0()),
+        PickOutcome::Failed { .. }
+    ));
+    assert!(!orch
+        .history_for("youtube")
+        .map(|history| history.bad_strategies.contains(&"alpha".to_owned()))
+        .unwrap_or(false));
+    // 2-й реальный Fail подряд (с учётом 1-го) → bad.
+    assert!(matches!(
+        orch.pick_and_enable_strategy(&targets(&["youtube"]), None, t0()),
+        PickOutcome::Failed { .. }
+    ));
+    assert!(orch
+        .history_for("youtube")
+        .map(|history| history.bad_strategies.contains(&"alpha".to_owned()))
+        .unwrap_or(false));
+}
+
+#[test]
+fn pick_with_progress_reports_candidates_probes_and_final_state() {
+    let mut orch = setup(vec![profile("alpha"), profile("beta")], false);
+    let mut updates: Vec<PickProgressUpdate> = Vec::new();
+    let cancel = AtomicBool::new(false);
+    let outcome = orch.pick_and_enable_strategy_with_progress(
+        &targets(&["youtube"]),
+        None,
+        t0(),
+        &cancel,
+        &mut |update| updates.push(update),
+    );
+    assert!(matches!(outcome, PickOutcome::Dpi { .. }));
+
+    let first = updates.first().expect("старт подбора");
+    assert_eq!(first.state, PickProgressState::Running);
+    assert_eq!(first.candidate_total, 2);
+    assert_eq!(first.candidate_index, 0);
+    assert_eq!(first.run, 0);
+    assert_eq!(first.runs_total, 2);
+    assert!(first.candidate_id.is_none());
+
+    // Перед стартом кандидата: индекс с 1, run=0.
+    assert!(updates.iter().any(|update| {
+        update.state == PickProgressState::Running
+            && update.candidate_id.as_deref() == Some("alpha")
+            && update.candidate_index == 1
+            && update.candidate_total == 2
+            && update.run == 0
+    }));
+    // Перед пробами: run 1/2 и 2/2, service_id/probe_name заполнены.
+    for run in [1_u8, 2_u8] {
+        assert!(updates.iter().any(|update| {
+            update.state == PickProgressState::Running
+                && update.candidate_id.as_deref() == Some("alpha")
+                && update.run == run
+                && update.runs_total == 2
+                && update.service_id.as_deref() == Some("youtube")
+                && update.probe_name.as_deref() == Some("web")
+        }));
+    }
+    // После прогона: проба сброшена, run остаётся.
+    assert!(updates.iter().any(|update| {
+        update.state == PickProgressState::Running
+            && update.candidate_id.as_deref() == Some("alpha")
+            && update.run == 1
+            && update.service_id.is_none()
+            && update.probe_name.is_none()
+    }));
+    // Ранний останов: beta в обновлениях не появляется.
+    assert!(!updates
+        .iter()
+        .any(|update| update.candidate_id.as_deref() == Some("beta")));
+    let last = updates.last().expect("финальное обновление");
+    assert_eq!(last.state, PickProgressState::Done);
+    assert_eq!(last.candidate_id.as_deref(), Some("alpha"));
+    assert_eq!(last.service_id, None);
+    assert_eq!(last.probe_name, None);
+    assert!(last
+        .message
+        .as_deref()
+        .unwrap_or_default()
+        .contains("alpha"));
+}
+
+#[test]
+fn pick_with_progress_reports_cancelled_state() {
+    let mut orch = setup(vec![profile("alpha")], false);
+    let cancel = AtomicBool::new(true);
+    let mut updates: Vec<PickProgressUpdate> = Vec::new();
+    let outcome = orch.pick_and_enable_strategy_with_progress(
+        &targets(&["youtube"]),
+        None,
+        t0(),
+        &cancel,
+        &mut |update| updates.push(update),
+    );
+    assert!(matches!(outcome, PickOutcome::RolledBack { .. }));
+    let last = updates.last().expect("финальное обновление");
+    assert_eq!(last.state, PickProgressState::Cancelled);
+    assert!(last
+        .message
+        .as_deref()
+        .unwrap_or_default()
+        .contains("отменён"));
+}
+
 // --- Health -------------------------------------------------------------------------------
 
 fn activate_alpha(orch: &mut TestOrchestrator, target_ids: &[&str]) {
@@ -938,7 +1300,7 @@ fn health_green_cycles_and_video_every_third_cycle() {
     let mut orch = setup(vec![profile("alpha")], false);
     activate_alpha(&mut orch, &["youtube"]);
 
-    // Во время автоподбора youtube_video уже вызывался (3 прогона) — считаем дельту.
+    // Во время автоподбора youtube_video уже вызывался (2 прогона) — считаем дельту.
     let web_before = orch.probe_executor().count_probe_calls("youtube", "web");
     let video_before = orch.probe_executor().count_probe_calls("youtube", "video");
 
@@ -1006,11 +1368,11 @@ fn health_green_cycles_and_video_every_third_cycle() {
         orch.health_summary().last_check_at.as_deref(),
         Some("2026-12-27T10:02:15Z")
     );
-    // Контрольные пробы выполняются каждый цикл (3 раза во время health + 3 в подборе).
+    // Контрольные пробы выполняются каждый цикл (3 раза во время health + 2 в подборе).
     assert!(
         orch.probe_executor()
             .count_calls("alpha", "opencode", "web")
-            >= 6
+            >= 5
     );
 }
 
@@ -1298,6 +1660,58 @@ fn health_two_target_failures_without_more_candidates_falls_back() {
     );
     assert_eq!(running(&orch), None);
     assert_eq!(orch.active_strategy(), None);
+}
+
+#[test]
+fn health_unknown_target_probe_does_not_advance_streak_or_mark_bad() {
+    let mut orch = setup(vec![profile("alpha")], false);
+    activate_alpha(&mut orch, &["youtube"]);
+    for tick in [45_u64, 90] {
+        orch.probe_executor_mut().enqueue(
+            "alpha",
+            "youtube",
+            "web",
+            [ProbeResult::Unknown, ProbeResult::Unknown],
+        );
+        let result = orch.health_tick(after(tick));
+        assert!(matches!(result, HealthTickResult::Unhealthy { .. }));
+        assert_eq!(orch.active_strategy(), Some("alpha"));
+        assert_eq!(running(&orch).as_deref(), Some("alpha"));
+        assert!(!orch
+            .history_for("youtube")
+            .map(|history| history.bad_strategies.contains(&"alpha".to_owned()))
+            .unwrap_or(false));
+    }
+    let events = orch.drain_events();
+    assert!(events.iter().any(|event| matches!(
+        event,
+        CoreEvent::Log(log)
+            if log.level == LogLevel::Warn
+                && log.message.contains("youtube/web")
+                && log.message.contains("Unknown")
+    )));
+}
+
+#[test]
+fn health_unknown_control_probe_does_not_increment_control_streak() {
+    let mut orch = setup(vec![profile("alpha")], false);
+    activate_alpha(&mut orch, &["youtube"]);
+    for tick in [45_u64, 90] {
+        orch.probe_executor_mut().enqueue(
+            "alpha",
+            "opencode",
+            "web",
+            [ProbeResult::Unknown, ProbeResult::Unknown],
+        );
+        let _ = orch.health_tick(after(tick));
+        // Стратегия не откатана и не помечена плохой.
+        assert_eq!(orch.active_strategy(), Some("alpha"));
+        assert_eq!(running(&orch).as_deref(), Some("alpha"));
+        assert!(orch
+            .history_for("youtube")
+            .map(|history| history.bad_strategies.is_empty())
+            .unwrap_or(true));
+    }
 }
 
 // --- Пауза --------------------------------------------------------------------------------

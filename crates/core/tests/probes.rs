@@ -25,6 +25,7 @@ use perehod_core::probes::{
     YOUTUBE_PLAYER_CLIENT_ID, YOUTUBE_PLAYER_CLIENT_NAME, YOUTUBE_PLAYER_MAX_BYTES,
     YOUTUBE_PLAYER_URL, YOUTUBE_WATCH_URL,
 };
+use perehod_core::scoring::SCORING_RUNS;
 
 const WATCH_HTML: &str = r#"<html><script>var ytInitialPlayerResponse = {"streamingData":{"formats":[{"url":"https:\/\/rr1---sn-test.googlevideo.com\/videoplayback?expire=1700000000\u0026ei=test\u0026itag=18\u0026sig=FAKE"}]}};</script></html>"#;
 const VIDEO_URL: &str =
@@ -753,6 +754,33 @@ fn youtube_video_falls_back_to_watch_page_when_player_post_fails() {
 }
 
 #[test]
+fn youtube_video_unknown_when_player_api_degraded_and_fallback_has_no_url() {
+    let player = http_response(
+        200,
+        br#"{"playabilityStatus":{"status":"ERROR","reason":"API changed"},"streamingData":{}}"#,
+        90,
+    );
+    let watch = http_response(200, b"<html>consent page without video</html>", 120);
+    let mut engine = ProbeEngine::new(MockTransport::new().with_post([player]).with_http([watch]));
+    let probe = video_probe(Some(2.0), Some(10_000));
+    assert_eq!(engine.run_probe("youtube", &probe), ProbeResult::Unknown);
+    assert_eq!(engine.transport().post_requests.len(), 1);
+    assert_eq!(engine.transport().http_requests.len(), 1);
+
+    // Если игрок недоступен (POST не поддержан/ошибка), а watch-страница 200 без URL —
+    // это по-прежнему Fail(Http), а не Unknown.
+    let watch_only = http_response(200, b"<html>no video</html>", 95);
+    let mut engine = ProbeEngine::new(MockTransport::new().with_http([watch_only]));
+    assert_eq!(
+        engine.run_probe("youtube", &probe),
+        ProbeResult::Fail {
+            class: ProbeClass::Http,
+            latency_ms: 95
+        }
+    );
+}
+
+#[test]
 fn youtube_video_player_timeout_is_capped_by_probe_timeout() {
     let player = http_response(200, PLAYER_JSON_DIRECT.as_bytes(), 50);
     let range = range_response(206, VIDEO_RANGE_BYTES, Duration::from_secs(2));
@@ -1133,17 +1161,17 @@ fn orchestrator_with_probe_engine_on_seed_services() {
             _ => None,
         })
         .collect();
-    // 3 прогона × (5 целевых проб youtube/discord + 5 контрольных protected-сервисов).
-    assert_eq!(probe_results.len(), 3 * (5 + 5));
+    // SCORING_RUNS прогонов × (5 целевых проб youtube/discord + 5 контрольных protected-сервисов).
+    assert_eq!(probe_results.len(), SCORING_RUNS * (5 + 5));
     assert!(
         probe_results.iter().all(|event| event.result.is_ok()),
         "все пробы сценария должны быть зелёными"
     );
 
     let transport = orchestrator.probe_executor().transport();
-    // 3 прогона × (youtube web + video watch + video range + discord gateway + discord cdn + 5 контролей).
-    assert_eq!(transport.http_requests.len(), 3 * 10);
-    assert_eq!(transport.udp_calls.len(), 3);
+    // SCORING_RUNS прогонов × (youtube web + video watch + video range + discord gateway + discord cdn + 5 контролей).
+    assert_eq!(transport.http_requests.len(), SCORING_RUNS * 10);
+    assert_eq!(transport.udp_calls.len(), SCORING_RUNS);
     assert!(transport
         .udp_calls
         .iter()

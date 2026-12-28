@@ -29,18 +29,20 @@ use perehod_common::redact::redact_text;
 use perehod_common::{
     Config, CoreState, DaemonPaths, DiagnosticsResult, EngineManifest, EngineProcessStatus,
     EngineStatus, Envelope, ErrorBody, ErrorCode, ExportReportResult, GetStateResult, LogEvent,
-    LogLevel, Mode, PickStrategyResult, ProbeKind, ProbeRecord, ProbeResult, ProbeResultEvent,
-    ProbeServiceResult, ProxySubscriptionResult, ServiceDef, ServiceRoute, SetServiceResult, State,
-    StateEvent, StateResult, StrategyProfile, SubscribeTopic, SubscriptionInput,
-    SubscriptionStatusView, TelegramBridgeState, TelegramGetLinkResult, TelegramStateResult,
-    TelegramStatusView, ToastEvent,
+    LogLevel, Mode, PickCancelResult, PickProgress, PickProgressState, PickStrategyResult,
+    ProbeKind, ProbeRecord, ProbeResult, ProbeResultEvent, ProbeServiceResult,
+    ProxySubscriptionResult, ServiceDef, ServiceRoute, SetServiceResult, State, StateEvent,
+    StateResult, StrategyProfile, SubscribeTopic, SubscriptionInput, SubscriptionStatusView,
+    TelegramBridgeState, TelegramGetLinkResult, TelegramStateResult, TelegramStatusView,
+    ToastEvent,
 };
 use perehod_core::orchestrator::{
     CoreEvent, DpiEngine, HealthTickResult, NetGuardAction, Orchestrator, OrchestratorError,
-    PickOutcome, ProbeExecutor, ProxyStub,
+    PickOutcome, PickProgressUpdate, ProbeExecutor, ProxyStub,
 };
 use perehod_core::probes::ProbeEngine;
 use perehod_core::scoring::probe_pass;
+use perehod_core::SCORING_RUNS;
 use perehod_win::mutex::{AcquireError, SingleInstance};
 use perehod_win::netguard::{
     capture_default_route, capture_dns_servers, capture_system_snapshot, cleanup_our_windivert,
@@ -550,6 +552,7 @@ where
     shutdown: ShutdownSignal,
     pick_job: Mutex<Option<String>>,
     pick_cancel: AtomicBool,
+    pick_progress: Mutex<Option<PickProgress>>,
     cached: Mutex<Option<CachedView>>,
     probe_log: Mutex<ProbeLog>,
     job_counter: AtomicU64,
@@ -639,6 +642,7 @@ where
             shutdown: init.shutdown,
             pick_job: Mutex::new(None),
             pick_cancel: AtomicBool::new(false),
+            pick_progress: Mutex::new(None),
             cached: Mutex::new(None),
             probe_log: Mutex::new(ProbeLog::new(PROBE_LOG_CAPACITY)),
             job_counter: AtomicU64::new(0),
@@ -796,6 +800,10 @@ where
 
     /// `pick_strategy`: запускает автоподбор в отдельном потоке и сразу
     /// возвращает `job_id`. Повторный вызов во время подбора → `Conflict`.
+    ///
+    /// Прогресс подбора хранится в `pick_progress` (отдельно от мьютекса ядра),
+    /// поэтому `get_state` видит `pick.state = running` и текущую пробу, даже пока
+    /// поток подбора удерживает мьютекс ядра.
     pub fn op_pick_strategy(
         self: &Arc<Self>,
         services: Option<Vec<String>>,
@@ -823,6 +831,21 @@ where
             *slot = Some(job_id.clone());
             job_id
         };
+        let started_at = format_rfc3339(SystemTime::now());
+        *lock_unpoisoned(&self.pick_progress) = Some(PickProgress {
+            job_id: job_id.clone(),
+            state: PickProgressState::Running,
+            candidate_id: None,
+            candidate_index: 0,
+            candidate_total: 0,
+            run: 0,
+            runs_total: SCORING_RUNS as u8,
+            service_id: None,
+            probe_name: None,
+            started_at,
+            finished_at: None,
+            message: None,
+        });
         self.pick_cancel.store(false, Ordering::SeqCst);
         let shared = Arc::clone(self);
         let thread_job_id = job_id.clone();
@@ -840,29 +863,52 @@ where
                         shared.capture_netguard_snapshot(&mut core);
                     }
                     let now = SystemTime::now();
-                    let outcome = core.orchestrator.pick_and_enable_strategy_cancellable(
-                        &targets,
-                        None,
-                        now,
-                        &shared.pick_cancel,
-                    );
+                    let outcome = {
+                        let mut on_progress = |update: PickProgressUpdate| {
+                            shared.apply_pick_progress_update(&thread_job_id, update);
+                        };
+                        core.orchestrator.pick_and_enable_strategy_with_progress(
+                            &targets,
+                            None,
+                            now,
+                            &shared.pick_cancel,
+                            &mut on_progress,
+                        )
+                    };
                     shared.finish_mutation(&mut core, SystemTime::now(), PersistFlags::STATE);
                     outcome
                 }));
                 match outcome {
-                    Ok(outcome) => tracing::info!(
-                        "pick_strategy {thread_job_id}: итог: {}",
-                        describe_pick_outcome(&outcome)
-                    ),
-                    Err(_) => tracing::error!(
-                        "pick_strategy {thread_job_id}: внутренняя ошибка (panic) — задача прервана"
-                    ),
+                    Ok(outcome) => {
+                        let summary = describe_pick_outcome(&outcome);
+                        tracing::info!("pick_strategy {thread_job_id}: итог: {summary}");
+                        shared.finish_pick_progress(
+                            &thread_job_id,
+                            pick_outcome_state(&outcome),
+                            &summary,
+                        );
+                    }
+                    Err(_) => {
+                        tracing::error!(
+                            "pick_strategy {thread_job_id}: внутренняя ошибка (panic) — задача прервана"
+                        );
+                        shared.finish_pick_progress(
+                            &thread_job_id,
+                            PickProgressState::Failed,
+                            "внутренняя ошибка подбора (panic)",
+                        );
+                    }
                 }
                 shared.pick_cancel.store(false, Ordering::SeqCst);
                 *lock_unpoisoned(&shared.pick_job) = None;
             });
         if let Err(error) = spawn_result {
             *lock_unpoisoned(&self.pick_job) = None;
+            self.finish_pick_progress(
+                &job_id,
+                PickProgressState::Failed,
+                "не удалось запустить задачу подбора стратегии",
+            );
             tracing::error!("не удалось запустить поток подбора стратегии: {error}");
             return Err(ErrorBody::new(
                 ErrorCode::Internal,
@@ -870,6 +916,66 @@ where
             ));
         }
         Ok(PickStrategyResult { job_id })
+    }
+
+    /// `cancel_pick`: запрашивает отмену активного автоподбора, не меняя режим.
+    ///
+    /// Возвращает `cancelled = true`, если задача подбора была активна (флаг отмены
+    /// выставляется; поток подбора завершится откатом с итогом `Cancelled`), и
+    /// `false`, если активного подбора нет (не ошибка).
+    pub fn op_cancel_pick(&self) -> PickCancelResult {
+        let active = lock_unpoisoned(&self.pick_job).is_some();
+        if active {
+            self.pick_cancel.store(true, Ordering::SeqCst);
+            tracing::info!("cancel_pick: запрошена отмена активного подбора");
+        } else {
+            tracing::debug!("cancel_pick: активного подбора нет");
+        }
+        PickCancelResult { cancelled: active }
+    }
+
+    /// Снимок прогресса подбора для `get_state` (не требует мьютекса ядра).
+    fn pick_progress_snapshot(&self) -> Option<PickProgress> {
+        lock_unpoisoned(&self.pick_progress).clone()
+    }
+
+    fn apply_pick_progress_update(&self, job_id: &str, update: PickProgressUpdate) {
+        let mut slot = lock_unpoisoned(&self.pick_progress);
+        let Some(progress) = slot.as_mut() else {
+            return;
+        };
+        if progress.job_id != job_id {
+            return;
+        }
+        progress.state = update.state;
+        progress.candidate_id = update.candidate_id;
+        progress.candidate_index = update.candidate_index;
+        progress.candidate_total = update.candidate_total;
+        progress.run = update.run;
+        progress.runs_total = update.runs_total;
+        progress.service_id = update.service_id;
+        progress.probe_name = update.probe_name;
+        progress.message = update.message;
+        if update.state != PickProgressState::Running && progress.finished_at.is_none() {
+            progress.finished_at = Some(format_rfc3339(SystemTime::now()));
+        }
+    }
+
+    fn finish_pick_progress(&self, job_id: &str, state: PickProgressState, message: &str) {
+        let mut slot = lock_unpoisoned(&self.pick_progress);
+        let Some(progress) = slot.as_mut() else {
+            return;
+        };
+        if progress.job_id != job_id {
+            return;
+        }
+        progress.state = state;
+        progress.service_id = None;
+        progress.probe_name = None;
+        progress.message = Some(message.to_owned());
+        if progress.finished_at.is_none() {
+            progress.finished_at = Some(format_rfc3339(SystemTime::now()));
+        }
     }
 
     /// `export_report`: собирает zip-отчёт в `reports/` (без секретов).
@@ -1239,29 +1345,30 @@ where
             .telegram_admin
             .as_ref()
             .map(|admin| admin.engine_status());
-        match self.core.try_lock() {
+        let mut view = match self.core.try_lock() {
             Ok(core) => {
                 let telegram_view = self.telegram_view(&core);
-                let view = build_cached_view(&core, proxy_status, telegram_view, telegram_engine);
-                *lock_unpoisoned(&self.cached) = Some(view.clone());
-                view
+                build_cached_view(&core, proxy_status, telegram_view, telegram_engine)
             }
             Err(TryLockError::Poisoned(poisoned)) => {
                 let core = poisoned.into_inner();
                 let telegram_view = self.telegram_view(&core);
-                let view = build_cached_view(&core, proxy_status, telegram_view, telegram_engine);
-                *lock_unpoisoned(&self.cached) = Some(view.clone());
-                view
+                build_cached_view(&core, proxy_status, telegram_view, telegram_engine)
             }
             Err(TryLockError::WouldBlock) => {
-                if let Some(view) = lock_unpoisoned(&self.cached).clone() {
-                    return view;
+                if let Some(mut cached) = lock_unpoisoned(&self.cached).clone() {
+                    // Прогресс подбора берём из отдельного мьютекса, даже если ядро занято.
+                    cached.state.pick = self.pick_progress_snapshot();
+                    return cached;
                 }
                 let core = lock_unpoisoned(&self.core);
                 let telegram_view = self.telegram_view(&core);
                 build_cached_view(&core, proxy_status, telegram_view, telegram_engine)
             }
-        }
+        };
+        view.state.pick = self.pick_progress_snapshot();
+        *lock_unpoisoned(&self.cached) = Some(view.clone());
+        view
     }
 
     fn telegram_view(&self, core: &DaemonCore<D, P, X>) -> TelegramStatusView {
@@ -1304,7 +1411,8 @@ where
             .telegram_admin
             .as_ref()
             .map(|admin| admin.engine_status());
-        let view = build_cached_view(core, proxy_status, telegram_view, telegram_engine);
+        let mut view = build_cached_view(core, proxy_status, telegram_view, telegram_engine);
+        view.state.pick = self.pick_progress_snapshot();
         *lock_unpoisoned(&self.cached) = Some(view);
     }
 
@@ -1587,6 +1695,7 @@ where
             updated_at: state.subscription.updated_at.clone(),
             servers_count: state.subscription.servers_count,
         },
+        pick: None,
     }
 }
 
@@ -1635,6 +1744,16 @@ pub fn merge_probe_results(previous: ProbeResult, next: ProbeResult) -> ProbeRes
         previous
     } else {
         next
+    }
+}
+
+fn pick_outcome_state(outcome: &PickOutcome) -> PickProgressState {
+    match outcome {
+        PickOutcome::Dpi { .. } => PickProgressState::Done,
+        PickOutcome::RolledBack { reason, .. } if reason == "подбор отменён" => {
+            PickProgressState::Cancelled
+        }
+        _ => PickProgressState::Failed,
     }
 }
 

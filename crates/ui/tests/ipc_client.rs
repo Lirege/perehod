@@ -85,6 +85,7 @@ fn sample_state() -> GetStateResult {
             secret_configured: false,
         },
         subscription: Default::default(),
+        pick: None,
     }
 }
 

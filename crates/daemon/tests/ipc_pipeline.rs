@@ -12,10 +12,11 @@ use perehod_common::ipc::methods;
 use perehod_common::{
     seed_services, ClientKind, Config, CoreState, DaemonPaths, DiagnosticsResult,
     EngineProcessStatus, Envelope, EnvelopeKind, ExportReportResult, GetStateResult, HelloParams,
-    HelloResult, Mode, PauseParams, PickStrategyParams, PickStrategyResult, ProbeDef, ProbeResult,
-    ProbeResultEvent, ProbeServiceParams, ProbeServiceResult, ServiceRoute, ServiceRuntime,
-    SetModeParams, SetServiceParams, SetServiceResult, State, StateResult, StopDaemonParams,
-    StrategyProfile, SubscribeParams, SubscribeTopic,
+    HelloResult, Mode, PauseParams, PickCancelResult, PickProgressState, PickStrategyParams,
+    PickStrategyResult, ProbeDef, ProbeResult, ProbeResultEvent, ProbeServiceParams,
+    ProbeServiceResult, ServiceRoute, ServiceRuntime, SetModeParams, SetServiceParams,
+    SetServiceResult, State, StateResult, StopDaemonParams, StrategyProfile, SubscribeParams,
+    SubscribeTopic,
 };
 use perehod_core::orchestrator::{DpiEngine, EngineError, ProbeExecutor};
 use perehod_daemon::app::{DaemonInit, DaemonShared, NetGuardBackend};
@@ -890,6 +891,15 @@ fn pick_strategy_runs_in_background_with_events_and_netguard() {
         ServiceRuntime::Direct
     );
 
+    // До старта подбора cancel_pick возвращает cancelled=false (не ошибка).
+    let no_pick: PickCancelResult = serde_json::from_value(ok_result(&observer.request(
+        "cancel0",
+        methods::CANCEL_PICK,
+        json!({}),
+    )))
+    .unwrap();
+    assert!(!no_pick.cancelled);
+
     // pick_strategy возвращается сразу, пробы заблокированы gate.
     let pick: PickStrategyResult = serde_json::from_value(ok_result(&client.request(
         "pick1",
@@ -914,6 +924,18 @@ fn pick_strategy_runs_in_background_with_events_and_netguard() {
         started.elapsed()
     );
     assert_eq!(during.mode, Mode::Dpi);
+    let progress = during.pick.clone().expect("прогресс подбора в get_state");
+    assert_eq!(progress.job_id, pick.job_id);
+    assert_eq!(progress.state, PickProgressState::Running);
+    assert_eq!(progress.candidate_id.as_deref(), Some("general"));
+    assert_eq!(progress.candidate_index, 1);
+    assert_eq!(progress.candidate_total, 1);
+    assert_eq!(progress.run, 1);
+    assert_eq!(progress.runs_total, 2);
+    assert_eq!(progress.service_id.as_deref(), Some("youtube"));
+    assert_eq!(progress.probe_name.as_deref(), Some("web"));
+    assert!(progress.finished_at.is_none());
+    assert!(!progress.started_at.is_empty());
     let started = Instant::now();
     let diag: DiagnosticsResult = serde_json::from_value(ok_result(&observer.request(
         "d1",
@@ -995,6 +1017,16 @@ fn pick_strategy_runs_in_background_with_events_and_netguard() {
         .unwrap();
     assert_eq!(protected.runtime, ServiceRuntime::Direct);
     assert!(final_state.health.healthy);
+    let final_progress = final_state.pick.clone().expect("итоговый прогресс подбора");
+    assert_eq!(final_progress.job_id, pick.job_id);
+    assert_eq!(final_progress.state, PickProgressState::Done);
+    assert_eq!(final_progress.candidate_id.as_deref(), Some("general"));
+    assert!(final_progress.finished_at.is_some());
+    assert!(final_progress
+        .message
+        .as_deref()
+        .unwrap_or_default()
+        .contains("general"));
 
     // Движок запускался (запуск на проверку кандидата + финальный запуск
     // выбранной стратегии), NetGuard снял ровно один снапшот и пока не восстанавливал.
@@ -1080,6 +1112,15 @@ fn pick_strategy_runs_in_background_with_events_and_netguard() {
         std::thread::sleep(Duration::from_millis(10));
     }
     assert!(!env.shared.is_pick_running(), "задача pick не завершилась");
+    let off_pick_state = env.shared.op_get_state();
+    let off_progress = off_pick_state.pick.expect("прогресс pick в Off");
+    assert_eq!(off_progress.job_id, pick_off.job_id);
+    assert_eq!(off_progress.state, PickProgressState::Failed);
+    assert!(off_progress
+        .message
+        .as_deref()
+        .unwrap_or_default()
+        .contains("пропущено"));
     // Неизвестный сервис в pick_strategy → NotFound.
     assert_eq!(
         err_code(&observer.request(
@@ -1210,6 +1251,10 @@ fn set_mode_off_cancels_running_pick_and_allows_new_pick() {
     }
     let state = env.shared.op_get_state();
     assert_eq!(state.core_state, CoreState::Off);
+    assert_eq!(
+        state.pick.as_ref().map(|progress| progress.state),
+        Some(PickProgressState::Cancelled)
+    );
     let youtube = state
         .services
         .iter()
@@ -1251,6 +1296,166 @@ fn set_mode_off_cancels_running_pick_and_allows_new_pick() {
             .unwrap_or_else(|p| p.into_inner())
             .len()
             > 1
+    );
+}
+
+#[test]
+fn cancel_pick_cancels_running_pick_without_changing_mode_and_allows_new_pick() {
+    let gate = ProbeGate::new(true);
+    let probes = MockProbes::new(ProbeResult::Ok {
+        latency_ms: 20,
+        mbps: Some(12.0),
+    })
+    .with_gate(Arc::clone(&gate));
+    let env = TestEnv::start(
+        "pick-cancel-ipc",
+        Mode::Dpi,
+        vec![load_general_profile()],
+        probes,
+        false,
+    );
+    let mut client = env.client();
+
+    // Без активного подбора cancel_pick → cancelled=false.
+    let idle: PickCancelResult = serde_json::from_value(ok_result(&client.request(
+        "cancel0",
+        methods::CANCEL_PICK,
+        json!({}),
+    )))
+    .unwrap();
+    assert!(!idle.cancelled);
+
+    let pick: PickStrategyResult = serde_json::from_value(ok_result(&client.request(
+        "pick1",
+        methods::PICK_STRATEGY,
+        serde_json::to_value(PickStrategyParams::default()).unwrap(),
+    )))
+    .unwrap();
+    assert!(gate.wait_entered(WAIT), "проба не началась");
+
+    let during: GetStateResult = serde_json::from_value(ok_result(&client.request(
+        "g1",
+        methods::GET_STATE,
+        json!({}),
+    )))
+    .unwrap();
+    let running = during.pick.expect("pick progress during");
+    assert_eq!(running.state, PickProgressState::Running);
+    assert_eq!(running.job_id, pick.job_id);
+    assert_eq!(running.probe_name.as_deref(), Some("web"));
+
+    // cancel_pick отменяет подбор, не меняя режим и не дожидаясь конца пробы.
+    let started = Instant::now();
+    let cancel: PickCancelResult = serde_json::from_value(ok_result(&client.request(
+        "cancel1",
+        methods::CANCEL_PICK,
+        json!({}),
+    )))
+    .unwrap();
+    assert!(cancel.cancelled);
+    assert!(
+        started.elapsed() < Duration::from_secs(1),
+        "cancel_pick заблокировался на {:?}",
+        started.elapsed()
+    );
+    let after_cancel: GetStateResult = serde_json::from_value(ok_result(&client.request(
+        "g2",
+        methods::GET_STATE,
+        json!({}),
+    )))
+    .unwrap();
+    assert_eq!(after_cancel.mode, Mode::Dpi);
+    assert_eq!(after_cancel.core_state, CoreState::Active);
+
+    gate.release();
+    let deadline = Instant::now() + WAIT;
+    while env.shared.is_pick_running() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(
+        !env.shared.is_pick_running(),
+        "задача подбора не завершилась после отмены"
+    );
+
+    let state = env.shared.op_get_state();
+    assert_eq!(state.mode, Mode::Dpi);
+    assert_eq!(state.core_state, CoreState::Active);
+    let progress = state.pick.clone().expect("прогресс после отмены");
+    assert_eq!(progress.job_id, pick.job_id);
+    assert_eq!(progress.state, PickProgressState::Cancelled);
+    assert!(progress.finished_at.is_some());
+    assert!(progress
+        .message
+        .as_deref()
+        .unwrap_or_default()
+        .contains("отменён"));
+    let youtube = state
+        .services
+        .iter()
+        .find(|service| service.id == "youtube")
+        .expect("youtube");
+    assert_eq!(youtube.runtime, ServiceRuntime::Direct);
+    // Отмена не помечает стратегию плохой и не пишет best_strategy.
+    let state_text = fs::read_to_string(env.shared.paths().state_file()).expect("state.json");
+    let persisted: State = serde_json::from_str(&state_text).unwrap();
+    assert!(persisted
+        .network
+        .history
+        .get("youtube")
+        .map(|history| history.best_strategy.is_none() && history.bad_strategies.is_empty())
+        .unwrap_or(true));
+    {
+        let log = env.netguard_log.lock().unwrap_or_else(|p| p.into_inner());
+        assert_eq!(log.captures, 1);
+        assert_eq!(log.restores, 1);
+    }
+    assert_eq!(
+        env.probe_calls
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .len(),
+        1,
+        "после отмены оставшиеся пробы не выполнялись"
+    );
+
+    // Повторный cancel без активного подбора → false.
+    let idle_again: PickCancelResult = serde_json::from_value(ok_result(&client.request(
+        "cancel2",
+        methods::CANCEL_PICK,
+        json!({}),
+    )))
+    .unwrap();
+    assert!(!idle_again.cancelled);
+
+    // Новый подбор после отмены проходит штатно.
+    let pick2: PickStrategyResult = serde_json::from_value(ok_result(&client.request(
+        "pick2",
+        methods::PICK_STRATEGY,
+        json!({}),
+    )))
+    .unwrap();
+    assert!(!pick2.job_id.is_empty());
+    let deadline = Instant::now() + WAIT;
+    while env.shared.is_pick_running() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(
+        !env.shared.is_pick_running(),
+        "повторный подбор не завершился"
+    );
+    let state = env.shared.op_get_state();
+    let progress = state.pick.expect("прогресс повторного подбора");
+    assert_eq!(progress.state, PickProgressState::Done);
+    let youtube = state
+        .services
+        .iter()
+        .find(|service| service.id == "youtube")
+        .expect("youtube");
+    assert_eq!(
+        youtube.runtime,
+        ServiceRuntime::Dpi {
+            strategy_id: "general".to_owned()
+        }
     );
 }
 

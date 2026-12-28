@@ -411,6 +411,67 @@ pub struct PickStrategyResult {
     pub job_id: String,
 }
 
+/// Состояние задачи автоподбора стратегии (`PickProgress.state`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PickProgressState {
+    /// Подбор выполняется.
+    #[default]
+    Running,
+    /// Подбор успешно завершён (стратегия выбрана).
+    Done,
+    /// Подбор отменён пользователем/сменой режима.
+    Cancelled,
+    /// Подбор завершился без выбранной стратегии (провал/ошибка/пропуск).
+    Failed,
+}
+
+/// Прогресс автоподбора стратегии для `get_state`/событий (без секретов).
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PickProgress {
+    /// Идентификатор задачи подбора (`PickStrategyResult.job_id`).
+    pub job_id: String,
+    /// Текущее состояние задачи.
+    pub state: PickProgressState,
+    /// Идентификатор проверяемого кандидата (если уже начат).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub candidate_id: Option<String>,
+    /// Номер кандидата (с 1; 0 — до старта первого).
+    pub candidate_index: usize,
+    /// Всего кандидатов к перебору.
+    pub candidate_total: usize,
+    /// Номер прогона (с 1; 0 — до старта прогонов).
+    pub run: u8,
+    /// Всего прогонов у кандидата.
+    pub runs_total: u8,
+    /// Идентификатор сервиса текущей пробы (если выполняется проба).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub service_id: Option<String>,
+    /// Имя текущей пробы (если выполняется проба).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub probe_name: Option<String>,
+    /// Время старта подбора (RFC3339 UTC).
+    pub started_at: String,
+    /// Время завершения подбора (RFC3339 UTC), если завершён.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub finished_at: Option<String>,
+    /// Краткий итог/причина (без секретов).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
+}
+
+/// Параметры `cancel_pick` (`{}`).
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct PickCancelParams {}
+
+/// Результат `cancel_pick`: был ли отменён активный подбор.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PickCancelResult {
+    /// `true` — активный подбор был запрошен к отмене; `false` — активного подбора нет.
+    pub cancelled: bool,
+}
+
 /// Параметры `probe_service`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProbeServiceParams {
@@ -566,6 +627,9 @@ pub struct GetStateResult {
     pub telegram: TelegramStatusView,
     /// Метаданные подписки (без секретов).
     pub subscription: SubscriptionStatusView,
+    /// Прогресс текущего/последнего автоподбора (если был).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pick: Option<PickProgress>,
 }
 
 /// Параметры `proxy.import_subscription` (секрет передаётся только внутрь).
@@ -724,6 +788,8 @@ pub mod methods {
     pub const SET_SERVICE: &str = "set_service";
     /// `pick_strategy`.
     pub const PICK_STRATEGY: &str = "pick_strategy";
+    /// `cancel_pick`.
+    pub const CANCEL_PICK: &str = "cancel_pick";
     /// `probe_service`.
     pub const PROBE_SERVICE: &str = "probe_service";
     /// `pause`.
@@ -1202,9 +1268,11 @@ mod tests {
                 updated_at: Some("2026-12-27T10:00:00Z".to_owned()),
                 servers_count: 3,
             },
+            pick: None,
         };
 
         let value = serde_json::to_value(&result).unwrap();
+        assert!(value.get("pick").is_none(), "pick=None не сериализуется");
         assert_eq!(
             value["services"][0],
             json!({
@@ -1358,6 +1426,8 @@ mod tests {
     fn method_and_event_constants() {
         assert_eq!(methods::HELLO, "hello");
         assert_eq!(methods::GET_STATE, "get_state");
+        assert_eq!(methods::PICK_STRATEGY, "pick_strategy");
+        assert_eq!(methods::CANCEL_PICK, "cancel_pick");
         assert_eq!(methods::TELEGRAM_GET_LINK, "telegram.get_link");
         assert_eq!(
             methods::PROXY_IMPORT_SUBSCRIPTION,
@@ -1366,5 +1436,110 @@ mod tests {
         assert_eq!(methods::UPDATES_APPLY, "updates.apply");
         assert_eq!(methods::STOP_DAEMON, "stop_daemon");
         assert_eq!(events::PROBE_RESULT, "probe_result");
+    }
+
+    #[test]
+    fn pick_progress_and_cancel_pick_serde() {
+        let states = [
+            (PickProgressState::Running, "running"),
+            (PickProgressState::Done, "done"),
+            (PickProgressState::Cancelled, "cancelled"),
+            (PickProgressState::Failed, "failed"),
+        ];
+        for (state, name) in states {
+            assert_eq!(serde_json::to_value(state).unwrap(), json!(name));
+            let back: PickProgressState = serde_json::from_value(json!(name)).unwrap();
+            assert_eq!(back, state);
+        }
+        assert_eq!(PickProgressState::default(), PickProgressState::Running);
+
+        let progress = PickProgress {
+            job_id: "job-1".to_owned(),
+            state: PickProgressState::Running,
+            candidate_id: Some("general".to_owned()),
+            candidate_index: 2,
+            candidate_total: 8,
+            run: 1,
+            runs_total: 2,
+            service_id: Some("youtube".to_owned()),
+            probe_name: Some("web".to_owned()),
+            started_at: "2026-12-28T10:00:00Z".to_owned(),
+            finished_at: None,
+            message: None,
+        };
+        let value = serde_json::to_value(&progress).unwrap();
+        assert_eq!(value["job_id"], json!("job-1"));
+        assert_eq!(value["state"], json!("running"));
+        assert_eq!(value["candidate_id"], json!("general"));
+        assert_eq!(value["candidate_index"], json!(2));
+        assert_eq!(value["candidate_total"], json!(8));
+        assert_eq!(value["run"], json!(1));
+        assert_eq!(value["runs_total"], json!(2));
+        assert_eq!(value["service_id"], json!("youtube"));
+        assert_eq!(value["probe_name"], json!("web"));
+        assert_eq!(value["started_at"], json!("2026-12-28T10:00:00Z"));
+        assert!(value.get("finished_at").is_none());
+        assert!(value.get("message").is_none());
+        let back: PickProgress = serde_json::from_value(value).unwrap();
+        assert_eq!(back, progress);
+
+        let done = PickProgress {
+            state: PickProgressState::Done,
+            probe_name: None,
+            service_id: None,
+            finished_at: Some("2026-12-28T10:00:12Z".to_owned()),
+            message: Some("выбрана стратегия «general»".to_owned()),
+            ..progress.clone()
+        };
+        let back: PickProgress =
+            serde_json::from_value(serde_json::to_value(&done).unwrap()).unwrap();
+        assert_eq!(back, done);
+
+        // Старый/частичный JSON без новых полей парсится через serde(default).
+        let minimal: PickProgress =
+            serde_json::from_value(json!({"job_id": "job-2", "state": "cancelled"})).unwrap();
+        assert_eq!(minimal.job_id, "job-2");
+        assert_eq!(minimal.state, PickProgressState::Cancelled);
+        assert_eq!(minimal.candidate_index, 0);
+        assert_eq!(minimal.runs_total, 0);
+        assert_eq!(minimal.started_at, "");
+
+        // GetStateResult без pick (старый JSON) → pick: None; с pick — roundtrip.
+        let mut state_value = json!({
+            "core_state": {"state": "active"},
+            "mode": "auto",
+            "services": [],
+            "health": {"healthy": true, "last_check_at": null, "last_failure": null},
+            "telegram": {
+                "state": {"status": "stopped"},
+                "port": 1443,
+                "secret_configured": false
+            },
+            "subscription": {
+                "configured": false,
+                "display_name": null,
+                "masked_source": null,
+                "updated_at": null,
+                "servers_count": 0
+            }
+        });
+        let without_pick: GetStateResult = serde_json::from_value(state_value.clone()).unwrap();
+        assert!(without_pick.pick.is_none());
+        state_value["pick"] = serde_json::to_value(&done).unwrap();
+        let with_pick: GetStateResult = serde_json::from_value(state_value).unwrap();
+        assert_eq!(with_pick.pick, Some(done));
+
+        assert_eq!(
+            serde_json::to_value(PickCancelParams::default()).unwrap(),
+            json!({})
+        );
+        assert_eq!(
+            serde_json::to_value(PickCancelResult { cancelled: true }).unwrap(),
+            json!({"cancelled": true})
+        );
+        assert_eq!(
+            serde_json::to_value(PickCancelResult { cancelled: false }).unwrap(),
+            json!({"cancelled": false})
+        );
     }
 }

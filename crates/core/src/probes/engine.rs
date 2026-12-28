@@ -156,6 +156,7 @@ impl<T: ProbeTransport> ProbeEngine<T> {
         let total = probe_timeout(probe, DEFAULT_TOTAL_TIMEOUT);
         let connect = connect_timeout(total);
         let watch_url = non_empty(probe.url.as_deref()).unwrap_or(YOUTUBE_WATCH_URL);
+        let mut player_degraded = false;
 
         // Основной путь: InnerTube player API (ANDROID_VR) отдаёт прямые ссылки
         // videoplayback с подписью; HTML watch-страницы обычно содержит только
@@ -193,6 +194,9 @@ impl<T: ProbeTransport> ProbeEngine<T> {
                     if let Some(video_url) = extract_direct_video_url(&response.body) {
                         return self.run_youtube_range(probe, &video_url, connect, total);
                     }
+                    // Ответ 200 с валидной структурой player API, но без прямого URL
+                    // (смена формата/PO token) — деградация API, а не сети.
+                    player_degraded = player_json_degraded(&response.body);
                 }
             }
         }
@@ -223,8 +227,14 @@ impl<T: ProbeTransport> ProbeEngine<T> {
         }
         let html = String::from_utf8_lossy(&watch_response.body);
         let Some(video_url) = extract_videoplayback_url(&html) else {
+            // Игрок ответил 200 JSON без прямого URL, и watch-страница не дала
+            // подписанной ссылки — это смена API/разметки YouTube, а не сети:
+            // `Unknown`, чтобы не помечать стратегии плохими.
+            if player_degraded {
+                return ProbeResult::Unknown;
+            }
             // Watch-страница получена, но подписанного URL потока в ней нет
-            // (заглушка/смена разметки/consent-страница) — сбой пробы, не Unknown.
+            // (заглушка/смена разметки/consent-страница) — HTTP-сбой пробы.
             return fail(ProbeClass::Http, watch_latency_ms);
         };
         self.run_youtube_range(probe, &video_url, connect, total)
@@ -463,6 +473,16 @@ fn youtube_player_request_body(video_id: &str) -> String {
         }
     })
     .to_string()
+}
+
+/// Похож ли ответ InnerTube player API (HTTP 200) на валидный ответ API, в котором
+/// не оказалось прямых ссылок (смена формата/PO token) — признак деградации API.
+fn player_json_degraded(body: &[u8]) -> bool {
+    let Ok(serde_json::Value::Object(object)) = serde_json::from_slice::<serde_json::Value>(body)
+    else {
+        return false;
+    };
+    object.contains_key("streamingData") || object.contains_key("playabilityStatus")
 }
 
 /// Извлекает прямой подписанный `videoplayback`-URL из ответа InnerTube player API.

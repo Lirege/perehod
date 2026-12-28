@@ -3,7 +3,7 @@
 //! Формула оценки из `docs/formats.md` §4:
 //! `score = 0.5·pass_rate + 0.3·min(1, mbps/10) + 0.2·(1 − min(1, latency_ms/1000))`.
 //!
-//! Кандидат оценивается по `SCORING_RUNS` (3) прогонам; в каждом прогоне выполняются
+//! Кандидат оценивается по `SCORING_RUNS` (2) прогонам; в каждом прогоне выполняются
 //! целевые пробы и контрольные пробы protected-сервисов. Допуск — все пробы зелёные
 //! во всех прогонах; «моргающий» кандидат (провал в части прогонов) не выигрывает.
 //! Итоговый score — среднее арифметическое score всех прогонов (включая провальные
@@ -12,8 +12,8 @@
 
 use perehod_common::{ProbeClass, ProbeDef, ProbeResult};
 
-/// Число прогонов кандидата в штатном автоподборе.
-pub const SCORING_RUNS: usize = 3;
+/// Число прогонов кандидата в штатном автоподборе (1-й зелёный → 2-й подтверждающий).
+pub const SCORING_RUNS: usize = 2;
 
 /// Сколько провалов подряд на цели переводят стратегию в «плохие для этой сети».
 pub const BAD_AFTER_FAILURES: u32 = 2;
@@ -77,8 +77,10 @@ pub struct RunProbe {
     pub latency_ms: Option<u32>,
     /// Измеренная скорость, Мбит/с (если есть).
     pub mbps: Option<f32>,
-    /// Класс сбоя (только для провала).
+    /// Класс сбоя (только для провала `Fail`).
     pub class: Option<ProbeClass>,
+    /// Результат пробы — `ProbeResult::Unknown` (недоступна/устарела; не штрафует историю).
+    pub unknown: bool,
 }
 
 impl RunProbe {
@@ -95,6 +97,7 @@ impl RunProbe {
             latency_ms: result.latency(),
             mbps: result.mbps(),
             class: result.class(),
+            unknown: matches!(result, ProbeResult::Unknown),
         }
     }
 
@@ -112,6 +115,7 @@ impl RunProbe {
             latency_ms: Some(latency_ms),
             mbps,
             class: None,
+            unknown: false,
         }
     }
 
@@ -129,6 +133,7 @@ impl RunProbe {
             latency_ms: Some(latency_ms),
             mbps: None,
             class: Some(class),
+            unknown: false,
         }
     }
 }
@@ -546,9 +551,17 @@ mod tests {
         let direct = RunProbe::fail("youtube", "web", ProbeClass::Tls, 1000);
         assert!(!direct.passed);
         assert_eq!(direct.class, Some(ProbeClass::Tls));
+        assert!(!direct.unknown);
 
         let ok = RunProbe::ok("youtube", "web", 50, None);
         assert!(ok.passed);
+        assert!(!ok.unknown);
+
+        let unknown = RunProbe::from_result("youtube", &http, &ProbeResult::Unknown);
+        assert!(!unknown.passed);
+        assert!(unknown.unknown);
+        assert_eq!(unknown.class, None);
+        assert!(unknown.latency_ms.is_none());
     }
 
     #[test]

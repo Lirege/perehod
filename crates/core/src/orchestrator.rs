@@ -10,7 +10,7 @@
 //!   с фактическим трафиком напрямую);
 //! - protected-сервисы никогда не попадают под DPI и всегда проверяются как контрольные;
 //! - транзакция переключения: снапшот NetGuard → остановка старого → проверка чистоты
-//!   (`running_strategy() == None`) → старт → пробы (до 3 прогонов, при провале цели
+//!   (`running_strategy() == None`) → старт → пробы (до 2 прогонов, при провале цели
 //!   прогон и оценка кандидата обрываются досрочно) → коммит/откат;
 //! - красная контрольная проба → немедленный откат без коммита стратегии;
 //! - `Paused` не запускает пробы и не меняет маршруты; истечение/`resume` → перевалидация;
@@ -29,10 +29,10 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use perehod_common::ipc::events;
 use perehod_common::{
-    Config, CoreState, Envelope, HealthSummary, LogEvent, LogLevel, Mode, ProbeClass, ProbeDef,
-    ProbeKind, ProbeResult, ProbeResultEvent, ServiceConfig, ServiceDef, ServiceHistory,
-    ServiceRoute, ServiceRuntime, ServiceStateView, ServiceStatusEvent, State, StateEvent,
-    StrategyProfile, SubscribeTopic, ToastEvent, ToastLevel,
+    Config, CoreState, Envelope, HealthSummary, LogEvent, LogLevel, Mode, PickProgressState,
+    ProbeClass, ProbeDef, ProbeKind, ProbeResult, ProbeResultEvent, ServiceConfig, ServiceDef,
+    ServiceHistory, ServiceRoute, ServiceRuntime, ServiceStateView, ServiceStatusEvent, State,
+    StateEvent, StrategyProfile, SubscribeTopic, ToastEvent, ToastLevel,
 };
 use thiserror::Error;
 
@@ -41,8 +41,8 @@ use crate::policy::{
     CONTROL_FAILURE_THRESHOLD,
 };
 use crate::scoring::{
-    evaluate_candidate, is_bad_for_network, probe_pass, ranked_candidates, CandidateRun,
-    CandidateVerdict, RunProbe, SCORING_RUNS,
+    evaluate_candidate, is_bad_for_network, probe_pass, CandidateRun, CandidateVerdict, RunProbe,
+    SCORING_RUNS,
 };
 
 /// Период health-цикла в секундах (45 с).
@@ -218,6 +218,53 @@ pub enum PickOutcome {
         /// Причина пропуска.
         reason: String,
     },
+}
+
+/// Обновление прогресса автоподбора (передаётся в колбэк
+/// [`Orchestrator::pick_and_enable_strategy_with_progress`]; daemon добавляет
+/// `job_id`/`started_at`/`finished_at` из своей задачи).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PickProgressUpdate {
+    /// Текущее состояние подбора.
+    pub state: PickProgressState,
+    /// Идентификатор проверяемого кандидата.
+    pub candidate_id: Option<String>,
+    /// Номер кандидата (с 1; 0 — до старта первого).
+    pub candidate_index: usize,
+    /// Всего кандидатов к перебору.
+    pub candidate_total: usize,
+    /// Номер прогона (с 1; 0 — до старта прогонов).
+    pub run: u8,
+    /// Всего прогонов у кандидата.
+    pub runs_total: u8,
+    /// Идентификатор сервиса текущей пробы.
+    pub service_id: Option<String>,
+    /// Имя текущей пробы.
+    pub probe_name: Option<String>,
+    /// Краткий итог/причина (без секретов).
+    pub message: Option<String>,
+}
+
+impl PickProgressUpdate {
+    /// Обновление `Running` с указанными номером кандидата/прогона.
+    pub fn running(
+        candidate_index: usize,
+        candidate_total: usize,
+        run: u8,
+        runs_total: u8,
+    ) -> Self {
+        Self {
+            state: PickProgressState::Running,
+            candidate_id: None,
+            candidate_index,
+            candidate_total,
+            run,
+            runs_total,
+            service_id: None,
+            probe_name: None,
+            message: None,
+        }
+    }
 }
 
 /// Результат одного тика health-монитора.
@@ -627,8 +674,9 @@ where
         self.run_health_cycle(now)
     }
 
-    /// Список DPI-кандидатов в порядке seed, покрывающих целевые сервисы и не помеченных
-    /// «плохими» для этой сети.
+    /// Список DPI-кандидатов, покрывающих целевые сервисы и не помеченных «плохими»
+    /// для этой сети: `best_strategy` из истории целевых сервисов (если есть и не плохая)
+    /// первой, остальные — в порядке seed.
     ///
     /// Пустой срез `target_services` означает все включённые не-protected сервисы с
     /// маршрутом `auto`/`dpi`.
@@ -640,24 +688,29 @@ where
     /// Полный автоподбор и включение DPI-стратегии.
     ///
     /// Транзакция: снять снапшот NetGuard (если ещё не снят) → остановить старый движок →
-    /// для каждого кандидата в порядке seed (или в порядке `candidate_ids`): старт →
-    /// до [`SCORING_RUNS`] прогонов целевых проб и контрольных проб всех protected-сервисов
-    /// → вердикт. В прогоне пробы цели идут по порядку до первого провала; при провале цели
+    /// перебирать кандидатов (при `candidate_ids = None`: `best_strategy` из истории
+    /// целевых сервисов первой, затем остальные в порядке seed, `bad_strategies`
+    /// пропускаются; при `Some` — в заданном порядке): старт → до [`SCORING_RUNS`] (2)
+    /// прогонов целевых проб и контрольных проб всех protected-сервисов → вердикт.
+    /// В прогоне пробы цели идут по порядку до первого провала; при провале цели
     /// оставшиеся пробы сервиса и пробы следующих целевых сервисов не выполняются
-    /// (контрольные пробы выполняются всегда), а не зелёный прогон прекращает оценку
-    /// кандидата без оставшихся прогонов. Красная контрольная проба прерывает подбор
-    /// немедленно (откат без коммита). Кандидаты, провалившие цель, получают инкремент
-    /// счётчика провалов подряд (не более одного за подбор); после 2 подряд помечаются
-    /// «плохими для этой сети» в `state.network.history`.
-    /// Лучший кандидат (`passed && !flaky`, максимум score, при равенстве — порядок seed)
-    /// запускается и коммитится (маршруты `Dpi`, `best_strategy` в истории).
+    /// (контрольные пробы выполняются всегда), а не зелёный прогон (в т.ч. провал
+    /// подтверждающего 2-го) прекращает оценку кандидата без оставшихся прогонов.
+    /// Красная контрольная проба прерывает подбор немедленно (откат без коммита).
+    /// Кандидаты, провалившие цель с `ProbeResult::Fail`, получают инкремент счётчика
+    /// провалов подряд (не более одного за подбор); после 2 подряд помечаются «плохими
+    /// для этой сети» в `state.network.history`. Провал из-за `ProbeResult::Unknown`
+    /// кандидата не пропускает, но историю не штрафует (счётчик не меняется).
+    /// Первый надёжно прошедший кандидат (`passed && !flaky`) сразу запускается и
+    /// коммитится (маршруты `Dpi`, `best_strategy` в истории), остальные кандидаты
+    /// не проверяются (ранний останов).
     ///
     /// Если кандидатов нет или все провалились: при наличии рабочей предыдущей стратегии
     /// (не помеченной плохой и не провалившейся в этом подборе) она восстанавливается;
     /// иначе сервисы с `proxy_fallback` уводятся в proxy (если подписка доступна и режим
     /// не «Только DPI»), остальные получают `Failed` + трафик Direct.
     ///
-    /// `candidate_ids = None` — все подходящие профили из переданных в `new` в порядке seed.
+    /// `candidate_ids = None` — все подходящие профили (см. [`Orchestrator::eligible_candidates`]).
     /// Во время паузы/SafeMode/Off или при отсутствии целей возвращается `Skipped`.
     pub fn pick_and_enable_strategy(
         &mut self,
@@ -684,6 +737,62 @@ where
         candidate_ids: Option<&[String]>,
         now: SystemTime,
         cancel: &AtomicBool,
+    ) -> PickOutcome {
+        let mut noop = |_update: PickProgressUpdate| {};
+        self.pick_and_enable_strategy_with_progress(
+            target_services,
+            candidate_ids,
+            now,
+            cancel,
+            &mut noop,
+        )
+    }
+
+    /// То же, что [`Orchestrator::pick_and_enable_strategy_cancellable`], с колбэком
+    /// прогресса (для IPC `get_state.pick` и событий UI).
+    ///
+    /// `progress` вызывается синхронно: старт подбора (всего кандидатов), перед стартом
+    /// каждого кандидата, перед каждой пробой (обновление с пробой — ДО её выполнения),
+    /// после каждого прогона и в конце (итоговое состояние `Done`/`Cancelled`/`Failed`
+    /// и краткое сообщение).
+    pub fn pick_and_enable_strategy_with_progress(
+        &mut self,
+        target_services: &[String],
+        candidate_ids: Option<&[String]>,
+        now: SystemTime,
+        cancel: &AtomicBool,
+        progress: &mut dyn FnMut(PickProgressUpdate),
+    ) -> PickOutcome {
+        let mut last = PickProgressUpdate::running(0, 0, 0, SCORING_RUNS as u8);
+        let outcome = {
+            let mut forward = |update: PickProgressUpdate| {
+                last = update.clone();
+                progress(update);
+            };
+            self.pick_and_enable_strategy_inner(
+                target_services,
+                candidate_ids,
+                now,
+                cancel,
+                &mut forward,
+            )
+        };
+        let mut final_update = last;
+        final_update.state = pick_outcome_state(&outcome);
+        final_update.service_id = None;
+        final_update.probe_name = None;
+        final_update.message = Some(pick_outcome_message(&outcome));
+        progress(final_update);
+        outcome
+    }
+
+    fn pick_and_enable_strategy_inner(
+        &mut self,
+        target_services: &[String],
+        candidate_ids: Option<&[String]>,
+        now: SystemTime,
+        cancel: &AtomicBool,
+        progress: &mut dyn FnMut(PickProgressUpdate),
     ) -> PickOutcome {
         if matches!(self.core_state, CoreState::Paused { .. }) {
             return PickOutcome::Skipped {
@@ -748,7 +857,7 @@ where
                 result
             }
         };
-        self.run_pick(&targets, &candidates, now, "автоподбор", cancel)
+        self.run_pick(&targets, &candidates, now, "автоподбор", cancel, progress)
     }
 
     /// Помечает стратегию «плохой для этой сети» для сервиса (обновляет историю).
@@ -1270,6 +1379,42 @@ where
             }
             ids.push(profile.id.clone());
         }
+        // Приоритет: стратегия, уже работавшая (best_strategy) для целевых сервисов
+        // на этой сети. Если best различаются по сервисам — выше та, что встречается
+        // чаще; при равенстве — встретившаяся первой в порядке целей.
+        let mut best_counts: Vec<(String, usize)> = Vec::new();
+        for target in targets {
+            let Some(best) = self
+                .state
+                .network
+                .history
+                .get(target)
+                .and_then(|history| history.best_strategy.as_deref())
+            else {
+                continue;
+            };
+            if !ids.iter().any(|id| id == best) {
+                continue;
+            }
+            match best_counts.iter_mut().find(|(id, _)| id == best) {
+                Some((_, count)) => *count += 1,
+                None => best_counts.push((best.to_owned(), 1)),
+            }
+        }
+        let mut chosen: Option<&str> = None;
+        let mut chosen_count = 0usize;
+        for (id, count) in &best_counts {
+            if *count > chosen_count {
+                chosen_count = *count;
+                chosen = Some(id.as_str());
+            }
+        }
+        if let Some(best_id) = chosen {
+            if let Some(position) = ids.iter().position(|id| id == best_id) {
+                let id = ids.remove(position);
+                ids.insert(0, id);
+            }
+        }
         ids
     }
 
@@ -1326,7 +1471,17 @@ where
         now: SystemTime,
         action_label: &str,
         cancel: &AtomicBool,
+        progress: &mut dyn FnMut(PickProgressUpdate),
     ) -> PickOutcome {
+        let runs_total = SCORING_RUNS as u8;
+        let candidate_total = candidates.len();
+        progress(PickProgressUpdate::running(
+            0,
+            candidate_total,
+            0,
+            runs_total,
+        ));
+
         let previous_strategy = self.active_strategy.clone();
         let previous_working = previous_strategy
             .as_deref()
@@ -1395,7 +1550,8 @@ where
             .collect();
 
         let mut evaluated: Vec<(String, CandidateVerdict)> = Vec::new();
-        for candidate_id in candidates {
+        for (candidate_offset, candidate_id) in candidates.iter().enumerate() {
+            let candidate_index = candidate_offset + 1;
             if cancel.load(Ordering::SeqCst) {
                 return self.finish_cancelled(
                     targets,
@@ -1409,6 +1565,10 @@ where
                 LogLevel::Info,
                 format!("{action_label}: пробуем стратегию «{candidate_id}»"),
             );
+            let mut candidate_update =
+                PickProgressUpdate::running(candidate_index, candidate_total, 0, runs_total);
+            candidate_update.candidate_id = Some(candidate_id.clone());
+            progress(candidate_update);
             if let Err(error) = self.engine.start(candidate_id) {
                 self.log(
                     LogLevel::Warn,
@@ -1436,9 +1596,11 @@ where
 
             let mut runs: Vec<CandidateRun> = Vec::with_capacity(SCORING_RUNS);
             let mut control_red: Option<(String, String, ProbeClass, String)> = None;
-            for _ in 0..SCORING_RUNS {
+            for run_offset in 0..SCORING_RUNS {
+                let run_number = (run_offset + 1) as u8;
                 let mut run = CandidateRun::default();
                 let mut target_failed = false;
+                let mut control_unknown = false;
                 for (service_id, probes) in &target_plans {
                     for probe in probes {
                         if cancel.load(Ordering::SeqCst) {
@@ -1450,6 +1612,15 @@ where
                                 action_label,
                             );
                         }
+                        progress(pick_probe_update(
+                            candidate_id,
+                            candidate_index,
+                            candidate_total,
+                            run_number,
+                            runs_total,
+                            service_id,
+                            &probe.name,
+                        ));
                         let result = self.execute_probe(service_id, probe);
                         let run_probe = RunProbe::from_result(service_id, probe, &result);
                         let passed = run_probe.passed;
@@ -1474,11 +1645,31 @@ where
                                 action_label,
                             );
                         }
+                        progress(pick_probe_update(
+                            candidate_id,
+                            candidate_index,
+                            candidate_total,
+                            run_number,
+                            runs_total,
+                            service_id,
+                            &probe.name,
+                        ));
                         let result = self.execute_probe(service_id, probe);
                         let passed = probe_pass(probe, &result);
                         run.controls
                             .push(RunProbe::from_result(service_id, probe, &result));
                         if !passed {
+                            if matches!(&result, ProbeResult::Unknown) {
+                                self.log(
+                                    LogLevel::Warn,
+                                    format!(
+                                        "{action_label}: проба {service_id}/{} недоступна (Unknown)",
+                                        probe.name
+                                    ),
+                                );
+                                control_unknown = true;
+                                break;
+                            }
                             let class = result_failure_class(&result);
                             control_red = Some((
                                 service_id.clone(),
@@ -1489,39 +1680,66 @@ where
                             break;
                         }
                     }
-                    if control_red.is_some() {
+                    if control_red.is_some() || control_unknown {
                         break;
                     }
                 }
                 if control_red.is_some() {
                     break;
                 }
-                for (service_id, _) in &target_plans {
-                    let probed = run
-                        .targets
-                        .iter()
-                        .any(|probe| probe.service_id == *service_id);
-                    if !probed {
-                        continue;
-                    }
-                    let failed = run
-                        .targets
-                        .iter()
-                        .any(|probe| probe.service_id == *service_id && !probe.passed);
-                    let key = (service_id.clone(), candidate_id.clone());
-                    if failed {
+                if !control_unknown {
+                    for (service_id, _) in &target_plans {
+                        let probed = run
+                            .targets
+                            .iter()
+                            .any(|probe| probe.service_id == *service_id);
+                        if !probed {
+                            continue;
+                        }
+                        let failed_probes: Vec<&RunProbe> = run
+                            .targets
+                            .iter()
+                            .filter(|probe| probe.service_id == *service_id && !probe.passed)
+                            .collect();
+                        let key = (service_id.clone(), candidate_id.clone());
+                        if failed_probes.is_empty() {
+                            self.target_streaks.remove(&key);
+                            continue;
+                        }
+                        let has_real_failure = failed_probes.iter().any(|probe| !probe.unknown);
+                        for probe in &failed_probes {
+                            if probe.unknown {
+                                self.log(
+                                    LogLevel::Warn,
+                                    format!(
+                                        "{action_label}: проба {service_id}/{} недоступна (Unknown)",
+                                        probe.probe
+                                    ),
+                                );
+                            }
+                        }
+                        if !has_real_failure {
+                            // Unknown не штрафует историю и не сбрасывает накопленный streak.
+                            continue;
+                        }
                         let streak = self.target_streaks.entry(key).or_insert(0);
                         *streak = streak.saturating_add(1);
                         let streak_value = *streak;
                         if is_bad_for_network(streak_value) {
                             self.mark_strategy_bad(service_id, candidate_id);
                         }
-                    } else {
-                        self.target_streaks.remove(&key);
                     }
                 }
                 runs.push(run);
-                if target_failed {
+                let mut run_update = PickProgressUpdate::running(
+                    candidate_index,
+                    candidate_total,
+                    run_number,
+                    runs_total,
+                );
+                run_update.candidate_id = Some(candidate_id.clone());
+                progress(run_update);
+                if target_failed || control_unknown {
                     break;
                 }
             }
@@ -1566,7 +1784,8 @@ where
                 );
             }
             let verdict = evaluate_candidate(&runs);
-            if verdict.passed && !verdict.flaky {
+            let candidate_passed = verdict.passed && !verdict.flaky;
+            if candidate_passed {
                 self.log(
                     LogLevel::Info,
                     format!(
@@ -1591,47 +1810,12 @@ where
                     ),
                 );
             }
-            evaluated.push((candidate_id.clone(), verdict));
-        }
-
-        if cancel.load(Ordering::SeqCst) {
-            return self.finish_cancelled(
-                targets,
-                &previous_strategy,
-                previous_working,
-                &previous_runtimes,
-                action_label,
-            );
-        }
-
-        let verdicts: Vec<CandidateVerdict> = evaluated
-            .iter()
-            .map(|(_, verdict)| verdict.clone())
-            .collect();
-        let ranked = ranked_candidates(&verdicts);
-        if ranked.is_empty() {
-            self.log(
-                LogLevel::Warn,
-                format!("{action_label}: ни один кандидат не прошёл все прогоны"),
-            );
-            let previous_failed = previous_strategy
-                .as_ref()
-                .map(|prev| {
-                    evaluated
-                        .iter()
-                        .any(|(id, verdict)| id == prev && !verdict.passed)
-                })
-                .unwrap_or(false);
-            return self.finish_without_candidate(
-                targets,
-                &previous_strategy,
-                previous_working,
-                &previous_runtimes,
-                previous_failed,
-                "ни один DPI-кандидат не прошёл проверку".to_owned(),
-            );
-        }
-        for index in ranked {
+            evaluated.push((candidate_id.clone(), verdict.clone()));
+            if !candidate_passed {
+                continue;
+            }
+            // Ранний останов: первый надёжно прошедший кандидат сразу запускается и
+            // коммитится, остальные кандидаты не перебираются.
             if cancel.load(Ordering::SeqCst) {
                 return self.finish_cancelled(
                     targets,
@@ -1641,7 +1825,6 @@ where
                     action_label,
                 );
             }
-            let (candidate_id, verdict) = &evaluated[index];
             if let Err(error) = self.stop_engine_clean() {
                 self.log(
                     LogLevel::Error,
@@ -1710,6 +1893,42 @@ where
                 strategy_id: committed_id,
                 score: verdict.score,
             };
+        }
+
+        if cancel.load(Ordering::SeqCst) {
+            return self.finish_cancelled(
+                targets,
+                &previous_strategy,
+                previous_working,
+                &previous_runtimes,
+                action_label,
+            );
+        }
+
+        let any_passed = evaluated
+            .iter()
+            .any(|(_, verdict)| verdict.passed && !verdict.flaky);
+        if !any_passed {
+            self.log(
+                LogLevel::Warn,
+                format!("{action_label}: ни один кандидат не прошёл все прогоны"),
+            );
+            let previous_failed = previous_strategy
+                .as_ref()
+                .map(|prev| {
+                    evaluated
+                        .iter()
+                        .any(|(id, verdict)| id == prev && !verdict.passed)
+                })
+                .unwrap_or(false);
+            return self.finish_without_candidate(
+                targets,
+                &previous_strategy,
+                previous_working,
+                &previous_runtimes,
+                previous_failed,
+                "ни один DPI-кандидат не прошёл проверку".to_owned(),
+            );
         }
 
         self.finish_without_candidate(
@@ -2148,7 +2367,9 @@ where
         let probes = self.collect_health_probes(&targets, include_video);
 
         let mut target_failures: BTreeMap<String, ProbeClass> = BTreeMap::new();
+        let mut target_unknowns: BTreeMap<String, ProbeClass> = BTreeMap::new();
         let mut control_failures: Vec<(String, String, ProbeClass)> = Vec::new();
+        let mut control_unknowns: Vec<(String, String, ProbeClass)> = Vec::new();
         let mut recovered = false;
         for health_probe in probes {
             let first = self.execute_probe(&health_probe.service_id, &health_probe.probe);
@@ -2164,7 +2385,26 @@ where
             }
             if !passed {
                 let class = result_failure_class(&final_result);
-                if health_probe.control {
+                if matches!(&final_result, ProbeResult::Unknown) {
+                    self.log(
+                        LogLevel::Warn,
+                        format!(
+                            "health: проба {}/{} недоступна (Unknown)",
+                            health_probe.service_id, health_probe.probe.name
+                        ),
+                    );
+                    if health_probe.control {
+                        control_unknowns.push((
+                            health_probe.service_id.clone(),
+                            health_probe.probe.name.clone(),
+                            class,
+                        ));
+                    } else {
+                        target_unknowns
+                            .entry(health_probe.service_id.clone())
+                            .or_insert(class);
+                    }
+                } else if health_probe.control {
                     control_failures.push((
                         health_probe.service_id.clone(),
                         health_probe.probe.name.clone(),
@@ -2182,7 +2422,9 @@ where
             .values()
             .next()
             .copied()
-            .or_else(|| control_failures.first().map(|(_, _, class)| *class));
+            .or_else(|| control_failures.first().map(|(_, _, class)| *class))
+            .or_else(|| target_unknowns.values().next().copied())
+            .or_else(|| control_unknowns.first().map(|(_, _, class)| *class));
         self.last_health_at = Some(now);
         self.health.last_check_at = Some(format_rfc3339(now));
         self.health.healthy = first_failure.is_none();
@@ -2244,7 +2486,9 @@ where
             self.enter_safe_mode(safe_class, now);
             return HealthTickResult::SafeMode { class };
         }
-        self.control_streak = 0;
+        if control_unknowns.is_empty() {
+            self.control_streak = 0;
+        }
 
         let mut bad_services: Vec<String> = Vec::new();
         for target in &targets {
@@ -2263,6 +2507,8 @@ where
                     self.mark_strategy_bad(target, &active_id);
                     bad_services.push(target.clone());
                 }
+            } else if target_unknowns.contains_key(target) {
+                // Unknown не штрафует и не сбрасывает накопленный streak.
             } else {
                 self.target_streaks.remove(&key);
             }
@@ -2349,6 +2595,60 @@ where
             ToastLevel::Info,
             "Сеть изменилась — обход сброшен, требуется перевалидация",
         );
+    }
+}
+
+fn pick_probe_update(
+    candidate_id: &str,
+    candidate_index: usize,
+    candidate_total: usize,
+    run: u8,
+    runs_total: u8,
+    service_id: &str,
+    probe_name: &str,
+) -> PickProgressUpdate {
+    PickProgressUpdate {
+        state: PickProgressState::Running,
+        candidate_id: Some(candidate_id.to_owned()),
+        candidate_index,
+        candidate_total,
+        run,
+        runs_total,
+        service_id: Some(service_id.to_owned()),
+        probe_name: Some(probe_name.to_owned()),
+        message: None,
+    }
+}
+
+fn pick_outcome_state(outcome: &PickOutcome) -> PickProgressState {
+    match outcome {
+        PickOutcome::Dpi { .. } => PickProgressState::Done,
+        PickOutcome::RolledBack { reason, .. } if reason == "подбор отменён" => {
+            PickProgressState::Cancelled
+        }
+        _ => PickProgressState::Failed,
+    }
+}
+
+fn pick_outcome_message(outcome: &PickOutcome) -> String {
+    match outcome {
+        PickOutcome::Dpi { strategy_id, score } => {
+            format!("выбрана стратегия «{strategy_id}» (score {score:.3})")
+        }
+        PickOutcome::ProxyFallback { services } => {
+            format!("proxy-фолбэк: {}", services.join(", "))
+        }
+        PickOutcome::Failed { services, reason } => {
+            format!("DPI недоступно ({}): {reason}", services.join(", "))
+        }
+        PickOutcome::RolledBack {
+            strategy_id,
+            reason,
+        } => match strategy_id {
+            Some(id) => format!("откат к стратегии «{id}»: {reason}"),
+            None => format!("откат: {reason}"),
+        },
+        PickOutcome::Skipped { reason } => format!("пропущено: {reason}"),
     }
 }
 

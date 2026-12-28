@@ -184,6 +184,7 @@ impl UiModel {
                         secret_configured: false,
                     },
                     subscription: Default::default(),
+                    pick: None,
                 });
             }
         }
@@ -382,6 +383,7 @@ mod tests {
                 secret_configured: false,
             },
             subscription: Default::default(),
+            pick: None,
         }
     }
 

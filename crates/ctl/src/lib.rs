@@ -14,10 +14,11 @@ use perehod_common::redact::redact_text;
 use perehod_common::{
     ClientKind, CoreState, DiagnosticsResult, EmptyParams, Envelope, EnvelopeKind, ErrorBody,
     ExportReportResult, GetStateResult, HelloParams, HelloResult, Mode, OkResult, PauseParams,
-    PickStrategyParams, PickStrategyResult, ProbeResult, ProbeServiceParams, ProbeServiceResult,
-    ServiceRoute, ServiceRuntime, ServiceStateView, SetModeParams, SetServiceParams,
-    SetServiceResult, StateResult, StopDaemonParams, SubscriptionInput, TelegramGetLinkParams,
-    TelegramGetLinkResult, PIPE_NAME,
+    PickCancelParams, PickCancelResult, PickProgress, PickProgressState, PickStrategyParams,
+    PickStrategyResult, ProbeResult, ProbeServiceParams, ProbeServiceResult, ServiceRoute,
+    ServiceRuntime, ServiceStateView, SetModeParams, SetServiceParams, SetServiceResult,
+    StateResult, StopDaemonParams, SubscriptionInput, TelegramGetLinkParams, TelegramGetLinkResult,
+    PIPE_NAME,
 };
 use perehod_win::pipe::PipeClient;
 use serde::de::DeserializeOwned;
@@ -44,6 +45,7 @@ perehod-ctl — управление службой Perehod (perehod-daemon)
   service <id> [--enable|--disable] [--route auto|dpi|vpn|direct|telegram]
                                 изменить настройки сервиса
   pick [--services a,b]         подобрать и включить стратегию (в фоне)
+  cancel                        отменить активный подбор стратегии (режим не меняется)
   probe <service_id>            выполнить пробы сервиса
   pause <minutes>               пауза (0 — снять паузу)
   diag                          диагностика (движки, последние пробы)
@@ -158,6 +160,8 @@ pub enum Command {
         /// Ограничить подбор перечисленными сервисами.
         services: Vec<String>,
     },
+    /// `cancel` — отменить активный подбор стратегии.
+    Cancel,
     /// `probe <id>`.
     Probe {
         /// Идентификатор сервиса.
@@ -427,6 +431,10 @@ where
             Command::Pick {
                 services: pick_services.unwrap_or_default(),
             }
+        }
+        "cancel" => {
+            ensure_no_args(&rest, "cancel")?;
+            Command::Cancel
         }
         "probe" => {
             let Some(id) = rest.first() else {
@@ -836,6 +844,9 @@ fn print_status(state: &GetStateResult, out: &mut dyn Write) -> std::io::Result<
     if let Some(failure) = &state.health.last_failure {
         writeln!(out, "Последний сбой: {failure:?}")?;
     }
+    if let Some(pick) = &state.pick {
+        writeln!(out, "{}", pick_progress_ru(pick))?;
+    }
     writeln!(out, "Сервисы:")?;
     if state.services.is_empty() {
         writeln!(out, "  (нет)")?;
@@ -867,6 +878,52 @@ fn print_status(state: &GetStateResult, out: &mut dyn Write) -> std::io::Result<
     }
     writeln!(out)?;
     Ok(())
+}
+
+fn pick_progress_ru(pick: &PickProgress) -> String {
+    match pick.state {
+        PickProgressState::Running => {
+            let mut parts = Vec::new();
+            if pick.candidate_total > 0 {
+                parts.push(format!(
+                    "кандидат {}/{}",
+                    pick.candidate_index, pick.candidate_total
+                ));
+            } else if let Some(id) = &pick.candidate_id {
+                parts.push(format!("кандидат {id}"));
+            }
+            if let Some(probe) = &pick.probe_name {
+                let label = match &pick.service_id {
+                    Some(service) => format!("{service}/{probe}"),
+                    None => probe.clone(),
+                };
+                parts.push(format!("проба {label}"));
+            }
+            if pick.run > 0 && pick.runs_total > 0 {
+                parts.push(format!("прогон {}/{}", pick.run, pick.runs_total));
+            }
+            if let Some(id) = &pick.candidate_id {
+                parts.push(format!("стратегия {id}"));
+            }
+            if parts.is_empty() {
+                "Подбор: выполняется".to_owned()
+            } else {
+                format!("Подбор: {}", parts.join(", "))
+            }
+        }
+        PickProgressState::Done => match pick.message.as_deref() {
+            Some(message) => format!("Подбор: завершён — {message}"),
+            None => "Подбор: завершён".to_owned(),
+        },
+        PickProgressState::Cancelled => match pick.message.as_deref() {
+            Some(message) => format!("Подбор: отменён — {message}"),
+            None => "Подбор: отменён".to_owned(),
+        },
+        PickProgressState::Failed => match pick.message.as_deref() {
+            Some(message) => format!("Подбор: не удался — {message}"),
+            None => "Подбор: не удался".to_owned(),
+        },
+    }
 }
 
 fn telegram_state_ru(state: &perehod_common::TelegramBridgeState) -> String {
@@ -997,6 +1054,7 @@ pub fn run_with<C: CtlTransport>(
                 },
             }),
         ),
+        Command::Cancel => (methods::CANCEL_PICK, json!(PickCancelParams {})),
         Command::Probe { id } => (
             methods::PROBE_SERVICE,
             json!(ProbeServiceParams { id: id.clone() }),
@@ -1087,6 +1145,14 @@ pub fn run_with<C: CtlTransport>(
                 picked.job_id
             )
             .ok();
+        }
+        Command::Cancel => {
+            let cancelled: PickCancelResult = from_value(result, "cancel_pick")?;
+            if cancelled.cancelled {
+                writeln!(out, "Подбор отменён").ok();
+            } else {
+                writeln!(out, "Активного подбора нет").ok();
+            }
         }
         Command::Probe { .. } => {
             let probed: ProbeServiceResult = from_value(result, "probe_service")?;
@@ -1247,6 +1313,7 @@ mod tests {
             parse(&["pick"]).unwrap().command,
             Command::Pick { services: vec![] }
         );
+        assert_eq!(parse(&["cancel"]).unwrap().command, Command::Cancel);
     }
 
     #[test]
@@ -1334,6 +1401,7 @@ mod tests {
         assert!(matches!(parse(&["probe"]), Err(CtlError::Cli(_))));
         assert!(matches!(parse(&["pause", "abc"]), Err(CtlError::Cli(_))));
         assert!(matches!(parse(&["status", "extra"]), Err(CtlError::Cli(_))));
+        assert!(matches!(parse(&["cancel", "extra"]), Err(CtlError::Cli(_))));
         assert!(matches!(
             parse(&["--timeout", "0", "status"]),
             Err(CtlError::Cli(_))
@@ -1391,6 +1459,7 @@ mod tests {
                 updated_at: None,
                 servers_count: 0,
             },
+            pick: None,
         }
     }
 
@@ -1468,6 +1537,88 @@ mod tests {
         let error = run_with(&mut transport, &options, &mut out).unwrap_err();
         assert_eq!(error.exit_code(), 1);
         assert!(error.to_string().contains("not_available"));
+    }
+
+    #[test]
+    fn run_status_shows_running_pick_progress() {
+        let mut state = sample_state();
+        state.pick = Some(PickProgress {
+            job_id: "job-1".into(),
+            state: PickProgressState::Running,
+            candidate_id: Some("general-simple-fake".into()),
+            candidate_index: 3,
+            candidate_total: 8,
+            run: 1,
+            runs_total: 2,
+            service_id: Some("youtube".into()),
+            probe_name: Some("web".into()),
+            started_at: "2026-12-28T10:00:00Z".into(),
+            finished_at: None,
+            message: None,
+        });
+        let mut transport = MockTransport {
+            responses: vec![Ok(serde_json::to_value(state).unwrap())],
+            calls: vec![],
+        };
+        let mut out = Vec::new();
+        let options = parse(&["status"]).unwrap();
+        run_with(&mut transport, &options, &mut out).unwrap();
+        let text = String::from_utf8(out).unwrap();
+        assert!(
+            text.contains("Подбор: кандидат 3/8, проба youtube/web, прогон 1/2"),
+            "{text}"
+        );
+        assert!(text.contains("general-simple-fake"), "{text}");
+
+        let mut state = sample_state();
+        state.pick = Some(PickProgress {
+            job_id: "job-1".into(),
+            state: PickProgressState::Done,
+            message: Some("выбрана стратегия «general»".into()),
+            ..PickProgress::default()
+        });
+        let mut transport = MockTransport {
+            responses: vec![Ok(serde_json::to_value(state).unwrap())],
+            calls: vec![],
+        };
+        let mut out = Vec::new();
+        let options = parse(&["status"]).unwrap();
+        run_with(&mut transport, &options, &mut out).unwrap();
+        let text = String::from_utf8(out).unwrap();
+        assert!(text.contains("Подбор: завершён"), "{text}");
+        assert!(text.contains("general"), "{text}");
+    }
+
+    #[test]
+    fn run_cancel_calls_cancel_pick_and_prints_result() {
+        let mut transport = MockTransport {
+            responses: vec![Ok(serde_json::to_value(PickCancelResult {
+                cancelled: true,
+            })
+            .unwrap())],
+            calls: vec![],
+        };
+        let options = parse(&["cancel"]).unwrap();
+        let mut out = Vec::new();
+        run_with(&mut transport, &options, &mut out).unwrap();
+        assert_eq!(transport.calls[0].0, methods::CANCEL_PICK);
+        assert_eq!(transport.calls[0].1, json!({}));
+        assert!(String::from_utf8(out).unwrap().contains("отменён"));
+
+        let mut transport = MockTransport {
+            responses: vec![Ok(serde_json::to_value(PickCancelResult {
+                cancelled: false,
+            })
+            .unwrap())],
+            calls: vec![],
+        };
+        let options = parse(&["cancel"]).unwrap();
+        let mut out = Vec::new();
+        run_with(&mut transport, &options, &mut out).unwrap();
+        assert_eq!(transport.calls[0].0, methods::CANCEL_PICK);
+        assert!(String::from_utf8(out)
+            .unwrap()
+            .contains("Активного подбора нет"));
     }
 
     #[test]

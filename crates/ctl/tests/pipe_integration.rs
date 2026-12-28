@@ -49,6 +49,7 @@ fn sample_state() -> GetStateResult {
             updated_at: None,
             servers_count: 0,
         },
+        pick: None,
     }
 }
 
