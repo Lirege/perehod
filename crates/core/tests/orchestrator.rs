@@ -3,6 +3,7 @@
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use perehod_common::{
@@ -115,6 +116,7 @@ struct ScriptedProbes {
     default: ProbeResult,
     queues: BTreeMap<(String, String, String), VecDeque<ProbeResult>>,
     calls: Vec<(String, String, String)>,
+    cancel_after_call: Option<(usize, Rc<AtomicBool>)>,
 }
 
 impl ScriptedProbes {
@@ -124,7 +126,13 @@ impl ScriptedProbes {
             default: ok(50, None),
             queues: BTreeMap::new(),
             calls: Vec::new(),
+            cancel_after_call: None,
         }
+    }
+
+    /// Выставляет `flag` в `true` после указанного (1-based) по счёту вызова пробы.
+    fn cancel_after_call(&mut self, call_index: usize, flag: Rc<AtomicBool>) {
+        self.cancel_after_call = Some((call_index, flag));
     }
 
     /// Кладёт результаты для конкретной стратегии (или "*" — для любой).
@@ -185,18 +193,25 @@ impl ProbeExecutor for ScriptedProbes {
         self.calls
             .push((strategy.clone(), service_id.to_owned(), probe.name.clone()));
         let key = (strategy, service_id.to_owned(), probe.name.clone());
-        if let Some(queue) = self.queues.get_mut(&key) {
-            if let Some(result) = queue.pop_front() {
-                return result;
+        let result = if let Some(result) = self
+            .queues
+            .get_mut(&key)
+            .and_then(|queue| queue.pop_front())
+        {
+            result
+        } else {
+            let any_key = ("*".to_owned(), service_id.to_owned(), probe.name.clone());
+            self.queues
+                .get_mut(&any_key)
+                .and_then(|queue| queue.pop_front())
+                .unwrap_or_else(|| self.default.clone())
+        };
+        if let Some((index, flag)) = &self.cancel_after_call {
+            if self.calls.len() == *index {
+                flag.store(true, Ordering::SeqCst);
             }
         }
-        let any_key = ("*".to_owned(), service_id.to_owned(), probe.name.clone());
-        if let Some(queue) = self.queues.get_mut(&any_key) {
-            if let Some(result) = queue.pop_front() {
-                return result;
-            }
-        }
-        self.default.clone()
+        result
     }
 }
 
@@ -270,8 +285,10 @@ fn has_toast(events: &[CoreEvent], level: ToastLevel) -> bool {
 #[test]
 fn pick_selects_best_candidate_and_marks_bad_after_two_failures() {
     let mut orch = setup(vec![profile("alpha"), profile("beta")], false);
+    // Один провальный подбор даёт кандидату один инкремент счётчика (ранний выход),
+    // поэтому для пометки «плохой» нужны два последовательных подбора.
     orch.probe_executor_mut()
-        .enqueue_fail("alpha", "youtube", "web", 3, ProbeClass::Timeout);
+        .enqueue_fail("alpha", "youtube", "web", 2, ProbeClass::Timeout);
 
     let outcome = orch.pick_and_enable_strategy(&targets(&["youtube"]), None, t0());
     match outcome {
@@ -297,8 +314,10 @@ fn pick_selects_best_candidate_and_marks_bad_after_two_failures() {
 
     let history = orch.history_for("youtube").expect("история youtube");
     assert_eq!(history.best_strategy.as_deref(), Some("beta"));
-    assert!(history.bad_strategies.contains(&"alpha".to_owned()));
-    assert!(!history.bad_strategies.contains(&"beta".to_owned()));
+    assert!(
+        !history.bad_strategies.contains(&"alpha".to_owned()),
+        "один провальный подбор не должен помечать стратегию плохой"
+    );
 
     let events = orch.drain_events();
     assert!(events.iter().any(|event| matches!(event, CoreEvent::ServiceStatus(status) if status.id == "youtube" && matches!(status.runtime, ServiceRuntime::Probing))));
@@ -312,10 +331,21 @@ fn pick_selects_best_candidate_and_marks_bad_after_two_failures() {
 
     let actions = orch.drain_netguard_actions();
     assert_eq!(actions, vec![NetGuardAction::Snapshot]);
+
+    // Второй провал alpha подряд → стратегия помечается плохой для сети.
+    let outcome = orch.pick_and_enable_strategy(&targets(&["youtube"]), None, t0());
+    assert!(
+        matches!(outcome, PickOutcome::Dpi { ref strategy_id, .. } if strategy_id == "beta"),
+        "ожидался Dpi beta, получено {outcome:?}"
+    );
+    let history = orch.history_for("youtube").expect("история youtube");
+    assert_eq!(history.best_strategy.as_deref(), Some("beta"));
+    assert!(history.bad_strategies.contains(&"alpha".to_owned()));
+    assert!(!history.bad_strategies.contains(&"beta".to_owned()));
 }
 
 #[test]
-fn single_failed_run_is_flaky_and_does_not_mark_bad() {
+fn single_failed_pick_stops_early_and_does_not_mark_bad() {
     let mut orch = setup(vec![profile("alpha"), profile("beta")], false);
     orch.probe_executor_mut().enqueue(
         "alpha",
@@ -330,12 +360,23 @@ fn single_failed_run_is_flaky_and_does_not_mark_bad() {
     assert_eq!(history.best_strategy.as_deref(), Some("beta"));
     assert!(
         !history.bad_strategies.contains(&"alpha".to_owned()),
-        "один провал не должен помечать стратегию плохой"
+        "один провальный подбор не должен помечать стратегию плохой"
+    );
+    // Ранний выход: после провала web оставшиеся пробы и прогоны alpha не выполняются;
+    // оставшиеся в очереди ok для alpha не потребляются.
+    assert_eq!(
+        orch.probe_executor().count_calls("alpha", "youtube", "web"),
+        1
+    );
+    assert_eq!(
+        orch.probe_executor()
+            .count_calls("alpha", "youtube", "video"),
+        0
     );
 }
 
 #[test]
-fn two_consecutive_failures_mark_bad_even_if_third_run_ok() {
+fn two_consecutive_failed_picks_mark_bad() {
     let mut orch = setup(vec![profile("alpha"), profile("beta")], false);
     orch.probe_executor_mut().enqueue(
         "alpha",
@@ -344,12 +385,343 @@ fn two_consecutive_failures_mark_bad_even_if_third_run_ok() {
         [timeout(), timeout(), ok(40, None)],
     );
 
-    let outcome = orch.pick_and_enable_strategy(&targets(&["youtube"]), None, t0());
-    assert!(matches!(outcome, PickOutcome::Dpi { ref strategy_id, .. } if strategy_id == "beta"));
+    let first = orch.pick_and_enable_strategy(&targets(&["youtube"]), None, t0());
+    assert!(matches!(first, PickOutcome::Dpi { ref strategy_id, .. } if strategy_id == "beta"));
+    assert!(!orch
+        .history_for("youtube")
+        .map(|history| history.bad_strategies.contains(&"alpha".to_owned()))
+        .unwrap_or(false));
+
+    // Первый провал не пометил alpha плохой — она участвует во втором подборе и
+    // получает второй инкремент счётчика → «плохая для этой сети».
+    let second = orch.pick_and_enable_strategy(&targets(&["youtube"]), None, t0());
+    assert!(matches!(second, PickOutcome::Dpi { ref strategy_id, .. } if strategy_id == "beta"));
     let history = orch.history_for("youtube").expect("история youtube");
     assert!(
         history.bad_strategies.contains(&"alpha".to_owned()),
         "2 провала подряд на цели должны пометить стратегию плохой"
+    );
+}
+
+#[test]
+fn failed_target_probe_skips_remaining_probes_of_service() {
+    let mut orch = setup(vec![profile("alpha")], false);
+    orch.probe_executor_mut()
+        .enqueue_fail("alpha", "youtube", "web", 1, ProbeClass::Timeout);
+
+    let outcome = orch.pick_and_enable_strategy(&targets(&["youtube"]), None, t0());
+    assert!(matches!(outcome, PickOutcome::Failed { .. }));
+
+    assert_eq!(
+        orch.probe_executor().count_calls("alpha", "youtube", "web"),
+        1
+    );
+    assert_eq!(
+        orch.probe_executor()
+            .count_calls("alpha", "youtube", "video"),
+        0,
+        "после провала youtube/web youtube/video не должна вызываться"
+    );
+    // Не зелёный прогон прекращает оценку кандидата: контрольные пробы выполнены
+    // один раз (не 3 прогона).
+    for control in ["opencode", "github", "yandex", "gosuslugi", "steam"] {
+        assert_eq!(
+            orch.probe_executor().count_calls("alpha", control, "web"),
+            1,
+            "контрольная проба {control} должна выполниться один раз"
+        );
+    }
+    assert_eq!(orch.probe_executor().total_calls(), 1 + 5);
+}
+
+#[test]
+fn failed_target_skips_remaining_targets_but_runs_controls() {
+    let mut orch = setup(vec![profile("alpha")], false);
+    orch.probe_executor_mut()
+        .enqueue_fail("alpha", "youtube", "web", 1, ProbeClass::Timeout);
+
+    let outcome = orch.pick_and_enable_strategy(&targets(&["youtube", "discord"]), None, t0());
+    match outcome {
+        PickOutcome::Failed { services, .. } => {
+            assert_eq!(services, vec!["youtube".to_owned(), "discord".to_owned()]);
+        }
+        other => panic!("ожидался Failed, получено {other:?}"),
+    }
+    assert_eq!(
+        orch.probe_executor()
+            .count_calls("alpha", "discord", "gateway"),
+        0,
+        "после провала youtube остальные целевые сервисы не проверяются"
+    );
+    assert_eq!(
+        orch.probe_executor()
+            .count_calls("alpha", "discord", "voice"),
+        0
+    );
+    for control in ["opencode", "github", "yandex", "gosuslugi", "steam"] {
+        assert_eq!(
+            orch.probe_executor().count_calls("alpha", control, "web"),
+            1,
+            "контрольная проба {control} всё равно должна выполниться"
+        );
+    }
+    assert_eq!(orch.probe_executor().total_calls(), 1 + 5);
+}
+
+#[test]
+fn red_control_still_aborts_after_failed_target_in_same_run() {
+    let mut orch = setup(vec![profile("alpha"), profile("beta")], false);
+    orch.probe_executor_mut()
+        .enqueue_fail("alpha", "youtube", "web", 1, ProbeClass::Timeout);
+    orch.probe_executor_mut()
+        .enqueue("alpha", "opencode", "web", [timeout()]);
+
+    let outcome = orch.pick_and_enable_strategy(
+        &targets(&["youtube"]),
+        Some(&targets(&["alpha", "beta"])),
+        t0(),
+    );
+    match outcome {
+        PickOutcome::Failed { services, reason } => {
+            assert_eq!(services, vec!["youtube".to_owned()]);
+            assert!(reason.contains("контрольная"), "reason={reason}");
+        }
+        other => panic!("ожидался Failed, получено {other:?}"),
+    }
+    assert_eq!(
+        starts(&orch),
+        vec!["alpha".to_owned()],
+        "красный контроль должен прервать подбор до следующего кандидата"
+    );
+    assert_eq!(running(&orch), None);
+    assert_eq!(orch.active_strategy(), None);
+    assert!(matches!(
+        runtime(&orch, "youtube"),
+        ServiceRuntime::Failed { .. }
+    ));
+    assert_eq!(
+        orch.probe_executor()
+            .count_calls("alpha", "youtube", "video"),
+        0
+    );
+    assert_eq!(
+        orch.probe_executor()
+            .count_calls("alpha", "opencode", "web"),
+        1
+    );
+    assert!(!orch
+        .history_for("youtube")
+        .map(|history| history.bad_strategies.contains(&"alpha".to_owned()))
+        .unwrap_or(false));
+    assert_eq!(
+        orch.drain_netguard_actions(),
+        vec![NetGuardAction::Snapshot, NetGuardAction::Restore]
+    );
+}
+
+#[test]
+fn cancelled_pick_before_start_keeps_previous_state() {
+    let mut orch = setup(vec![profile("alpha"), profile("beta")], false);
+    activate_alpha(&mut orch, &["youtube"]);
+    let _ = orch.drain_netguard_actions();
+    let _ = orch.drain_events();
+    let starts_before = starts(&orch);
+
+    let cancel = AtomicBool::new(true);
+    let outcome =
+        orch.pick_and_enable_strategy_cancellable(&targets(&["youtube"]), None, t0(), &cancel);
+    match outcome {
+        PickOutcome::RolledBack {
+            strategy_id,
+            reason,
+        } => {
+            assert_eq!(strategy_id.as_deref(), Some("alpha"));
+            assert_eq!(reason, "подбор отменён");
+        }
+        other => panic!("ожидался RolledBack, получено {other:?}"),
+    }
+    assert_eq!(running(&orch).as_deref(), Some("alpha"));
+    assert_eq!(orch.active_strategy(), Some("alpha"));
+    assert_eq!(
+        runtime(&orch, "youtube"),
+        ServiceRuntime::Dpi {
+            strategy_id: "alpha".to_owned()
+        }
+    );
+    assert_eq!(
+        starts(&orch),
+        starts_before,
+        "отмена до старта не должна трогать движок"
+    );
+    assert!(orch.drain_netguard_actions().is_empty());
+    assert!(orch
+        .history_for("youtube")
+        .map(|history| history.bad_strategies.is_empty())
+        .unwrap_or(true));
+}
+
+#[test]
+fn cancelled_pick_restores_previous_working_strategy_and_does_not_mark_bad() {
+    let mut orch = setup(vec![profile("alpha"), profile("beta")], false);
+    activate_alpha(&mut orch, &["youtube"]);
+    let _ = orch.drain_netguard_actions();
+    let _ = orch.drain_events();
+    let calls_before = orch.probe_executor().total_calls();
+    let beta_web_before = orch.probe_executor().count_calls("beta", "youtube", "web");
+    let beta_video_before = orch
+        .probe_executor()
+        .count_calls("beta", "youtube", "video");
+    let beta_control_before = orch.probe_executor().count_calls("beta", "opencode", "web");
+    let cancel = Rc::new(AtomicBool::new(false));
+    orch.probe_executor_mut()
+        .cancel_after_call(calls_before + 1, cancel.clone());
+    orch.probe_executor_mut()
+        .enqueue_fail("beta", "youtube", "web", 1, ProbeClass::Timeout);
+
+    let outcome = orch.pick_and_enable_strategy_cancellable(
+        &targets(&["youtube"]),
+        Some(&targets(&["beta"])),
+        t0(),
+        &cancel,
+    );
+    match outcome {
+        PickOutcome::RolledBack {
+            strategy_id,
+            reason,
+        } => {
+            assert_eq!(strategy_id.as_deref(), Some("alpha"));
+            assert_eq!(reason, "подбор отменён");
+        }
+        other => panic!("ожидался RolledBack, получено {other:?}"),
+    }
+    assert_eq!(running(&orch).as_deref(), Some("alpha"));
+    assert_eq!(orch.active_strategy(), Some("alpha"));
+    assert_eq!(
+        runtime(&orch, "youtube"),
+        ServiceRuntime::Dpi {
+            strategy_id: "alpha".to_owned()
+        }
+    );
+    // beta прерван на первой пробе: остальные пробы и разметка bad не выполнялись.
+    assert_eq!(
+        orch.probe_executor().count_calls("beta", "youtube", "web"),
+        beta_web_before + 1
+    );
+    assert_eq!(
+        orch.probe_executor()
+            .count_calls("beta", "youtube", "video"),
+        beta_video_before
+    );
+    assert_eq!(
+        orch.probe_executor().count_calls("beta", "opencode", "web"),
+        beta_control_before
+    );
+    assert!(!orch
+        .history_for("youtube")
+        .map(|history| history.bad_strategies.contains(&"beta".to_owned()))
+        .unwrap_or(false));
+    assert!(
+        orch.drain_netguard_actions().is_empty(),
+        "обход продолжает работать — Restore не нужен"
+    );
+}
+
+#[test]
+fn cancelled_pick_without_previous_restores_direct_and_restores_netguard() {
+    let mut orch = setup(vec![profile("alpha"), profile("beta")], false);
+    let cancel = Rc::new(AtomicBool::new(false));
+    orch.probe_executor_mut()
+        .cancel_after_call(1, cancel.clone());
+
+    let outcome = orch.pick_and_enable_strategy_cancellable(
+        &targets(&["youtube"]),
+        Some(&targets(&["alpha", "beta"])),
+        t0(),
+        &cancel,
+    );
+    match outcome {
+        PickOutcome::RolledBack {
+            strategy_id,
+            reason,
+        } => {
+            assert_eq!(strategy_id, None);
+            assert_eq!(reason, "подбор отменён");
+        }
+        other => panic!("ожидался RolledBack, получено {other:?}"),
+    }
+    assert_eq!(running(&orch), None);
+    assert_eq!(orch.active_strategy(), None);
+    assert_eq!(runtime(&orch, "youtube"), ServiceRuntime::Direct);
+    assert_eq!(starts(&orch), vec!["alpha".to_owned()]);
+    assert_eq!(
+        orch.drain_netguard_actions(),
+        vec![NetGuardAction::Snapshot, NetGuardAction::Restore]
+    );
+    assert_eq!(
+        orch.probe_executor().count_calls("alpha", "youtube", "web"),
+        1
+    );
+    assert_eq!(
+        orch.probe_executor()
+            .count_calls("alpha", "youtube", "video"),
+        0
+    );
+    assert_eq!(
+        orch.probe_executor()
+            .count_calls("alpha", "opencode", "web"),
+        0
+    );
+    assert!(!orch
+        .history_for("youtube")
+        .map(|history| history.bad_strategies.contains(&"alpha".to_owned()))
+        .unwrap_or(false));
+
+    // После отмены можно снова запустить подбор: маршрут не залип в Probing.
+    let outcome =
+        orch.pick_and_enable_strategy(&targets(&["youtube"]), Some(&targets(&["alpha"])), t0());
+    assert!(
+        matches!(outcome, PickOutcome::Dpi { ref strategy_id, .. } if strategy_id == "alpha"),
+        "ожидался Dpi alpha, получено {outcome:?}"
+    );
+    assert_eq!(
+        runtime(&orch, "youtube"),
+        ServiceRuntime::Dpi {
+            strategy_id: "alpha".to_owned()
+        }
+    );
+}
+
+#[test]
+fn cancelled_after_last_probe_does_not_start_selected_strategy() {
+    let mut orch = setup(vec![profile("alpha")], false);
+    let cancel = Rc::new(AtomicBool::new(false));
+    // 3 прогона × (2 пробы youtube + 5 контрольных проб) = 21 вызов пробы.
+    orch.probe_executor_mut()
+        .cancel_after_call(21, cancel.clone());
+
+    let outcome =
+        orch.pick_and_enable_strategy_cancellable(&targets(&["youtube"]), None, t0(), &cancel);
+    match outcome {
+        PickOutcome::RolledBack {
+            strategy_id,
+            reason,
+        } => {
+            assert_eq!(strategy_id, None);
+            assert_eq!(reason, "подбор отменён");
+        }
+        other => panic!("ожидался RolledBack, получено {other:?}"),
+    }
+    assert_eq!(
+        starts(&orch),
+        vec!["alpha".to_owned()],
+        "после отмены перед выбором выбранная стратегия не запускается"
+    );
+    assert_eq!(running(&orch), None);
+    assert_eq!(orch.active_strategy(), None);
+    assert_eq!(runtime(&orch, "youtube"), ServiceRuntime::Direct);
+    assert_eq!(
+        orch.drain_netguard_actions(),
+        vec![NetGuardAction::Snapshot, NetGuardAction::Restore]
     );
 }
 
@@ -457,6 +829,21 @@ fn all_candidates_fail_uses_proxy_fallback_when_available() {
     assert_eq!(
         orch.drain_netguard_actions(),
         vec![NetGuardAction::Snapshot, NetGuardAction::Restore]
+    );
+    assert!(
+        !orch
+            .history_for("youtube")
+            .map(|history| history.bad_strategies.contains(&"alpha".to_owned()))
+            .unwrap_or(false),
+        "один провальный подбор не помечает стратегию плохой"
+    );
+    // Второй провал подряд → alpha помечается плохой (и снова proxy-фолбэк).
+    let outcome = orch.pick_and_enable_strategy(&targets(&["youtube"]), None, t0());
+    assert_eq!(
+        outcome,
+        PickOutcome::ProxyFallback {
+            services: vec!["youtube".to_owned()]
+        }
     );
     let history = orch.history_for("youtube").expect("история youtube");
     assert!(history.bad_strategies.contains(&"alpha".to_owned()));

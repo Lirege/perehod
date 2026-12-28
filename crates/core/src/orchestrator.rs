@@ -10,7 +10,8 @@
 //!   с фактическим трафиком напрямую);
 //! - protected-сервисы никогда не попадают под DPI и всегда проверяются как контрольные;
 //! - транзакция переключения: снапшот NetGuard → остановка старого → проверка чистоты
-//!   (`running_strategy() == None`) → старт → пробы (3 прогона) → коммит/откат;
+//!   (`running_strategy() == None`) → старт → пробы (до 3 прогонов, при провале цели
+//!   прогон и оценка кандидата обрываются досрочно) → коммит/откат;
 //! - красная контрольная проба → немедленный откат без коммита стратегии;
 //! - `Paused` не запускает пробы и не меняет маршруты; истечение/`resume` → перевалидация;
 //! - `SafeMode` останавливает движок, переводит сервисы в Direct и выставляется только
@@ -23,6 +24,7 @@
 //! соответствующих вызовов оркестратора.
 
 use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use perehod_common::ipc::events;
@@ -331,6 +333,7 @@ where
             };
             orchestrator.runtimes.insert(service.id.clone(), runtime);
         }
+        orchestrator.migrate_history_if_needed();
         orchestrator
     }
 
@@ -638,10 +641,14 @@ where
     ///
     /// Транзакция: снять снапшот NetGuard (если ещё не снят) → остановить старый движок →
     /// для каждого кандидата в порядке seed (или в порядке `candidate_ids`): старт →
-    /// [`SCORING_RUNS`] прогонов целевых проб и контрольных проб всех protected-сервисов
-    /// → вердикт. Красная контрольная проба прерывает подбор немедленно (откат без
-    /// коммита). Кандидаты, провалившие цель, получают инкремент счётчика провалов
-    /// подряд; после 2 подряд помечаются «плохими для этой сети» в `state.network.history`.
+    /// до [`SCORING_RUNS`] прогонов целевых проб и контрольных проб всех protected-сервисов
+    /// → вердикт. В прогоне пробы цели идут по порядку до первого провала; при провале цели
+    /// оставшиеся пробы сервиса и пробы следующих целевых сервисов не выполняются
+    /// (контрольные пробы выполняются всегда), а не зелёный прогон прекращает оценку
+    /// кандидата без оставшихся прогонов. Красная контрольная проба прерывает подбор
+    /// немедленно (откат без коммита). Кандидаты, провалившие цель, получают инкремент
+    /// счётчика провалов подряд (не более одного за подбор); после 2 подряд помечаются
+    /// «плохими для этой сети» в `state.network.history`.
     /// Лучший кандидат (`passed && !flaky`, максимум score, при равенстве — порядок seed)
     /// запускается и коммитится (маршруты `Dpi`, `best_strategy` в истории).
     ///
@@ -657,6 +664,26 @@ where
         target_services: &[String],
         candidate_ids: Option<&[String]>,
         now: SystemTime,
+    ) -> PickOutcome {
+        let cancel = AtomicBool::new(false);
+        self.pick_and_enable_strategy_cancellable(target_services, candidate_ids, now, &cancel)
+    }
+
+    /// То же, что [`Orchestrator::pick_and_enable_strategy`], но с флагом отмены.
+    ///
+    /// `cancel` проверяется с `Ordering::SeqCst` перед стартом каждого кандидата, перед
+    /// каждой пробой и перед запуском выбранного кандидата. При отмене движок
+    /// останавливается, кандидаты не помечаются плохими, а состояние откатывается как при
+    /// откате: восстанавливается предыдущая рабочая стратегия (если была), иначе
+    /// возвращаются прежние runtime-маршруты целей (без `Probing`); при отсутствии обхода
+    /// ставится в очередь `NetGuardAction::Restore`. Возвращается
+    /// `PickOutcome::RolledBack` с причиной «подбор отменён».
+    pub fn pick_and_enable_strategy_cancellable(
+        &mut self,
+        target_services: &[String],
+        candidate_ids: Option<&[String]>,
+        now: SystemTime,
+        cancel: &AtomicBool,
     ) -> PickOutcome {
         if matches!(self.core_state, CoreState::Paused { .. }) {
             return PickOutcome::Skipped {
@@ -721,7 +748,7 @@ where
                 result
             }
         };
-        self.run_pick(&targets, &candidates, now, "автоподбор")
+        self.run_pick(&targets, &candidates, now, "автоподбор", cancel)
     }
 
     /// Помечает стратегию «плохой для этой сети» для сервиса (обновляет историю).
@@ -1011,6 +1038,19 @@ where
         }
         self.reset_for_network_switch(new_fingerprint, history);
     }
+
+    /// Применяет миграцию истории стратегий (старая схема без `history_version`)
+    /// при инициализации/загрузке состояния; возвращает `true`, если история сброшена.
+    pub fn migrate_history_if_needed(&mut self) -> bool {
+        if !self.state.network.migrate_history() {
+            return false;
+        }
+        self.log(
+            LogLevel::Warn,
+            "история стратегий сброшена после обновления проб (bad_strategies очищены)",
+        );
+        true
+    }
 }
 
 // --- Внутренняя реализация ---------------------------------------------------------------
@@ -1285,6 +1325,7 @@ where
         candidates: &[String],
         now: SystemTime,
         action_label: &str,
+        cancel: &AtomicBool,
     ) -> PickOutcome {
         let previous_strategy = self.active_strategy.clone();
         let previous_working = previous_strategy
@@ -1295,6 +1336,18 @@ where
             .iter()
             .filter_map(|id| self.runtimes.get(id).map(|rt| (id.clone(), rt.clone())))
             .collect();
+
+        if cancel.load(Ordering::SeqCst) {
+            self.log(LogLevel::Info, format!("{action_label}: подбор отменён"));
+            return PickOutcome::RolledBack {
+                strategy_id: if previous_working {
+                    previous_strategy.clone()
+                } else {
+                    None
+                },
+                reason: "подбор отменён".to_owned(),
+            };
+        }
 
         if candidates.is_empty() {
             let reason = "нет доступных DPI-кандидатов".to_owned();
@@ -1343,6 +1396,15 @@ where
 
         let mut evaluated: Vec<(String, CandidateVerdict)> = Vec::new();
         for candidate_id in candidates {
+            if cancel.load(Ordering::SeqCst) {
+                return self.finish_cancelled(
+                    targets,
+                    &previous_strategy,
+                    previous_working,
+                    &previous_runtimes,
+                    action_label,
+                );
+            }
             self.log(
                 LogLevel::Info,
                 format!("{action_label}: пробуем стратегию «{candidate_id}»"),
@@ -1376,15 +1438,42 @@ where
             let mut control_red: Option<(String, String, ProbeClass, String)> = None;
             for _ in 0..SCORING_RUNS {
                 let mut run = CandidateRun::default();
+                let mut target_failed = false;
                 for (service_id, probes) in &target_plans {
                     for probe in probes {
+                        if cancel.load(Ordering::SeqCst) {
+                            return self.finish_cancelled(
+                                targets,
+                                &previous_strategy,
+                                previous_working,
+                                &previous_runtimes,
+                                action_label,
+                            );
+                        }
                         let result = self.execute_probe(service_id, probe);
-                        run.targets
-                            .push(RunProbe::from_result(service_id, probe, &result));
+                        let run_probe = RunProbe::from_result(service_id, probe, &result);
+                        let passed = run_probe.passed;
+                        run.targets.push(run_probe);
+                        if !passed {
+                            target_failed = true;
+                            break;
+                        }
+                    }
+                    if target_failed {
+                        break;
                     }
                 }
                 for (service_id, probes) in &control_plans {
                     for probe in probes {
+                        if cancel.load(Ordering::SeqCst) {
+                            return self.finish_cancelled(
+                                targets,
+                                &previous_strategy,
+                                previous_working,
+                                &previous_runtimes,
+                                action_label,
+                            );
+                        }
                         let result = self.execute_probe(service_id, probe);
                         let passed = probe_pass(probe, &result);
                         run.controls
@@ -1408,6 +1497,13 @@ where
                     break;
                 }
                 for (service_id, _) in &target_plans {
+                    let probed = run
+                        .targets
+                        .iter()
+                        .any(|probe| probe.service_id == *service_id);
+                    if !probed {
+                        continue;
+                    }
                     let failed = run
                         .targets
                         .iter()
@@ -1425,6 +1521,9 @@ where
                     }
                 }
                 runs.push(run);
+                if target_failed {
+                    break;
+                }
             }
 
             if let Some((service_id, probe_name, class, failed_candidate)) = control_red {
@@ -1495,6 +1594,16 @@ where
             evaluated.push((candidate_id.clone(), verdict));
         }
 
+        if cancel.load(Ordering::SeqCst) {
+            return self.finish_cancelled(
+                targets,
+                &previous_strategy,
+                previous_working,
+                &previous_runtimes,
+                action_label,
+            );
+        }
+
         let verdicts: Vec<CandidateVerdict> = evaluated
             .iter()
             .map(|(_, verdict)| verdict.clone())
@@ -1523,6 +1632,15 @@ where
             );
         }
         for index in ranked {
+            if cancel.load(Ordering::SeqCst) {
+                return self.finish_cancelled(
+                    targets,
+                    &previous_strategy,
+                    previous_working,
+                    &previous_runtimes,
+                    action_label,
+                );
+            }
             let (candidate_id, verdict) = &evaluated[index];
             if let Err(error) = self.stop_engine_clean() {
                 self.log(
@@ -1628,6 +1746,50 @@ where
         self.apply_direct_failure(targets, reason)
     }
 
+    fn finish_cancelled(
+        &mut self,
+        targets: &[String],
+        previous_strategy: &Option<String>,
+        previous_working: bool,
+        previous_runtimes: &BTreeMap<String, ServiceRuntime>,
+        action_label: &str,
+    ) -> PickOutcome {
+        let reason = "подбор отменён".to_owned();
+        self.log(LogLevel::Info, format!("{action_label}: {reason}"));
+        if let Some(prev) = previous_strategy.as_deref() {
+            if previous_working && !strategy_is_bad(&self.state.network.history, prev, targets) {
+                if let Some(outcome) =
+                    self.try_restore_previous(prev, targets, previous_runtimes, &reason)
+                {
+                    return outcome;
+                }
+            }
+        }
+        let _ = self.stop_engine_clean();
+        self.active_strategy = None;
+        self.restore_netguard_if_active();
+        for target in targets {
+            let restored = match previous_runtimes
+                .get(target)
+                .cloned()
+                .unwrap_or(ServiceRuntime::Direct)
+            {
+                ServiceRuntime::Probing => ServiceRuntime::Direct,
+                ServiceRuntime::Dpi { strategy_id }
+                    if self.engine.running_strategy() != Some(strategy_id.as_str()) =>
+                {
+                    ServiceRuntime::Direct
+                }
+                other => other,
+            };
+            self.set_runtime(target, restored);
+        }
+        PickOutcome::RolledBack {
+            strategy_id: None,
+            reason,
+        }
+    }
+
     fn finish_without_candidate(
         &mut self,
         targets: &[String],
@@ -1690,7 +1852,6 @@ where
         self.restore_netguard_if_active();
         self.health_cycle = 0;
         self.control_streak = 0;
-        self.target_streaks.clear();
         for target in targets {
             self.set_runtime(
                 target,
@@ -1719,7 +1880,6 @@ where
         self.restore_netguard_if_active();
         self.health_cycle = 0;
         self.control_streak = 0;
-        self.target_streaks.clear();
         let proxy_available = self.proxy.available();
         let proxy_group = self
             .proxy
@@ -2180,6 +2340,7 @@ where
         }
         self.state.network.fingerprint = new_fingerprint.to_owned();
         self.state.network.history = history;
+        self.state.network.history_version = perehod_common::HISTORY_VERSION;
         self.log(
             LogLevel::Warn,
             "смена сети: отпечаток обновлён, активный обход сброшен, сервисы Direct",

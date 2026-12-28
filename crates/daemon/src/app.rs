@@ -20,7 +20,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::fmt;
 use std::fs;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, TryLockError};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime};
@@ -549,6 +549,7 @@ where
     is_service: bool,
     shutdown: ShutdownSignal,
     pick_job: Mutex<Option<String>>,
+    pick_cancel: AtomicBool,
     cached: Mutex<Option<CachedView>>,
     probe_log: Mutex<ProbeLog>,
     job_counter: AtomicU64,
@@ -637,6 +638,7 @@ where
             is_service: init.is_service,
             shutdown: init.shutdown,
             pick_job: Mutex::new(None),
+            pick_cancel: AtomicBool::new(false),
             cached: Mutex::new(None),
             probe_log: Mutex::new(ProbeLog::new(PROBE_LOG_CAPACITY)),
             job_counter: AtomicU64::new(0),
@@ -697,7 +699,11 @@ where
     }
 
     /// `set_mode`: меняет режим, выполняет NetGuard-действия, сохраняет state/config.
+    ///
+    /// Перед захватом мьютекса ядра запрашивает отмену идущего подбора стратегии,
+    /// чтобы смена режима (в частности `Off`) не ждала завершения всех кандидатов.
     pub fn op_set_mode(&self, mode: Mode) -> StateResult {
+        self.pick_cancel.store(true, Ordering::SeqCst);
         let mut core = lock_unpoisoned(&self.core);
         core.orchestrator.set_mode(mode);
         let now = SystemTime::now();
@@ -817,6 +823,7 @@ where
             *slot = Some(job_id.clone());
             job_id
         };
+        self.pick_cancel.store(false, Ordering::SeqCst);
         let shared = Arc::clone(self);
         let thread_job_id = job_id.clone();
         let spawn_result = thread::Builder::new()
@@ -824,11 +831,22 @@ where
             .spawn(move || {
                 let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                     let mut core = lock_unpoisoned(&shared.core);
+                    // Снапшот NetGuard снимается ДО первого запуска движка (раньше он
+                    // ставился в очередь и обрабатывался только после подбора).
+                    if core.netguard_snapshot.is_none()
+                        && matches!(core.orchestrator.core_state(), CoreState::Active)
+                        && core.orchestrator.mode() != Mode::Off
+                    {
+                        shared.capture_netguard_snapshot(&mut core);
+                    }
                     let now = SystemTime::now();
-                    let outcome = core
-                        .orchestrator
-                        .pick_and_enable_strategy(&targets, None, now);
-                    shared.finish_mutation(&mut core, now, PersistFlags::STATE);
+                    let outcome = core.orchestrator.pick_and_enable_strategy_cancellable(
+                        &targets,
+                        None,
+                        now,
+                        &shared.pick_cancel,
+                    );
+                    shared.finish_mutation(&mut core, SystemTime::now(), PersistFlags::STATE);
                     outcome
                 }));
                 match outcome {
@@ -840,6 +858,7 @@ where
                         "pick_strategy {thread_job_id}: внутренняя ошибка (panic) — задача прервана"
                     ),
                 }
+                shared.pick_cancel.store(false, Ordering::SeqCst);
                 *lock_unpoisoned(&shared.pick_job) = None;
             });
         if let Err(error) = spawn_result {
@@ -1188,7 +1207,10 @@ where
 
     /// Graceful shutdown: `stop_all()` (остановка движка + Restore NetGuard),
     /// сброс событий в лог, сохранение state.
+    ///
+    /// Перед захватом мьютекса ядра отменяет идущий подбор стратегии.
     pub fn shutdown(&self) {
+        self.pick_cancel.store(true, Ordering::SeqCst);
         let now = SystemTime::now();
         let mut core = lock_unpoisoned(&self.core);
         core.orchestrator.stop_all();
@@ -1201,6 +1223,11 @@ where
     /// Есть ли активная задача подбора стратегии (для логов shutdown).
     pub fn is_pick_running(&self) -> bool {
         lock_unpoisoned(&self.pick_job).is_some()
+    }
+
+    /// Запрошена ли отмена текущего подбора стратегии.
+    pub fn is_pick_cancel_requested(&self) -> bool {
+        self.pick_cancel.load(Ordering::SeqCst)
     }
 
     fn cached_view_or_compute(&self) -> CachedView {
@@ -1493,6 +1520,18 @@ where
         count
     }
 
+    fn capture_netguard_snapshot(&self, core: &mut DaemonCore<D, P, X>) {
+        match core.netguard.capture() {
+            Ok(snapshot) => {
+                tracing::info!("NetGuard: снапшот снят ({})", summarize_netguard(&snapshot));
+                core.netguard_snapshot = Some(snapshot);
+            }
+            Err(error) => {
+                tracing::error!("NetGuard: не удалось снять снапшот: {error}");
+            }
+        }
+    }
+
     fn process_netguard_actions(&self, core: &mut DaemonCore<D, P, X>) {
         let actions = core.orchestrator.drain_netguard_actions();
         for action in actions {
@@ -1502,18 +1541,7 @@ where
                         tracing::debug!("NetGuard: снапшот уже снят — повторный запрос пропущен");
                         continue;
                     }
-                    match core.netguard.capture() {
-                        Ok(snapshot) => {
-                            tracing::info!(
-                                "NetGuard: снапшот снят ({})",
-                                summarize_netguard(&snapshot)
-                            );
-                            core.netguard_snapshot = Some(snapshot);
-                        }
-                        Err(error) => {
-                            tracing::error!("NetGuard: не удалось снять снапшот: {error}");
-                        }
-                    }
+                    self.capture_netguard_snapshot(core);
                 }
                 NetGuardAction::Restore => match core.netguard_snapshot.take() {
                     Some(snapshot) => match core.netguard.restore(&snapshot) {
@@ -1759,7 +1787,8 @@ pub fn run_daemon(
     .with_quic_policy(config.quic_policy);
     let probes = ProbeEngine::new(perehod_core::probes::SystemTransport::new());
     let proxy_runtime = RuntimeProxy::for_paths(&paths, seed.services.clone());
-    let telegram_runtime = TelegramRuntime::for_paths(&paths, config.telegram.port);
+    let telegram_runtime =
+        TelegramRuntime::for_runtime(&paths, config.telegram.port, !options.console);
     let telegram_admin: Arc<dyn TelegramAdmin> = Arc::new(telegram_runtime);
     if config.telegram.enabled {
         match telegram_admin.connect() {

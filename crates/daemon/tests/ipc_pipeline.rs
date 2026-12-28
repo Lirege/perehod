@@ -70,19 +70,25 @@ struct EngineObserved {
 struct MockEngine {
     running: Option<String>,
     observed: Arc<Mutex<EngineObserved>>,
+    timeline: Arc<Mutex<Vec<String>>>,
 }
 
 impl MockEngine {
-    fn new(observed: Arc<Mutex<EngineObserved>>) -> Self {
+    fn new(observed: Arc<Mutex<EngineObserved>>, timeline: Arc<Mutex<Vec<String>>>) -> Self {
         Self {
             running: None,
             observed,
+            timeline,
         }
     }
 }
 
 impl DpiEngine for MockEngine {
     fn start(&mut self, strategy_id: &str) -> Result<(), EngineError> {
+        self.timeline
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .push(format!("engine.start:{strategy_id}"));
         self.running = Some(strategy_id.to_owned());
         self.observed
             .lock()
@@ -237,11 +243,12 @@ struct NetGuardLog {
 
 struct MockNetGuard {
     log: Arc<Mutex<NetGuardLog>>,
+    timeline: Arc<Mutex<Vec<String>>>,
 }
 
 impl MockNetGuard {
-    fn new(log: Arc<Mutex<NetGuardLog>>) -> Self {
-        Self { log }
+    fn new(log: Arc<Mutex<NetGuardLog>>, timeline: Arc<Mutex<Vec<String>>>) -> Self {
+        Self { log, timeline }
     }
 }
 
@@ -261,11 +268,19 @@ fn test_snapshot() -> NetSnapshot {
 impl NetGuardBackend for MockNetGuard {
     fn capture(&mut self) -> Result<NetSnapshot, String> {
         self.log.lock().unwrap_or_else(|p| p.into_inner()).captures += 1;
+        self.timeline
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .push("netguard.capture".to_owned());
         Ok(test_snapshot())
     }
 
     fn restore(&mut self, _snapshot: &NetSnapshot) -> Result<(), String> {
         self.log.lock().unwrap_or_else(|p| p.into_inner()).restores += 1;
+        self.timeline
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .push("netguard.restore".to_owned());
         Ok(())
     }
 }
@@ -278,6 +293,7 @@ struct TestEnv {
     engine_observed: Arc<Mutex<EngineObserved>>,
     probe_calls: Arc<Mutex<Vec<(String, String)>>>,
     netguard_log: Arc<Mutex<NetGuardLog>>,
+    timeline: Arc<Mutex<Vec<String>>>,
 }
 
 impl TestEnv {
@@ -293,6 +309,7 @@ impl TestEnv {
         let pipe = unique_pipe(tag);
         let engine_observed = Arc::new(Mutex::new(EngineObserved::default()));
         let netguard_log = Arc::new(Mutex::new(NetGuardLog::default()));
+        let timeline = Arc::new(Mutex::new(Vec::new()));
         let probe_calls = probes.calls_handle();
         let config = Config {
             mode,
@@ -305,10 +322,13 @@ impl TestEnv {
             State::default(),
             seed_services(),
             profiles,
-            MockEngine::new(Arc::clone(&engine_observed)),
+            MockEngine::new(Arc::clone(&engine_observed), Arc::clone(&timeline)),
             probes,
             NoProxy,
-            Box::new(MockNetGuard::new(Arc::clone(&netguard_log))),
+            Box::new(MockNetGuard::new(
+                Arc::clone(&netguard_log),
+                Arc::clone(&timeline),
+            )),
         );
         shared.initialize_startup(None);
         let server = start_ipc_server(&pipe, Arc::clone(&shared)).expect("IPC сервер");
@@ -320,6 +340,7 @@ impl TestEnv {
             engine_observed,
             probe_calls,
             netguard_log,
+            timeline,
         }
     }
 
@@ -1067,6 +1088,169 @@ fn pick_strategy_runs_in_background_with_events_and_netguard() {
             json!({"services": ["nope"]})
         )),
         "not_found"
+    );
+}
+
+#[test]
+fn pick_strategy_captures_netguard_before_engine_start() {
+    let probes = MockProbes::new(ProbeResult::Ok {
+        latency_ms: 20,
+        mbps: Some(12.0),
+    });
+    let env = TestEnv::start(
+        "pick-order",
+        Mode::Dpi,
+        vec![load_general_profile()],
+        probes,
+        false,
+    );
+    let mut client = env.client();
+    let pick: PickStrategyResult = serde_json::from_value(ok_result(&client.request(
+        "pick-order",
+        methods::PICK_STRATEGY,
+        serde_json::to_value(PickStrategyParams::default()).unwrap(),
+    )))
+    .unwrap();
+    assert!(pick.job_id.starts_with("job-"));
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while env.shared.is_pick_running() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(!env.shared.is_pick_running(), "подбор не завершился");
+    let timeline = env.timeline.lock().unwrap_or_else(|p| p.into_inner());
+    let capture = timeline
+        .iter()
+        .position(|event| event == "netguard.capture")
+        .unwrap_or_else(|| panic!("нет netguard.capture в {timeline:?}"));
+    let first_start = timeline
+        .iter()
+        .position(|event| event.starts_with("engine.start:"))
+        .unwrap_or_else(|| panic!("нет engine.start в {timeline:?}"));
+    assert!(
+        capture < first_start,
+        "снапшот NetGuard должен сниматься до старта первого кандидата: {timeline:?}"
+    );
+    // Синхронный снапшот и Snapshot из очереди оркестратора дают ровно один capture.
+    assert_eq!(
+        env.netguard_log
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .captures,
+        1
+    );
+}
+
+#[test]
+fn set_mode_off_cancels_running_pick_and_allows_new_pick() {
+    let gate = ProbeGate::new(true);
+    let probes = MockProbes::new(ProbeResult::Ok {
+        latency_ms: 20,
+        mbps: Some(12.0),
+    })
+    .with_gate(Arc::clone(&gate));
+    let env = TestEnv::start(
+        "pick-cancel",
+        Mode::Dpi,
+        vec![load_general_profile()],
+        probes,
+        false,
+    );
+    let mut client = env.client();
+    let pick: PickStrategyResult = serde_json::from_value(ok_result(&client.request(
+        "pick1",
+        methods::PICK_STRATEGY,
+        serde_json::to_value(PickStrategyParams::default()).unwrap(),
+    )))
+    .unwrap();
+    assert!(pick.job_id.starts_with("job-"));
+    assert!(gate.wait_entered(WAIT), "проба не началась");
+
+    let shared = Arc::clone(&env.shared);
+    let (tx, rx) = std::sync::mpsc::channel();
+    let mode_thread = std::thread::spawn(move || {
+        let result = shared.op_set_mode(Mode::Off);
+        let _ = tx.send(result);
+    });
+    // op_set_mode выставляет cancel ДО захвата мьютекса ядра.
+    let deadline = Instant::now() + WAIT;
+    while !env.shared.is_pick_cancel_requested() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(
+        env.shared.is_pick_cancel_requested(),
+        "set_mode не запросил отмену подбора"
+    );
+    gate.release();
+    let result = rx
+        .recv_timeout(WAIT)
+        .expect("set_mode не завершился после отмены");
+    mode_thread.join().expect("поток set_mode");
+    assert_eq!(result.state, CoreState::Off);
+
+    let deadline = Instant::now() + WAIT;
+    while env.shared.is_pick_running() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(
+        !env.shared.is_pick_running(),
+        "задача подбора не завершилась"
+    );
+    // Отмена сработала после первой пробы: остальные пробы не выполнялись.
+    assert_eq!(
+        env.probe_calls
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .len(),
+        1
+    );
+    {
+        let log = env.netguard_log.lock().unwrap_or_else(|p| p.into_inner());
+        assert_eq!(log.captures, 1);
+        assert_eq!(log.restores, 1);
+    }
+    let state = env.shared.op_get_state();
+    assert_eq!(state.core_state, CoreState::Off);
+    let youtube = state
+        .services
+        .iter()
+        .find(|service| service.id == "youtube")
+        .expect("youtube");
+    assert_eq!(youtube.runtime, ServiceRuntime::Direct);
+
+    // Отмена сбрасывается: после возврата в Dpi новый подбор запускается и проходит.
+    let mode = env.shared.op_set_mode(Mode::Dpi);
+    assert_eq!(mode.state, CoreState::Active);
+    let pick2 = env
+        .shared
+        .op_pick_strategy(None)
+        .expect("повторный подбор после отмены");
+    assert!(!pick2.job_id.is_empty());
+    let deadline = Instant::now() + WAIT;
+    while env.shared.is_pick_running() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(
+        !env.shared.is_pick_running(),
+        "повторный подбор не завершился"
+    );
+    let state = env.shared.op_get_state();
+    let youtube = state
+        .services
+        .iter()
+        .find(|service| service.id == "youtube")
+        .expect("youtube");
+    assert_eq!(
+        youtube.runtime,
+        ServiceRuntime::Dpi {
+            strategy_id: "general".to_owned()
+        }
+    );
+    assert!(
+        env.probe_calls
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .len()
+            > 1
     );
 }
 
