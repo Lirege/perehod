@@ -85,6 +85,8 @@ $protected = @(
 )
 $protectedText = "# Perehod protected exclude`n" + (($protected -join "`n") + "`n")
 [IO.File]::WriteAllText((Join-Path $zapretDst 'lists\protected-exclude.txt'), $protectedText, [Text.UTF8Encoding]::new($false))
+# co.uk — для CF-прокси tg-ws-proxy (TLS к CF-доменам зоны .co.uk без обхода обрывается).
+[IO.File]::WriteAllText((Join-Path $zapretDst 'lists\list-general-user.txt'), "co.uk`n", [Text.UTF8Encoding]::new($false))
 [IO.File]::WriteAllText((Join-Path $zapretDst 'LICENSE.txt'),
     "Flowseal zapret-discord-youtube 2.0.0 (MIT: bol-van 2016-2026, Flowseal 2024-2026; WinDivert LGPLv3/GPLv2).`nSource: https://github.com/Flowseal/zapret-discord-youtube/tree/2.0.0`n",
     [Text.UTF8Encoding]::new($false))

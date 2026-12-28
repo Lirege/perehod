@@ -61,9 +61,31 @@ impl TelegramProcessLauncher for SessionTelegramLauncher {
     }
 
     fn terminate(&mut self, handle: &SessionProcess) -> Result<(), TelegramLaunchError> {
-        handle
+        // tg-ws-proxy (PyInstaller onefile) запускает дочерний процесс того же exe,
+        // который и держит порт: TerminateProcess только корневого процесса оставляет
+        // сироту-слушателя. Сначала запоминаем всех потомков, затем завершаем корень и
+        // добиваем потомков (kill_pid ждёт выхода каждого).
+        let root_pid = handle.pid();
+        let descendants = match perehod_win::process::descendant_pids(root_pid) {
+            Ok(list) => list,
+            Err(error) => {
+                tracing::debug!(
+                    "Telegram-мост: не удалось перечислить дочерние процессы {root_pid}: {error}"
+                );
+                Vec::new()
+            }
+        };
+        let root_result = handle
             .terminate()
-            .map_err(|error| TelegramLaunchError::Spawn(error.to_string()))
+            .map_err(|error| TelegramLaunchError::Spawn(error.to_string()));
+        for child_pid in descendants {
+            if let Err(error) = perehod_win::process::kill_pid(child_pid) {
+                tracing::warn!(
+                    "Telegram-мост: не удалось завершить дочерний процесс {child_pid}: {error}"
+                );
+            }
+        }
+        root_result
     }
 
     fn wait_exit(&mut self, handle: &SessionProcess, timeout: Duration) -> bool {

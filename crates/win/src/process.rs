@@ -524,6 +524,68 @@ pub fn kill_pid(pid: u32) -> Result<bool, ProcessError> {
     }
 }
 
+/// Возвращает PID всех процессов-потомков `root_pid` (рекурсивно) в порядке от
+/// листьев к корню; сам `root_pid` в список не входит.
+///
+/// Нужен для корректной остановки процессов с дочерними (например, `tg-ws-proxy`
+/// от PyInstaller: bootloader запускает второй процесс того же exe, который держит
+/// порт). Нулевой PID отклоняется.
+pub fn descendant_pids(root_pid: u32) -> Result<Vec<u32>, ProcessError> {
+    use windows::Win32::Foundation::CloseHandle;
+    use windows::Win32::System::Diagnostics::ToolHelp::{
+        CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W,
+        TH32CS_SNAPPROCESS,
+    };
+
+    if root_pid == 0 {
+        return Err(ProcessError::InvalidArgument("PID 0"));
+    }
+    // SAFETY: snapshot — валидный handle снимка (закрывается CloseHandle);
+    // PROCESSENTRY32W инициализирован с dwSize, Process32FirstW/NextW заполняют
+    // его только при успехе. Значения PID/PPID читаются из заполненной записи.
+    let entries = unsafe {
+        let snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0).map_err(|error| {
+            ProcessError::Enumeration {
+                code: error.code().0 as u32,
+            }
+        })?;
+        let mut entry = PROCESSENTRY32W {
+            dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32,
+            ..Default::default()
+        };
+        let mut entries: Vec<(u32, u32)> = Vec::new();
+        if Process32FirstW(snapshot, &mut entry).is_ok() {
+            loop {
+                entries.push((entry.th32ProcessID, entry.th32ParentProcessID));
+                if Process32NextW(snapshot, &mut entry).is_err() {
+                    break;
+                }
+            }
+        }
+        let _ = CloseHandle(snapshot);
+        entries
+    };
+    Ok(descendants_from_entries(&entries, root_pid))
+}
+
+/// Обходит дерево процессов по таблице `(pid, parent_pid)` и возвращает потомков
+/// `root_pid` в порядке от листьев к корню (без защиты от циклов через visited).
+fn descendants_from_entries(entries: &[(u32, u32)], root_pid: u32) -> Vec<u32> {
+    fn collect(entries: &[(u32, u32)], parent: u32, out: &mut Vec<u32>, visited: &mut Vec<u32>) {
+        for &(pid, ppid) in entries {
+            if ppid == parent && pid != parent && !visited.contains(&pid) {
+                visited.push(pid);
+                collect(entries, pid, out, visited);
+                out.push(pid);
+            }
+        }
+    }
+    let mut out = Vec::new();
+    let mut visited = vec![root_pid];
+    collect(entries, root_pid, &mut out, &mut visited);
+    out
+}
+
 /// Результат выполнения внешней команды (`netsh`, `sc.exe` и т.п.).
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct CommandOutput {
@@ -1073,6 +1135,30 @@ mod tests {
         assert_eq!(kill_pid(pid), Ok(false));
         assert!(kill_pid(0).is_err());
         drop(handle);
+    }
+
+    #[test]
+    fn descendants_from_entries_orders_leaves_first_and_avoids_cycles() {
+        // Дерево: 10 -> 20 -> 40, 20 -> 30, 50 (не потомок), плюс цикл 60 <-> 61.
+        let entries = [
+            (10, 1),
+            (20, 10),
+            (30, 20),
+            (40, 20),
+            (50, 1),
+            (60, 61),
+            (61, 60),
+            (20, 20), // самоссылка не должна зациклить обход
+        ];
+        let descendants = descendants_from_entries(&entries, 10);
+        assert_eq!(descendants, vec![30, 40, 20]);
+        assert!(!descendants.contains(&10));
+        assert!(!descendants.contains(&50));
+        let cyclic = descendants_from_entries(&entries, 60);
+        assert_eq!(cyclic, vec![61]);
+        assert!(descendant_pids(0).is_err());
+        // Для текущего процесса вызов не падает (потомков может не быть).
+        assert!(descendant_pids(std::process::id()).is_ok());
     }
 
     fn system32_exe(name: &str) -> PathBuf {

@@ -343,6 +343,23 @@ try {
         }
     }
 
+    # Пользовательский список zapret: co.uk нужен для CF-прокси tg-ws-proxy
+    # (иначе ТСПУ обрывает TLS к CF-доменам .co.uk). Дописываем при обновлении
+    # поверх уже установленного движка, сохраняя пользовательские строки.
+    $zapretListsDir = Join-Path $DataRoot 'engines\zapret\2.0.0\lists'
+    if (Test-Path $zapretListsDir) {
+        $userListPath = Join-Path $zapretListsDir 'list-general-user.txt'
+        $userListLines = @()
+        if (Test-Path $userListPath) {
+            $userListLines = @(Get-Content -LiteralPath $userListPath -Encoding UTF8)
+        }
+        if (-not ($userListLines | Where-Object { $_.Trim() -eq 'co.uk' })) {
+            $userListLines += 'co.uk'
+            [IO.File]::WriteAllLines($userListPath, $userListLines, (New-Object System.Text.UTF8Encoding($false)))
+            Write-Host '  zapret: в lists\list-general-user.txt добавлен co.uk (для CF-прокси Telegram).'
+        }
+    }
+
     Write-Host '==> Служба perehod-daemon'
     $existing = Get-Service -Name $ServiceName -ErrorAction SilentlyContinue
     if ($null -ne $existing) {
@@ -350,7 +367,7 @@ try {
             Stop-Service -Name $ServiceName -Force -ErrorAction SilentlyContinue
             try { $existing.WaitForStatus('Stopped', [TimeSpan]::FromSeconds(15)) } catch { }
         }
-        & sc.exe config $ServiceName "binPath= `"$daemonExe`"" 'start=' 'auto' | Out-Null
+        & sc.exe config $ServiceName 'binPath=' "`"$daemonExe`"" 'start=' 'auto' | Out-Null
         if ($LASTEXITCODE -ne 0) { throw "sc.exe config завершился с кодом $LASTEXITCODE" }
     } else {
         New-Service -Name $ServiceName -BinaryPathName "`"$daemonExe`"" -DisplayName 'Perehod' -Description 'Perehod: обход DPI (winws2) и VPN-фолбэк' -StartupType Automatic | Out-Null
