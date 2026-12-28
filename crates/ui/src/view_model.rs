@@ -4,13 +4,14 @@
 //! подписи, строки и цвета статуса; тестируется без открытия окна.
 
 use perehod_common::{
-    CoreState, EngineProcessStatus, EngineStatus, GetStateResult, HealthSummary, LogLevel, Mode,
-    PickProgress, PickProgressState, ProbeClass, ProbeRecord, ProbeResult, QuicPolicy,
-    ServiceRoute, ServiceRuntime, ServiceStateView, SubscriptionStatusView, TelegramBridgeState,
-    TelegramStatusView, ToastLevel,
+    CoreState, CustomSiteKind, EngineProcessStatus, EngineStatus, GetStateResult, HealthSummary,
+    LogLevel, Mode, PickProgress, PickProgressState, ProbeClass, ProbeRecord, ProbeResult,
+    QuicPolicy, ServiceRoute, ServiceRuntime, ServiceStateView, SubscriptionStatusView,
+    TelegramBridgeState, TelegramClientStats, TelegramStatusView, ToastLevel,
 };
 
 use crate::model::{ConnectionState, LogEntry};
+use crate::settings::ThemeMode;
 
 /// Авторская подпись приложения (используется в интерфейсе, окне и `--version`).
 pub const AUTHOR_CREDIT: &str = "by Lirege";
@@ -18,6 +19,29 @@ pub const AUTHOR_CREDIT: &str = "by Lirege";
 pub const PRODUCT_NAME: &str = "Perehod — Переход";
 /// Версия UI-приложения (из `Cargo.toml`).
 pub const UI_VERSION: &str = env!("CARGO_PKG_VERSION");
+
+/// Заголовок группы своих сайтов и приложений на экране «Сервисы».
+pub const CUSTOM_SITES_GROUP_TITLE: &str = "Мои сайты и приложения";
+/// Пояснение группы своих сайтов и приложений.
+pub const CUSTOM_SITES_GROUP_HINT: &str = "Домены добавляются в hostlist DPI (list-general-user.txt) и работают при любой активной стратегии; если обход выключен — трафик идёт напрямую.";
+/// Текст пустого списка своих сайтов и приложений.
+pub const CUSTOM_SITES_EMPTY_TEXT: &str =
+    "Пока нет своих сайтов — добавьте сайт или приложение, чтобы обходить его через DPI";
+/// Подсказка под полем доменов в форме добавления своего сайта/приложения.
+pub const CUSTOM_SITE_DOMAINS_HELPER: &str = "Укажите домены сайта или приложения — обход работает по домену (SNI). Поддомены покрываются автоматически. Для приложения подойдут домены его сервера/сайта (например, для Discord: discord.com, discord.gg, discordapp.com).";
+/// Подпись к переключателю автозапуска в настройках.
+pub const AUTOSTART_CAPTION: &str =
+    "Служба и обход запускаются автоматически при включении ПК; окно открывается в трее";
+/// Пояснение, что служба продолжает работать после закрытия окна.
+pub const SERVICE_BACKGROUND_NOTE: &str =
+    "Служба Perehod работает в фоне; обход и Telegram продолжат работать после закрытия окна.";
+/// Предупреждение о секрете в ссылке Telegram.
+pub const TELEGRAM_SECRET_WARNING: &str = "Ссылка содержит секрет — не пересылайте её посторонним.";
+/// Подсказка, если не удалось открыть Telegram по ссылке.
+pub const TELEGRAM_OPEN_FAILURE_HINT: &str =
+    "Скопируйте ссылку и вставьте в Telegram → Настройки → Продвинутые → Прокси.";
+/// Пояснение под переключателем политики QUIC в настройках.
+pub const QUIC_POLICY_HELP: &str = "Fake — подмена QUIC Initial; Блокировать UDP/443 — QUIC отключается, браузер переходит на TCP (медиа/YouTube может стать медленнее).";
 
 /// Смысловой цвет статуса (зелёный/жёлтый/серый/красный).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -956,6 +980,182 @@ pub fn quic_policy_label(policy: QuicPolicy) -> &'static str {
     }
 }
 
+/// Текст успешного toast после смены политики QUIC.
+pub fn quic_policy_changed_notice(policy: QuicPolicy) -> String {
+    format!(
+        "Политика QUIC изменена: {}. Если обход активен, стратегия перезапускается — прогресс появится на экране «Статус».",
+        quic_policy_label(policy)
+    )
+}
+
+/// Форматирует байты в B/KB/MB/GB (для KB/MB/GB — один знак после запятой).
+pub fn format_bytes(bytes: u64) -> String {
+    const KB: f64 = 1024.0;
+    const MB: f64 = KB * 1024.0;
+    const GB: f64 = MB * 1024.0;
+    let value = bytes as f64;
+    if value >= GB {
+        format!("{:.1} GB", value / GB)
+    } else if value >= MB {
+        format!("{:.1} MB", value / MB)
+    } else if value >= KB {
+        format!("{:.1} KB", value / KB)
+    } else {
+        format!("{bytes} B")
+    }
+}
+
+/// Подробная строка безопасной статистики клиента Telegram (без секретов).
+pub fn telegram_client_stats_line(stats: &TelegramClientStats) -> String {
+    format!(
+        "всего: {} · активно: {} · CF: {} · пул: {} · H2: {} · ошибок: {} · ↑{} ↓{}",
+        stats.total,
+        stats.active,
+        stats.cf,
+        stats.ws,
+        stats.h2,
+        stats.err,
+        format_bytes(stats.up_bytes),
+        format_bytes(stats.down_bytes),
+    )
+}
+
+/// Статус подключения Telegram Desktop по безопасной статистике `proxy.log`.
+///
+/// Для состояния не `Running` возвращает прежний статус моста (без клиентской
+/// строки); экран Telegram показывает клиентский индикатор только при `Running`.
+pub fn telegram_client_status(status: &TelegramStatusView) -> (String, StatusColor) {
+    if !matches!(status.state, TelegramBridgeState::Running { .. }) {
+        return (
+            telegram_hero_label(&status.state),
+            telegram_color(&status.state),
+        );
+    }
+    let stats = status.client_stats.as_ref();
+    let bad = stats.map(|stats| stats.bad).unwrap_or(0);
+    if !status.client_seen {
+        return (
+            "Мост работает · Telegram ещё не подключался — нажмите „Открыть в Telegram“ или скопируйте ссылку"
+                .to_owned(),
+            StatusColor::Yellow,
+        );
+    }
+    if bad > 0 {
+        return (
+            format!(
+                "Telegram подключался, но есть ошибки секрета (bad={bad}) — откройте ссылку заново"
+            ),
+            StatusColor::Yellow,
+        );
+    }
+    let active = stats.map(|stats| stats.active).unwrap_or(0);
+    if active == 0 {
+        return (
+            "Telegram подключался · сейчас активных соединений нет".to_owned(),
+            StatusColor::Green,
+        );
+    }
+    let cf = stats.map(|stats| stats.cf).unwrap_or(0);
+    (
+        format!("Telegram подключён · активных соединений: {active} · через Cloudflare: {cf}"),
+        StatusColor::Green,
+    )
+}
+
+/// Русская подпись типа своей записи («Сайт» / «Приложение»).
+pub fn custom_site_kind_label(kind: CustomSiteKind) -> &'static str {
+    match kind {
+        CustomSiteKind::Site => "Сайт",
+        CustomSiteKind::App => "Приложение",
+    }
+}
+
+/// Короткий бейдж типа своей записи («сайт» / «приложение»).
+pub fn custom_site_kind_badge(kind: CustomSiteKind) -> &'static str {
+    match kind {
+        CustomSiteKind::Site => "сайт",
+        CustomSiteKind::App => "приложение",
+    }
+}
+
+/// Домены своей записи одной строкой через запятую.
+pub fn custom_site_domains_summary(domains: &[String]) -> String {
+    domains.join(", ")
+}
+
+/// Счётчик своих записей для плашки группы: «X из Y».
+pub fn custom_sites_counter_label(enabled: usize, total: usize) -> String {
+    format!("{enabled} из {total}")
+}
+
+/// Текст toast об успешном добавлении своего сайта/приложения.
+pub fn custom_site_added_notice(kind: CustomSiteKind, name: &str) -> String {
+    let name = name.trim();
+    match kind {
+        CustomSiteKind::Site => format!("Сайт «{name}» добавлен — применяется к DPI"),
+        CustomSiteKind::App => format!("Приложение «{name}» добавлено — применяется к DPI"),
+    }
+}
+
+/// Короткая сводка последней ручной пробы своего сайта/приложения.
+pub fn custom_site_probe_summary(record: &ProbeRecord) -> String {
+    let time = record
+        .at
+        .as_deref()
+        .map(format_rfc3339_time)
+        .filter(|time| time != "—");
+    match time {
+        Some(time) => format!("{} · {time}", probe_result_label(&record.result)),
+        None => format!("{} · только что", probe_result_label(&record.result)),
+    }
+}
+
+/// Подпись режима темы для сегментов в настройках.
+pub fn theme_mode_label(mode: ThemeMode) -> &'static str {
+    mode.label_ru()
+}
+
+/// Пояснение под переключателем темы (для «Системной» — какая тема определилась).
+pub fn theme_mode_description(mode: ThemeMode, system_is_light: bool) -> String {
+    match mode {
+        ThemeMode::Dark => "Используется тёмная тема".to_owned(),
+        ThemeMode::Light => "Используется светлая тема".to_owned(),
+        ThemeMode::System => {
+            if system_is_light {
+                "Системная: сейчас в Windows светлая тема".to_owned()
+            } else {
+                "Системная: сейчас в Windows тёмная тема".to_owned()
+            }
+        }
+    }
+}
+
+/// Можно ли нажать «Подключить» для Telegram-моста (Stopped/Failed/Degraded).
+pub fn telegram_can_connect(state: &TelegramBridgeState) -> bool {
+    matches!(
+        state,
+        TelegramBridgeState::Stopped
+            | TelegramBridgeState::Failed { .. }
+            | TelegramBridgeState::Degraded { .. }
+    )
+}
+
+/// Можно ли нажать «Отключить» для Telegram-моста (Running/Degraded/Starting/Failed).
+pub fn telegram_can_disconnect(state: &TelegramBridgeState) -> bool {
+    matches!(
+        state,
+        TelegramBridgeState::Running { .. }
+            | TelegramBridgeState::Degraded { .. }
+            | TelegramBridgeState::Starting
+            | TelegramBridgeState::Failed { .. }
+    )
+}
+
+/// Доступна ли кнопка «Показать ссылку» (только когда мост запущен).
+pub fn telegram_can_show_link(state: &TelegramBridgeState) -> bool {
+    matches!(state, TelegramBridgeState::Running { .. })
+}
+
 fn engine_line(label: &str, status: Option<&EngineProcessStatus>) -> String {
     let Some(status) = status else {
         return format!("{label}: нет данных");
@@ -1075,7 +1275,7 @@ mod tests {
     use perehod_common::{
         EngineProcessStatus, HealthSummary, ProbeClass, ProbeRecord, ProbeResult, ServiceRoute,
         ServiceRuntime, ServiceStateView, SubscriptionStatusView, TelegramBridgeState,
-        TelegramStatusView,
+        TelegramClientStats, TelegramStatusView,
     };
 
     fn sample_snapshot(core_state: CoreState, healthy: bool) -> GetStateResult {
@@ -1119,8 +1319,11 @@ mod tests {
                 state: TelegramBridgeState::Stopped,
                 port: 1443,
                 secret_configured: false,
+                client_stats: None,
+                client_seen: false,
             },
             subscription: SubscriptionStatusView::default(),
+            quic_policy: Default::default(),
             pick: None,
         }
     }
@@ -1620,6 +1823,8 @@ mod tests {
             state: TelegramBridgeState::Stopped,
             port: 1443,
             secret_configured: false,
+            client_stats: None,
+            client_seen: false,
         };
         assert_eq!(
             telegram_status_text(&status),
@@ -1629,6 +1834,8 @@ mod tests {
             state: TelegramBridgeState::Running { pid: 5, port: 1444 },
             port: 1444,
             secret_configured: true,
+            client_stats: None,
+            client_seen: false,
         };
         assert_eq!(
             telegram_status_text(&running),
@@ -2055,6 +2262,8 @@ mod tests {
             state: failed_state,
             port: 1443,
             secret_configured: true,
+            client_stats: None,
+            client_seen: false,
         };
         assert_eq!(telegram_meta_line(&status), "порт 1443 · секрет сохранён");
         status.secret_configured = false;
@@ -2062,5 +2271,279 @@ mod tests {
             telegram_meta_line(&status),
             "порт 1443 · секрет не сохранён"
         );
+    }
+
+    #[test]
+    fn custom_site_labels_and_texts() {
+        assert_eq!(custom_site_kind_label(CustomSiteKind::Site), "Сайт");
+        assert_eq!(custom_site_kind_label(CustomSiteKind::App), "Приложение");
+        assert_eq!(custom_site_kind_badge(CustomSiteKind::Site), "сайт");
+        assert_eq!(custom_site_kind_badge(CustomSiteKind::App), "приложение");
+        assert_eq!(
+            custom_site_domains_summary(&["example.com".to_owned(), "cdn.example.net".to_owned()]),
+            "example.com, cdn.example.net"
+        );
+        assert_eq!(custom_sites_counter_label(1, 3), "1 из 3");
+        assert_eq!(
+            custom_site_added_notice(CustomSiteKind::Site, "Мой сайт"),
+            "Сайт «Мой сайт» добавлен — применяется к DPI"
+        );
+        assert_eq!(
+            custom_site_added_notice(CustomSiteKind::App, "  Notion  "),
+            "Приложение «Notion» добавлено — применяется к DPI"
+        );
+        assert!(CUSTOM_SITES_GROUP_TITLE.contains("Мои сайты"));
+        assert!(CUSTOM_SITES_GROUP_HINT.contains("list-general-user.txt"));
+        assert!(CUSTOM_SITES_GROUP_HINT.contains("напрямую"));
+        assert!(CUSTOM_SITES_EMPTY_TEXT.contains("Пока нет своих сайтов"));
+        assert!(CUSTOM_SITE_DOMAINS_HELPER.contains("SNI"));
+        assert!(CUSTOM_SITE_DOMAINS_HELPER.contains("Discord"));
+        assert!(AUTOSTART_CAPTION.contains("в трее"));
+        assert!(SERVICE_BACKGROUND_NOTE.contains("продолжат работать"));
+        assert!(TELEGRAM_SECRET_WARNING.contains("секрет"));
+        assert!(TELEGRAM_OPEN_FAILURE_HINT.contains("Продвинутые"));
+        assert!(QUIC_POLICY_HELP.contains("Fake"));
+        assert!(QUIC_POLICY_HELP.contains("UDP/443"));
+        assert!(QUIC_POLICY_HELP.contains("TCP"));
+    }
+
+    #[test]
+    fn custom_site_probe_summary_formats_result_and_time() {
+        let ok = ProbeRecord {
+            service_id: "custom-1".to_owned(),
+            probe: "вручную".to_owned(),
+            result: ProbeResult::Ok {
+                latency_ms: 42,
+                mbps: None,
+            },
+            at: Some("2026-12-28T11:22:33Z".to_owned()),
+        };
+        assert_eq!(custom_site_probe_summary(&ok), "Успех · 42 мс · 11:22:33");
+        let without_time = ProbeRecord { at: None, ..ok };
+        assert_eq!(
+            custom_site_probe_summary(&without_time),
+            "Успех · 42 мс · только что"
+        );
+        let fail = ProbeRecord {
+            service_id: "custom-2".to_owned(),
+            probe: "вручную".to_owned(),
+            result: ProbeResult::Fail {
+                class: ProbeClass::Timeout,
+                latency_ms: 4000,
+            },
+            at: None,
+        };
+        assert_eq!(
+            custom_site_probe_summary(&fail),
+            "Сбой: таймаут · 4000 мс · только что"
+        );
+    }
+
+    #[test]
+    fn theme_mode_labels_and_descriptions() {
+        assert_eq!(theme_mode_label(ThemeMode::Dark), "Тёмная");
+        assert_eq!(theme_mode_label(ThemeMode::Light), "Светлая");
+        assert_eq!(theme_mode_label(ThemeMode::System), "Системная");
+        assert_eq!(
+            theme_mode_description(ThemeMode::Dark, false),
+            "Используется тёмная тема"
+        );
+        assert_eq!(
+            theme_mode_description(ThemeMode::Light, false),
+            "Используется светлая тема"
+        );
+        assert!(theme_mode_description(ThemeMode::System, true).contains("светлая"));
+        assert!(theme_mode_description(ThemeMode::System, false).contains("тёмная"));
+    }
+
+    #[test]
+    fn telegram_button_enable_matrix() {
+        let stopped = TelegramBridgeState::Stopped;
+        let starting = TelegramBridgeState::Starting;
+        let running = TelegramBridgeState::Running { pid: 1, port: 1443 };
+        let stopping = TelegramBridgeState::Stopping;
+        let degraded = TelegramBridgeState::Degraded {
+            reason: "watchdog".to_owned(),
+        };
+        let failed = TelegramBridgeState::Failed {
+            reason: "port".to_owned(),
+        };
+
+        assert!(telegram_can_connect(&stopped));
+        assert!(telegram_can_connect(&failed));
+        assert!(telegram_can_connect(&degraded));
+        assert!(!telegram_can_connect(&running));
+        assert!(!telegram_can_connect(&starting));
+        assert!(!telegram_can_connect(&stopping));
+
+        assert!(telegram_can_disconnect(&running));
+        assert!(telegram_can_disconnect(&degraded));
+        assert!(telegram_can_disconnect(&starting));
+        assert!(telegram_can_disconnect(&failed));
+        assert!(!telegram_can_disconnect(&stopped));
+        assert!(!telegram_can_disconnect(&stopping));
+
+        assert!(telegram_can_show_link(&running));
+        assert!(!telegram_can_show_link(&degraded));
+        assert!(!telegram_can_show_link(&stopped));
+    }
+
+    fn telegram_view(
+        state: TelegramBridgeState,
+        client_stats: Option<TelegramClientStats>,
+        client_seen: bool,
+    ) -> TelegramStatusView {
+        TelegramStatusView {
+            state,
+            port: 1443,
+            secret_configured: true,
+            client_stats,
+            client_seen,
+        }
+    }
+
+    fn sample_client_stats() -> TelegramClientStats {
+        TelegramClientStats {
+            total: 260,
+            active: 2,
+            ws: 0,
+            h2: 5,
+            h2_req: 12,
+            cf: 257,
+            tcp_fb: 0,
+            bad: 0,
+            err: 3,
+            up_bytes: 1_572_864,
+            down_bytes: 10_445,
+        }
+    }
+
+    #[test]
+    fn quic_policy_labels_and_notice() {
+        assert_eq!(quic_policy_label(QuicPolicy::Fake), "Fake QUIC (подмена)");
+        assert_eq!(
+            quic_policy_label(QuicPolicy::BlockUdp443),
+            "Блокировать UDP/443"
+        );
+        let fake = quic_policy_changed_notice(QuicPolicy::Fake);
+        assert!(fake.starts_with("Политика QUIC изменена: Fake QUIC (подмена)"));
+        assert!(fake.contains("перезапускается"));
+        let block = quic_policy_changed_notice(QuicPolicy::BlockUdp443);
+        assert!(block.starts_with("Политика QUIC изменена: Блокировать UDP/443"));
+    }
+
+    #[test]
+    fn format_bytes_uses_binary_units_with_one_decimal() {
+        assert_eq!(format_bytes(0), "0 B");
+        assert_eq!(format_bytes(512), "512 B");
+        assert_eq!(format_bytes(1023), "1023 B");
+        assert_eq!(format_bytes(1024), "1.0 KB");
+        assert_eq!(format_bytes(1536), "1.5 KB");
+        assert_eq!(format_bytes(10_445), "10.2 KB");
+        assert_eq!(format_bytes(1_572_864), "1.5 MB");
+        assert_eq!(format_bytes(1_073_741_824), "1.0 GB");
+        assert_eq!(format_bytes(2_500_000_000), "2.3 GB");
+    }
+
+    #[test]
+    fn telegram_client_stats_line_formats_all_counters() {
+        let line = telegram_client_stats_line(&sample_client_stats());
+        assert_eq!(
+            line,
+            "всего: 260 · активно: 2 · CF: 257 · пул: 0 · H2: 5 · ошибок: 3 · ↑1.5 MB ↓10.2 KB"
+        );
+        let zero = TelegramClientStats::default();
+        assert_eq!(
+            telegram_client_stats_line(&zero),
+            "всего: 0 · активно: 0 · CF: 0 · пул: 0 · H2: 0 · ошибок: 0 · ↑0 B ↓0 B"
+        );
+    }
+
+    #[test]
+    fn telegram_client_status_covers_all_branches() {
+        let running = TelegramBridgeState::Running { pid: 1, port: 1443 };
+
+        // Running, клиента ещё не видели → жёлтая подсказка.
+        let (text, color) = telegram_client_status(&telegram_view(running.clone(), None, false));
+        assert_eq!(
+            text,
+            "Мост работает · Telegram ещё не подключался — нажмите „Открыть в Telegram“ или скопируйте ссылку"
+        );
+        assert_eq!(color, StatusColor::Yellow);
+
+        // Running, клиент был, но есть ошибки секрета → жёлтый с bad=N.
+        let mut bad_stats = sample_client_stats();
+        bad_stats.bad = 2;
+        bad_stats.active = 1;
+        let (text, color) =
+            telegram_client_status(&telegram_view(running.clone(), Some(bad_stats), true));
+        assert_eq!(
+            text,
+            "Telegram подключался, но есть ошибки секрета (bad=2) — откройте ссылку заново"
+        );
+        assert_eq!(color, StatusColor::Yellow);
+
+        // Running, клиент подключён и есть активные соединения → зелёный.
+        let (text, color) = telegram_client_status(&telegram_view(
+            running.clone(),
+            Some(sample_client_stats()),
+            true,
+        ));
+        assert_eq!(
+            text,
+            "Telegram подключён · активных соединений: 2 · через Cloudflare: 257"
+        );
+        assert_eq!(color, StatusColor::Green);
+
+        // Running, клиент был, но сейчас active=0 → зелёный без активных соединений.
+        let mut idle_stats = sample_client_stats();
+        idle_stats.active = 0;
+        let (text, color) =
+            telegram_client_status(&telegram_view(running.clone(), Some(idle_stats), true));
+        assert_eq!(
+            text,
+            "Telegram подключался · сейчас активных соединений нет"
+        );
+        assert_eq!(color, StatusColor::Green);
+
+        // Running, client_seen=true без статистики → считаем active=0.
+        let (text, color) = telegram_client_status(&telegram_view(running, None, true));
+        assert_eq!(
+            text,
+            "Telegram подключался · сейчас активных соединений нет"
+        );
+        assert_eq!(color, StatusColor::Green);
+
+        // Не Running → прежний статус моста, без клиентской строки.
+        let stopped = telegram_view(
+            TelegramBridgeState::Stopped,
+            Some(sample_client_stats()),
+            true,
+        );
+        let (text, color) = telegram_client_status(&stopped);
+        assert_eq!(text, "Остановлен");
+        assert_eq!(color, StatusColor::Gray);
+
+        let failed = telegram_view(
+            TelegramBridgeState::Failed {
+                reason: "port busy".to_owned(),
+            },
+            None,
+            false,
+        );
+        let (text, color) = telegram_client_status(&failed);
+        assert_eq!(text, "Мост не запущен");
+        assert_eq!(color, StatusColor::Red);
+
+        let degraded = telegram_view(
+            TelegramBridgeState::Degraded {
+                reason: "watchdog".to_owned(),
+            },
+            Some(sample_client_stats()),
+            true,
+        );
+        let (text, color) = telegram_client_status(&degraded);
+        assert_eq!(text, "Работает нестабильно");
+        assert_eq!(color, StatusColor::Yellow);
     }
 }

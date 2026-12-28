@@ -4,14 +4,15 @@
 //! (ссылка с секретом передаётся только в отдельный колбэк IPC-клиента).
 //! Новые записи журнала и проб хранятся в начале списка, размеры ограничены.
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
+use std::time::{Duration, Instant};
 
 use perehod_common::{
-    CoreState, DiagnosticsResult, EngineStatus, ExportReportResult, GetStateResult, HealthSummary,
-    HelloResult, LogEvent, LogLevel, Mode, PickCancelResult, PickProgress, PickProgressState,
-    ProbeRecord, ProbeResultEvent, ServiceRoute, ServiceRuntime, ServiceStateView,
-    ServiceStatusEvent, StateEvent, TelegramBridgeState, TelegramStatusView, ToastEvent,
-    ToastLevel, DEFAULT_TELEGRAM_PORT,
+    CoreState, CustomSiteKind, CustomSiteView, DiagnosticsResult, EngineStatus, ExportReportResult,
+    GetStateResult, HealthSummary, HelloResult, LogEvent, LogLevel, Mode, PickCancelResult,
+    PickProgress, PickProgressState, ProbeRecord, ProbeResultEvent, QuicPolicy, ServiceRoute,
+    ServiceRuntime, ServiceStateView, ServiceStatusEvent, StateEvent, TelegramBridgeState,
+    TelegramStatusView, ToastEvent, ToastLevel, DEFAULT_TELEGRAM_PORT,
 };
 
 /// Максимальное число записей журнала, хранимых в модели.
@@ -19,7 +20,11 @@ pub const MAX_LOG_ENTRIES: usize = 200;
 /// Максимальное число последних проб, хранимых в модели.
 pub const MAX_PROBES: usize = 50;
 /// Максимальное число одновременно показываемых уведомлений.
-pub const MAX_TOASTS: usize = 5;
+pub const MAX_TOASTS: usize = 3;
+/// Время жизни информационного/предупреждающего уведомления.
+pub const TOAST_TTL_SHORT: Duration = Duration::from_secs(6);
+/// Время жизни уведомления об ошибке.
+pub const TOAST_TTL_ERROR: Duration = Duration::from_secs(10);
 /// Имя пробы для результата ручной проверки `probe_service` (без имени пробы).
 pub const MANUAL_PROBE_NAME: &str = "вручную";
 
@@ -65,6 +70,25 @@ pub struct ToastEntry {
     pub level: ToastLevel,
     /// Текст (после redaction).
     pub text: String,
+    /// Момент создания (для автоскрытия по таймеру).
+    pub created_at: Instant,
+}
+
+/// Время жизни уведомления до автоматического скрытия.
+pub fn toast_ttl(level: ToastLevel) -> Duration {
+    match level {
+        ToastLevel::Info | ToastLevel::Warn => TOAST_TTL_SHORT,
+        ToastLevel::Error => TOAST_TTL_ERROR,
+    }
+}
+
+/// Подтверждённое добавление своего сайта/приложения (для закрытия формы и toast).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CustomSiteAdded {
+    /// Название добавленной записи.
+    pub name: String,
+    /// Тип записи (сайт/приложение).
+    pub kind: CustomSiteKind,
 }
 
 /// Модель состояния приложения для отрисовки экранов и трея.
@@ -103,6 +127,42 @@ pub struct UiModel {
     /// Последняя полученная ссылка `tg://proxy?...` (только в памяти UI, по
     /// кнопке «Показать ссылку»; очищается при отключении моста).
     pub telegram_link: Option<String>,
+    /// Свои сайты и приложения из `custom_sites.list`.
+    pub custom_sites: Vec<CustomSiteView>,
+    /// Был ли получен список своих сайтов в текущей сессии подключения.
+    pub custom_sites_loaded: bool,
+    /// Ошибка загрузки списка своих сайтов (показывается inline).
+    pub custom_sites_error: Option<String>,
+    /// Идёт запрос `custom_sites.list`.
+    pub custom_sites_loading: bool,
+    /// Идёт сохранение нового своего сайта (`custom_sites.add`).
+    pub custom_site_add_pending: bool,
+    /// Ошибка валидации/сохранения нового сайта (показывается под полями формы).
+    pub custom_site_add_error: Option<String>,
+    /// Успешно добавленная запись, ожидающая обработки UI (закрыть форму + toast).
+    pub custom_site_added: Option<CustomSiteAdded>,
+    /// Идентификатор своего сайта, для которого сейчас идёт `custom_sites.probe`.
+    pub custom_site_probing: Option<String>,
+    /// Идентификатор своего сайта, который сейчас удаляется.
+    pub custom_site_removing: Option<String>,
+    /// Идентификатор своего сайта, для которого меняется флажок включения.
+    pub custom_site_toggling: Option<String>,
+    /// Последние результаты ручных проб своих сайтов (отдельно от сервисов).
+    pub custom_site_probes: HashMap<String, ProbeRecord>,
+    /// Идентификатор сервиса, для которого сейчас идёт `probe_service`.
+    pub service_probing: Option<String>,
+    /// Идёт запрос `get_diagnostics`.
+    pub diagnostics_loading: bool,
+    /// Идёт запрос `export_report`.
+    pub report_loading: bool,
+    /// Идёт команда Telegram-моста (`connect`/`disconnect`/`get_link`).
+    pub telegram_pending: bool,
+    /// Идёт команда подписки (`import`/`refresh`/`remove`).
+    pub subscription_pending: bool,
+    /// Идёт запрос `set_quic_policy`.
+    pub quic_pending: bool,
+    /// Выполняется фоновая команда управления службой (UAC/ShellExecuteW).
+    pub service_action_pending: bool,
     next_toast_id: u64,
 }
 
@@ -125,6 +185,24 @@ impl Default for UiModel {
             pick_cancel_requested: false,
             state_revision: 0,
             telegram_link: None,
+            custom_sites: Vec::new(),
+            custom_sites_loaded: false,
+            custom_sites_error: None,
+            custom_sites_loading: false,
+            custom_site_add_pending: false,
+            custom_site_add_error: None,
+            custom_site_added: None,
+            custom_site_probing: None,
+            custom_site_removing: None,
+            custom_site_toggling: None,
+            custom_site_probes: HashMap::new(),
+            service_probing: None,
+            diagnostics_loading: false,
+            report_loading: false,
+            telegram_pending: false,
+            subscription_pending: false,
+            quic_pending: false,
+            service_action_pending: false,
             next_toast_id: 1,
         }
     }
@@ -141,7 +219,9 @@ impl UiModel {
         self.connection.is_connected()
     }
 
-    /// Обновляет состояние подключения; при отключении сбрасывает признаки подбора.
+    /// Обновляет состояние подключения; при отключении сбрасывает признаки подбора
+    /// и незавершённые команды (после переподключения список своих сайтов
+    /// запрашивается заново).
     pub fn set_connection(&mut self, connection: ConnectionState) {
         if !connection.is_connected() {
             if matches!(connection, ConnectionState::Disconnected { .. }) {
@@ -151,11 +231,40 @@ impl UiModel {
             self.job_id = None;
             self.pick = None;
             self.pick_cancel_requested = false;
+            self.reset_pending_commands();
+            self.custom_sites_loaded = false;
+            self.custom_sites_error = None;
             if let Some(snapshot) = &mut self.snapshot {
                 snapshot.pick = None;
+                // Статистика клиента Telegram живёт только при связи со службой.
+                snapshot.telegram.client_stats = None;
+                snapshot.telegram.client_seen = false;
             }
         }
         self.connection = connection;
+    }
+
+    /// Переводит модель в состояние «Подключение…» по кнопке «Повторить подключение».
+    pub fn begin_reconnect(&mut self) {
+        self.connection = ConnectionState::Connecting;
+        self.reset_pending_commands();
+        self.custom_sites_loaded = false;
+        self.custom_sites_error = None;
+    }
+
+    /// Сбрасывает признаки выполняющихся команд (таймаут/обрыв/ошибка).
+    pub fn reset_pending_commands(&mut self) {
+        self.service_probing = None;
+        self.diagnostics_loading = false;
+        self.report_loading = false;
+        self.telegram_pending = false;
+        self.subscription_pending = false;
+        self.custom_sites_loading = false;
+        self.custom_site_add_pending = false;
+        self.custom_site_probing = None;
+        self.custom_site_removing = None;
+        self.custom_site_toggling = None;
+        self.quic_pending = false;
     }
 
     /// Применяет результат `hello`.
@@ -175,6 +284,30 @@ impl UiModel {
         // Актуальный прогресс всегда синхронизирован с полем `pick`.
         state.pick = self.pick.clone();
         self.snapshot = Some(state);
+        self.normalize_telegram_client_stats();
+        self.sync_telegram_link_with_state();
+    }
+
+    /// Статистика клиента Telegram имеет смысл только при запущенном мосте;
+    /// для остальных состояний сбрасываем её, чтобы не показывать устаревшие числа.
+    fn normalize_telegram_client_stats(&mut self) {
+        if let Some(snapshot) = &mut self.snapshot {
+            if !matches!(snapshot.telegram.state, TelegramBridgeState::Running { .. }) {
+                snapshot.telegram.client_stats = None;
+                snapshot.telegram.client_seen = false;
+            }
+        }
+    }
+
+    /// Ссылка `tg://` хранится только пока мост запущен (Running); при уходе
+    /// из Running она очищается, чтобы не показывать устаревший секрет.
+    fn sync_telegram_link_with_state(&mut self) {
+        let running = self.snapshot.as_ref().is_some_and(|snapshot| {
+            matches!(snapshot.telegram.state, TelegramBridgeState::Running { .. })
+        });
+        if !running {
+            self.telegram_link = None;
+        }
     }
 
     fn apply_pick(&mut self, pick: Option<PickProgress>) {
@@ -279,8 +412,11 @@ impl UiModel {
                         state: TelegramBridgeState::default(),
                         port: DEFAULT_TELEGRAM_PORT,
                         secret_configured: false,
+                        client_stats: None,
+                        client_seen: false,
                     },
                     subscription: Default::default(),
+                    quic_policy: Default::default(),
                     pick,
                 });
             }
@@ -371,8 +507,26 @@ impl UiModel {
             id,
             level,
             text: text.into(),
+            created_at: Instant::now(),
         });
         self.toasts.truncate(MAX_TOASTS);
+    }
+
+    /// Удаляет уведомления с истёкшим временем жизни; возвращает `true`, если что-то удалено.
+    pub fn prune_toasts(&mut self, now: Instant) -> bool {
+        let before = self.toasts.len();
+        self.toasts.retain(|toast| {
+            now.saturating_duration_since(toast.created_at) < toast_ttl(toast.level)
+        });
+        self.toasts.len() != before
+    }
+
+    /// Ближайший момент, когда какое-либо уведомление должно быть скрыто.
+    pub fn next_toast_expiry(&self) -> Option<Instant> {
+        self.toasts
+            .iter()
+            .filter_map(|toast| toast.created_at.checked_add(toast_ttl(toast.level)))
+            .min()
     }
 
     /// Закрывает уведомление по идентификатору.
@@ -411,6 +565,61 @@ impl UiModel {
         if let Some(snapshot) = &mut self.snapshot {
             snapshot.telegram.state = state;
         }
+        self.normalize_telegram_client_stats();
+        self.sync_telegram_link_with_state();
+    }
+
+    /// Применяет подтверждённую политику QUIC (`set_quic_policy`) и снимает pending.
+    pub fn apply_quic_policy(&mut self, policy: QuicPolicy) {
+        self.quic_pending = false;
+        if let Some(snapshot) = &mut self.snapshot {
+            snapshot.quic_policy = policy;
+        }
+    }
+
+    /// Текущая политика QUIC из снимка состояния (если снимок уже получен).
+    pub fn quic_policy(&self) -> Option<QuicPolicy> {
+        self.snapshot.as_ref().map(|snapshot| snapshot.quic_policy)
+    }
+
+    /// Применяет полный список своих сайтов и приложений.
+    pub fn apply_custom_sites(&mut self, sites: Vec<CustomSiteView>) {
+        self.custom_site_probes
+            .retain(|id, _| sites.iter().any(|site| &site.id == id));
+        self.custom_sites = sites;
+        self.custom_sites_loaded = true;
+        self.custom_sites_loading = false;
+        self.custom_sites_error = None;
+    }
+
+    /// Запоминает ошибку загрузки списка своих сайтов.
+    pub fn apply_custom_sites_error(&mut self, message: String) {
+        self.custom_sites_loaded = true;
+        self.custom_sites_loading = false;
+        self.custom_sites_error = Some(message);
+    }
+
+    /// Отмечает успешное добавление своего сайта/приложения (pending снимается).
+    pub fn apply_custom_site_added(&mut self, name: String, kind: CustomSiteKind) {
+        self.custom_site_add_pending = false;
+        self.custom_site_add_error = None;
+        self.custom_site_added = Some(CustomSiteAdded { name, kind });
+    }
+
+    /// Запоминает результат ручной пробы своего сайта/приложения.
+    pub fn apply_custom_site_probe(&mut self, site_id: String, record: ProbeRecord) {
+        self.custom_site_probes.insert(site_id, record);
+        self.custom_site_probing = None;
+    }
+
+    /// Последняя ручная проба своего сайта/приложения, если она была.
+    pub fn latest_custom_site_probe(&self, site_id: &str) -> Option<&ProbeRecord> {
+        self.custom_site_probes.get(site_id)
+    }
+
+    /// Находит свой сайт/приложение по идентификатору.
+    pub fn custom_site(&self, id: &str) -> Option<&CustomSiteView> {
+        self.custom_sites.iter().find(|site| site.id == id)
     }
 
     /// Добавляет уведомление об ошибке выполнения команды.
@@ -455,9 +664,12 @@ pub type AppModel = UiModel;
 mod tests {
     use super::*;
     use perehod_common::{
-        EngineProcessStatus, ProbeClass, ProbeResult, ProbeResultEvent, TelegramGetLinkResult,
-        TelegramStatusView,
+        EngineProcessStatus, ProbeClass, ProbeResult, ProbeResultEvent, TelegramClientStats,
+        TelegramGetLinkResult, TelegramStatusView,
     };
+
+    const FAKE_TEST_LINK: &str =
+        "tg://proxy?server=127.0.0.1&port=1443&secret=dd00112233445566778899aabbccddeeff";
 
     fn sample_snapshot() -> GetStateResult {
         GetStateResult {
@@ -486,8 +698,11 @@ mod tests {
                 state: TelegramBridgeState::Stopped,
                 port: 1443,
                 secret_configured: false,
+                client_stats: None,
+                client_seen: false,
             },
             subscription: Default::default(),
+            quic_policy: Default::default(),
             pick: None,
         }
     }
@@ -706,6 +921,22 @@ mod tests {
             snapshot.telegram.state,
             TelegramBridgeState::Running { pid: 7, port: 1443 }
         );
+
+        // Ссылка tg:// живёт только пока мост запущен.
+        model.telegram_link = Some(FAKE_TEST_LINK.to_owned());
+        model.apply_telegram_state(TelegramBridgeState::Running { pid: 7, port: 1443 });
+        assert!(model.telegram_link.is_some());
+        model.apply_telegram_state(TelegramBridgeState::Degraded {
+            reason: "watchdog".to_owned(),
+        });
+        assert!(model.telegram_link.is_none());
+        model.telegram_link = Some(FAKE_TEST_LINK.to_owned());
+        let mut snapshot = sample_snapshot();
+        snapshot.telegram.state = TelegramBridgeState::Running { pid: 7, port: 1443 };
+        model.apply_state(snapshot);
+        assert!(model.telegram_link.is_some());
+        model.apply_state(sample_snapshot());
+        assert!(model.telegram_link.is_none());
     }
 
     #[test]
@@ -925,5 +1156,257 @@ mod tests {
         assert!(!model.pick_is_running());
         assert_eq!(model.job_id, None);
         assert!(model.pick.is_none());
+    }
+
+    fn sample_custom_site(id: &str, kind: CustomSiteKind, enabled: bool) -> CustomSiteView {
+        CustomSiteView {
+            id: id.to_owned(),
+            name: format!("Сайт {id}"),
+            kind,
+            domains: vec!["example.com".to_owned()],
+            enabled,
+        }
+    }
+
+    #[test]
+    fn custom_sites_list_and_probes_are_applied() {
+        let mut model = UiModel::new();
+        assert!(model.custom_sites.is_empty());
+        assert!(!model.custom_sites_loaded);
+        model.custom_sites_loading = true;
+        model.apply_custom_sites(vec![
+            sample_custom_site("custom-1", CustomSiteKind::Site, true),
+            sample_custom_site("custom-2", CustomSiteKind::App, false),
+        ]);
+        assert_eq!(model.custom_sites.len(), 2);
+        assert!(model.custom_sites_loaded);
+        assert!(!model.custom_sites_loading);
+        assert!(model.custom_sites_error.is_none());
+        assert_eq!(
+            model.custom_site("custom-2").unwrap().kind,
+            CustomSiteKind::App
+        );
+
+        // Проба своего сайта хранится отдельно и не попадает в пробы сервисов.
+        model.custom_site_probing = Some("custom-1".to_owned());
+        model.apply_custom_site_probe(
+            "custom-1".to_owned(),
+            ProbeRecord {
+                service_id: "custom-1".to_owned(),
+                probe: MANUAL_PROBE_NAME.to_owned(),
+                result: ProbeResult::Ok {
+                    latency_ms: 55,
+                    mbps: None,
+                },
+                at: None,
+            },
+        );
+        assert!(model.custom_site_probing.is_none());
+        assert!(model.latest_custom_site_probe("custom-1").is_some());
+        assert!(model.latest_custom_site_probe("custom-2").is_none());
+        assert!(model.last_probes.is_empty());
+
+        // Удаление записи из списка убирает и её последнюю пробу.
+        model.apply_custom_sites(vec![sample_custom_site(
+            "custom-2",
+            CustomSiteKind::App,
+            false,
+        )]);
+        assert_eq!(model.custom_sites.len(), 1);
+        assert!(model.latest_custom_site_probe("custom-1").is_none());
+        assert!(model.latest_custom_site_probe("custom-2").is_none());
+    }
+
+    #[test]
+    fn custom_site_errors_and_add_notice_reset_pending() {
+        let mut model = UiModel::new();
+        model.custom_sites_loading = true;
+        model.apply_custom_sites_error("служба недоступна".to_owned());
+        assert_eq!(
+            model.custom_sites_error.as_deref(),
+            Some("служба недоступна")
+        );
+        assert!(model.custom_sites_loaded);
+        assert!(!model.custom_sites_loading);
+        // Успешная загрузка очищает ошибку.
+        model.apply_custom_sites(Vec::new());
+        assert!(model.custom_sites_error.is_none());
+
+        model.custom_site_add_pending = true;
+        model.custom_site_add_error = Some("старая ошибка".to_owned());
+        model.apply_custom_site_added("Notion".to_owned(), CustomSiteKind::App);
+        assert!(!model.custom_site_add_pending);
+        assert!(model.custom_site_add_error.is_none());
+        assert_eq!(
+            model.custom_site_added,
+            Some(CustomSiteAdded {
+                name: "Notion".to_owned(),
+                kind: CustomSiteKind::App,
+            })
+        );
+    }
+
+    #[test]
+    fn disconnect_resets_pending_and_forces_custom_sites_reload() {
+        let mut model = UiModel::new();
+        model.set_connection(ConnectionState::Connected);
+        model.apply_custom_sites(vec![sample_custom_site(
+            "custom-1",
+            CustomSiteKind::Site,
+            true,
+        )]);
+        assert!(model.custom_sites_loaded);
+        model.custom_sites_error = Some("old".to_owned());
+        model.custom_site_add_pending = true;
+        model.custom_site_probing = Some("custom-1".to_owned());
+        model.service_probing = Some("youtube".to_owned());
+        model.diagnostics_loading = true;
+        model.report_loading = true;
+        model.telegram_pending = true;
+        model.subscription_pending = true;
+        model.set_connection(ConnectionState::Disconnected {
+            reason: "нет".to_owned(),
+        });
+        assert!(!model.custom_sites_loaded);
+        assert!(model.custom_sites_error.is_none());
+        assert!(!model.custom_site_add_pending);
+        assert!(model.custom_site_probing.is_none());
+        assert!(model.service_probing.is_none());
+        assert!(!model.diagnostics_loading);
+        assert!(!model.report_loading);
+        assert!(!model.telegram_pending);
+        assert!(!model.subscription_pending);
+        // Список остаётся в памяти до нового ответа службы.
+        assert_eq!(model.custom_sites.len(), 1);
+    }
+
+    #[test]
+    fn toasts_expire_by_ttl_and_report_next_expiry() {
+        let mut model = UiModel::new();
+        model.push_notice(ToastLevel::Info, "info");
+        model.push_notice(ToastLevel::Error, "err");
+        assert_eq!(model.toasts.len(), 2);
+        assert!(model.next_toast_expiry().is_some());
+        assert_eq!(toast_ttl(ToastLevel::Info), TOAST_TTL_SHORT);
+        assert_eq!(toast_ttl(ToastLevel::Warn), TOAST_TTL_SHORT);
+        assert_eq!(toast_ttl(ToastLevel::Error), TOAST_TTL_ERROR);
+
+        let base = Instant::now();
+        assert!(!model.prune_toasts(base + Duration::from_secs(5)));
+        assert_eq!(model.toasts.len(), 2);
+        // Через 7 секунд инфо скрывается, ошибка ещё видна.
+        assert!(model.prune_toasts(base + Duration::from_secs(7)));
+        assert_eq!(model.toasts.len(), 1);
+        assert_eq!(model.toasts[0].level, ToastLevel::Error);
+        // Через 11 секунд скрывается и ошибка.
+        assert!(model.prune_toasts(base + Duration::from_secs(11)));
+        assert!(model.toasts.is_empty());
+        assert!(model.next_toast_expiry().is_none());
+    }
+
+    fn sample_tg_stats() -> TelegramClientStats {
+        TelegramClientStats {
+            total: 260,
+            active: 2,
+            ws: 0,
+            h2: 5,
+            h2_req: 12,
+            cf: 257,
+            tcp_fb: 0,
+            bad: 0,
+            err: 3,
+            up_bytes: 1_572_864,
+            down_bytes: 10_445,
+        }
+    }
+
+    #[test]
+    fn quic_policy_is_read_from_snapshot_and_applied() {
+        let mut model = UiModel::new();
+        assert_eq!(model.quic_policy(), None);
+        let mut snapshot = sample_snapshot();
+        snapshot.quic_policy = QuicPolicy::BlockUdp443;
+        model.apply_state(snapshot);
+        assert_eq!(model.quic_policy(), Some(QuicPolicy::BlockUdp443));
+
+        model.quic_pending = true;
+        model.apply_quic_policy(QuicPolicy::Fake);
+        assert!(!model.quic_pending);
+        assert_eq!(model.quic_policy(), Some(QuicPolicy::Fake));
+        assert_eq!(
+            model.snapshot.as_ref().map(|s| s.quic_policy),
+            Some(QuicPolicy::Fake)
+        );
+
+        // Сброс pending-команд (обрыв/таймаут) снимает ожидание QUIC.
+        model.quic_pending = true;
+        model.reset_pending_commands();
+        assert!(!model.quic_pending);
+    }
+
+    #[test]
+    fn telegram_client_stats_are_preserved_and_reset() {
+        let mut model = UiModel::new();
+        let mut snapshot = sample_snapshot();
+        snapshot.telegram.state = TelegramBridgeState::Running { pid: 7, port: 1443 };
+        snapshot.telegram.client_stats = Some(sample_tg_stats());
+        snapshot.telegram.client_seen = true;
+        model.apply_state(snapshot);
+        {
+            let telegram = &model.snapshot.as_ref().unwrap().telegram;
+            assert_eq!(telegram.client_stats.as_ref().unwrap().total, 260);
+            assert!(telegram.client_seen);
+        }
+
+        // Событие state не затирает статистику Telegram.
+        model.apply_state_event(StateEvent {
+            core_state: CoreState::Active,
+            mode: Mode::Auto,
+        });
+        {
+            let telegram = &model.snapshot.as_ref().unwrap().telegram;
+            assert_eq!(telegram.client_stats.as_ref().unwrap().cf, 257);
+            assert!(telegram.client_seen);
+        }
+        // Обновление статуса моста в Running сохраняет статистику.
+        model.apply_telegram_state(TelegramBridgeState::Running { pid: 8, port: 1443 });
+        assert!(model.snapshot.as_ref().unwrap().telegram.client_seen);
+
+        // Stopped/disconnect сбрасывают статистику и признак клиента.
+        model.apply_telegram_state(TelegramBridgeState::Stopped);
+        {
+            let telegram = &model.snapshot.as_ref().unwrap().telegram;
+            assert!(telegram.client_stats.is_none());
+            assert!(!telegram.client_seen);
+        }
+
+        // Отключение IPC тоже сбрасывает статистику.
+        let mut snapshot = sample_snapshot();
+        snapshot.telegram.state = TelegramBridgeState::Running { pid: 7, port: 1443 };
+        snapshot.telegram.client_stats = Some(sample_tg_stats());
+        snapshot.telegram.client_seen = true;
+        model.apply_state(snapshot);
+        assert!(model.snapshot.as_ref().unwrap().telegram.client_seen);
+        model.set_connection(ConnectionState::Disconnected {
+            reason: "нет связи".to_owned(),
+        });
+        let telegram = &model.snapshot.as_ref().unwrap().telegram;
+        assert!(telegram.client_stats.is_none());
+        assert!(!telegram.client_seen);
+    }
+
+    #[test]
+    fn service_action_pending_is_independent_of_command_reset() {
+        let mut model = UiModel::new();
+        model.service_action_pending = true;
+        model.quic_pending = true;
+        model.reset_pending_commands();
+        assert!(!model.quic_pending);
+        assert!(
+            model.service_action_pending,
+            "фоновая команда службы не сбрасывается обрывом IPC"
+        );
+        model.service_action_pending = false;
+        assert!(!model.service_action_pending);
     }
 }

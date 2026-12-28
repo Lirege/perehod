@@ -16,6 +16,8 @@ pub const PIPE_NAME_ENV: &str = "PEREHOD_PIPE_NAME";
 pub struct CliArgs {
     /// Переопределение имени pipe из `--pipe-name`.
     pub pipe_name: Option<String>,
+    /// Запуск скрыто в системный трей без показа окна (`--tray`).
+    pub tray: bool,
     /// Показать версию и выйти (`--version`/`-V`).
     pub show_version: bool,
     /// Показать справку и выйти (`--help`/`-h`).
@@ -57,6 +59,7 @@ where
         match arg {
             "--version" | "-V" => parsed.show_version = true,
             "--help" | "-h" => parsed.show_help = true,
+            "--tray" => parsed.tray = true,
             "--pipe-name" => {
                 let Some(value) = iter.next() else {
                     return Err(CliError::new("для --pipe-name требуется имя pipe"));
@@ -95,7 +98,7 @@ pub fn resolve_pipe_name(cli_pipe_name: Option<&str>, env_pipe_name: Option<&str
     PIPE_NAME.to_owned()
 }
 
-/// Текст вывода `--version`: `perehod-ui 0.1.0 (by Lirege)`.
+/// Текст вывода `--version`: `perehod-ui 0.2.0 (by Lirege)`.
 pub fn version_text() -> String {
     format!(
         "{} {} ({})",
@@ -109,11 +112,12 @@ pub fn version_text() -> String {
 pub fn help_text() -> String {
     format!(
         "Perehod UI {} ({})\n\
-         Использование: perehod-ui [--pipe-name <name>] [--version] [--help]\n\
+         Использование: perehod-ui [--pipe-name <name>] [--tray] [--version] [--help]\n\
          \n\
          Опции:\n\
          \x20 --pipe-name <name>  имя named pipe службы (по умолчанию {PIPE_NAME};\n\
          \x20                     также задаётся переменной окружения {PIPE_NAME_ENV})\n\
+         \x20 --tray             запустить скрыто в системный трей (без окна)\n\
          \x20 --version, -V      показать версию и выйти\n\
          \x20 --help, -h         показать эту справку и выйти",
         env!("CARGO_PKG_VERSION"),
@@ -149,6 +153,19 @@ mod tests {
     }
 
     #[test]
+    fn parses_tray_flag() {
+        let args = parse_args(["--tray"]).unwrap();
+        assert!(args.tray);
+        assert_eq!(args.pipe_name, None);
+        assert!(!args.show_version);
+        assert!(!args.show_help);
+        assert!(!parse_args(Vec::<String>::new()).unwrap().tray);
+        let combined = parse_args(["--tray", "--pipe-name", "perehod-test"]).unwrap();
+        assert!(combined.tray);
+        assert_eq!(combined.pipe_name.as_deref(), Some("perehod-test"));
+    }
+
+    #[test]
     fn rejects_bad_arguments() {
         assert!(parse_args(["--pipe-name"]).is_err());
         assert!(parse_args(["--pipe-name", "   "]).is_err());
@@ -173,6 +190,7 @@ mod tests {
     fn help_mentions_pipe_name_and_env() {
         let help = help_text();
         assert!(help.contains("--pipe-name"));
+        assert!(help.contains("--tray"));
         assert!(help.contains(PIPE_NAME_ENV));
         assert!(help.contains(PIPE_NAME));
     }

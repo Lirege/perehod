@@ -6,7 +6,7 @@
     Запускает `cargo build --release --offline`, гейты `scripts\check.ps1` (если не указан -SkipCheck) и
     собирает `dist\perehod-<версия>-win64.zip`:
       * install.cmd / uninstall.cmd (запуск в один клик, сами запрашивают права администратора)
-      * bin\perehod-daemon.exe, perehod-ui.exe, perehod-ctl.exe
+      * bin\perehod.exe (единый бинарь: UI, трей, служба --service, daemon и ctl)
       * assets\seed\** (engines.json, services.json, profiles\*.json, ...)
       * scripts\*.ps1 (install.ps1, uninstall.ps1, prepare-offline-engines.ps1 и служебные)
       * docs\** (INSTALL.md, THIRD_PARTY.md, ...), README.md
@@ -38,7 +38,7 @@ if ($LASTEXITCODE -ne 0) {
     throw "cargo build --release --offline завершился с кодом $LASTEXITCODE"
 }
 
-$version = '0.1.0'
+$version = '0.2.0'
 $cargoToml = Get-Content (Join-Path $RepoRoot 'Cargo.toml') -Raw
 if ($cargoToml -match '(?ms)\[workspace\.package\].*?version\s*=\s*"([^"]+)"') {
     $version = $Matches[1]
@@ -52,11 +52,10 @@ if (Test-Path -LiteralPath $stageRoot) { Remove-Item -Recurse -Force -LiteralPat
 try {
     New-Item -ItemType Directory -Force -Path (Join-Path $stage 'bin'), (Join-Path $stage 'scripts'), (Join-Path $stage 'docs'), (Join-Path $stage 'assets\seed') | Out-Null
 
-    foreach ($exe in @('perehod-daemon.exe', 'perehod-ui.exe', 'perehod-ctl.exe')) {
-        $src = Join-Path $RepoRoot "target\release\$exe"
-        if (-not (Test-Path -LiteralPath $src)) { throw "Не найден $src" }
-        Copy-Item -LiteralPath $src -Destination (Join-Path $stage "bin\$exe")
-    }
+    $exe = 'perehod.exe'
+    $src = Join-Path $RepoRoot "target\release\$exe"
+    if (-not (Test-Path -LiteralPath $src)) { throw "Не найден $src" }
+    Copy-Item -LiteralPath $src -Destination (Join-Path $stage "bin\$exe")
     Copy-Item -Recurse -Force -Path (Join-Path $RepoRoot 'assets\seed\*') -Destination (Join-Path $stage 'assets\seed')
     $scriptFiles = @(Get-ChildItem -LiteralPath (Join-Path $RepoRoot 'scripts') -Filter '*.ps1' -File)
     if ($scriptFiles.Count -eq 0) { throw 'В scripts\ не найдено ни одного .ps1' }

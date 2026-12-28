@@ -7,17 +7,20 @@
       1. Если запущен не от администратора — сам перезапускается через UAC
          (PowerShell «Запуск от имени администратора») и продолжает установку.
       2. Останавливает службу perehod-daemon (если установлена и запущена, ждёт
-         остановки) и завершает все процессы perehod-ui, чтобы заменить занятые файлы.
+         остановки) и завершает процессы perehod/perehod-ui, чтобы заменить занятые файлы.
       3. Создаёт C:\ProgramData\Perehod и подкаталоги (ACL: SYSTEM + Administrators;
          обычным пользователям — только traverse корня и чтение+выполнение bin\*.exe).
-      4. Копирует seed (services.json, engines.json, profiles\*.json) и бинарники
-         (perehod-daemon.exe, perehod-ui.exe, perehod-ctl.exe) с повтором при занятости файлов.
-      5. Регистрирует/обновляет службу perehod-daemon (автозапуск, восстановление).
+      4. Копирует seed (services.json, engines.json, profiles\*.json) и единый бинарник
+         perehod.exe с повтором при занятости файлов; устаревшие perehod-daemon.exe,
+         perehod-ui.exe и perehod-ctl.exe из bin удаляются.
+      5. Регистрирует/обновляет службу perehod-daemon (binPath: "perehod.exe" --service;
+         автозапуск, восстановление).
       6. Движки: если уже установлены — пропускает; иначе берёт из локального
          оффлайн-кэша (zapret 2.0.0, sing-box 1.14.11, wintun 0.14.1), а если кэша
-         нет — скачивает по pinned URL с проверкой SHA-256. tg-ws-proxy ставится
-         из интернета (если недоступен — предупреждение, DPI продолжает работать).
-      7. Запускает службу и открывает UI из установленного каталога (если не указан -NoUi).
+         нет — скачивает по pinned URL с проверкой SHA-256 (perehod.exe daemon --install-engines).
+         tg-ws-proxy ставится из интернета (если недоступен — предупреждение, DPI продолжает работать).
+      7. Запускает службу, прописывает автозапуск UI в трей (HKCU Run\Perehod;
+         отключается -NoAutostart) и открывает UI из установленного каталога (если не указан -NoUi).
 
 .PARAMETER BinDir
     Каталог с бинарниками (по умолчанию ищет target\release, target\debug, bin\).
@@ -32,7 +35,10 @@
     Не запускать службу.
 
 .PARAMETER NoUi
-    Не открывать UI после установки.
+    Не открывать UI после установки (автозапуск при этом настраивается).
+
+.PARAMETER NoAutostart
+    Не добавлять UI в автозапуск (HKCU Run\Perehod) и удалить существующую запись.
 
 .PARAMETER SkipTelegram
     Не пытаться скачивать tg-ws-proxy (например, без интернета).
@@ -53,6 +59,7 @@ param(
     [string]$CacheRoot = '',
     [switch]$NoStart,
     [switch]$NoUi,
+    [switch]$NoAutostart,
     [switch]$SkipTelegram,
     [switch]$ForceDownload,
     [switch]$Pause,
@@ -171,7 +178,7 @@ function Stop-PerehodServiceIfNeeded {
     if ($svc.Status -ne 'Stopped') {
         $svcInfo = Get-CimInstance Win32_Service -Filter "Name='$Name'" -ErrorAction SilentlyContinue
         if ($null -ne $svcInfo -and $svcInfo.ProcessId -gt 0) {
-            Write-Host ("  Служба не остановилась штатно, завершаю процесс perehod-daemon (PID {0})…" -f $svcInfo.ProcessId) -ForegroundColor Yellow
+            Write-Host ("  Служба не остановилась штатно, завершаю процесс perehod (PID {0})…" -f $svcInfo.ProcessId) -ForegroundColor Yellow
             Stop-Process -Id $svcInfo.ProcessId -Force -ErrorAction SilentlyContinue
             $deadline = (Get-Date).AddSeconds(5)
             while ((Get-Date) -lt $deadline) {
@@ -188,25 +195,26 @@ function Stop-PerehodServiceIfNeeded {
 }
 
 function Stop-PerehodUiProcesses {
-    $procs = @(Get-Process -Name 'perehod-ui' -ErrorAction SilentlyContinue)
+    $names = @('perehod', 'perehod-ui')
+    $procs = @(Get-Process -Name $names -ErrorAction SilentlyContinue)
     if ($procs.Count -eq 0) { return }
-    Write-Host ("  Завершаю запущенные perehod-ui (PID: {0})…" -f (($procs | ForEach-Object { $_.Id }) -join ', '))
+    Write-Host ("  Завершаю запущенные perehod/perehod-ui (PID: {0})…" -f (($procs | ForEach-Object { $_.Id }) -join ', '))
     foreach ($proc in $procs) {
         try {
             Stop-Process -Id $proc.Id -Force -ErrorAction Stop
         }
         catch {
-            Write-Host ("  Не удалось завершить perehod-ui (PID {0}): {1}" -f $proc.Id, $_.Exception.Message) -ForegroundColor Yellow
+            Write-Host ("  Не удалось завершить {0} (PID {1}): {2}" -f $proc.ProcessName, $proc.Id, $_.Exception.Message) -ForegroundColor Yellow
         }
     }
     $deadline = (Get-Date).AddSeconds(10)
     while ((Get-Date) -lt $deadline) {
-        if (@(Get-Process -Name 'perehod-ui' -ErrorAction SilentlyContinue).Count -eq 0) { return }
+        if (@(Get-Process -Name $names -ErrorAction SilentlyContinue).Count -eq 0) { return }
         Start-Sleep -Milliseconds 200
     }
-    $left = @(Get-Process -Name 'perehod-ui' -ErrorAction SilentlyContinue)
+    $left = @(Get-Process -Name $names -ErrorAction SilentlyContinue)
     if ($left.Count -gt 0) {
-        Write-Host ("  Предупреждение: perehod-ui всё ещё запущен (PID: {0})." -f (($left | ForEach-Object { $_.Id }) -join ', ')) -ForegroundColor Yellow
+        Write-Host ("  Предупреждение: процессы perehod/perehod-ui всё ещё запущены (PID: {0})." -f (($left | ForEach-Object { $_.Id }) -join ', ')) -ForegroundColor Yellow
     }
 }
 
@@ -224,10 +232,10 @@ try {
             (Join-Path $RepoRoot 'bin')
         )
         foreach ($candidate in $candidates) {
-            if (Test-Path (Join-Path $candidate 'perehod-daemon.exe')) { $BinDir = $candidate; break }
+            if (Test-Path (Join-Path $candidate 'perehod.exe')) { $BinDir = $candidate; break }
         }
         if ([string]::IsNullOrWhiteSpace($BinDir)) {
-            throw 'Не найдены perehod-daemon.exe/perehod-ui.exe/perehod-ctl.exe (target\release, target\debug или bin\).'
+            throw 'Не найден perehod.exe (target\release, target\debug или bin\).'
         }
     }
     if ([string]::IsNullOrWhiteSpace($SeedDir)) {
@@ -237,12 +245,8 @@ try {
         $CacheRoot = Join-Path $env:LOCALAPPDATA 'Temp\opencode'
     }
 
-    $daemonSrc = Join-Path $BinDir 'perehod-daemon.exe'
-    $uiSrc = Join-Path $BinDir 'perehod-ui.exe'
-    $ctlSrc = Join-Path $BinDir 'perehod-ctl.exe'
-    foreach ($file in @($daemonSrc, $uiSrc, $ctlSrc)) {
-        if (-not (Test-Path $file)) { throw "Не найден файл $file" }
-    }
+    $perehodSrc = Join-Path $BinDir 'perehod.exe'
+    if (-not (Test-Path $perehodSrc)) { throw "Не найден файл $perehodSrc" }
     foreach ($seedName in @('services.json', 'engines.json')) {
         if (-not (Test-Path (Join-Path $SeedDir $seedName))) {
             throw "Не найден seed-файл $(Join-Path $SeedDir $seedName)"
@@ -290,23 +294,28 @@ try {
         }
     }
 
-    Write-Host '==> Бинарники'
-    foreach ($file in @($daemonSrc, $uiSrc, $ctlSrc)) {
-        Copy-FileWithRetry -Source $file -Destination (Join-Path $InstallBin (Split-Path -Leaf $file))
+    Write-Host '==> Бинарник'
+    Copy-FileWithRetry -Source $perehodSrc -Destination (Join-Path $InstallBin 'perehod.exe')
+    $perehodExe = Join-Path $InstallBin 'perehod.exe'
+    foreach ($legacyName in @('perehod-daemon.exe', 'perehod-ui.exe', 'perehod-ctl.exe')) {
+        $legacyPath = Join-Path $InstallBin $legacyName
+        if (Test-Path -LiteralPath $legacyPath) {
+            Remove-Item -LiteralPath $legacyPath -Force -ErrorAction SilentlyContinue
+            if (Test-Path -LiteralPath $legacyPath) {
+                Write-Host "  Предупреждение: не удалось удалить устаревший $legacyPath" -ForegroundColor Yellow
+            } else {
+                Write-Host "  Удалён устаревший $legacyName"
+            }
+        }
     }
-    $daemonExe = Join-Path $InstallBin 'perehod-daemon.exe'
-    $uiExe = Join-Path $InstallBin 'perehod-ui.exe'
-    Write-Host "  Установлены: $InstallBin"
+    Write-Host "  Установлен: $perehodExe"
     # bin содержит только exe (без секретов): выдаём Users чтение+выполнение,
-    # иначе обычный пользователь (не админ) не сможет запустить perehod-ui.exe / perehod-ctl.exe.
+    # иначе обычный пользователь (не админ) не сможет запустить perehod.exe (UI, ctl).
     # /grant (без :r) сохраняет SYSTEM/Administrators:F и не ломает существующий ACL.
     & icacls.exe $InstallBin '/grant' '*S-1-5-32-545:(OI)(CI)RX' | Out-Null
     if ($LASTEXITCODE -ne 0) { throw "icacls не смог выдать Users RX на $InstallBin" }
-    foreach ($exeName in @('perehod-daemon.exe', 'perehod-ui.exe', 'perehod-ctl.exe')) {
-        $exePath = Join-Path $InstallBin $exeName
-        & icacls.exe $exePath '/grant' '*S-1-5-32-545:RX' | Out-Null
-        if ($LASTEXITCODE -ne 0) { throw "icacls не смог выдать Users RX на $exePath" }
-    }
+    & icacls.exe $perehodExe '/grant' '*S-1-5-32-545:RX' | Out-Null
+    if ($LASTEXITCODE -ne 0) { throw "icacls не смог выдать Users RX на $perehodExe" }
 
     Write-Host '==> Движки (DPI, VPN, Telegram)'
     $zapretExe = Join-Path $DataRoot 'engines\zapret\2.0.0\bin\winws2.exe'
@@ -328,7 +337,7 @@ try {
             if ($LASTEXITCODE -ne 0) { throw 'prepare-offline-engines.ps1 завершился с ошибкой' }
         } else {
             Write-Host '  Скачиваю движки по сети (SHA-256 проверяется)…'
-            & $daemonExe --install-engines --only 'zapret,sing-box,wintun'
+            & $perehodExe daemon --install-engines --only 'zapret,sing-box,wintun' | Out-Host
             if ($LASTEXITCODE -ne 0) {
                 Write-Host '  Не удалось скачать движки (нет интернета?). DPI пока недоступен, остальное установлено.' -ForegroundColor Yellow
             }
@@ -337,9 +346,9 @@ try {
 
     if (-not $SkipTelegram -and -not (Test-Path $tgExe)) {
         Write-Host '  Пробую установить tg-ws-proxy (Telegram-мост)…'
-        & $daemonExe --install-engines --only 'tg-ws-proxy' | Out-Host
+        & $perehodExe daemon --install-engines --only 'tg-ws-proxy' | Out-Host
         if ($LASTEXITCODE -ne 0) {
-            Write-Host '  tg-ws-proxy не установлен (нужен интернет). Позже: perehod-daemon.exe --install-engines --only tg-ws-proxy' -ForegroundColor Yellow
+            Write-Host '  tg-ws-proxy не установлен (нужен интернет). Позже: perehod.exe daemon --install-engines --only tg-ws-proxy' -ForegroundColor Yellow
         }
     }
 
@@ -367,10 +376,12 @@ try {
             Stop-Service -Name $ServiceName -Force -ErrorAction SilentlyContinue
             try { $existing.WaitForStatus('Stopped', [TimeSpan]::FromSeconds(15)) } catch { }
         }
-        & sc.exe config $ServiceName 'binPath=' "`"$daemonExe`"" 'start=' 'auto' | Out-Null
+        # PowerShell 5.1 при передаче в native exe снимает вложенные кавычки, поэтому
+        # экранируем их обратным слэшем: sc.exe получит аргумент "C:\...\perehod.exe" --service.
+        & sc.exe config $ServiceName 'binPath=' ('\"' + $perehodExe + '\" --service') 'start=' 'auto' | Out-Null
         if ($LASTEXITCODE -ne 0) { throw "sc.exe config завершился с кодом $LASTEXITCODE" }
     } else {
-        New-Service -Name $ServiceName -BinaryPathName "`"$daemonExe`"" -DisplayName 'Perehod' -Description 'Perehod: обход DPI (winws2) и VPN-фолбэк' -StartupType Automatic | Out-Null
+        New-Service -Name $ServiceName -BinaryPathName "`"$perehodExe`" --service" -DisplayName 'Perehod' -Description 'Perehod: обход DPI (winws2) и VPN-фолбэк' -StartupType Automatic | Out-Null
     }
     & sc.exe description $ServiceName 'Perehod: обход DPI (winws2) и VPN-фолбэк' | Out-Null
     & sc.exe failure $ServiceName 'reset=' '86400' 'actions=' 'restart/5000/restart/10000/restart/30000' | Out-Null
@@ -384,22 +395,44 @@ try {
         Write-Host 'Служба установлена, но не запущена (-NoStart).'
     }
 
+    Write-Host '==> Автозапуск UI (трей)'
+    $runKey = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run'
+    $runCommand = "`"$perehodExe`" --tray"
+    if ($NoAutostart) {
+        if (Test-Path -LiteralPath $runKey) {
+            $existingRun = Get-ItemProperty -LiteralPath $runKey -Name 'Perehod' -ErrorAction SilentlyContinue
+            if ($null -ne $existingRun) {
+                Remove-ItemProperty -LiteralPath $runKey -Name 'Perehod' -ErrorAction SilentlyContinue
+            }
+        }
+        Write-Host '  Автозапуск UI отключён (-NoAutostart).'
+    } else {
+        New-Item -Path $runKey -Force | Out-Null
+        New-ItemProperty -Path $runKey -Name 'Perehod' -Value $runCommand -PropertyType String -Force | Out-Null
+        $storedRun = (Get-ItemProperty -Path $runKey -Name 'Perehod' -ErrorAction SilentlyContinue).Perehod
+        if ($storedRun -ne $runCommand) {
+            Write-Host "  Предупреждение: не удалось проверить запись автозапуска HKCU Run\Perehod (ожидалось: $runCommand)." -ForegroundColor Yellow
+        } else {
+            Write-Host "  Автозапуск UI в трей: $runCommand (HKCU Run\Perehod)"
+        }
+    }
+
     Write-Host ''
     Write-Host 'Готово! Perehod установлен.' -ForegroundColor Green
     Write-Host "  Данные:    $DataRoot"
-    Write-Host "  Бинарники: $InstallBin"
+    Write-Host "  Бинарник:  $perehodExe"
     Write-Host '  В UI: выберите режим «Авто» и нажмите «Подобрать и включить».'
-    Write-Host '  CLI: & "' + $InstallBin + '\perehod-ctl.exe" status'
+    Write-Host '  CLI: & "' + $InstallBin + '\perehod.exe" ctl status'
 
     if (-not $NoUi) {
         try {
             # Запуск UI из установленного каталога (C:\ProgramData\Perehod\bin), а не из dist/сборки.
             # Через explorer.exe — в пользовательской сессии и без прав администратора.
-            Write-Host "Открываю UI: $uiExe"
-            & explorer.exe $uiExe
+            Write-Host "Открываю UI: $perehodExe"
+            & explorer.exe $perehodExe
         }
         catch {
-            Write-Host "Не удалось автоматически открыть UI: запустите вручную $uiExe" -ForegroundColor Yellow
+            Write-Host "Не удалось автоматически открыть UI: запустите вручную $perehodExe" -ForegroundColor Yellow
         }
     }
 }

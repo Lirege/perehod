@@ -1,21 +1,23 @@
 //! Интеграционные тесты IPC-клиента UI против реального `PipeServer`
 //! (`perehod-win`) на уникальном имени канала. Без GUI и без сети.
 
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use perehod_common::ipc::{events, methods};
 use perehod_common::{
-    CoreState, DiagnosticsResult, EngineProcessStatus, EngineStatus, Envelope, EnvelopeKind,
-    ErrorBody, ErrorCode, ExportReportResult, GetStateResult, HealthSummary, HelloResult, LogEvent,
-    LogLevel, Mode, OkResult, PauseParams, PickCancelParams, PickCancelResult, PickProgress,
-    PickProgressState, PickStrategyParams, PickStrategyResult, ProbeRecord, ProbeResult,
-    ProbeResultEvent, ProbeServiceParams, ProbeServiceResult, ResponseError, ServiceRoute,
-    ServiceRuntime, ServiceStateView, ServiceStatusEvent, SetModeParams, SetServiceParams,
-    SetServiceResult, StateEvent, StateResult, StopDaemonParams, SubscribeParams,
-    TelegramBridgeState, TelegramGetLinkResult, TelegramStateResult, TelegramStatusView,
-    ToastEvent, ToastLevel,
+    CoreState, CustomSiteAddParams, CustomSiteKind, CustomSiteParams, CustomSiteResult,
+    CustomSiteSetEnabledParams, CustomSiteView, CustomSitesListResult, DiagnosticsResult,
+    EngineProcessStatus, EngineStatus, Envelope, EnvelopeKind, ErrorBody, ErrorCode,
+    ExportReportResult, GetStateResult, HealthSummary, HelloResult, LogEvent, LogLevel, Mode,
+    OkResult, PauseParams, PickCancelParams, PickCancelResult, PickProgress, PickProgressState,
+    PickStrategyParams, PickStrategyResult, ProbeRecord, ProbeResult, ProbeResultEvent,
+    ProbeServiceParams, ProbeServiceResult, QuicPolicy, ResponseError, ServiceRoute,
+    ServiceRuntime, ServiceStateView, ServiceStatusEvent, SetModeParams, SetQuicPolicyParams,
+    SetQuicPolicyResult, SetServiceParams, SetServiceResult, StateEvent, StateResult,
+    StopDaemonParams, SubscribeParams, TelegramBridgeState, TelegramClientStats,
+    TelegramGetLinkResult, TelegramStateResult, TelegramStatusView, ToastEvent, ToastLevel,
 };
 use perehod_win::{PipeEvent, PipeServer, PipeServerHandle};
 
@@ -33,6 +35,11 @@ struct MockState {
     reject_hello: bool,
     telegram_unavailable: bool,
     pick: Mutex<Option<PickProgress>>,
+    custom_sites: Mutex<Vec<CustomSiteView>>,
+    next_custom_site_id: AtomicUsize,
+    quic_policy: Mutex<QuicPolicy>,
+    quic_reject: AtomicBool,
+    telegram_status: Mutex<Option<TelegramStatusView>>,
 }
 
 impl MockState {
@@ -44,6 +51,11 @@ impl MockState {
             reject_hello: false,
             telegram_unavailable: false,
             pick: Mutex::new(None),
+            custom_sites: Mutex::new(Vec::new()),
+            next_custom_site_id: AtomicUsize::new(1),
+            quic_policy: Mutex::new(QuicPolicy::Fake),
+            quic_reject: AtomicBool::new(false),
+            telegram_status: Mutex::new(None),
         }
     }
 
@@ -86,8 +98,11 @@ fn sample_state() -> GetStateResult {
             state: TelegramBridgeState::Stopped,
             port: 1443,
             secret_configured: false,
+            client_stats: None,
+            client_seen: false,
         },
         subscription: Default::default(),
+        quic_policy: Default::default(),
         pick: None,
     }
 }
@@ -118,7 +133,30 @@ fn build_reply(state: &MockState, envelope: &Envelope) -> Result<Envelope, serde
         methods::GET_STATE => {
             let mut snapshot = sample_state();
             snapshot.pick = state.pick.lock().unwrap().clone();
+            snapshot.quic_policy = *state.quic_policy.lock().unwrap();
+            if let Some(telegram) = state.telegram_status.lock().unwrap().clone() {
+                snapshot.telegram = telegram;
+            }
             let result = serde_json::to_value(snapshot)?;
+            Envelope::response_ok(id, method, &result)
+        }
+        methods::SET_QUIC_POLICY => {
+            let params: SetQuicPolicyParams =
+                serde_json::from_value(envelope.params.clone()).expect("set_quic_policy params");
+            if state.quic_reject.load(Ordering::SeqCst) {
+                return Envelope::response_error(
+                    id,
+                    method,
+                    ResponseError::new(ErrorBody::new(
+                        ErrorCode::BadRequest,
+                        "Смена политики QUIC недоступна",
+                    )),
+                );
+            }
+            *state.quic_policy.lock().unwrap() = params.policy;
+            let result = serde_json::to_value(SetQuicPolicyResult {
+                policy: params.policy,
+            })?;
             Envelope::response_ok(id, method, &result)
         }
         methods::SET_MODE => {
@@ -257,6 +295,105 @@ fn build_reply(state: &MockState, envelope: &Envelope) -> Result<Envelope, serde
                 link: FAKE_TG_LINK.to_owned(),
                 port: 1443,
                 state: TelegramBridgeState::Stopped,
+            })?;
+            Envelope::response_ok(id, method, &result)
+        }
+        methods::CUSTOM_SITES_LIST => {
+            let _: perehod_common::CustomSitesParams =
+                serde_json::from_value(envelope.params.clone()).expect("custom_sites.list params");
+            let sites = state.custom_sites.lock().unwrap().clone();
+            let result = serde_json::to_value(CustomSitesListResult { sites })?;
+            Envelope::response_ok(id, method, &result)
+        }
+        methods::CUSTOM_SITES_ADD => {
+            let params: CustomSiteAddParams =
+                serde_json::from_value(envelope.params.clone()).expect("custom_sites.add params");
+            if params.name.trim().is_empty() || params.domains.trim().is_empty() {
+                return Envelope::response_error(
+                    id,
+                    method,
+                    ResponseError::new(ErrorBody::new(
+                        ErrorCode::BadRequest,
+                        "Укажите название и хотя бы один домен",
+                    )),
+                );
+            }
+            let domains: Vec<String> = params
+                .domains
+                .split([',', ';', '\n'])
+                .map(str::trim)
+                .filter(|part| !part.is_empty())
+                .map(str::to_owned)
+                .collect();
+            let site = CustomSiteView {
+                id: format!(
+                    "custom-{}",
+                    state.next_custom_site_id.fetch_add(1, Ordering::SeqCst)
+                ),
+                name: params.name.trim().to_owned(),
+                kind: params.kind,
+                domains,
+                enabled: params.enabled.unwrap_or(true),
+            };
+            let mut sites = state.custom_sites.lock().unwrap();
+            sites.push(site.clone());
+            let result = serde_json::to_value(CustomSiteResult {
+                site,
+                sites: sites.clone(),
+            })?;
+            Envelope::response_ok(id, method, &result)
+        }
+        methods::CUSTOM_SITES_REMOVE => {
+            let params: CustomSiteParams = serde_json::from_value(envelope.params.clone())
+                .expect("custom_sites.remove params");
+            let mut sites = state.custom_sites.lock().unwrap();
+            sites.retain(|site| site.id != params.id);
+            let result = serde_json::to_value(CustomSitesListResult {
+                sites: sites.clone(),
+            })?;
+            Envelope::response_ok(id, method, &result)
+        }
+        methods::CUSTOM_SITES_SET_ENABLED => {
+            let params: CustomSiteSetEnabledParams =
+                serde_json::from_value(envelope.params.clone())
+                    .expect("custom_sites.set_enabled params");
+            let mut sites = state.custom_sites.lock().unwrap();
+            let Some(site) = sites.iter_mut().find(|site| site.id == params.id) else {
+                return Envelope::response_error(
+                    id,
+                    method,
+                    ResponseError::new(ErrorBody::new(ErrorCode::NotFound, "Сайт не найден")),
+                );
+            };
+            site.enabled = params.enabled;
+            let site = site.clone();
+            let result = serde_json::to_value(CustomSiteResult {
+                site,
+                sites: sites.clone(),
+            })?;
+            Envelope::response_ok(id, method, &result)
+        }
+        methods::CUSTOM_SITES_PROBE => {
+            let params: CustomSiteParams =
+                serde_json::from_value(envelope.params.clone()).expect("custom_sites.probe params");
+            if !state
+                .custom_sites
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|site| site.id == params.id)
+            {
+                return Envelope::response_error(
+                    id,
+                    method,
+                    ResponseError::new(ErrorBody::new(ErrorCode::NotFound, "Сайт не найден")),
+                );
+            }
+            let result = serde_json::to_value(ProbeServiceResult {
+                result: ProbeResult::Ok {
+                    latency_ms: 42,
+                    mbps: None,
+                },
             })?;
             Envelope::response_ok(id, method, &result)
         }
@@ -1148,4 +1285,447 @@ fn classify_subscription_inputs_for_ui() {
     );
     assert!(classify_subscription_input("   ").is_err());
     assert!(classify_subscription_input("not a subscription").is_err());
+}
+
+#[test]
+fn custom_sites_flow_through_client_and_model() {
+    let pipe = unique_pipe("custom-sites");
+    let state = Arc::new(MockState::new("0.1.0-sites"));
+    let server = spawn_mock_server(&pipe, state.clone());
+    let model = Arc::new(Mutex::new(UiModel::new()));
+    let client = IpcClient::start(fast_config(&pipe), model.clone(), None);
+
+    // После подключения клиент сам запрашивает custom_sites.list.
+    wait_for(
+        Duration::from_secs(3),
+        "подключение и список своих сайтов",
+        || {
+            with_model(&model, |m| {
+                m.connection == ConnectionState::Connected
+                    && m.snapshot.is_some()
+                    && m.custom_sites_loaded
+            })
+        },
+    );
+    assert!(state
+        .request_methods()
+        .iter()
+        .any(|method| method == methods::CUSTOM_SITES_LIST));
+    assert_eq!(
+        find_request(&state, "custom_sites.list").params,
+        serde_json::json!({})
+    );
+
+    // Добавление сайта/приложения.
+    client
+        .send(IpcCommand::CustomSiteAdd {
+            name: "Notion".to_owned(),
+            kind: CustomSiteKind::App,
+            domains: "notion.so, https://notion.com".to_owned(),
+        })
+        .expect("custom_sites.add");
+    wait_for(Duration::from_secs(3), "сайт добавлен", || {
+        with_model(&model, |m| {
+            m.custom_sites.len() == 1
+                && !m.custom_site_add_pending
+                && m.custom_site_added.is_some()
+                && m.custom_site_add_error.is_none()
+        })
+    });
+    assert_eq!(
+        find_request(&state, "custom_sites.add").params,
+        serde_json::json!({
+            "name": "Notion",
+            "kind": "app",
+            "domains": "notion.so, https://notion.com"
+        })
+    );
+    with_model(&model, |m| {
+        let site = &m.custom_sites[0];
+        assert_eq!(site.id, "custom-1");
+        assert_eq!(site.name, "Notion");
+        assert_eq!(site.kind, CustomSiteKind::App);
+        assert_eq!(site.domains, vec!["notion.so", "https://notion.com"]);
+        assert!(site.enabled);
+        let added = m
+            .custom_site_added
+            .clone()
+            .expect("подтверждение добавления");
+        assert_eq!(added.name, "Notion");
+        assert_eq!(added.kind, CustomSiteKind::App);
+    });
+    model.lock().unwrap().custom_site_added = None;
+
+    // Ошибка валидации от демона: BadRequest.message → inline-ошибка формы, без тоста.
+    client
+        .send(IpcCommand::CustomSiteAdd {
+            name: "Пустой".to_owned(),
+            kind: CustomSiteKind::Site,
+            domains: "   ".to_owned(),
+        })
+        .expect("custom_sites.add invalid");
+    wait_for(
+        Duration::from_secs(3),
+        "ошибка добавления",
+        || {
+            with_model(&model, |m| {
+                !m.custom_site_add_pending
+                    && m.custom_site_add_error
+                        .as_deref()
+                        .is_some_and(|error| error.contains("хотя бы один домен"))
+            })
+        },
+    );
+    with_model(&model, |m| {
+        assert_eq!(m.custom_sites.len(), 1, "список не изменился");
+        assert!(
+            m.toasts
+                .iter()
+                .all(|toast| !toast.text.contains("добавление сайта")),
+            "ошибка добавления показывается inline, а не тостом: {:?}",
+            m.toasts
+        );
+    });
+    // Успешное добавление очищает прошлую inline-ошибку.
+    client
+        .send(IpcCommand::CustomSiteAdd {
+            name: "Пример".to_owned(),
+            kind: CustomSiteKind::Site,
+            domains: "example.com".to_owned(),
+        })
+        .expect("custom_sites.add second");
+    wait_for(
+        Duration::from_secs(3),
+        "второй сайт добавлен",
+        || {
+            with_model(&model, |m| {
+                m.custom_sites.len() == 2
+                    && !m.custom_site_add_pending
+                    && m.custom_site_add_error.is_none()
+            })
+        },
+    );
+    model.lock().unwrap().custom_site_added = None;
+
+    // Переключение вкл/выкл.
+    client
+        .send(IpcCommand::CustomSiteSetEnabled {
+            id: "custom-1".to_owned(),
+            enabled: false,
+        })
+        .expect("custom_sites.set_enabled");
+    wait_for(Duration::from_secs(3), "сайт выключен", || {
+        with_model(&model, |m| {
+            m.custom_site("custom-1").is_some_and(|site| !site.enabled)
+                && m.custom_site_toggling.is_none()
+        })
+    });
+    assert_eq!(
+        find_request(&state, "custom_sites.set_enabled").params,
+        serde_json::json!({"id": "custom-1", "enabled": false})
+    );
+
+    // Ручная проверка своего сайта: результат хранится отдельно от проб сервисов.
+    client
+        .send(IpcCommand::CustomSiteProbe {
+            id: "custom-1".to_owned(),
+        })
+        .expect("custom_sites.probe");
+    wait_for(
+        Duration::from_secs(3),
+        "проба своего сайта",
+        || {
+            with_model(&model, |m| {
+                m.custom_site_probing.is_none()
+                    && m.latest_custom_site_probe("custom-1")
+                        .is_some_and(|record| {
+                            record.result
+                                == (ProbeResult::Ok {
+                                    latency_ms: 42,
+                                    mbps: None,
+                                })
+                        })
+            })
+        },
+    );
+    assert_eq!(
+        find_request(&state, "custom_sites.probe").params,
+        serde_json::json!({"id": "custom-1"})
+    );
+    with_model(&model, |m| {
+        assert!(m.last_probes.is_empty());
+    });
+
+    // Проверка несуществующего сайта: ошибка тостом и снятие признака проверки.
+    client
+        .send(IpcCommand::CustomSiteProbe {
+            id: "missing".to_owned(),
+        })
+        .expect("custom_sites.probe missing");
+    wait_for(
+        Duration::from_secs(3),
+        "ошибка проверки сайта",
+        || {
+            with_model(&model, |m| {
+                m.custom_site_probing.is_none()
+                    && m.toasts.iter().any(|toast| {
+                        toast.level == ToastLevel::Error && toast.text.contains("проверка сайта")
+                    })
+            })
+        },
+    );
+
+    // Удаление обновляет список и чистит последнюю пробу удалённого сайта.
+    client
+        .send(IpcCommand::CustomSiteRemove {
+            id: "custom-1".to_owned(),
+        })
+        .expect("custom_sites.remove");
+    wait_for(Duration::from_secs(3), "сайт удалён", || {
+        with_model(&model, |m| {
+            m.custom_sites.len() == 1
+                && m.custom_sites[0].id == "custom-2"
+                && m.custom_site_removing.is_none()
+                && m.latest_custom_site_probe("custom-1").is_none()
+        })
+    });
+    assert_eq!(
+        find_request(&state, "custom_sites.remove").params,
+        serde_json::json!({"id": "custom-1"})
+    );
+
+    drop(client);
+    drop(server);
+}
+
+#[test]
+fn reconnect_method_bypasses_reconnect_delay() {
+    let pipe = unique_pipe("reconnect-now");
+    let model = Arc::new(Mutex::new(UiModel::new()));
+    let mut config = fast_config(&pipe);
+    config.connect_timeout = Duration::from_millis(40);
+    config.reconnect_delays = vec![Duration::from_secs(30)];
+    let client = IpcClient::start(config, model.clone(), None);
+
+    wait_for(
+        Duration::from_secs(3),
+        "Disconnected без службы",
+        || {
+            with_model(&model, |m| {
+                matches!(m.connection, ConnectionState::Disconnected { .. })
+            })
+        },
+    );
+
+    let state = Arc::new(MockState::new("0.2.0-now"));
+    let server = spawn_mock_server(&pipe, state);
+    let started = Instant::now();
+    client.reconnect().expect("reconnect");
+    wait_for(
+        Duration::from_secs(2),
+        "подключение после reconnect",
+        || {
+            with_model(&model, |m| {
+                m.connection == ConnectionState::Connected
+                    && m.daemon_version.as_deref() == Some("0.2.0-now")
+                    && m.snapshot.is_some()
+            })
+        },
+    );
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "reconnect должен сбросить 30-секундную задержку, прошло {:?}",
+        started.elapsed()
+    );
+
+    drop(client);
+    drop(server);
+}
+
+#[test]
+fn quic_policy_command_updates_model_and_surfaces_error() {
+    let pipe = unique_pipe("quic");
+    let state = Arc::new(MockState::new("0.2.0-quic"));
+    let server = spawn_mock_server(&pipe, state.clone());
+    let model = Arc::new(Mutex::new(UiModel::new()));
+    let client = IpcClient::start(fast_config(&pipe), model.clone(), None);
+
+    wait_for(Duration::from_secs(3), "подключение", || {
+        with_model(&model, |m| {
+            m.connection == ConnectionState::Connected && m.snapshot.is_some()
+        })
+    });
+    assert_eq!(
+        with_model(&model, |m| m.quic_policy()),
+        Some(QuicPolicy::Fake)
+    );
+
+    client
+        .set_quic_policy(QuicPolicy::BlockUdp443)
+        .expect("set_quic_policy");
+    wait_for(
+        Duration::from_secs(3),
+        "политика QUIC изменена",
+        || {
+            with_model(&model, |m| {
+                m.quic_policy() == Some(QuicPolicy::BlockUdp443)
+                    && !m.quic_pending
+                    && m.toasts.iter().any(|toast| {
+                        toast.level == ToastLevel::Info
+                            && toast.text.contains("Политика QUIC изменена")
+                            && toast.text.contains("Блокировать UDP/443")
+                    })
+            })
+        },
+    );
+    assert_eq!(
+        find_request(&state, "set_quic_policy").params,
+        serde_json::json!({"policy": "block_udp443"})
+    );
+    assert_eq!(*state.quic_policy.lock().unwrap(), QuicPolicy::BlockUdp443);
+
+    // Ошибка сервера: toast с сообщением, прежнее значение сохраняется.
+    state.quic_reject.store(true, Ordering::SeqCst);
+    client
+        .set_quic_policy(QuicPolicy::Fake)
+        .expect("set_quic_policy rejected");
+    wait_for(
+        Duration::from_secs(3),
+        "ошибка смены QUIC",
+        || {
+            with_model(&model, |m| {
+                !m.quic_pending
+                    && m.quic_policy() == Some(QuicPolicy::BlockUdp443)
+                    && m.toasts.iter().any(|toast| {
+                        toast.level == ToastLevel::Error
+                            && toast.text.contains("смена политики QUIC")
+                            && toast.text.contains("Смена политики QUIC недоступна")
+                    })
+            })
+        },
+    );
+
+    drop(client);
+    drop(server);
+}
+
+#[test]
+fn quic_policy_pending_clears_on_timeout() {
+    let pipe = unique_pipe("quic-timeout");
+    let state = Arc::new(MockState::new("0.2.0-quic-timeout"));
+    state
+        .ignore_methods
+        .lock()
+        .unwrap()
+        .push(methods::SET_QUIC_POLICY.to_owned());
+    let server = spawn_mock_server(&pipe, state);
+    let model = Arc::new(Mutex::new(UiModel::new()));
+    let mut config = fast_config(&pipe);
+    config.request_timeout = Duration::from_millis(150);
+    let client = IpcClient::start(config, model.clone(), None);
+
+    wait_for(Duration::from_secs(3), "подключение", || {
+        with_model(&model, |m| {
+            m.connection == ConnectionState::Connected && m.snapshot.is_some()
+        })
+    });
+    client
+        .set_quic_policy(QuicPolicy::BlockUdp443)
+        .expect("set_quic_policy");
+    wait_for(Duration::from_secs(3), "pending QUIC", || {
+        with_model(&model, |m| m.quic_pending)
+    });
+    wait_for(Duration::from_secs(3), "таймаут QUIC", || {
+        with_model(&model, |m| {
+            !m.quic_pending
+                && m.quic_policy() == Some(QuicPolicy::Fake)
+                && m.toasts.iter().any(|toast| {
+                    toast.level == ToastLevel::Error
+                        && toast.text.contains("смена политики QUIC")
+                        && toast.text.contains("таймаут")
+                })
+        })
+    });
+
+    drop(client);
+    drop(server);
+}
+
+#[test]
+fn telegram_client_stats_flow_through_state_and_reset() {
+    let pipe = unique_pipe("tg-stats");
+    let state = Arc::new(MockState::new("0.2.0-tg"));
+    *state.telegram_status.lock().unwrap() = Some(TelegramStatusView {
+        state: TelegramBridgeState::Running { pid: 7, port: 1443 },
+        port: 1443,
+        secret_configured: true,
+        client_stats: Some(TelegramClientStats {
+            total: 260,
+            active: 2,
+            ws: 0,
+            h2: 5,
+            h2_req: 12,
+            cf: 257,
+            tcp_fb: 0,
+            bad: 0,
+            err: 3,
+            up_bytes: 1_572_864,
+            down_bytes: 10_445,
+        }),
+        client_seen: true,
+    });
+    let server = spawn_mock_server(&pipe, state.clone());
+    let model = Arc::new(Mutex::new(UiModel::new()));
+    let client = IpcClient::start(fast_config(&pipe), model.clone(), None);
+    wait_for(
+        Duration::from_secs(3),
+        "подключение со статистикой",
+        || {
+            with_model(&model, |m| {
+                m.connection == ConnectionState::Connected
+                    && m.snapshot
+                        .as_ref()
+                        .is_some_and(|snapshot| snapshot.telegram.client_seen)
+            })
+        },
+    );
+    with_model(&model, |m| {
+        let telegram = &m.snapshot.as_ref().unwrap().telegram;
+        let stats = telegram
+            .client_stats
+            .as_ref()
+            .expect("статистика сохранена");
+        assert_eq!(stats.total, 260);
+        assert_eq!(stats.cf, 257);
+        assert_eq!(stats.active, 2);
+        assert!(telegram.client_seen);
+    });
+
+    // Backend прислал Stopped — статистика и флаг клиента сбрасываются.
+    *state.telegram_status.lock().unwrap() = Some(TelegramStatusView {
+        state: TelegramBridgeState::Stopped,
+        port: 1443,
+        secret_configured: true,
+        client_stats: None,
+        client_seen: false,
+    });
+    client
+        .send(IpcCommand::GetState)
+        .expect("get_state stopped");
+    wait_for(
+        Duration::from_secs(3),
+        "Telegram Stopped без статистики",
+        || {
+            with_model(&model, |m| {
+                m.snapshot.as_ref().is_some_and(|snapshot| {
+                    snapshot.telegram.state == TelegramBridgeState::Stopped
+                        && snapshot.telegram.client_stats.is_none()
+                        && !snapshot.telegram.client_seen
+                })
+            })
+        },
+    );
+
+    drop(client);
+    drop(server);
 }

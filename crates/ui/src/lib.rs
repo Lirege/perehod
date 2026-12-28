@@ -17,6 +17,10 @@ pub mod app;
 pub mod cli;
 pub mod ipc_client;
 pub mod model;
+/// Запуск UI из мультиколл-бинаря `perehod.exe` (включая `--tray`).
+pub mod runner;
+/// Локальные настройки UI (тема и т.п.), `%LocalAppData%\Perehod\ui-settings.json`.
+pub mod settings;
 pub mod single_instance;
 pub mod theme;
 pub mod tray;

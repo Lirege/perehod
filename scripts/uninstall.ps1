@@ -3,9 +3,10 @@
     Удаление Perehod (сам запрашивает права администратора).
 
 .DESCRIPTION
-    Останавливает (с ожиданием) и удаляет службу perehod-daemon, завершает все процессы
-    perehod-ui и процессы движков/службы из C:\ProgramData\Perehod. По ключам
-    -RemoveData / -RemoveLocalData удаляет данные (по умолчанию данные сохраняются);
+    Останавливает (с ожиданием) и удаляет службу perehod-daemon (binPath: perehod.exe --service),
+    завершает процессы perehod/perehod-ui и процессы движков/службы из C:\ProgramData\Perehod,
+    удаляет запись автозапуска UI HKCU\Software\Microsoft\Windows\CurrentVersion\Run\Perehod.
+    По ключам -RemoveData / -RemoveLocalData удаляет данные (по умолчанию данные сохраняются);
     при занятых файлах удаление повторяется, при неудаче выводится предупреждение.
 
 .PARAMETER RemoveData
@@ -146,7 +147,7 @@ try {
                 if ($svc.Status -ne 'Stopped') {
                     $svcInfo = Get-CimInstance Win32_Service -Filter "Name='$ServiceName'" -ErrorAction SilentlyContinue
                     if ($null -ne $svcInfo -and $svcInfo.ProcessId -gt 0) {
-                        Write-Host ("  Служба не остановилась штатно, завершаю процесс perehod-daemon (PID {0})…" -f $svcInfo.ProcessId) -ForegroundColor Yellow
+                        Write-Host ("  Служба не остановилась штатно, завершаю процесс perehod (PID {0})…" -f $svcInfo.ProcessId) -ForegroundColor Yellow
                         Stop-Process -Id $svcInfo.ProcessId -Force -ErrorAction SilentlyContinue
                         $deadline = (Get-Date).AddSeconds(5)
                         while ((Get-Date) -lt $deadline) {
@@ -189,20 +190,21 @@ try {
     }
 
     Write-Host '==> Завершение процессов Perehod'
-    $uiProcs = @(Get-Process -Name 'perehod-ui' -ErrorAction SilentlyContinue)
+    $processNames = @('perehod', 'perehod-ui')
+    $uiProcs = @(Get-Process -Name $processNames -ErrorAction SilentlyContinue)
     if ($uiProcs.Count -gt 0) {
-        Write-Host ("  Завершаю perehod-ui (PID: {0})…" -f (($uiProcs | ForEach-Object { $_.Id }) -join ', '))
+        Write-Host ("  Завершаю perehod/perehod-ui (PID: {0})…" -f (($uiProcs | ForEach-Object { $_.Id }) -join ', '))
         foreach ($proc in $uiProcs) {
             Stop-Process -Id $proc.Id -Force -ErrorAction SilentlyContinue
         }
         $deadline = (Get-Date).AddSeconds(5)
         while ((Get-Date) -lt $deadline) {
-            if (@(Get-Process -Name 'perehod-ui' -ErrorAction SilentlyContinue).Count -eq 0) { break }
+            if (@(Get-Process -Name $processNames -ErrorAction SilentlyContinue).Count -eq 0) { break }
             Start-Sleep -Milliseconds 200
         }
-        $uiLeft = @(Get-Process -Name 'perehod-ui' -ErrorAction SilentlyContinue)
+        $uiLeft = @(Get-Process -Name $processNames -ErrorAction SilentlyContinue)
         if ($uiLeft.Count -gt 0) {
-            Write-Host ("  Предупреждение: perehod-ui всё ещё запущен (PID: {0})." -f (($uiLeft | ForEach-Object { $_.Id }) -join ', ')) -ForegroundColor Yellow
+            Write-Host ("  Предупреждение: процессы perehod/perehod-ui всё ещё запущены (PID: {0})." -f (($uiLeft | ForEach-Object { $_.Id }) -join ', ')) -ForegroundColor Yellow
         }
     }
 
@@ -224,6 +226,24 @@ try {
     } | ForEach-Object {
         Write-Host ("  завершаю {0} (pid {1})" -f $_.Name, $_.ProcessId)
         Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue
+    }
+
+    Write-Host '==> Автозапуск UI (HKCU Run)'
+    $runKey = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run'
+    try {
+        $runValue = $null
+        if (Test-Path -LiteralPath $runKey) {
+            $runValue = Get-ItemProperty -LiteralPath $runKey -Name 'Perehod' -ErrorAction SilentlyContinue
+        }
+        if ($null -ne $runValue) {
+            Remove-ItemProperty -LiteralPath $runKey -Name 'Perehod' -ErrorAction Stop
+            Write-Host '  Удалена запись автозапуска HKCU Run\Perehod.'
+        } else {
+            Write-Host '  Запись автозапуска HKCU Run\Perehod отсутствует.'
+        }
+    }
+    catch {
+        Write-Host ("  Предупреждение: не удалось удалить запись автозапуска HKCU Run\Perehod: {0}" -f $_.Exception.Message) -ForegroundColor Yellow
     }
 
     if ($RemoveData) {

@@ -10,7 +10,7 @@
     в <DataRoot>\engines\<id>\<version>\ и выполняет post-install:
       * zapret: lists\ipset-all.txt = 203.0.113.113/32 (none), lists\protected-exclude.txt;
       * wintun.dll копируется рядом с sing-box.exe и в engines\wintun\0.14.1\wintun\bin\amd64\.
-    tg-ws-proxy в кэше отсутствует — его поставить позже: perehod-daemon --install-engines --only tg-ws-proxy.
+    tg-ws-proxy в кэше отсутствует — его поставить позже: perehod.exe daemon --install-engines --only tg-ws-proxy.
 
 .PARAMETER DataRoot
     Каталог данных Perehod (по умолчанию %ProgramData%\Perehod). Для dev-запуска можно указать
@@ -54,7 +54,7 @@ foreach ($file in @(
         (Join-Path $wintunSrc 'bin\amd64\wintun.dll')
     )) {
     if (-not (Test-Path $file)) {
-        throw "В кэше не найден $file. Проверьте -CacheRoot или скачайте движки: perehod-daemon --install-engines"
+        throw "В кэше не найден $file. Проверьте -CacheRoot или скачайте движки: perehod.exe daemon --install-engines"
     }
 }
 
@@ -112,4 +112,4 @@ Write-Host "Готово. Движки установлены в $enginesRoot"
 Write-Host '  zapret 2.0.0    : bin\winws2.exe, lists\ipset-all.txt=none, lists\protected-exclude.txt'
 Write-Host '  sing-box 1.14.11: sing-box.exe + wintun.dll рядом (TUN)'
 Write-Host '  wintun 0.14.1   : wintun\bin\amd64\wintun.dll'
-Write-Host '  tg-ws-proxy     : не входит в оффлайн-кэш; позже: perehod-daemon.exe --install-engines --only tg-ws-proxy'
+Write-Host '  tg-ws-proxy     : не входит в оффлайн-кэш; позже: perehod.exe daemon --install-engines --only tg-ws-proxy'

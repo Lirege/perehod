@@ -1,0 +1,28 @@
+[package]
+name = "perehod"
+version.workspace = true
+edition.workspace = true
+
+[[bin]]
+name = "perehod"
+path = "src/main.rs"
+
+[dependencies]
+perehod-common = { path = "../common" }
+perehod-daemon = { path = "../daemon" }
+perehod-ui = { path = "../ui" }
+perehod-ctl = { path = "../ctl" }
+
+[dependencies.windows]
+workspace = true
+features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Console",
+    "Win32_System_Registry",
+    "Win32_System_Services",
+]
+
+[lints]
+workspace = true

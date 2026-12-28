@@ -16,13 +16,15 @@ use std::time::{Duration, Instant};
 
 use perehod_common::ipc::{events, methods};
 use perehod_common::{
-    ClientKind, DiagnosticsResult, EmptyParams, Envelope, EnvelopeKind, ErrorBody,
-    ExportReportResult, GetStateResult, HelloParams, HelloResult, Mode, OkResult, PauseParams,
-    PickCancelParams, PickCancelResult, PickStrategyParams, PickStrategyResult, ProbeResultEvent,
-    ProbeServiceParams, ProbeServiceResult, ServiceRoute, ServiceStatusEvent, SetModeParams,
-    SetServiceParams, SetServiceResult, StateEvent, StateResult, SubscribeParams, SubscribeTopic,
-    SubscriptionInput, TelegramGetLinkResult, TelegramStateResult, ToastEvent, ToastLevel,
-    PIPE_NAME,
+    ClientKind, CustomSiteAddParams, CustomSiteKind, CustomSiteParams, CustomSiteResult,
+    CustomSiteSetEnabledParams, CustomSitesListResult, CustomSitesParams, DiagnosticsResult,
+    EmptyParams, Envelope, EnvelopeKind, ErrorBody, ErrorCode, ExportReportResult, GetStateResult,
+    HelloParams, HelloResult, Mode, OkResult, PauseParams, PickCancelParams, PickCancelResult,
+    PickStrategyParams, PickStrategyResult, ProbeRecord, ProbeResultEvent, ProbeServiceParams,
+    ProbeServiceResult, QuicPolicy, ServiceRoute, ServiceStatusEvent, SetModeParams,
+    SetQuicPolicyParams, SetQuicPolicyResult, SetServiceParams, SetServiceResult, StateEvent,
+    StateResult, SubscribeParams, SubscribeTopic, SubscriptionInput, TelegramGetLinkResult,
+    TelegramStateResult, ToastEvent, ToastLevel, PIPE_NAME,
 };
 use perehod_win::{PipeClient, PipeError};
 
@@ -59,6 +61,8 @@ pub enum IpcCommand {
         /// Длительность паузы в минутах.
         minutes: u32,
     },
+    /// `set_quic_policy { policy }`.
+    SetQuicPolicy(QuicPolicy),
     /// `get_state {}`.
     GetState,
     /// `get_diagnostics {}`.
@@ -79,6 +83,34 @@ pub enum IpcCommand {
     ProxyRefreshSubscription,
     /// `proxy.remove_subscription {}` (M2).
     ProxyRemoveSubscription,
+    /// `custom_sites.list {}` — список своих сайтов и приложений.
+    CustomSitesList,
+    /// `custom_sites.add { name, kind, domains, enabled? }`.
+    CustomSiteAdd {
+        /// Название записи.
+        name: String,
+        /// Тип записи (сайт/приложение).
+        kind: CustomSiteKind,
+        /// Домены или ссылки строкой (как ввёл пользователь).
+        domains: String,
+    },
+    /// `custom_sites.remove { id }`.
+    CustomSiteRemove {
+        /// Идентификатор записи.
+        id: String,
+    },
+    /// `custom_sites.set_enabled { id, enabled }`.
+    CustomSiteSetEnabled {
+        /// Идентификатор записи.
+        id: String,
+        /// Включить/выключить запись.
+        enabled: bool,
+    },
+    /// `custom_sites.probe { id }`.
+    CustomSiteProbe {
+        /// Идентификатор записи.
+        id: String,
+    },
 }
 
 impl IpcCommand {
@@ -91,6 +123,7 @@ impl IpcCommand {
             Self::CancelPick => methods::CANCEL_PICK,
             Self::ProbeService { .. } => methods::PROBE_SERVICE,
             Self::Pause { .. } => methods::PAUSE,
+            Self::SetQuicPolicy(_) => methods::SET_QUIC_POLICY,
             Self::GetState => methods::GET_STATE,
             Self::GetDiagnostics => methods::GET_DIAGNOSTICS,
             Self::ExportReport => methods::EXPORT_REPORT,
@@ -101,6 +134,11 @@ impl IpcCommand {
             Self::ProxyImport(_) => methods::PROXY_IMPORT_SUBSCRIPTION,
             Self::ProxyRefreshSubscription => methods::PROXY_REFRESH_SUBSCRIPTION,
             Self::ProxyRemoveSubscription => methods::PROXY_REMOVE_SUBSCRIPTION,
+            Self::CustomSitesList => methods::CUSTOM_SITES_LIST,
+            Self::CustomSiteAdd { .. } => methods::CUSTOM_SITES_ADD,
+            Self::CustomSiteRemove { .. } => methods::CUSTOM_SITES_REMOVE,
+            Self::CustomSiteSetEnabled { .. } => methods::CUSTOM_SITES_SET_ENABLED,
+            Self::CustomSiteProbe { .. } => methods::CUSTOM_SITES_PROBE,
         }
     }
 
@@ -113,6 +151,7 @@ impl IpcCommand {
             Self::CancelPick => "отмена подбора",
             Self::ProbeService { .. } => "проверка сервиса",
             Self::Pause { .. } => "пауза",
+            Self::SetQuicPolicy(_) => "смена политики QUIC",
             Self::GetState => "запрос состояния",
             Self::GetDiagnostics => "запрос диагностики",
             Self::ExportReport => "сбор отчёта",
@@ -123,6 +162,11 @@ impl IpcCommand {
             Self::ProxyImport(_) => "импорт подписки",
             Self::ProxyRefreshSubscription => "обновление подписки",
             Self::ProxyRemoveSubscription => "удаление подписки",
+            Self::CustomSitesList => "загрузка своих сайтов",
+            Self::CustomSiteAdd { .. } => "добавление сайта",
+            Self::CustomSiteRemove { .. } => "удаление сайта",
+            Self::CustomSiteSetEnabled { .. } => "переключение сайта",
+            Self::CustomSiteProbe { .. } => "проверка сайта",
         }
     }
 
@@ -143,6 +187,9 @@ impl IpcCommand {
                 serde_json::to_value(ProbeServiceParams { id: id.clone() })
             }
             Self::Pause { minutes } => serde_json::to_value(PauseParams { minutes: *minutes }),
+            Self::SetQuicPolicy(policy) => {
+                serde_json::to_value(SetQuicPolicyParams { policy: *policy })
+            }
             Self::GetState
             | Self::GetDiagnostics
             | Self::ExportReport
@@ -162,6 +209,29 @@ impl IpcCommand {
             }
             Self::ProxyRemoveSubscription => {
                 serde_json::to_value(perehod_common::ProxyRemoveSubscriptionParams { id: None })
+            }
+            Self::CustomSitesList => serde_json::to_value(CustomSitesParams::default()),
+            Self::CustomSiteAdd {
+                name,
+                kind,
+                domains,
+            } => serde_json::to_value(CustomSiteAddParams {
+                name: name.clone(),
+                kind: *kind,
+                domains: domains.clone(),
+                enabled: None,
+            }),
+            Self::CustomSiteRemove { id } => {
+                serde_json::to_value(CustomSiteParams { id: id.clone() })
+            }
+            Self::CustomSiteSetEnabled { id, enabled } => {
+                serde_json::to_value(CustomSiteSetEnabledParams {
+                    id: id.clone(),
+                    enabled: *enabled,
+                })
+            }
+            Self::CustomSiteProbe { id } => {
+                serde_json::to_value(CustomSiteParams { id: id.clone() })
             }
         }
     }
@@ -321,6 +391,7 @@ impl IpcCommandSender {
 pub struct IpcClient {
     commands: IpcCommandSender,
     stop: Arc<AtomicBool>,
+    reconnect: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
     model: Arc<Mutex<UiModel>>,
 }
@@ -338,12 +409,21 @@ impl IpcClient {
     ) -> Self {
         let (sender, receiver) = mpsc::channel();
         let stop = Arc::new(AtomicBool::new(false));
+        let reconnect = Arc::new(AtomicBool::new(false));
         let thread_model = model.clone();
         let thread_stop = stop.clone();
+        let thread_reconnect = reconnect.clone();
         let spawn_result = std::thread::Builder::new()
             .name("perehod-ui-ipc".to_owned())
             .spawn(move || {
-                run_client_loop(config, receiver, thread_model, repaint, thread_stop);
+                run_client_loop(
+                    config,
+                    receiver,
+                    thread_model,
+                    repaint,
+                    thread_stop,
+                    thread_reconnect,
+                );
             });
         let thread = match spawn_result {
             Ok(handle) => Some(handle),
@@ -355,6 +435,7 @@ impl IpcClient {
         Self {
             commands: IpcCommandSender { commands: sender },
             stop,
+            reconnect,
             thread,
             model,
         }
@@ -362,7 +443,27 @@ impl IpcClient {
 
     /// Отправляет команду службе (не блокирует вызывающий поток).
     pub fn send(&self, command: IpcCommand) -> Result<(), IpcClientError> {
-        self.commands.send(command)
+        let pending_command = command.clone();
+        self.commands.send(command)?;
+        update_model(&self.model, &None, |state| {
+            mark_command_sent(state, &pending_command);
+        });
+        Ok(())
+    }
+
+    /// Отправляет команду смены политики QUIC (`set_quic_policy`).
+    pub fn set_quic_policy(&self, policy: QuicPolicy) -> Result<(), IpcClientError> {
+        self.send(IpcCommand::SetQuicPolicy(policy))
+    }
+
+    /// Инициирует немедленную повторную попытку подключения и рукопожатия
+    /// (сбрасывает задержку переподключения; используется кнопкой «Повторить подключение»).
+    pub fn reconnect(&self) -> Result<(), IpcClientError> {
+        if self.stop.load(Ordering::SeqCst) || self.thread.is_none() {
+            return Err(IpcClientError::Stopped);
+        }
+        self.reconnect.store(true, Ordering::SeqCst);
+        Ok(())
     }
 
     /// Запрашивает отмену активного подбора (`cancel_pick`).
@@ -417,6 +518,55 @@ where
         update(&mut guard);
     }
     notify(repaint);
+}
+
+/// Отмечает в модели, что команда отправлена (для спиннеров/disabled-состояний).
+pub(crate) fn mark_command_sent(model: &mut UiModel, command: &IpcCommand) {
+    match command {
+        IpcCommand::GetDiagnostics => model.diagnostics_loading = true,
+        IpcCommand::ExportReport => model.report_loading = true,
+        IpcCommand::ProbeService { id } => model.service_probing = Some(id.clone()),
+        IpcCommand::SetQuicPolicy(_) => model.quic_pending = true,
+        IpcCommand::TelegramConnect
+        | IpcCommand::TelegramDisconnect
+        | IpcCommand::TelegramGetLink => model.telegram_pending = true,
+        IpcCommand::ProxyImport(_)
+        | IpcCommand::ProxyRefreshSubscription
+        | IpcCommand::ProxyRemoveSubscription => model.subscription_pending = true,
+        IpcCommand::CustomSitesList => model.custom_sites_loading = true,
+        IpcCommand::CustomSiteAdd { .. } => {
+            model.custom_site_add_pending = true;
+            model.custom_site_add_error = None;
+        }
+        IpcCommand::CustomSiteRemove { id } => model.custom_site_removing = Some(id.clone()),
+        IpcCommand::CustomSiteSetEnabled { id, .. } => {
+            model.custom_site_toggling = Some(id.clone());
+        }
+        IpcCommand::CustomSiteProbe { id } => model.custom_site_probing = Some(id.clone()),
+        _ => {}
+    }
+}
+
+/// Снимает признак выполнения команды в модели (успех/ошибка/таймаут/обрыв).
+pub(crate) fn clear_command_pending(model: &mut UiModel, command: &IpcCommand) {
+    match command {
+        IpcCommand::GetDiagnostics => model.diagnostics_loading = false,
+        IpcCommand::ExportReport => model.report_loading = false,
+        IpcCommand::ProbeService { .. } => model.service_probing = None,
+        IpcCommand::SetQuicPolicy(_) => model.quic_pending = false,
+        IpcCommand::TelegramConnect
+        | IpcCommand::TelegramDisconnect
+        | IpcCommand::TelegramGetLink => model.telegram_pending = false,
+        IpcCommand::ProxyImport(_)
+        | IpcCommand::ProxyRefreshSubscription
+        | IpcCommand::ProxyRemoveSubscription => model.subscription_pending = false,
+        IpcCommand::CustomSitesList => model.custom_sites_loading = false,
+        IpcCommand::CustomSiteAdd { .. } => model.custom_site_add_pending = false,
+        IpcCommand::CustomSiteRemove { .. } => model.custom_site_removing = None,
+        IpcCommand::CustomSiteSetEnabled { .. } => model.custom_site_toggling = None,
+        IpcCommand::CustomSiteProbe { .. } => model.custom_site_probing = None,
+        _ => {}
+    }
 }
 
 /// Вид ожидающего ответа запроса.
@@ -507,38 +657,52 @@ fn connect_error_reason(error: &PipeError) -> String {
 
 /// Ожидание перед переподключением с обработкой входящих команд
 /// (пока служба недоступна, команды сразу отклоняются уведомлением).
+///
+/// Возвращает `true`, если поступил запрос немедленного переподключения
+/// ([`IpcClient::reconnect`]) — тогда задержку нужно сбросить.
 fn wait_before_reconnect(
     delay: Duration,
     stop: &AtomicBool,
+    reconnect: &AtomicBool,
     commands: &Receiver<IpcCommand>,
     model: &Arc<Mutex<UiModel>>,
     repaint: &Option<RepaintCallback>,
-) {
+) -> bool {
     let deadline = Instant::now()
         .checked_add(delay)
         .unwrap_or_else(Instant::now);
     loop {
         if stop.load(Ordering::SeqCst) {
-            return;
+            return false;
+        }
+        if reconnect.swap(false, Ordering::SeqCst) {
+            return true;
         }
         loop {
             match commands.try_recv() {
                 Ok(command) => update_model(model, repaint, |state| {
-                    state.push_notice(
-                        ToastLevel::Error,
-                        format!(
-                            "Служба недоступна — команда «{}» не отправлена",
-                            command.label_ru()
-                        ),
+                    clear_command_pending(state, &command);
+                    let text = format!(
+                        "Служба недоступна — команда «{}» не отправлена",
+                        command.label_ru()
                     );
+                    match command {
+                        IpcCommand::CustomSiteAdd { .. } => {
+                            state.custom_site_add_error = Some(text);
+                        }
+                        IpcCommand::CustomSitesList => {
+                            state.custom_sites_error = Some(text);
+                        }
+                        _ => state.push_notice(ToastLevel::Error, text),
+                    }
                 }),
                 Err(TryRecvError::Empty) => break,
-                Err(TryRecvError::Disconnected) => return,
+                Err(TryRecvError::Disconnected) => return false,
             }
         }
         let now = Instant::now();
         if now >= deadline {
-            return;
+            return false;
         }
         let remaining = deadline.saturating_duration_since(now);
         std::thread::sleep(remaining.min(Duration::from_millis(10)));
@@ -551,6 +715,7 @@ fn run_client_loop(
     model: Arc<Mutex<UiModel>>,
     repaint: Option<RepaintCallback>,
     stop: Arc<AtomicBool>,
+    reconnect: Arc<AtomicBool>,
 ) {
     let mut delay_index = 0usize;
     let mut next_request_id: u64 = 1;
@@ -559,6 +724,7 @@ fn run_client_loop(
     });
 
     while !stop.load(Ordering::SeqCst) {
+        let _ = reconnect.swap(false, Ordering::SeqCst);
         match PipeClient::connect_with_timeout(&config.pipe_name, config.connect_timeout) {
             Ok(mut client) => {
                 let end = run_session(
@@ -586,7 +752,11 @@ fn run_client_loop(
                             break;
                         }
                         let delay = next_delay(&config.reconnect_delays, &mut delay_index);
-                        wait_before_reconnect(delay, &stop, &commands, &model, &repaint);
+                        if wait_before_reconnect(
+                            delay, &stop, &reconnect, &commands, &model, &repaint,
+                        ) {
+                            delay_index = 0;
+                        }
                     }
                 }
             }
@@ -599,7 +769,9 @@ fn run_client_loop(
                     break;
                 }
                 let delay = next_delay(&config.reconnect_delays, &mut delay_index);
-                wait_before_reconnect(delay, &stop, &commands, &model, &repaint);
+                if wait_before_reconnect(delay, &stop, &reconnect, &commands, &model, &repaint) {
+                    delay_index = 0;
+                }
             }
         }
     }
@@ -610,13 +782,93 @@ fn fail_pending(pending: &mut HashMap<String, PendingRequest>, ctx: &SessionCont
     for request in requests {
         if let PendingKind::Command(command) = request.kind {
             ctx.update(|state| {
-                state.push_notice(
-                    ToastLevel::Error,
-                    format!(
-                        "Связь со службой потеряна — команда «{}» не выполнена",
-                        command.label_ru()
-                    ),
+                clear_command_pending(state, &command);
+                let text = format!(
+                    "Связь со службой потеряна — команда «{}» не выполнена",
+                    command.label_ru()
                 );
+                match command {
+                    IpcCommand::CustomSiteAdd { .. } => {
+                        state.custom_site_add_error = Some(text);
+                    }
+                    IpcCommand::CustomSitesList => {
+                        state.custom_sites_error = Some(text);
+                    }
+                    _ => state.push_notice(ToastLevel::Error, text),
+                }
+            });
+        }
+    }
+}
+
+/// Обрабатывает ошибку команды (ответ службы с `ok: false`).
+fn handle_command_failure(
+    command: &IpcCommand,
+    message: &str,
+    code: Option<ErrorCode>,
+    ctx: &SessionContext<'_>,
+) {
+    let is_cancel_pick = matches!(command, IpcCommand::CancelPick);
+    match command {
+        IpcCommand::CustomSiteAdd { .. } => {
+            ctx.update(|state| {
+                clear_command_pending(state, command);
+                state.custom_site_add_error = Some(message.to_owned());
+            });
+        }
+        IpcCommand::CustomSitesList => {
+            // Старый демон без custom_sites.* не должен показывать ошибку/тост.
+            let unsupported = code == Some(ErrorCode::UnknownMethod);
+            ctx.update(|state| {
+                clear_command_pending(state, command);
+                if unsupported {
+                    state.custom_sites_loaded = true;
+                    state.custom_sites_error = None;
+                } else {
+                    state.apply_custom_sites_error(message.to_owned());
+                }
+            });
+        }
+        _ => {
+            ctx.update(|state| {
+                if is_cancel_pick {
+                    state.pick_cancel_requested = false;
+                }
+                clear_command_pending(state, command);
+                state.push_command_error(command.label_ru(), message);
+            });
+        }
+    }
+}
+
+/// Обрабатывает таймаут команды (ответ не пришёл за `request_timeout`).
+fn handle_command_timeout(command: &IpcCommand, ctx: &SessionContext<'_>) {
+    let text = format!(
+        "Служба не ответила на команду «{}» (таймаут)",
+        command.label_ru()
+    );
+    match command {
+        IpcCommand::CustomSiteAdd { .. } => {
+            ctx.update(|state| {
+                clear_command_pending(state, command);
+                state.custom_site_add_error = Some(text);
+            });
+        }
+        IpcCommand::CustomSitesList => {
+            ctx.update(|state| {
+                clear_command_pending(state, command);
+                state.custom_sites_loaded = true;
+                state.custom_sites_error = Some(text);
+            });
+        }
+        _ => {
+            let is_cancel_pick = matches!(command, IpcCommand::CancelPick);
+            ctx.update(|state| {
+                if is_cancel_pick {
+                    state.pick_cancel_requested = false;
+                }
+                clear_command_pending(state, command);
+                state.push_notice(ToastLevel::Error, text);
             });
         }
     }
@@ -640,6 +892,7 @@ fn run_session(
         connected: false,
     };
     let mut pending: HashMap<String, PendingRequest> = HashMap::new();
+    let mut sites_requested_in_session = false;
 
     let hello_params = match serde_json::to_value(HelloParams {
         client: ClientKind::Ui,
@@ -694,19 +947,7 @@ fn run_session(
                     };
                 }
                 PendingKind::Command(command) => {
-                    let is_cancel_pick = matches!(&command, IpcCommand::CancelPick);
-                    ctx.update(|state| {
-                        if is_cancel_pick {
-                            state.pick_cancel_requested = false;
-                        }
-                        state.push_notice(
-                            ToastLevel::Error,
-                            format!(
-                                "Служба не ответила на команду «{}» (таймаут)",
-                                command.label_ru()
-                            ),
-                        );
-                    });
+                    handle_command_timeout(&command, &ctx);
                 }
             }
         }
@@ -720,6 +961,32 @@ fn run_session(
                 .values()
                 .any(|request| matches!(request.kind, PendingKind::Command(_)));
             if command_in_flight {
+                break;
+            }
+            // Сразу после подключения (и после каждого переподключения)
+            // запрашиваем список своих сайтов и приложений.
+            if ctx.connected && !sites_requested_in_session {
+                sites_requested_in_session = true;
+                let params = match serde_json::to_value(CustomSitesParams::default()) {
+                    Ok(params) => params,
+                    Err(_) => serde_json::Value::Object(Default::default()),
+                };
+                if let Err(reason) = send_request(
+                    ctx.client,
+                    ctx.next_request_id,
+                    &mut pending,
+                    methods::CUSTOM_SITES_LIST,
+                    params,
+                    PendingKind::Command(IpcCommand::CustomSitesList),
+                    config.request_timeout,
+                ) {
+                    fail_pending(&mut pending, &ctx);
+                    return SessionEnd::Disconnected {
+                        reason,
+                        was_connected: ctx.connected,
+                    };
+                }
+                ctx.update(|state| state.custom_sites_loading = true);
                 break;
             }
             match commands.try_recv() {
@@ -882,6 +1149,13 @@ fn response_error_text(params: &serde_json::Value) -> String {
     }
 }
 
+fn response_error_code(params: &serde_json::Value) -> Option<ErrorCode> {
+    let error_value = params.get("error")?;
+    serde_json::from_value::<ErrorBody>(error_value.clone())
+        .ok()
+        .map(|body| body.code)
+}
+
 fn handle_response(
     envelope: Envelope,
     pending: &mut HashMap<String, PendingRequest>,
@@ -895,6 +1169,7 @@ fn handle_response(
         .unwrap_or(false);
     if !ok {
         let message = response_error_text(&envelope.params);
+        let code = response_error_code(&envelope.params);
         match request.kind {
             PendingKind::Hello => {
                 return Some(SessionEnd::Disconnected {
@@ -909,13 +1184,7 @@ fn handle_response(
                 });
             }
             PendingKind::Command(command) => {
-                let is_cancel_pick = matches!(&command, IpcCommand::CancelPick);
-                ctx.update(|state| {
-                    if is_cancel_pick {
-                        state.pick_cancel_requested = false;
-                    }
-                    state.push_command_error(command.label_ru(), &message);
-                });
+                handle_command_failure(&command, &message, code, ctx);
                 return None;
             }
         }
@@ -1002,11 +1271,35 @@ fn empty_params() -> serde_json::Value {
 
 fn apply_command_result(command: IpcCommand, result: serde_json::Value, ctx: &SessionContext<'_>) {
     match command {
-        IpcCommand::SetMode(_) | IpcCommand::Pause { .. } => {
-            match serde_json::from_value::<StateResult>(result) {
-                Ok(response) => ctx.update(|state| state.apply_core_state(response.state)),
+        IpcCommand::SetMode(mode) => match serde_json::from_value::<StateResult>(result) {
+            Ok(response) => ctx.update(|state| {
+                state.apply_core_state(response.state);
+                if let Some(snapshot) = &mut state.snapshot {
+                    snapshot.mode = mode;
+                }
+            }),
+            Err(err) => ctx.update(|state| {
+                state.push_command_error("смена состояния", &err.to_string());
+            }),
+        },
+        IpcCommand::Pause { .. } => match serde_json::from_value::<StateResult>(result) {
+            Ok(response) => ctx.update(|state| state.apply_core_state(response.state)),
+            Err(err) => ctx.update(|state| {
+                state.push_command_error("смена состояния", &err.to_string());
+            }),
+        },
+        IpcCommand::SetQuicPolicy(_) => {
+            match serde_json::from_value::<SetQuicPolicyResult>(result) {
+                Ok(response) => ctx.update(|state| {
+                    state.apply_quic_policy(response.policy);
+                    state.push_notice(
+                        ToastLevel::Info,
+                        crate::view_model::quic_policy_changed_notice(response.policy),
+                    );
+                }),
                 Err(err) => ctx.update(|state| {
-                    state.push_command_error("смена состояния", &err.to_string());
+                    state.quic_pending = false;
+                    state.push_command_error("смена политики QUIC", &err.to_string());
                 }),
             }
         }
@@ -1034,15 +1327,19 @@ fn apply_command_result(command: IpcCommand, result: serde_json::Value, ctx: &Se
         IpcCommand::ProbeService { id } => {
             match serde_json::from_value::<ProbeServiceResult>(result) {
                 Ok(response) => {
-                    let record = perehod_common::ProbeRecord {
+                    let record = ProbeRecord {
                         service_id: id,
                         probe: MANUAL_PROBE_NAME.to_owned(),
                         result: response.result,
                         at: None,
                     };
-                    ctx.update(|state| state.apply_probe_record(record));
+                    ctx.update(|state| {
+                        state.service_probing = None;
+                        state.apply_probe_record(record);
+                    });
                 }
                 Err(err) => ctx.update(|state| {
+                    state.service_probing = None;
                     state.push_command_error("проверка сервиса", &err.to_string());
                 }),
             }
@@ -1054,14 +1351,22 @@ fn apply_command_result(command: IpcCommand, result: serde_json::Value, ctx: &Se
             }),
         },
         IpcCommand::GetDiagnostics => match serde_json::from_value::<DiagnosticsResult>(result) {
-            Ok(response) => ctx.update(|state| state.apply_diagnostics(response)),
+            Ok(response) => ctx.update(|state| {
+                state.diagnostics_loading = false;
+                state.apply_diagnostics(response);
+            }),
             Err(err) => ctx.update(|state| {
+                state.diagnostics_loading = false;
                 state.push_command_error("запрос диагностики", &err.to_string());
             }),
         },
         IpcCommand::ExportReport => match serde_json::from_value::<ExportReportResult>(result) {
-            Ok(response) => ctx.update(|state| state.apply_export_report(response)),
+            Ok(response) => ctx.update(|state| {
+                state.report_loading = false;
+                state.apply_export_report(response);
+            }),
             Err(err) => ctx.update(|state| {
+                state.report_loading = false;
                 state.push_command_error("сбор отчёта", &err.to_string());
             }),
         },
@@ -1078,8 +1383,12 @@ fn apply_command_result(command: IpcCommand, result: serde_json::Value, ctx: &Se
         }
         IpcCommand::TelegramConnect | IpcCommand::TelegramDisconnect => {
             match serde_json::from_value::<TelegramStateResult>(result) {
-                Ok(response) => ctx.update(|state| state.apply_telegram_state(response.state)),
+                Ok(response) => ctx.update(|state| {
+                    state.telegram_pending = false;
+                    state.apply_telegram_state(response.state);
+                }),
                 Err(err) => ctx.update(|state| {
+                    state.telegram_pending = false;
                     state.push_command_error("состояние Telegram", &err.to_string());
                 }),
             }
@@ -1087,12 +1396,14 @@ fn apply_command_result(command: IpcCommand, result: serde_json::Value, ctx: &Se
         IpcCommand::TelegramGetLink => {
             match serde_json::from_value::<TelegramGetLinkResult>(result) {
                 Ok(response) => {
+                    ctx.update(|state| state.telegram_pending = false);
                     // Ссылка содержит секрет: не сохраняем её в модели и не логируем.
                     if let Some(callback) = &ctx.config.on_telegram_link {
                         callback(response);
                     }
                 }
                 Err(err) => ctx.update(|state| {
+                    state.telegram_pending = false;
                     state.push_command_error("получение ссылки Telegram", &err.to_string());
                 }),
             }
@@ -1100,6 +1411,7 @@ fn apply_command_result(command: IpcCommand, result: serde_json::Value, ctx: &Se
         IpcCommand::ProxyImport(_) | IpcCommand::ProxyRefreshSubscription => {
             match serde_json::from_value::<perehod_common::ProxySubscriptionResult>(result) {
                 Ok(response) => ctx.update(|state| {
+                    state.subscription_pending = false;
                     state.push_notice(
                         ToastLevel::Info,
                         format!(
@@ -1111,17 +1423,81 @@ fn apply_command_result(command: IpcCommand, result: serde_json::Value, ctx: &Se
                     );
                 }),
                 Err(err) => ctx.update(|state| {
+                    state.subscription_pending = false;
                     state.push_command_error("подписка", &err.to_string());
                 }),
             }
         }
         IpcCommand::ProxyRemoveSubscription => match serde_json::from_value::<OkResult>(result) {
             Ok(_) => ctx.update(|state| {
+                state.subscription_pending = false;
                 state.push_notice(ToastLevel::Info, "Подписка удалена");
             }),
             Err(err) => ctx.update(|state| {
+                state.subscription_pending = false;
                 state.push_command_error("удаление подписки", &err.to_string());
             }),
         },
+        IpcCommand::CustomSitesList => {
+            match serde_json::from_value::<CustomSitesListResult>(result) {
+                Ok(response) => ctx.update(|state| state.apply_custom_sites(response.sites)),
+                Err(err) => ctx.update(|state| {
+                    state.apply_custom_sites_error(format!("некорректный ответ службы: {err}"));
+                }),
+            }
+        }
+        IpcCommand::CustomSiteAdd { name, kind, .. } => {
+            match serde_json::from_value::<CustomSiteResult>(result) {
+                Ok(response) => ctx.update(|state| {
+                    state.apply_custom_sites(response.sites);
+                    state.apply_custom_site_added(name, kind);
+                }),
+                Err(err) => ctx.update(|state| {
+                    state.custom_site_add_pending = false;
+                    state.custom_site_add_error = Some(format!("некорректный ответ службы: {err}"));
+                }),
+            }
+        }
+        IpcCommand::CustomSiteRemove { .. } => {
+            match serde_json::from_value::<CustomSitesListResult>(result) {
+                Ok(response) => ctx.update(|state| {
+                    state.custom_site_removing = None;
+                    state.apply_custom_sites(response.sites);
+                }),
+                Err(err) => ctx.update(|state| {
+                    state.custom_site_removing = None;
+                    state.push_command_error("удаление сайта", &err.to_string());
+                }),
+            }
+        }
+        IpcCommand::CustomSiteSetEnabled { .. } => {
+            match serde_json::from_value::<CustomSiteResult>(result) {
+                Ok(response) => ctx.update(|state| {
+                    state.custom_site_toggling = None;
+                    state.apply_custom_sites(response.sites);
+                }),
+                Err(err) => ctx.update(|state| {
+                    state.custom_site_toggling = None;
+                    state.push_command_error("переключение сайта", &err.to_string());
+                }),
+            }
+        }
+        IpcCommand::CustomSiteProbe { id } => {
+            match serde_json::from_value::<ProbeServiceResult>(result) {
+                Ok(response) => {
+                    let record = ProbeRecord {
+                        service_id: id.clone(),
+                        probe: MANUAL_PROBE_NAME.to_owned(),
+                        result: response.result,
+                        at: None,
+                    };
+                    ctx.update(|state| state.apply_custom_site_probe(id, record));
+                }
+                Err(err) => ctx.update(|state| {
+                    state.custom_site_probing = None;
+                    state.push_command_error("проверка сайта", &err.to_string());
+                }),
+            }
+        }
     }
 }
