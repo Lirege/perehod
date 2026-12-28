@@ -23,7 +23,7 @@
 //! `method`/`topic`), а действия NetGuard передаёт в `crates/win::netguard` до/после
 //! соответствующих вызовов оркестратора.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -50,6 +50,13 @@ pub const HEALTH_INTERVAL_SECS: u64 = 45;
 
 /// Каждый N-й цикл health включает тяжёлую пробу `youtube_video`.
 pub const HEALTH_VIDEO_EVERY: u32 = 3;
+
+/// Минимальный интервал между автоматическими health-переподборами на одной сети (5 мин).
+pub const HEALTH_REPICK_COOLDOWN_SECS: u64 = 300;
+
+/// Скачок времени между тиками health больше этого порога (2× периода) считается
+/// сном/гибернацией: серии провалов сбрасываются, выполняется немедленная перевалидация.
+pub const HEALTH_SLEEP_GAP_SECS: u64 = HEALTH_INTERVAL_SECS * 2;
 
 /// Целевой компонент для [`LogEvent::target`].
 pub const LOG_TARGET: &str = "core.orchestrator";
@@ -312,8 +319,12 @@ where
     health: HealthSummary,
     health_cycle: u32,
     last_health_at: Option<SystemTime>,
+    last_tick_at: Option<SystemTime>,
+    last_health_repick_at: Option<SystemTime>,
     control_streak: u32,
     target_streaks: BTreeMap<(String, String), u32>,
+    health_unknown_logged: BTreeSet<(String, String)>,
+    last_toast: Option<(ToastLevel, String)>,
     paused_until: Option<SystemTime>,
     paused_reason: String,
 }
@@ -365,8 +376,12 @@ where
             },
             health_cycle: 0,
             last_health_at: None,
+            last_tick_at: None,
+            last_health_repick_at: None,
             control_streak: 0,
             target_streaks: BTreeMap::new(),
+            health_unknown_logged: BTreeSet::new(),
+            last_toast: None,
             paused_until: None,
             paused_reason: String::new(),
         };
@@ -440,6 +455,13 @@ where
         self.health.clone()
     }
 
+    /// Момент последнего автоматического health-переподбора (для cooldown на
+    /// текущей сети); `None`, если cooldown сброшен (нет переподбора/смена сети/
+    /// Off/SafeMode/ручной подбор/принудительный Direct).
+    pub fn last_health_repick_at(&self) -> Option<SystemTime> {
+        self.last_health_repick_at
+    }
+
     /// Забирает накопленные события (очищая очередь).
     pub fn drain_events(&mut self) -> Vec<CoreEvent> {
         std::mem::take(&mut self.events)
@@ -505,6 +527,8 @@ where
                 self.paused_until = None;
                 self.paused_reason.clear();
                 self.reset_health_trackers();
+                self.last_health_repick_at = None;
+                self.last_toast = None;
                 self.health.healthy = true;
                 self.health.last_failure = None;
                 let was_state = self.core_state.clone();
@@ -685,6 +709,26 @@ where
         self.eligible_candidates_for(&targets)
     }
 
+    /// Кандидат `best_strategy` из истории текущей сети для автоматического
+    /// применения при старте службы (без полного перебора).
+    ///
+    /// Возвращает `Some(id)` только если:
+    /// - режим — [`Mode::Auto`], а ядро в [`CoreState::Active`] (в `Off`/`SafeMode`/
+    ///   `Paused` и режиме `Dpi` автостарт не выполняется);
+    /// - есть целевые сервисы (включённые не-protected с маршрутом `auto`/`dpi`);
+    /// - в истории целевых сервисов есть `best_strategy`, профиль существует в seed,
+    ///   покрывает все целевые сервисы и не помечен для них плохим.
+    pub fn startup_best_candidate(&self) -> Option<String> {
+        if self.config.mode != Mode::Auto || !matches!(self.core_state, CoreState::Active) {
+            return None;
+        }
+        let targets = self.resolve_targets(&[]);
+        if targets.is_empty() {
+            return None;
+        }
+        self.history_best_candidate(&targets)
+    }
+
     /// Полный автоподбор и включение DPI-стратегии.
     ///
     /// Транзакция: снять снапшот NetGuard (если ещё не снят) → остановить старый движок →
@@ -763,6 +807,49 @@ where
         cancel: &AtomicBool,
         progress: &mut dyn FnMut(PickProgressUpdate),
     ) -> PickOutcome {
+        // Ручной подбор (кнопка/API) всегда разрешён и сбрасывает cooldown
+        // автоматического health-переподбора.
+        self.last_health_repick_at = None;
+        self.run_pick_transaction(target_services, candidate_ids, now, cancel, true, progress)
+    }
+
+    /// Применяет один заранее выбранный кандидат (например, `best_strategy` из
+    /// истории при старте службы) с тем же прогрессом/отменой, что и автоподбор.
+    ///
+    /// Полный перебор не запускается: проверяется только `candidate_id`. При
+    /// провале кандидата (цель/контроль) сервисы остаются в `Failed` + Direct
+    /// (proxy-фолбэк не включается), чтобы пользователь сам нажал «Подобрать».
+    /// Сбрасывает cooldown health-переподбора как ручное действие.
+    pub fn apply_candidate_with_progress(
+        &mut self,
+        target_services: &[String],
+        candidate_id: &str,
+        now: SystemTime,
+        cancel: &AtomicBool,
+        progress: &mut dyn FnMut(PickProgressUpdate),
+    ) -> PickOutcome {
+        self.last_health_repick_at = None;
+        let candidates = [candidate_id.to_owned()];
+        self.run_pick_transaction(
+            target_services,
+            Some(&candidates),
+            now,
+            cancel,
+            false,
+            progress,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn run_pick_transaction(
+        &mut self,
+        target_services: &[String],
+        candidate_ids: Option<&[String]>,
+        now: SystemTime,
+        cancel: &AtomicBool,
+        allow_proxy_fallback: bool,
+        progress: &mut dyn FnMut(PickProgressUpdate),
+    ) -> PickOutcome {
         let mut last = PickProgressUpdate::running(0, 0, 0, SCORING_RUNS as u8);
         let outcome = {
             let mut forward = |update: PickProgressUpdate| {
@@ -774,6 +861,7 @@ where
                 candidate_ids,
                 now,
                 cancel,
+                allow_proxy_fallback,
                 &mut forward,
             )
         };
@@ -786,12 +874,14 @@ where
         outcome
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn pick_and_enable_strategy_inner(
         &mut self,
         target_services: &[String],
         candidate_ids: Option<&[String]>,
         now: SystemTime,
         cancel: &AtomicBool,
+        allow_proxy_fallback: bool,
         progress: &mut dyn FnMut(PickProgressUpdate),
     ) -> PickOutcome {
         if matches!(self.core_state, CoreState::Paused { .. }) {
@@ -857,7 +947,15 @@ where
                 result
             }
         };
-        self.run_pick(&targets, &candidates, now, "автоподбор", cancel, progress)
+        self.run_pick(
+            &targets,
+            &candidates,
+            now,
+            "автоподбор",
+            cancel,
+            allow_proxy_fallback,
+            progress,
+        )
     }
 
     /// Помечает стратегию «плохой для этой сети» для сервиса (обновляет историю).
@@ -1042,8 +1140,23 @@ where
     ///   всех protected-сервисов; каждый 3-й цикл включает `youtube_video`. Провал пробы
     ///   → один немедленный ретрай. 2 провала контроля подряд → откат стратегии
     ///   (движок стоп, сервисы Direct) + проверка Direct (провал → SafeMode). 2 провала
-    ///   цели подряд на стратегии → стратегия помечается плохой + переподбор/фолбэк.
+    ///   цели подряд на стратегии → стратегия помечается плохой + переподбор/фолбэк
+    ///   (автоматический health-переподбор — не чаще раза в [`HEALTH_REPICK_COOLDOWN_SECS`]).
+    /// - Скачок времени между тиками больше [`HEALTH_SLEEP_GAP_SECS`] (сон/гибернация)
+    ///   сбрасывает серии провалов и запускает немедленную перевалидацию одним циклом.
     pub fn health_tick(&mut self, now: SystemTime) -> HealthTickResult {
+        let sleep_gap_secs = self.last_tick_at.and_then(|last| {
+            now.duration_since(last)
+                .ok()
+                .filter(|elapsed| *elapsed > Duration::from_secs(HEALTH_SLEEP_GAP_SECS))
+                .map(|elapsed| elapsed.as_secs())
+        });
+        self.last_tick_at = Some(now);
+        if sleep_gap_secs.is_some() {
+            // Сон/гибернация не должны превращаться в серию провалов.
+            self.control_streak = 0;
+            self.target_streaks.clear();
+        }
         if matches!(self.core_state, CoreState::Paused { .. }) {
             let expired = match self.paused_until {
                 Some(until) => now >= until,
@@ -1058,10 +1171,24 @@ where
             return self.run_health_cycle(now);
         }
         if matches!(self.core_state, CoreState::SafeMode) {
+            if sleep_gap_secs.is_some() {
+                self.last_health_at = None;
+            }
             return self.safe_mode_tick(now);
         }
         if matches!(self.core_state, CoreState::Off) {
             return HealthTickResult::Skipped("режим выключен");
+        }
+        if let Some(gap_secs) = sleep_gap_secs {
+            if self.active_strategy.is_some() {
+                self.log(
+                    LogLevel::Warn,
+                    format!(
+                        "health: после паузы {gap_secs} с (сон/пробуждение) — сброс серий провалов и немедленная перевалидация"
+                    ),
+                );
+            }
+            return self.run_health_cycle(now);
         }
         if let Some(last) = self.last_health_at {
             if !interval_elapsed(last, now, HEALTH_INTERVAL_SECS) {
@@ -1081,6 +1208,8 @@ where
         self.paused_until = None;
         self.paused_reason.clear();
         self.reset_health_trackers();
+        self.last_health_repick_at = None;
+        self.last_toast = None;
         self.health.healthy = true;
         self.health.last_failure = None;
         self.core_state = CoreState::Off;
@@ -1279,10 +1408,20 @@ where
     }
 
     fn toast(&mut self, level: ToastLevel, text: impl Into<String>) {
-        self.events.push(CoreEvent::Toast(ToastEvent {
-            level,
-            text: text.into(),
-        }));
+        let text = text.into();
+        // Не спамим одинаковыми тостами подряд: уведомление о проблеме/откате
+        // показывается при смене состояния/причины; успешный health-цикл или
+        // коммит новой стратегии сбрасывают «последний тост».
+        if self
+            .last_toast
+            .as_ref()
+            .is_some_and(|(last_level, last_text)| *last_level == level && *last_text == text)
+        {
+            return;
+        }
+        self.last_toast = Some((level, text.clone()));
+        self.events
+            .push(CoreEvent::Toast(ToastEvent { level, text }));
     }
 
     fn ensure_netguard_snapshot(&mut self) {
@@ -1303,6 +1442,7 @@ where
         self.health_cycle = 0;
         self.control_streak = 0;
         self.target_streaks.clear();
+        self.health_unknown_logged.clear();
         self.last_health_at = None;
     }
 
@@ -1380,8 +1520,20 @@ where
             ids.push(profile.id.clone());
         }
         // Приоритет: стратегия, уже работавшая (best_strategy) для целевых сервисов
-        // на этой сети. Если best различаются по сервисам — выше та, что встречается
-        // чаще; при равенстве — встретившаяся первой в порядке целей.
+        // на этой сети.
+        if let Some(best_id) = self.history_best_candidate(targets) {
+            if let Some(position) = ids.iter().position(|id| id == &best_id) {
+                let id = ids.remove(position);
+                ids.insert(0, id);
+            }
+        }
+        ids
+    }
+
+    /// `best_strategy` из истории целевых сервисов: профиль существует в seed,
+    /// покрывает все цели и не помечен для них плохим. Если best различаются по
+    /// сервисам — выбирается встречающаяся чаще; при равенстве — первая по целям.
+    fn history_best_candidate(&self, targets: &[String]) -> Option<String> {
         let mut best_counts: Vec<(String, usize)> = Vec::new();
         for target in targets {
             let Some(best) = self
@@ -1393,7 +1545,13 @@ where
             else {
                 continue;
             };
-            if !ids.iter().any(|id| id == best) {
+            let Some(profile) = self.profile(best) else {
+                continue;
+            };
+            if !strategy_covers_all(profile, targets) {
+                continue;
+            }
+            if strategy_is_bad(&self.state.network.history, best, targets) {
                 continue;
             }
             match best_counts.iter_mut().find(|(id, _)| id == best) {
@@ -1409,13 +1567,7 @@ where
                 chosen = Some(id.as_str());
             }
         }
-        if let Some(best_id) = chosen {
-            if let Some(position) = ids.iter().position(|id| id == best_id) {
-                let id = ids.remove(position);
-                ids.insert(0, id);
-            }
-        }
-        ids
+        chosen.map(str::to_owned)
     }
 
     fn active_dpi_targets(&self) -> Vec<String> {
@@ -1464,6 +1616,7 @@ where
         Err(EngineError::Stop(detail))
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn run_pick(
         &mut self,
         targets: &[String],
@@ -1471,6 +1624,7 @@ where
         now: SystemTime,
         action_label: &str,
         cancel: &AtomicBool,
+        allow_proxy_fallback: bool,
         progress: &mut dyn FnMut(PickProgressUpdate),
     ) -> PickOutcome {
         let runs_total = SCORING_RUNS as u8;
@@ -1513,6 +1667,7 @@ where
                 previous_working,
                 &previous_runtimes,
                 false,
+                allow_proxy_fallback,
                 reason,
             );
         }
@@ -1530,6 +1685,7 @@ where
                 previous_working,
                 &previous_runtimes,
                 false,
+                allow_proxy_fallback,
                 reason,
             );
         }
@@ -1873,6 +2029,8 @@ where
             self.health_cycle = 0;
             self.control_streak = 0;
             self.last_health_at = Some(now);
+            self.health_unknown_logged.clear();
+            self.last_toast = None;
             for target in targets {
                 self.target_streaks
                     .remove(&(target.clone(), committed_id.clone()));
@@ -1927,6 +2085,7 @@ where
                 previous_working,
                 &previous_runtimes,
                 previous_failed,
+                allow_proxy_fallback,
                 "ни один DPI-кандидат не прошёл проверку".to_owned(),
             );
         }
@@ -1937,6 +2096,7 @@ where
             previous_working,
             &previous_runtimes,
             false,
+            allow_proxy_fallback,
             "не удалось запустить выбранную стратегию".to_owned(),
         )
     }
@@ -2009,6 +2169,7 @@ where
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn finish_without_candidate(
         &mut self,
         targets: &[String],
@@ -2016,6 +2177,7 @@ where
         previous_working: bool,
         previous_runtimes: &BTreeMap<String, ServiceRuntime>,
         previous_failed: bool,
+        allow_proxy_fallback: bool,
         reason: String,
     ) -> PickOutcome {
         if let Some(prev) = previous_strategy.as_deref() {
@@ -2030,7 +2192,11 @@ where
                 }
             }
         }
-        self.apply_dpi_fallback(targets, reason)
+        if allow_proxy_fallback {
+            self.apply_dpi_fallback(targets, reason)
+        } else {
+            self.apply_direct_failure(targets, reason)
+        }
     }
 
     fn try_restore_previous(
@@ -2245,6 +2411,8 @@ where
         self.active_strategy = None;
         self.restore_netguard_if_active();
         self.reset_health_trackers();
+        self.last_health_repick_at = None;
+        self.last_toast = None;
         self.last_health_at = Some(now);
         let service_cfgs: Vec<(String, bool)> = self
             .services
@@ -2319,10 +2487,16 @@ where
 
     fn handle_engine_lost(&mut self, now: SystemTime, expected: &str) -> HealthTickResult {
         let targets = self.active_dpi_targets();
+        let allowed = self.health_repick_allowed(now);
         self.log(
             LogLevel::Error,
             format!(
-                "health: DPI-движок не запущен (ожидалась стратегия «{expected}») — переподбор"
+                "health: DPI-движок не запущен (ожидалась стратегия «{expected}»){}",
+                if allowed {
+                    " — переподбор"
+                } else {
+                    " — переподбор отложен (cooldown)"
+                }
             ),
         );
         if let Err(error) = self.stop_engine_clean() {
@@ -2340,11 +2514,18 @@ where
         self.health.last_check_at = Some(format_rfc3339(now));
         self.health.last_failure = Some(ProbeClass::Engine);
         if !targets.is_empty() {
-            let _ = self.pick_and_enable_strategy(&targets, None, now);
-            self.last_health_at = Some(now);
-            self.health.healthy = false;
-            self.health.last_check_at = Some(format_rfc3339(now));
-            self.health.last_failure = Some(ProbeClass::Engine);
+            if allowed {
+                let _ = self.pick_for_health(&targets, now);
+                self.last_health_at = Some(now);
+                self.health.healthy = false;
+                self.health.last_check_at = Some(format_rfc3339(now));
+                self.health.last_failure = Some(ProbeClass::Engine);
+            } else {
+                self.restore_netguard_if_active();
+                for target in &targets {
+                    self.set_runtime(target, ServiceRuntime::Direct);
+                }
+            }
         }
         HealthTickResult::Unhealthy {
             class: ProbeClass::Engine,
@@ -2353,7 +2534,7 @@ where
 
     fn run_health_cycle(&mut self, now: SystemTime) -> HealthTickResult {
         let Some(active_id) = self.active_strategy.clone() else {
-            return HealthTickResult::Skipped("нет активной стратегии");
+            return self.handle_no_active_strategy(now);
         };
         if self.engine.running_strategy() != Some(active_id.as_str()) {
             return self.handle_engine_lost(now, &active_id);
@@ -2383,16 +2564,25 @@ where
                 }
                 final_result = retry;
             }
+            let unknown_key = (
+                health_probe.service_id.clone(),
+                health_probe.probe.name.clone(),
+            );
+            if passed {
+                self.health_unknown_logged.remove(&unknown_key);
+            }
             if !passed {
                 let class = result_failure_class(&final_result);
                 if matches!(&final_result, ProbeResult::Unknown) {
-                    self.log(
-                        LogLevel::Warn,
-                        format!(
-                            "health: проба {}/{} недоступна (Unknown)",
-                            health_probe.service_id, health_probe.probe.name
-                        ),
-                    );
+                    if self.health_unknown_logged.insert(unknown_key) {
+                        self.log(
+                            LogLevel::Warn,
+                            format!(
+                                "health: проба {}/{} недоступна (Unknown)",
+                                health_probe.service_id, health_probe.probe.name
+                            ),
+                        );
+                    }
                     if health_probe.control {
                         control_unknowns.push((
                             health_probe.service_id.clone(),
@@ -2519,13 +2709,6 @@ where
                 .next()
                 .copied()
                 .unwrap_or(ProbeClass::Timeout);
-            self.log(
-                LogLevel::Warn,
-                format!(
-                    "health: стратегия «{active_id}» помечена плохой для {} — переподбор",
-                    bad_services.join(", ")
-                ),
-            );
             if let Err(error) = self.stop_engine_clean() {
                 self.log(
                     LogLevel::Error,
@@ -2536,20 +2719,100 @@ where
             self.health_cycle = 0;
             self.control_streak = 0;
             self.target_streaks.clear();
-            let pick_targets = targets.clone();
-            let _ = self.pick_and_enable_strategy(&pick_targets, None, now);
             self.last_health_at = Some(now);
             self.health.healthy = false;
             self.health.last_failure = Some(class);
             self.health.last_check_at = Some(format_rfc3339(now));
+            if self.health_repick_allowed(now) {
+                self.log(
+                    LogLevel::Warn,
+                    format!(
+                        "health: стратегия «{active_id}» помечена плохой для {} — переподбор",
+                        bad_services.join(", ")
+                    ),
+                );
+                let pick_targets = targets.clone();
+                let _ = self.pick_for_health(&pick_targets, now);
+                self.last_health_at = Some(now);
+                self.health.healthy = false;
+                self.health.last_failure = Some(class);
+                self.health.last_check_at = Some(format_rfc3339(now));
+                return HealthTickResult::Unhealthy { class };
+            }
+            // Cooldown health-переподбора: не запускаем новый автоматический pick,
+            // не спамим bad-отметками/логами/тостами; сервисы остаются в Direct.
+            self.log(
+                LogLevel::Warn,
+                format!(
+                    "health: стратегия «{active_id}» помечена плохой для {}; переподбор отложен (cooldown {HEALTH_REPICK_COOLDOWN_SECS} с), сервисы Direct",
+                    bad_services.join(", ")
+                ),
+            );
+            self.restore_netguard_if_active();
+            for target in &targets {
+                self.set_runtime(target, ServiceRuntime::Direct);
+            }
             return HealthTickResult::Unhealthy { class };
         }
         if let Some(class) = first_failure {
             return HealthTickResult::Unhealthy { class };
         }
+        self.last_toast = None;
         HealthTickResult::Healthy {
             recovered_after_retry: recovered,
         }
+    }
+
+    /// Проверяет, можно ли запускать автоматический health-переподбор на этой сети
+    /// (не чаще раза в [`HEALTH_REPICK_COOLDOWN_SECS`]).
+    fn health_repick_allowed(&self, now: SystemTime) -> bool {
+        match self.last_health_repick_at {
+            None => true,
+            Some(last) => interval_elapsed(last, now, HEALTH_REPICK_COOLDOWN_SECS),
+        }
+    }
+
+    /// Автоматический health-переподбор: помечает момент попытки (для cooldown) и
+    /// запускает обычную транзакцию подбора без сброса cooldown (в отличие от
+    /// ручного [`Orchestrator::pick_and_enable_strategy`]).
+    fn pick_for_health(&mut self, targets: &[String], now: SystemTime) -> PickOutcome {
+        self.last_health_repick_at = Some(now);
+        let cancel = AtomicBool::new(false);
+        let mut noop = |_update: PickProgressUpdate| {};
+        self.pick_and_enable_strategy_inner(targets, None, now, &cancel, true, &mut noop)
+    }
+
+    /// Health-цикл без активной стратегии: если health-переподбор уже пытался
+    /// восстановить обход и cooldown истёк — пробуем ещё раз (без спама в логах/тостах).
+    fn handle_no_active_strategy(&mut self, now: SystemTime) -> HealthTickResult {
+        let Some(last_repick) = self.last_health_repick_at else {
+            return HealthTickResult::Skipped("нет активной стратегии");
+        };
+        if !interval_elapsed(last_repick, now, HEALTH_REPICK_COOLDOWN_SECS) {
+            // Сдвигаем отметку проверки, чтобы не крутить цикл каждые 500 мс.
+            self.last_health_at = Some(now);
+            self.health.last_check_at = Some(format_rfc3339(now));
+            return HealthTickResult::Skipped("cooldown переподбора");
+        }
+        let targets = self.resolve_targets(&[]);
+        if targets.is_empty() {
+            self.last_health_at = Some(now);
+            return HealthTickResult::Skipped("нет активных сервисов для DPI");
+        }
+        let class = self.health.last_failure.unwrap_or(ProbeClass::Timeout);
+        self.log(
+            LogLevel::Info,
+            "health: cooldown переподбора истёк — повтор автоматического переподбора",
+        );
+        self.health_cycle = 0;
+        self.control_streak = 0;
+        self.target_streaks.clear();
+        let _ = self.pick_for_health(&targets, now);
+        self.last_health_at = Some(now);
+        self.health.healthy = false;
+        self.health.last_failure = Some(class);
+        self.health.last_check_at = Some(format_rfc3339(now));
+        HealthTickResult::Unhealthy { class }
     }
 
     fn reset_for_network_switch(
@@ -2561,6 +2824,9 @@ where
         self.active_strategy = None;
         self.restore_netguard_if_active();
         self.reset_health_trackers();
+        self.last_health_repick_at = None;
+        self.last_toast = None;
+        self.last_tick_at = None;
         self.health = HealthSummary {
             healthy: true,
             last_check_at: None,

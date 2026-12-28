@@ -13,7 +13,7 @@ use perehod_common::{
 };
 use perehod_core::orchestrator::{
     CoreEvent, DpiEngine, EngineError, HealthTickResult, NetGuardAction, PickOutcome,
-    PickProgressUpdate, ProbeExecutor, ProxyStub,
+    PickProgressUpdate, ProbeExecutor, ProxyStub, HEALTH_REPICK_COOLDOWN_SECS,
 };
 use perehod_core::{Orchestrator, SCORING_RUNS};
 
@@ -1714,6 +1714,408 @@ fn health_unknown_control_probe_does_not_increment_control_streak() {
     }
 }
 
+#[test]
+fn health_repick_cooldown_blocks_repeated_repicks_and_allows_after_expiry() {
+    let mut orch = setup(
+        vec![profile("alpha"), profile("beta"), profile("gamma")],
+        false,
+    );
+    activate_alpha(&mut orch, &["youtube"]);
+    for tick in [45_u64, 90] {
+        orch.probe_executor_mut()
+            .enqueue_fail("alpha", "youtube", "web", 2, ProbeClass::Timeout);
+        assert_eq!(
+            orch.health_tick(after(tick)),
+            HealthTickResult::Unhealthy {
+                class: ProbeClass::Timeout
+            }
+        );
+    }
+    assert_eq!(orch.active_strategy(), Some("beta"));
+    assert_eq!(orch.last_health_repick_at(), Some(after(90)));
+    assert!(orch
+        .history_for("youtube")
+        .map(|history| history.bad_strategies.contains(&"alpha".to_owned()))
+        .unwrap_or(false));
+    let starts_after_repick = starts(&orch);
+    assert!(starts_after_repick.contains(&"beta".to_owned()));
+    assert!(!starts_after_repick.contains(&"gamma".to_owned()));
+    let _ = orch.drain_events();
+    let _ = orch.drain_netguard_actions();
+
+    // В пределах cooldown (90 -> 180) beta проваливается 2 цикла: помечается
+    // плохой, движок остановлен, но новый pick не запускается.
+    for tick in [135_u64, 180] {
+        orch.probe_executor_mut()
+            .enqueue_fail("beta", "youtube", "web", 2, ProbeClass::Timeout);
+        assert_eq!(
+            orch.health_tick(after(tick)),
+            HealthTickResult::Unhealthy {
+                class: ProbeClass::Timeout
+            }
+        );
+    }
+    assert!(orch
+        .history_for("youtube")
+        .map(|history| history.bad_strategies.contains(&"beta".to_owned()))
+        .unwrap_or(false));
+    assert_eq!(orch.active_strategy(), None);
+    assert_eq!(running(&orch), None);
+    assert_eq!(runtime(&orch, "youtube"), ServiceRuntime::Direct);
+    assert_eq!(
+        starts(&orch),
+        starts_after_repick,
+        "cooldown не должен запускать новый pick"
+    );
+    let events = orch.drain_events();
+    assert!(events
+        .iter()
+        .all(|event| !matches!(event, CoreEvent::Toast(_))));
+    assert!(events.iter().any(|event| matches!(
+        event,
+        CoreEvent::Log(log) if log.message.contains("cooldown")
+    )));
+    assert!(orch
+        .drain_netguard_actions()
+        .contains(&NetGuardAction::Restore));
+
+    // Тики внутри cooldown: ни проб, ни логов, ни тостов.
+    let probes_before = orch.probe_executor().total_calls();
+    for tick in [225_u64, 270, 315] {
+        assert_eq!(
+            orch.health_tick(after(tick)),
+            HealthTickResult::Skipped("cooldown переподбора")
+        );
+    }
+    assert_eq!(orch.probe_executor().total_calls(), probes_before);
+    let quiet = orch.drain_events();
+    assert!(
+        quiet.is_empty(),
+        "тики в cooldown не должны плодить события: {quiet:?}"
+    );
+    let _ = orch.drain_netguard_actions();
+
+    // 90 + 300 = 390: cooldown истёк — автоматический переподбор снова разрешён.
+    assert_eq!(
+        after(90) + Duration::from_secs(HEALTH_REPICK_COOLDOWN_SECS),
+        after(390)
+    );
+    assert_eq!(
+        orch.health_tick(after(390)),
+        HealthTickResult::Unhealthy {
+            class: ProbeClass::Timeout
+        }
+    );
+    assert_eq!(orch.active_strategy(), Some("gamma"));
+    assert_eq!(running(&orch).as_deref(), Some("gamma"));
+    assert!(starts(&orch).contains(&"gamma".to_owned()));
+}
+
+#[test]
+fn health_failed_repick_retries_after_cooldown() {
+    let mut orch = setup(vec![profile("alpha")], false);
+    activate_alpha(&mut orch, &["youtube"]);
+    for tick in [45_u64, 90] {
+        orch.probe_executor_mut()
+            .enqueue_fail("alpha", "youtube", "web", 2, ProbeClass::Timeout);
+        assert_eq!(
+            orch.health_tick(after(tick)),
+            HealthTickResult::Unhealthy {
+                class: ProbeClass::Timeout
+            }
+        );
+    }
+    assert_eq!(orch.active_strategy(), None);
+    assert!(matches!(
+        runtime(&orch, "youtube"),
+        ServiceRuntime::Failed { .. }
+    ));
+    assert_eq!(orch.last_health_repick_at(), Some(after(90)));
+    let _ = orch.drain_events();
+
+    // В пределах cooldown переподбор не повторяется и не шумит.
+    assert_eq!(
+        orch.health_tick(after(135)),
+        HealthTickResult::Skipped("cooldown переподбора")
+    );
+    assert!(orch.drain_events().is_empty());
+
+    // После истечения cooldown — повторная попытка (кандидатов нет → снова Failed).
+    assert_eq!(
+        orch.health_tick(after(390)),
+        HealthTickResult::Unhealthy {
+            class: ProbeClass::Timeout
+        }
+    );
+    assert_eq!(orch.last_health_repick_at(), Some(after(390)));
+    let events = orch.drain_events();
+    assert!(events.iter().any(|event| matches!(
+        event,
+        CoreEvent::Log(log) if log.message.contains("cooldown переподбора истёк")
+    )));
+}
+
+#[test]
+fn health_manual_pick_and_state_changes_reset_repick_cooldown() {
+    let mut orch = setup(
+        vec![profile("alpha"), profile("beta"), profile("gamma")],
+        false,
+    );
+    activate_alpha(&mut orch, &["youtube"]);
+    for tick in [45_u64, 90] {
+        orch.probe_executor_mut()
+            .enqueue_fail("alpha", "youtube", "web", 2, ProbeClass::Timeout);
+        assert!(matches!(
+            orch.health_tick(after(tick)),
+            HealthTickResult::Unhealthy { .. }
+        ));
+    }
+    assert_eq!(orch.active_strategy(), Some("beta"));
+    assert_eq!(orch.last_health_repick_at(), Some(after(90)));
+
+    // Ручной подбор всегда разрешён и сбрасывает cooldown.
+    let manual = orch.pick_and_enable_strategy(
+        &targets(&["youtube"]),
+        Some(&targets(&["gamma"])),
+        after(100),
+    );
+    assert!(matches!(manual, PickOutcome::Dpi { ref strategy_id, .. } if strategy_id == "gamma"));
+    assert_eq!(orch.last_health_repick_at(), None);
+    // Раньше 90+300=390 (на 190) health-переподбор разрешён благодаря ручному pick.
+    for tick in [145_u64, 190] {
+        orch.probe_executor_mut()
+            .enqueue_fail("gamma", "youtube", "web", 2, ProbeClass::Timeout);
+        assert!(matches!(
+            orch.health_tick(after(tick)),
+            HealthTickResult::Unhealthy { .. }
+        ));
+    }
+    assert_eq!(orch.active_strategy(), Some("beta"));
+    assert_eq!(orch.last_health_repick_at(), Some(after(190)));
+
+    // Off, force_direct и смена сети сбрасывают cooldown.
+    orch.set_mode(Mode::Off);
+    assert_eq!(orch.last_health_repick_at(), None);
+    orch.set_mode(Mode::Auto);
+    let mut orch = setup(vec![profile("alpha"), profile("beta")], false);
+    activate_alpha(&mut orch, &["youtube"]);
+    for tick in [45_u64, 90] {
+        orch.probe_executor_mut()
+            .enqueue_fail("alpha", "youtube", "web", 2, ProbeClass::Timeout);
+        assert!(matches!(
+            orch.health_tick(after(tick)),
+            HealthTickResult::Unhealthy { .. }
+        ));
+    }
+    assert!(orch.last_health_repick_at().is_some());
+    orch.force_direct();
+    assert_eq!(orch.last_health_repick_at(), None);
+
+    let mut orch = setup(vec![profile("alpha"), profile("beta")], false);
+    activate_alpha(&mut orch, &["youtube"]);
+    for tick in [45_u64, 90] {
+        orch.probe_executor_mut()
+            .enqueue_fail("alpha", "youtube", "web", 2, ProbeClass::Timeout);
+        assert!(matches!(
+            orch.health_tick(after(tick)),
+            HealthTickResult::Unhealthy { .. }
+        ));
+    }
+    assert!(orch.last_health_repick_at().is_some());
+    orch.on_network_change("net-new");
+    assert_eq!(orch.last_health_repick_at(), None);
+}
+
+#[test]
+fn safe_mode_after_health_repick_resets_cooldown() {
+    let mut orch = setup(vec![profile("alpha"), profile("beta")], false);
+    activate_alpha(&mut orch, &["youtube"]);
+    for tick in [45_u64, 90] {
+        orch.probe_executor_mut()
+            .enqueue_fail("alpha", "youtube", "web", 2, ProbeClass::Timeout);
+        assert!(matches!(
+            orch.health_tick(after(tick)),
+            HealthTickResult::Unhealthy { .. }
+        ));
+    }
+    assert_eq!(orch.active_strategy(), Some("beta"));
+    assert_eq!(orch.last_health_repick_at(), Some(after(90)));
+
+    // 1-й провал контроля beta — стратегия остаётся.
+    orch.probe_executor_mut()
+        .enqueue_fail("beta", "opencode", "web", 2, ProbeClass::Timeout);
+    assert!(matches!(
+        orch.health_tick(after(135)),
+        HealthTickResult::Unhealthy { .. }
+    ));
+    assert_eq!(orch.active_strategy(), Some("beta"));
+    // 2-й провал контроля + плохой Direct («none») → SafeMode.
+    orch.probe_executor_mut()
+        .enqueue_fail("beta", "opencode", "web", 2, ProbeClass::Timeout);
+    orch.probe_executor_mut()
+        .enqueue("none", "opencode", "web", [timeout()]);
+    assert!(matches!(
+        orch.health_tick(after(180)),
+        HealthTickResult::SafeMode { .. }
+    ));
+    assert!(matches!(orch.core_state(), CoreState::SafeMode));
+    assert_eq!(orch.last_health_repick_at(), None);
+}
+
+#[test]
+fn health_sleep_gap_resets_streaks_and_runs_single_immediate_cycle() {
+    let mut orch = setup(vec![profile("alpha"), profile("beta")], false);
+    activate_alpha(&mut orch, &["youtube"]);
+
+    // Первый провал: streak=1, стратегия ещё не «плохая».
+    orch.probe_executor_mut()
+        .enqueue_fail("alpha", "youtube", "web", 2, ProbeClass::Timeout);
+    assert_eq!(
+        orch.health_tick(after(45)),
+        HealthTickResult::Unhealthy {
+            class: ProbeClass::Timeout
+        }
+    );
+    assert!(!orch
+        .history_for("youtube")
+        .map(|history| history.bad_strategies.contains(&"alpha".to_owned()))
+        .unwrap_or(false));
+    let calls_before = orch.probe_executor().total_calls();
+
+    // Сон 10 минут: после пробуждения серии сброшены, выполняется ровно один
+    // немедленный цикл (с ретраем), а не «второй провал подряд».
+    orch.probe_executor_mut()
+        .enqueue_fail("alpha", "youtube", "web", 2, ProbeClass::Timeout);
+    assert_eq!(
+        orch.health_tick(after(45 + 600)),
+        HealthTickResult::Unhealthy {
+            class: ProbeClass::Timeout
+        }
+    );
+    assert!(!orch
+        .history_for("youtube")
+        .map(|history| history.bad_strategies.contains(&"alpha".to_owned()))
+        .unwrap_or(false));
+    assert_eq!(orch.active_strategy(), Some("alpha"));
+    assert_eq!(running(&orch).as_deref(), Some("alpha"));
+    assert!(!starts(&orch).contains(&"beta".to_owned()));
+    // Один цикл: youtube/web дважды (проба + ретрай) и 5 контрольных проб.
+    assert_eq!(orch.probe_executor().total_calls() - calls_before, 2 + 5);
+    let events = orch.drain_events();
+    assert!(events.iter().any(|event| matches!(
+        event,
+        CoreEvent::Log(log) if log.message.contains("сон/пробуждение")
+    )));
+}
+
+#[test]
+fn health_sleep_gap_restores_lost_engine() {
+    let mut orch = setup(vec![profile("alpha"), profile("beta")], false);
+    activate_alpha(&mut orch, &["youtube"]);
+    assert_eq!(
+        orch.health_tick(after(45)),
+        HealthTickResult::Healthy {
+            recovered_after_retry: false
+        }
+    );
+    // Движок умер, пока система спала.
+    orch.dpi_engine_mut().stop().expect("mock stop");
+    assert_eq!(running(&orch), None);
+
+    let result = orch.health_tick(after(45 + 600));
+    assert_eq!(
+        result,
+        HealthTickResult::Unhealthy {
+            class: ProbeClass::Engine
+        }
+    );
+    assert_eq!(orch.active_strategy(), Some("alpha"));
+    assert_eq!(running(&orch).as_deref(), Some("alpha"));
+    assert_eq!(
+        runtime(&orch, "youtube"),
+        ServiceRuntime::Dpi {
+            strategy_id: "alpha".to_owned()
+        }
+    );
+}
+
+#[test]
+fn health_unknown_warning_is_logged_once_until_recovery() {
+    let mut orch = setup(vec![profile("alpha")], false);
+    activate_alpha(&mut orch, &["youtube"]);
+    let _ = orch.drain_events();
+    for tick in [45_u64, 90] {
+        orch.probe_executor_mut().enqueue(
+            "alpha",
+            "youtube",
+            "web",
+            [ProbeResult::Unknown, ProbeResult::Unknown],
+        );
+        let _ = orch.health_tick(after(tick));
+    }
+    let events = orch.drain_events();
+    let unknown_logs = events
+        .iter()
+        .filter(|event| {
+            matches!(event, CoreEvent::Log(log)
+                if log.level == LogLevel::Warn && log.message.contains("Unknown"))
+        })
+        .count();
+    assert_eq!(
+        unknown_logs, 1,
+        "повторный Unknown по той же пробе не должен спамить лог: {events:?}"
+    );
+    // После успешной пробы Unknown логируется снова при следующем сбое.
+    assert!(matches!(
+        orch.health_tick(after(135)),
+        HealthTickResult::Healthy { .. }
+    ));
+    let _ = orch.drain_events();
+    orch.probe_executor_mut().enqueue(
+        "alpha",
+        "youtube",
+        "web",
+        [ProbeResult::Unknown, ProbeResult::Unknown],
+    );
+    let _ = orch.health_tick(after(180));
+    let events = orch.drain_events();
+    assert!(events.iter().any(|event| matches!(
+        event,
+        CoreEvent::Log(log) if log.level == LogLevel::Warn && log.message.contains("Unknown")
+    )));
+}
+
+#[test]
+fn repeated_identical_control_failure_toast_is_deduplicated() {
+    let mut orch = setup(vec![profile("alpha")], false);
+    orch.probe_executor_mut()
+        .enqueue("alpha", "opencode", "web", [timeout(), timeout()]);
+    let first =
+        orch.pick_and_enable_strategy(&targets(&["youtube"]), Some(&targets(&["alpha"])), t0());
+    assert!(matches!(first, PickOutcome::Failed { .. }));
+    let first_events = orch.drain_events();
+    assert_eq!(
+        first_events
+            .iter()
+            .filter(|event| matches!(
+                event,
+                CoreEvent::Toast(toast) if toast.level == ToastLevel::Error
+            ))
+            .count(),
+        1
+    );
+    let second =
+        orch.pick_and_enable_strategy(&targets(&["youtube"]), Some(&targets(&["alpha"])), t0());
+    assert!(matches!(second, PickOutcome::Failed { .. }));
+    let second_events = orch.drain_events();
+    assert!(
+        second_events
+            .iter()
+            .all(|event| !matches!(event, CoreEvent::Toast(_))),
+        "повторный одинаковый тост об откате должен подавляться: {second_events:?}"
+    );
+}
+
 // --- Пауза --------------------------------------------------------------------------------
 
 #[test]
@@ -1853,6 +2255,245 @@ fn network_change_resets_active_and_uses_new_fingerprint_history() {
     let new_starts = &starts(&orch)[starts_before..];
     assert!(!new_starts.contains(&"alpha".to_owned()));
     assert!(new_starts.contains(&"beta".to_owned()));
+}
+
+#[test]
+fn network_change_with_best_history_does_not_auto_repick() {
+    let mut state = State::default();
+    state.network.fingerprint = "net-a".to_owned();
+    let mut orch = setup_with(
+        vec![profile("alpha"), profile("beta")],
+        false,
+        config_auto(),
+        state,
+    );
+    activate_alpha(&mut orch, &["youtube"]);
+    let starts_before = starts(&orch);
+    let calls_before = orch.probe_executor().total_calls();
+    let _ = orch.drain_events();
+    let _ = orch.drain_netguard_actions();
+
+    let mut history = BTreeMap::new();
+    history.insert(
+        "youtube".to_owned(),
+        ServiceHistory {
+            best_strategy: Some("beta".to_owned()),
+            bad_strategies: Vec::new(),
+        },
+    );
+    orch.on_network_change_with_history("net-b", history);
+    assert_eq!(orch.state().network.history_version, 2);
+    assert_eq!(
+        orch.state()
+            .network
+            .history
+            .get("youtube")
+            .and_then(|history| history.best_strategy.as_deref()),
+        Some("beta")
+    );
+    assert_eq!(orch.active_strategy(), None);
+    assert_eq!(running(&orch), None);
+    assert_eq!(runtime(&orch, "youtube"), ServiceRuntime::Direct);
+    assert_eq!(
+        starts(&orch),
+        starts_before,
+        "смена сети не должна сама запускать полный перебор"
+    );
+    assert_eq!(orch.probe_executor().total_calls(), calls_before);
+    assert_eq!(orch.last_health_repick_at(), None);
+    let events = orch.drain_events();
+    assert_eq!(
+        events
+            .iter()
+            .filter(|event| matches!(event, CoreEvent::Toast(_)))
+            .count(),
+        1
+    );
+    assert_eq!(orch.drain_netguard_actions(), vec![NetGuardAction::Restore]);
+}
+
+#[test]
+fn startup_best_candidate_requires_auto_mode_valid_profile_and_not_bad() {
+    let mut state = State::default();
+    state.network.fingerprint = "net-a".to_owned();
+    state.network.history.insert(
+        "youtube".to_owned(),
+        ServiceHistory {
+            best_strategy: Some("beta".to_owned()),
+            bad_strategies: Vec::new(),
+        },
+    );
+    let orch = setup_with(
+        vec![profile("alpha"), profile("beta")],
+        false,
+        config_auto(),
+        state.clone(),
+    );
+    assert_eq!(orch.startup_best_candidate().as_deref(), Some("beta"));
+
+    // Автостарт только в режиме Auto (Dpi/Off — нет).
+    let mut config_dpi = config_auto();
+    config_dpi.mode = Mode::Dpi;
+    let orch = setup_with(
+        vec![profile("alpha"), profile("beta")],
+        false,
+        config_dpi,
+        state.clone(),
+    );
+    assert_eq!(orch.startup_best_candidate(), None);
+    let mut config_off = config_auto();
+    config_off.mode = Mode::Off;
+    let orch = setup_with(
+        vec![profile("alpha"), profile("beta")],
+        false,
+        config_off,
+        state.clone(),
+    );
+    assert_eq!(orch.startup_best_candidate(), None);
+
+    // Нет best в истории.
+    let orch = setup_with(
+        vec![profile("alpha")],
+        false,
+        config_auto(),
+        State::default(),
+    );
+    assert_eq!(orch.startup_best_candidate(), None);
+
+    // Профиль отсутствует в seed.
+    let mut missing = state.clone();
+    if let Some(entry) = missing.network.history.get_mut("youtube") {
+        entry.best_strategy = Some("missing".to_owned());
+    }
+    let orch = setup_with(
+        vec![profile("alpha"), profile("beta")],
+        false,
+        config_auto(),
+        missing,
+    );
+    assert_eq!(orch.startup_best_candidate(), None);
+
+    // Best помечен плохим для целевого сервиса.
+    let mut bad = state.clone();
+    if let Some(entry) = bad.network.history.get_mut("youtube") {
+        entry.bad_strategies.push("beta".to_owned());
+    }
+    let orch = setup_with(
+        vec![profile("alpha"), profile("beta")],
+        false,
+        config_auto(),
+        bad,
+    );
+    assert_eq!(orch.startup_best_candidate(), None);
+
+    // Best плох для другого целевого сервиса (discord включён по умолчанию).
+    let mut bad_other = state.clone();
+    bad_other.network.history.insert(
+        "discord".to_owned(),
+        ServiceHistory {
+            best_strategy: None,
+            bad_strategies: vec!["beta".to_owned()],
+        },
+    );
+    let orch = setup_with(
+        vec![profile("alpha"), profile("beta")],
+        false,
+        config_auto(),
+        bad_other,
+    );
+    assert_eq!(orch.startup_best_candidate(), None);
+
+    // Профиль не покрывает все целевые сервисы.
+    let mut yt_only = profile("yt-only");
+    yt_only.for_services = vec!["youtube".to_owned()];
+    let mut state_yt = State::default();
+    state_yt.network.history.insert(
+        "youtube".to_owned(),
+        ServiceHistory {
+            best_strategy: Some("yt-only".to_owned()),
+            bad_strategies: Vec::new(),
+        },
+    );
+    let orch = setup_with(
+        vec![yt_only.clone()],
+        false,
+        config_auto(),
+        state_yt.clone(),
+    );
+    assert_eq!(orch.startup_best_candidate(), None);
+    // Если discord выключен, та же стратегия покрывает оставшуюся цель.
+    let mut config_yt = config_auto();
+    config_yt.services.insert(
+        "discord".to_owned(),
+        perehod_common::ServiceConfig {
+            enabled: false,
+            route: ServiceRoute::Auto,
+        },
+    );
+    let orch = setup_with(vec![yt_only], false, config_yt, state_yt);
+    assert_eq!(orch.startup_best_candidate().as_deref(), Some("yt-only"));
+}
+
+#[test]
+fn apply_candidate_with_progress_checks_only_candidate_and_keeps_failed_direct() {
+    let mut orch = setup(vec![profile("alpha"), profile("beta")], true);
+    orch.probe_executor_mut()
+        .enqueue_fail("alpha", "youtube", "web", 1, ProbeClass::Timeout);
+    let cancel = AtomicBool::new(false);
+    let mut updates: Vec<PickProgressUpdate> = Vec::new();
+    let outcome = orch.apply_candidate_with_progress(
+        &targets(&["youtube"]),
+        "alpha",
+        t0(),
+        &cancel,
+        &mut |update| updates.push(update),
+    );
+    match outcome {
+        PickOutcome::Failed { services, .. } => {
+            assert_eq!(services, vec!["youtube".to_owned()]);
+        }
+        other => panic!("ожидался Failed, получено {other:?}"),
+    }
+    assert_eq!(starts(&orch), vec!["alpha".to_owned()]);
+    assert_eq!(orch.active_strategy(), None);
+    assert_eq!(running(&orch), None);
+    assert!(
+        matches!(runtime(&orch, "youtube"), ServiceRuntime::Failed { .. }),
+        "провал best при старте должен оставлять Failed+Direct без proxy-фолбэка: {:?}",
+        runtime(&orch, "youtube")
+    );
+    assert_eq!(orch.last_health_repick_at(), None);
+    let last = updates.last().expect("финальный прогресс");
+    assert_eq!(last.state, PickProgressState::Failed);
+    assert_eq!(last.candidate_total, 1);
+    assert_eq!(
+        orch.drain_netguard_actions(),
+        vec![NetGuardAction::Snapshot, NetGuardAction::Restore]
+    );
+
+    // Успешный кандидат: запускается только он.
+    let mut orch = setup(vec![profile("alpha"), profile("beta")], true);
+    let mut updates: Vec<PickProgressUpdate> = Vec::new();
+    let outcome = orch.apply_candidate_with_progress(
+        &targets(&["youtube"]),
+        "beta",
+        t0(),
+        &cancel,
+        &mut |update| updates.push(update),
+    );
+    assert!(matches!(outcome, PickOutcome::Dpi { ref strategy_id, .. } if strategy_id == "beta"));
+    assert_eq!(starts(&orch), vec!["beta".to_owned(), "beta".to_owned()]);
+    assert_eq!(orch.active_strategy(), Some("beta"));
+    assert_eq!(
+        runtime(&orch, "youtube"),
+        ServiceRuntime::Dpi {
+            strategy_id: "beta".to_owned()
+        }
+    );
+    assert_eq!(
+        updates.last().map(|update| update.state),
+        Some(PickProgressState::Done)
+    );
 }
 
 #[test]

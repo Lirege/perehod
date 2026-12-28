@@ -20,6 +20,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::fmt;
 use std::fs;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, TryLockError};
 use std::thread;
@@ -306,6 +307,49 @@ pub fn system_network_fingerprint() -> String {
     format!("route:{route}|dns:{dns_text}")
 }
 
+/// Ожидаемый путь исполняемого файла нашего DPI-движка (`<engine_root>/bin/winws2.exe`).
+pub fn dpi_engine_exe_path(engine_root: &Path) -> PathBuf {
+    engine_root.join("bin").join("winws2.exe")
+}
+
+/// Завершает осиротевшие после аварийного завершения процессы нашего `winws2.exe`.
+///
+/// Использует только точный ожидаемый путь движка ([`dpi_engine_exe_path`]);
+/// чужие процессы и другие копии `winws2.exe` не трогает. Возвращает PID
+/// процессов, которые были завершены (для лога/теста).
+pub fn cleanup_leftover_dpi_processes(engine_root: &Path) -> Vec<u32> {
+    let exe = dpi_engine_exe_path(engine_root);
+    if !exe.is_file() {
+        return Vec::new();
+    }
+    let pids = match perehod_win::process::pids_for_executable(&exe) {
+        Ok(pids) => pids,
+        Err(error) => {
+            tracing::warn!("грязный старт: не удалось перечислить процессы winws2.exe: {error}");
+            return Vec::new();
+        }
+    };
+    let mut killed = Vec::new();
+    for pid in pids {
+        match perehod_win::process::kill_pid(pid) {
+            Ok(true) => {
+                tracing::warn!(
+                    "грязный старт: завершён оставшийся winws2.exe (pid {pid}, путь {})",
+                    exe.display()
+                );
+                killed.push(pid);
+            }
+            Ok(false) => {}
+            Err(error) => {
+                tracing::warn!(
+                    "грязный старт: не удалось завершить winws2.exe (pid {pid}): {error}"
+                );
+            }
+        }
+    }
+    killed
+}
+
 /// Шина событий IPC: подписки клиентов по темам и отправка только подписанным.
 #[derive(Default)]
 pub struct EventBus {
@@ -577,6 +621,17 @@ struct AntiCheatState {
     paused_for: Option<String>,
 }
 
+#[derive(Clone, Debug)]
+enum PickRequest {
+    All {
+        targets: Vec<String>,
+    },
+    SingleCandidate {
+        targets: Vec<String>,
+        candidate_id: String,
+    },
+}
+
 #[derive(Clone, Copy)]
 struct PersistFlags {
     state: bool,
@@ -818,6 +873,42 @@ where
                 format!("сервис «{unknown}» не найден"),
             ));
         }
+        self.launch_pick_job(PickRequest::All { targets })
+    }
+
+    /// Авто-применение `best_strategy` из истории текущей сети при старте службы.
+    ///
+    /// Срабатывает только в режиме `auto` и `CoreState::Active` (см.
+    /// [`Orchestrator::startup_best_candidate`]): для целевых сервисов в истории
+    /// текущей сети есть валидный `best_strategy` из seed, не помеченный плохим.
+    /// Запускает фоновый подбор только этого кандидата через тот же механизм
+    /// `pick_job`/прогресса/отмены, что и `op_pick_strategy`; полный перебор не
+    /// запускается. Возвращает `None`, если кандидата нет или задача уже идёт.
+    pub fn auto_apply_startup_best(self: &Arc<Self>) -> Option<PickStrategyResult> {
+        let candidate = {
+            let core = lock_unpoisoned(&self.core);
+            core.orchestrator.startup_best_candidate()?
+        };
+        tracing::info!("авто-применение лучшей стратегии из истории текущей сети: «{candidate}»");
+        match self.launch_pick_job(PickRequest::SingleCandidate {
+            targets: Vec::new(),
+            candidate_id: candidate,
+        }) {
+            Ok(result) => Some(result),
+            Err(error) => {
+                tracing::warn!(
+                    "авто-применение стратегии при старте не запущено: {}",
+                    redact_text(&error.message)
+                );
+                None
+            }
+        }
+    }
+
+    fn launch_pick_job(
+        self: &Arc<Self>,
+        request: PickRequest,
+    ) -> Result<PickStrategyResult, ErrorBody> {
         let job_id = {
             let mut slot = lock_unpoisoned(&self.pick_job);
             if let Some(existing) = slot.as_deref() {
@@ -867,13 +958,27 @@ where
                         let mut on_progress = |update: PickProgressUpdate| {
                             shared.apply_pick_progress_update(&thread_job_id, update);
                         };
-                        core.orchestrator.pick_and_enable_strategy_with_progress(
-                            &targets,
-                            None,
-                            now,
-                            &shared.pick_cancel,
-                            &mut on_progress,
-                        )
+                        match &request {
+                            PickRequest::All { targets } => core
+                                .orchestrator
+                                .pick_and_enable_strategy_with_progress(
+                                    targets,
+                                    None,
+                                    now,
+                                    &shared.pick_cancel,
+                                    &mut on_progress,
+                                ),
+                            PickRequest::SingleCandidate {
+                                targets,
+                                candidate_id,
+                            } => core.orchestrator.apply_candidate_with_progress(
+                                targets,
+                                candidate_id,
+                                now,
+                                &shared.pick_cancel,
+                                &mut on_progress,
+                            ),
+                        }
                     };
                     shared.finish_mutation(&mut core, SystemTime::now(), PersistFlags::STATE);
                     outcome
@@ -1908,6 +2013,15 @@ pub fn run_daemon(
     );
 
     let seed = load_seed(&paths, &config);
+    // «Грязный старт»: добиваем осиротевшие процессы нашего winws2.exe (только
+    // точный ожидаемый путь движка); Job Object обычно уже убивает их при падении.
+    let leftover = cleanup_leftover_dpi_processes(&seed.engine_root);
+    if !leftover.is_empty() {
+        tracing::warn!(
+            "грязный старт: завершены оставшиеся процессы движка winws2.exe: {:?}",
+            leftover
+        );
+    }
     let engine = CoreDpiEngine::new(
         &seed.engine_root,
         &seed.engine_version,
@@ -1970,6 +2084,15 @@ pub fn run_daemon(
     };
     tracing::info!("IPC-сервер запущен: {}", options.pipe_name);
     let mut pipe_server = Some(pipe_server);
+
+    // Авто-режим: если в истории текущей сети есть рабочий best_strategy, применяем
+    // только его в фоновом потоке (прогресс/отмена как у ручного pick); иначе Direct.
+    if let Some(pick) = shared.auto_apply_startup_best() {
+        tracing::info!(
+            "авто-старт: запущен фоновый подбор лучшей стратегии из истории ({})",
+            pick.job_id
+        );
+    }
 
     let loop_shared = shared.clone();
     let loop_shutdown = shutdown.clone();
@@ -2119,5 +2242,31 @@ mod tests {
             Some("faceitclient.exe")
         );
         assert!(ANTICHEAT_PROCESSES.contains(&"esea.exe"));
+    }
+
+    #[test]
+    fn leftover_dpi_cleanup_is_scoped_to_expected_engine_path() {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let base = std::env::temp_dir().join(format!(
+            "perehod-dirty-start-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::SeqCst)
+        ));
+        let exe = dpi_engine_exe_path(&base);
+        assert_eq!(
+            exe.file_name().and_then(|name| name.to_str()),
+            Some("winws2.exe")
+        );
+        assert_eq!(
+            exe.parent().and_then(|path| path.file_name()),
+            Some(std::ffi::OsStr::new("bin"))
+        );
+        // Нет файла движка — перечисление не запускается, ничего не убивается.
+        assert!(cleanup_leftover_dpi_processes(&base).is_empty());
+        std::fs::create_dir_all(exe.parent().expect("bin dir")).expect("temp bin dir");
+        std::fs::write(&exe, b"").expect("dummy winws2.exe");
+        // Процессов с этим точным путём нет — список пуст, чужие не трогаются.
+        assert!(cleanup_leftover_dpi_processes(&base).is_empty());
+        let _ = std::fs::remove_dir_all(&base);
     }
 }
