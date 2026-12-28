@@ -1,10 +1,11 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
-//! Точка входа `perehod-ui.exe`: разбор аргументов и запуск окна eframe.
+//! Точка входа `perehod-ui.exe`: разбор аргументов, single instance и запуск окна.
 
 use perehod_ui::app::{PerehodApp, WINDOW_TITLE};
-use perehod_ui::cli::{help_text, parse_args, resolve_pipe_name, PIPE_NAME_ENV};
+use perehod_ui::cli::{help_text, parse_args, resolve_pipe_name, version_text, PIPE_NAME_ENV};
 use perehod_ui::ipc_client::IpcClientConfig;
+use perehod_ui::single_instance::acquire_or_signal;
 use perehod_ui::tray::{make_icon_rgba, TRAY_ICON_SIZE};
 use perehod_ui::view_model::StatusColor;
 
@@ -19,13 +20,25 @@ fn main() -> anyhow::Result<()> {
         }
     };
     if parsed.show_version {
-        println!("{} {}", env!("CARGO_PKG_NAME"), env!("CARGO_PKG_VERSION"));
+        println!("{}", version_text());
         return Ok(());
     }
     if parsed.show_help {
         println!("{}", help_text());
         return Ok(());
     }
+
+    // Единственный экземпляр: если UI уже запущен (в том числе свёрнут в трей),
+    // сигналим ему показать окно и выходим без второго окна и иконки.
+    let _instance = match acquire_or_signal() {
+        Ok(Some(guard)) => guard,
+        Ok(None) => return Ok(()),
+        Err(err) => {
+            return Err(anyhow::anyhow!(
+                "не удалось проверить единственный экземпляр UI: {err}"
+            ));
+        }
+    };
 
     let env_pipe = std::env::var(PIPE_NAME_ENV).ok();
     let pipe_name = resolve_pipe_name(parsed.pipe_name.as_deref(), env_pipe.as_deref());
@@ -42,8 +55,8 @@ fn main() -> anyhow::Result<()> {
     let options = eframe::NativeOptions {
         viewport: eframe::egui::ViewportBuilder::default()
             .with_title(WINDOW_TITLE)
-            .with_inner_size([900.0, 640.0])
-            .with_min_inner_size([720.0, 480.0])
+            .with_inner_size([1060.0, 720.0])
+            .with_min_inner_size([880.0, 580.0])
             .with_icon(icon),
         ..Default::default()
     };

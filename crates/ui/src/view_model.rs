@@ -11,6 +11,13 @@ use perehod_common::{
 
 use crate::model::{ConnectionState, LogEntry};
 
+/// Авторская подпись приложения (используется в интерфейсе, окне и `--version`).
+pub const AUTHOR_CREDIT: &str = "by Lirege";
+/// Название продукта для заголовков и блока «О программе».
+pub const PRODUCT_NAME: &str = "Perehod — Переход";
+/// Версия UI-приложения (из `Cargo.toml`).
+pub const UI_VERSION: &str = env!("CARGO_PKG_VERSION");
+
 /// Смысловой цвет статуса (зелёный/жёлтый/серый/красный).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum StatusColor {
@@ -28,10 +35,10 @@ impl StatusColor {
     /// RGB-цвет для egui и программной отрисовки иконки трея.
     pub fn rgb(self) -> [u8; 3] {
         match self {
-            Self::Green => [88, 204, 130],
-            Self::Yellow => [245, 190, 70],
-            Self::Gray => [150, 155, 160],
-            Self::Red => [240, 90, 90],
+            Self::Green => [34, 197, 94],
+            Self::Yellow => [245, 158, 11],
+            Self::Gray => [100, 116, 139],
+            Self::Red => [239, 68, 68],
         }
     }
 
@@ -200,8 +207,237 @@ pub fn service_title(id: &str) -> String {
         "gosuslugi" => "Госуслуги".to_owned(),
         "steam" => "Steam".to_owned(),
         "telegram" => "Telegram".to_owned(),
+        "instagram" => "Instagram".to_owned(),
+        "facebook" => "Facebook".to_owned(),
+        "whatsapp" => "WhatsApp".to_owned(),
+        "x" => "X (Twitter)".to_owned(),
+        "spotify" => "Spotify".to_owned(),
+        "twitch" => "Twitch".to_owned(),
+        "openai" => "ChatGPT / OpenAI".to_owned(),
+        "anthropic" => "Claude / Anthropic".to_owned(),
+        "linkedin" => "LinkedIn".to_owned(),
+        "reddit" => "Reddit".to_owned(),
+        "proton" => "Proton".to_owned(),
         other => other.to_owned(),
     }
+}
+
+/// Группа сервиса на экране «Сервисы».
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ServiceGroup {
+    /// Основные сервисы, для которых Perehod подбирает обход (YouTube, Discord).
+    Main,
+    /// Контрольные сервисы: всегда идут напрямую и проверяются при любой стратегии.
+    Control,
+    /// Остальной каталог (по умолчанию выключен).
+    Catalog,
+}
+
+/// Группа сервиса по его идентификатору.
+pub fn service_group(id: &str) -> ServiceGroup {
+    match id {
+        "youtube" | "discord" => ServiceGroup::Main,
+        "opencode" | "github" | "yandex" | "gosuslugi" | "steam" => ServiceGroup::Control,
+        _ => ServiceGroup::Catalog,
+    }
+}
+
+/// Русский заголовок группы сервисов.
+pub fn service_group_title(group: ServiceGroup) -> &'static str {
+    match group {
+        ServiceGroup::Main => "Основные",
+        ServiceGroup::Control => "Контрольные",
+        ServiceGroup::Catalog => "Каталог",
+    }
+}
+
+/// Короткое пояснение группы сервисов для экрана «Сервисы».
+pub fn service_group_hint(group: ServiceGroup) -> &'static str {
+    match group {
+        ServiceGroup::Main => "Сайты и приложения, для которых Perehod подбирает обход.",
+        ServiceGroup::Control => {
+            "Всегда идут напрямую и проверяются при любой стратегии — подтверждают, что обычный интернет работает."
+        }
+        ServiceGroup::Catalog => {
+            "Дополнительные сервисы — включайте только те, что действительно блокируются."
+        }
+    }
+}
+
+/// Крупный заголовок состояния для hero-карточки и шапки экрана.
+pub fn hero_title(connection: &ConnectionState, snapshot: Option<&GetStateResult>) -> String {
+    match connection {
+        ConnectionState::Connecting => "Подключение к службе…".to_owned(),
+        ConnectionState::Disconnected { .. } => "Служба недоступна".to_owned(),
+        ConnectionState::Connected => match snapshot {
+            None => "Ожидание данных…".to_owned(),
+            Some(snapshot) => match &snapshot.core_state {
+                CoreState::Active => "Защита активна".to_owned(),
+                CoreState::Paused { .. } => "Пауза".to_owned(),
+                CoreState::SafeMode => "Безопасный режим".to_owned(),
+                CoreState::Off => {
+                    if snapshot.mode == Mode::Off {
+                        "Выключено".to_owned()
+                    } else {
+                        "Только напрямую".to_owned()
+                    }
+                }
+            },
+        },
+    }
+}
+
+/// Короткая подпись статуса для pill в шапке экрана.
+pub fn header_status_label(
+    connection: &ConnectionState,
+    snapshot: Option<&GetStateResult>,
+) -> String {
+    match connection {
+        ConnectionState::Connecting => "Подключение…".to_owned(),
+        ConnectionState::Disconnected { .. } => "Служба недоступна".to_owned(),
+        ConnectionState::Connected => match snapshot {
+            None => "Ожидание данных…".to_owned(),
+            Some(snapshot) => match &snapshot.core_state {
+                CoreState::Active => "Защита активна".to_owned(),
+                CoreState::Paused { .. } => "Пауза".to_owned(),
+                CoreState::SafeMode => "Безопасный режим".to_owned(),
+                CoreState::Off => {
+                    if snapshot.mode == Mode::Off {
+                        "Выключено".to_owned()
+                    } else {
+                        "Только напрямую".to_owned()
+                    }
+                }
+            },
+        },
+    }
+}
+
+/// Пояснение под крупным заголовком: что сейчас происходит с трафиком.
+pub fn hero_subtitle(connection: &ConnectionState, snapshot: Option<&GetStateResult>) -> String {
+    match connection {
+        ConnectionState::Connecting => {
+            "Устанавливаем связь со службой perehod-daemon…".to_owned()
+        }
+        ConnectionState::Disconnected { .. } => {
+            "Служба не отвечает, поэтому обход сейчас не работает. Обычный интернет при этом доступен."
+                .to_owned()
+        }
+        ConnectionState::Connected => match snapshot {
+            None => "Получаем состояние от службы…".to_owned(),
+            Some(snapshot) => match &snapshot.core_state {
+                CoreState::Active => {
+                    if health_is_green(&snapshot.health) {
+                        "Трафик защищён: DPI-обход и VPN-фолбэк работают автоматически.".to_owned()
+                    } else {
+                        "Обход включён, но последняя проверка нашла проблему — попробуйте подобрать стратегию заново."
+                            .to_owned()
+                    }
+                }
+                CoreState::Paused { until, .. } => format!(
+                    "Обход временно приостановлен до {} — интернет работает напрямую.",
+                    format_rfc3339_time(until)
+                ),
+                CoreState::SafeMode => {
+                    "Обход остановлен из-за сбоя, интернет работает напрямую. Загляните в «Диагностику»."
+                        .to_owned()
+                }
+                CoreState::Off => {
+                    if snapshot.mode == Mode::Off {
+                        "Обход выключен — весь трафик идёт напрямую. Включите «Авто» или нажмите «Подобрать и включить»."
+                            .to_owned()
+                    } else {
+                        "Весь трафик идёт напрямую, без обхода. Нажмите «Подобрать и включить», чтобы включить защиту."
+                            .to_owned()
+                    }
+                }
+            },
+        },
+    }
+}
+
+/// Короткое пояснение режима работы для метрики/подписи.
+pub fn mode_description(mode: Mode) -> &'static str {
+    match mode {
+        Mode::Auto => "DPI + VPN-фолбэк",
+        Mode::Dpi => "только DPI, без VPN",
+        Mode::Off => "без обхода",
+    }
+}
+
+/// Короткий заголовок здоровья для метрики.
+pub fn health_headline(health: &HealthSummary) -> String {
+    if health.healthy {
+        "В норме".to_owned()
+    } else if health.last_check_at.is_none() && health.last_failure.is_none() {
+        "Нет проверок".to_owned()
+    } else {
+        "Есть сбой".to_owned()
+    }
+}
+
+/// Подробность здоровья: последний сбой и время проверки.
+pub fn health_detail(health: &HealthSummary) -> String {
+    let mut parts = Vec::new();
+    if let Some(class) = health.last_failure {
+        parts.push(format!("сбой: {}", probe_class_label(class)));
+    }
+    if let Some(at) = health.last_check_at.as_deref() {
+        let time = format_rfc3339_time(at);
+        if time != "—" {
+            parts.push(format!("проверка {time}"));
+        }
+    }
+    if parts.is_empty() {
+        "Проверок ещё не было".to_owned()
+    } else {
+        parts.join(" · ")
+    }
+}
+
+/// Активная стратегия/маршрут для метрики на экране «Статус».
+pub fn active_strategy_label(snapshot: &GetStateResult) -> String {
+    for service in snapshot.services.iter().filter(|service| service.enabled) {
+        match &service.runtime {
+            ServiceRuntime::Dpi { strategy_id } if !strategy_id.trim().is_empty() => {
+                return format!("DPI · {}", strategy_id.trim());
+            }
+            ServiceRuntime::Proxy { group } if !group.trim().is_empty() => {
+                return format!("VPN · {}", group.trim());
+            }
+            _ => {}
+        }
+    }
+    let any_enabled = snapshot.services.iter().any(|service| service.enabled);
+    if any_enabled {
+        "Напрямую".to_owned()
+    } else if snapshot.services.is_empty() {
+        "—".to_owned()
+    } else {
+        "Нет активных".to_owned()
+    }
+}
+
+/// Подпись к метрике стратегии: сколько сервисов включено.
+pub fn active_services_hint(snapshot: &GetStateResult) -> String {
+    if snapshot.services.is_empty() {
+        return "нет данных о сервисах".to_owned();
+    }
+    let enabled = snapshot
+        .services
+        .iter()
+        .filter(|service| service.enabled)
+        .count();
+    format!("включено {enabled} из {}", snapshot.services.len())
+}
+
+/// Все ли включённые сервисы идут напрямую (или включённых нет).
+pub fn all_routes_direct(snapshot: &GetStateResult) -> bool {
+    snapshot
+        .services
+        .iter()
+        .filter(|service| service.enabled)
+        .all(|service| matches!(service.runtime, ServiceRuntime::Direct))
 }
 
 /// Подпись runtime-состояния сервиса.
@@ -571,6 +807,87 @@ pub fn engine_status_lines(status: &EngineStatus) -> Vec<String> {
         engine_line("VPN (sing-box)", status.proxy.as_ref()),
         engine_line("Telegram (tg-ws-proxy)", status.telegram.as_ref()),
     ]
+}
+
+/// Цвет индикатора движка для экрана «Диагностика».
+pub fn engine_color(status: Option<&EngineProcessStatus>) -> StatusColor {
+    match status {
+        Some(status) if status.running => StatusColor::Green,
+        Some(status)
+            if status
+                .detail
+                .as_deref()
+                .is_some_and(|detail| !detail.trim().is_empty()) =>
+        {
+            StatusColor::Yellow
+        }
+        _ => StatusColor::Gray,
+    }
+}
+
+fn engine_detail(status: Option<&EngineProcessStatus>) -> String {
+    let Some(status) = status else {
+        return "нет данных".to_owned();
+    };
+    let mut parts = Vec::new();
+    parts.push(if status.running {
+        "работает".to_owned()
+    } else {
+        "не запущен".to_owned()
+    });
+    if let Some(pid) = status.pid {
+        if status.running {
+            parts.push(format!("PID {pid}"));
+        }
+    }
+    if let Some(version) = status.version.as_deref().filter(|v| !v.trim().is_empty()) {
+        parts.push(format!("версия {version}"));
+    }
+    if let Some(detail) = status.detail.as_deref().filter(|d| !d.trim().is_empty()) {
+        parts.push(detail.to_owned());
+    }
+    parts.join(" · ")
+}
+
+/// Строки движков для диагностики: `(название, описание, цвет индикатора)`.
+pub fn engine_status_entries(status: &EngineStatus) -> Vec<(String, String, StatusColor)> {
+    vec![
+        (
+            "DPI (winws2)".to_owned(),
+            engine_detail(status.dpi.as_ref()),
+            engine_color(status.dpi.as_ref()),
+        ),
+        (
+            "VPN (sing-box)".to_owned(),
+            engine_detail(status.proxy.as_ref()),
+            engine_color(status.proxy.as_ref()),
+        ),
+        (
+            "Telegram (tg-ws-proxy)".to_owned(),
+            engine_detail(status.telegram.as_ref()),
+            engine_color(status.telegram.as_ref()),
+        ),
+    ]
+}
+
+/// Понятная подсказка пользователю при сбое Telegram-моста.
+///
+/// Если движок не установлен (`reason` содержит «не установлен»), возвращает
+/// инструкцию по установке через `install.cmd` или `perehod-daemon`.
+pub fn telegram_failure_help(reason: &str) -> String {
+    let lower = reason.to_lowercase();
+    if lower.contains("не установлен") || lower.contains("not installed") {
+        "Запустите install.cmd при наличии интернета или команду perehod-daemon --install-engines --only tg-ws-proxy."
+            .to_owned()
+    } else if lower.contains("порт") || lower.contains("port") || lower.contains("занят") {
+        "Похоже, порт уже занят другой программой. Закройте её или перезапустите службу и попробуйте снова."
+            .to_owned()
+    } else if lower.contains("не запущен") || lower.contains("failed") {
+        "Проверьте, что файлы движка на месте, и попробуйте подключить мост ещё раз.".to_owned()
+    } else {
+        "Попробуйте отключить и снова подключить мост. Если ошибка повторится, загляните в «Диагностику»."
+            .to_owned()
+    }
 }
 
 #[cfg(test)]
@@ -1178,5 +1495,150 @@ mod tests {
                 "Telegram (tg-ws-proxy): нет данных".to_owned(),
             ]
         );
+
+        let entries = engine_status_entries(&status);
+        assert_eq!(entries.len(), 3);
+        assert_eq!(entries[0].0, "DPI (winws2)");
+        assert_eq!(entries[0].1, "работает · PID 1234 · версия 2.0.0");
+        assert_eq!(entries[0].2, StatusColor::Green);
+        assert_eq!(entries[1].1, "не запущен · не установлен");
+        assert_eq!(entries[1].2, StatusColor::Yellow);
+        assert_eq!(entries[2].1, "нет данных");
+        assert_eq!(entries[2].2, StatusColor::Gray);
+    }
+
+    #[test]
+    fn author_credit_and_product_constants() {
+        assert_eq!(AUTHOR_CREDIT, "by Lirege");
+        assert_eq!(PRODUCT_NAME, "Perehod — Переход");
+        assert_eq!(UI_VERSION, env!("CARGO_PKG_VERSION"));
+    }
+
+    #[test]
+    fn service_groups_titles_and_extra_names() {
+        assert_eq!(service_group("youtube"), ServiceGroup::Main);
+        assert_eq!(service_group("discord"), ServiceGroup::Main);
+        assert_eq!(service_group("github"), ServiceGroup::Control);
+        assert_eq!(service_group("gosuslugi"), ServiceGroup::Control);
+        assert_eq!(service_group("instagram"), ServiceGroup::Catalog);
+        assert_eq!(service_group("unknown"), ServiceGroup::Catalog);
+
+        assert_eq!(service_group_title(ServiceGroup::Main), "Основные");
+        assert_eq!(service_group_title(ServiceGroup::Control), "Контрольные");
+        assert_eq!(service_group_title(ServiceGroup::Catalog), "Каталог");
+        assert!(service_group_hint(ServiceGroup::Control).contains("напрямую"));
+
+        assert_eq!(service_title("instagram"), "Instagram");
+        assert_eq!(service_title("openai"), "ChatGPT / OpenAI");
+        assert_eq!(service_title("x"), "X (Twitter)");
+        assert_eq!(service_title("proton"), "Proton");
+    }
+
+    #[test]
+    fn hero_titles_subtitles_and_headers() {
+        let connected = ConnectionState::Connected;
+        let active = sample_snapshot(CoreState::Active, true);
+        assert_eq!(hero_title(&connected, Some(&active)), "Защита активна");
+        assert_eq!(
+            header_status_label(&connected, Some(&active)),
+            "Защита активна"
+        );
+        assert!(hero_subtitle(&connected, Some(&active)).contains("защищён"));
+
+        let inactive = sample_snapshot(CoreState::Off, true);
+        assert_eq!(hero_title(&connected, Some(&inactive)), "Только напрямую");
+        assert!(hero_subtitle(&connected, Some(&inactive)).contains("напрямую"));
+
+        let mut mode_off = sample_snapshot(CoreState::Off, true);
+        mode_off.mode = Mode::Off;
+        assert_eq!(hero_title(&connected, Some(&mode_off)), "Выключено");
+
+        let paused = sample_snapshot(
+            CoreState::Paused {
+                until: "2026-12-27T12:00:00Z".to_owned(),
+                reason: "user".to_owned(),
+            },
+            true,
+        );
+        assert_eq!(hero_title(&connected, Some(&paused)), "Пауза");
+        assert!(hero_subtitle(&connected, Some(&paused)).contains("12:00:00"));
+
+        let safe = sample_snapshot(CoreState::SafeMode, false);
+        assert_eq!(hero_title(&connected, Some(&safe)), "Безопасный режим");
+        assert!(hero_subtitle(&connected, Some(&safe)).contains("сбоя"));
+
+        let unhealthy_active = sample_snapshot(CoreState::Active, false);
+        assert!(hero_subtitle(&connected, Some(&unhealthy_active)).contains("проблему"));
+
+        let disconnected = ConnectionState::Disconnected {
+            reason: "нет".to_owned(),
+        };
+        assert_eq!(hero_title(&disconnected, None), "Служба недоступна");
+        assert_eq!(
+            header_status_label(&disconnected, None),
+            "Служба недоступна"
+        );
+        assert_eq!(
+            header_status_label(&ConnectionState::Connecting, None),
+            "Подключение…"
+        );
+        assert_eq!(hero_title(&connected, None), "Ожидание данных…");
+
+        assert_eq!(mode_description(Mode::Auto), "DPI + VPN-фолбэк");
+        assert_eq!(mode_description(Mode::Dpi), "только DPI, без VPN");
+        assert_eq!(mode_description(Mode::Off), "без обхода");
+    }
+
+    #[test]
+    fn health_and_strategy_metrics() {
+        let no_checks = HealthSummary::default();
+        assert_eq!(health_headline(&no_checks), "Нет проверок");
+        assert_eq!(health_detail(&no_checks), "Проверок ещё не было");
+
+        let healthy = HealthSummary {
+            healthy: true,
+            last_check_at: Some("2026-12-27T10:00:00Z".to_owned()),
+            last_failure: None,
+        };
+        assert_eq!(health_headline(&healthy), "В норме");
+        assert_eq!(health_detail(&healthy), "проверка 10:00:00");
+
+        let failing = HealthSummary {
+            healthy: false,
+            last_check_at: Some("2026-12-27T10:00:00Z".to_owned()),
+            last_failure: Some(ProbeClass::Timeout),
+        };
+        assert_eq!(health_headline(&failing), "Есть сбой");
+        assert_eq!(health_detail(&failing), "сбой: таймаут · проверка 10:00:00");
+
+        let snapshot = sample_snapshot(CoreState::Active, true);
+        assert_eq!(active_strategy_label(&snapshot), "DPI · general");
+        assert_eq!(active_services_hint(&snapshot), "включено 2 из 3");
+        assert!(!all_routes_direct(&snapshot));
+
+        let mut direct = sample_snapshot(CoreState::Active, true);
+        for service in &mut direct.services {
+            if service.id == "discord" {
+                service.runtime = ServiceRuntime::Direct;
+            }
+        }
+        direct.services.retain(|service| service.id != "youtube");
+        assert_eq!(active_strategy_label(&direct), "Напрямую");
+        assert!(all_routes_direct(&direct));
+
+        direct.services.clear();
+        assert_eq!(active_strategy_label(&direct), "—");
+        assert_eq!(active_services_hint(&direct), "нет данных о сервисах");
+    }
+
+    #[test]
+    fn telegram_failure_help_messages() {
+        let install = telegram_failure_help("tg-ws-proxy не установлен");
+        assert!(install.contains("install.cmd"));
+        assert!(install.contains("--only tg-ws-proxy"));
+        let port = telegram_failure_help("port 1443 busy");
+        assert!(port.contains("порт"));
+        let default = telegram_failure_help("unknown error");
+        assert!(default.contains("Диагностику"));
     }
 }

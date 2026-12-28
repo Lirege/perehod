@@ -6,6 +6,8 @@
 
 use perehod_common::PIPE_NAME;
 
+use crate::view_model::AUTHOR_CREDIT;
+
 /// Имя переменной окружения для переопределения pipe.
 pub const PIPE_NAME_ENV: &str = "PEREHOD_PIPE_NAME";
 
@@ -93,10 +95,20 @@ pub fn resolve_pipe_name(cli_pipe_name: Option<&str>, env_pipe_name: Option<&str
     PIPE_NAME.to_owned()
 }
 
+/// Текст вывода `--version`: `perehod-ui 0.1.0 (by Lirege)`.
+pub fn version_text() -> String {
+    format!(
+        "{} {} ({})",
+        env!("CARGO_PKG_NAME"),
+        env!("CARGO_PKG_VERSION"),
+        AUTHOR_CREDIT
+    )
+}
+
 /// Текст справки `--help`.
 pub fn help_text() -> String {
     format!(
-        "Perehod UI {}\n\
+        "Perehod UI {} ({})\n\
          Использование: perehod-ui [--pipe-name <name>] [--version] [--help]\n\
          \n\
          Опции:\n\
@@ -104,7 +116,8 @@ pub fn help_text() -> String {
          \x20                     также задаётся переменной окружения {PIPE_NAME_ENV})\n\
          \x20 --version, -V      показать версию и выйти\n\
          \x20 --help, -h         показать эту справку и выйти",
-        env!("CARGO_PKG_VERSION")
+        env!("CARGO_PKG_VERSION"),
+        AUTHOR_CREDIT
     )
 }
 
@@ -162,5 +175,22 @@ mod tests {
         assert!(help.contains("--pipe-name"));
         assert!(help.contains(PIPE_NAME_ENV));
         assert!(help.contains(PIPE_NAME));
+    }
+
+    #[test]
+    fn version_and_help_include_author_credit() {
+        let version = version_text();
+        assert!(version.starts_with("perehod-ui "));
+        assert!(version.contains(env!("CARGO_PKG_VERSION")));
+        assert!(version.contains(AUTHOR_CREDIT));
+        assert_eq!(
+            version,
+            format!(
+                "perehod-ui {} ({})",
+                env!("CARGO_PKG_VERSION"),
+                AUTHOR_CREDIT
+            )
+        );
+        assert!(help_text().contains(AUTHOR_CREDIT));
     }
 }

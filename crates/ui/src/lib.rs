@@ -3,6 +3,8 @@
 //! - [`model`] — [`model::UiModel`]: модель состояния, обновляемая из событий IPC;
 //! - [`ipc_client`] — фоновый IPC-клиент named pipe (`hello`/`subscribe`/команды);
 //! - [`view_model`] — чистые преобразования состояния в русские подписи и цвета;
+//! - [`theme`] — тёмная палитра и переиспользуемые элементы интерфейса;
+//! - [`single_instance`] — единственный экземпляр UI и показ существующего окна;
 //! - [`tray`] — иконка и меню системного трея (`tray-icon`);
 //! - [`app`] — окно eframe и экраны (Статус/Сервисы/Telegram/Диагностика/Настройки);
 //! - [`cli`] — разбор аргументов (`--pipe-name`, `--version`, `--help`).
@@ -15,5 +17,7 @@ pub mod app;
 pub mod cli;
 pub mod ipc_client;
 pub mod model;
+pub mod single_instance;
+pub mod theme;
 pub mod tray;
 pub mod view_model;
