@@ -568,6 +568,87 @@ pub fn descendant_pids(root_pid: u32) -> Result<Vec<u32>, ProcessError> {
     Ok(descendants_from_entries(&entries, root_pid))
 }
 
+/// Возвращает PID процессов, чей полный путь к исполняемому файлу совпадает с
+/// `exe_path` (без учёта регистра; префикс `\\?\` игнорируется).
+///
+/// Нужен для очистки осиротевших процессов движка (например, дочернего процесса
+/// `tg-ws-proxy` от PyInstaller) после аварийного завершения службы.
+pub fn pids_for_executable(exe_path: &Path) -> Result<Vec<u32>, ProcessError> {
+    use windows::Win32::Foundation::CloseHandle;
+    use windows::Win32::System::Diagnostics::ToolHelp::{
+        CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W,
+        TH32CS_SNAPPROCESS,
+    };
+    use windows::Win32::System::Threading::{QueryFullProcessImageNameW, PROCESS_NAME_WIN32};
+
+    fn normalize(path: &str) -> String {
+        path.trim_start_matches(r"\\?\")
+            .replace('/', "\\")
+            .to_lowercase()
+    }
+
+    let target_raw = exe_path.to_string_lossy();
+    if target_raw.trim().is_empty() {
+        return Err(ProcessError::InvalidArgument("пустой путь к exe"));
+    }
+    let target = normalize(&target_raw);
+
+    // SAFETY: snapshot — валидный handle снимка (закрывается CloseHandle);
+    // PROCESSENTRY32W инициализирован с dwSize, Process32FirstW/NextW заполняют
+    // его только при успехе; PID читаются из заполненной записи. Каждый процесс
+    // открывается с минимальным правом на запрос пути; handle закрывается OwnedHandle.
+    let mut result = Vec::new();
+    unsafe {
+        let snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0).map_err(|error| {
+            ProcessError::Enumeration {
+                code: error.code().0 as u32,
+            }
+        })?;
+        let mut entry = PROCESSENTRY32W {
+            dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32,
+            ..Default::default()
+        };
+        let mut pids: Vec<u32> = Vec::new();
+        if Process32FirstW(snapshot, &mut entry).is_ok() {
+            loop {
+                if entry.th32ProcessID != 0 && entry.th32ProcessID != 4 {
+                    pids.push(entry.th32ProcessID);
+                }
+                if Process32NextW(snapshot, &mut entry).is_err() {
+                    break;
+                }
+            }
+        }
+        let _ = CloseHandle(snapshot);
+        for pid in pids {
+            let Ok(raw) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) else {
+                continue;
+            };
+            let Some(handle) = owned_from_handle(raw) else {
+                continue;
+            };
+            let mut buffer = [0u16; 1024];
+            let mut len = buffer.len() as u32;
+            if QueryFullProcessImageNameW(
+                handle_of(&handle),
+                PROCESS_NAME_WIN32,
+                PWSTR(buffer.as_mut_ptr()),
+                &mut len,
+            )
+            .is_ok()
+            {
+                let text = String::from_utf16_lossy(&buffer[..len as usize]);
+                if normalize(&text) == target {
+                    result.push(pid);
+                }
+            }
+        }
+    }
+    result.sort_unstable();
+    result.dedup();
+    Ok(result)
+}
+
 /// Обходит дерево процессов по таблице `(pid, parent_pid)` и возвращает потомков
 /// `root_pid` в порядке от листьев к корню (без защиты от циклов через visited).
 fn descendants_from_entries(entries: &[(u32, u32)], root_pid: u32) -> Vec<u32> {
@@ -1159,6 +1240,20 @@ mod tests {
         assert!(descendant_pids(0).is_err());
         // Для текущего процесса вызов не падает (потомков может не быть).
         assert!(descendant_pids(std::process::id()).is_ok());
+    }
+
+    #[test]
+    fn pids_for_executable_finds_current_process() {
+        let exe = std::env::current_exe().expect("current_exe");
+        let pids = pids_for_executable(&exe).expect("pids");
+        assert!(
+            pids.contains(&std::process::id()),
+            "текущий PID {} не найден среди {pids:?} для {exe:?}",
+            std::process::id()
+        );
+        let missing = exe.with_file_name("perehod-no-such-exe.exe");
+        assert!(pids_for_executable(&missing).expect("pids").is_empty());
+        assert!(pids_for_executable(Path::new("")).is_err());
     }
 
     fn system32_exe(name: &str) -> PathBuf {

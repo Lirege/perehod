@@ -363,6 +363,40 @@ impl TelegramRuntime {
         }
     }
 
+    /// Завершает осиротевшие процессы `tg-ws-proxy` из нашего пользовательского
+    /// каталога данных (например, после аварийной остановки службы или падения
+    /// bootloader'а PyInstaller, оставившего дочерний процесс-слушатель).
+    ///
+    /// Безопасно: завершаются только процессы, чей полный путь к exe совпадает с
+    /// копией моста в `data_dir`; чужие процессы не затрагиваются.
+    fn cleanup_stale_bridge(data_dir: &std::path::Path) {
+        if data_dir.as_os_str().is_empty() {
+            return;
+        }
+        let exe = data_dir.join(TG_WS_PROXY_EXE);
+        match perehod_win::process::pids_for_executable(&exe) {
+            Ok(pids) if !pids.is_empty() => {
+                tracing::warn!(
+                    "Telegram-мост: найдены оставшиеся процессы прошлого запуска ({:?}), завершаю",
+                    pids
+                );
+                for pid in pids {
+                    if let Err(error) = perehod_win::process::kill_pid(pid) {
+                        tracing::warn!(
+                            "Telegram-мост: не удалось завершить оставшийся процесс {pid}: {error}"
+                        );
+                    }
+                }
+            }
+            Ok(_) => {}
+            Err(error) => {
+                tracing::debug!(
+                    "Telegram-мост: не удалось проверить оставшиеся процессы моста: {error}"
+                );
+            }
+        }
+    }
+
     fn start_locked(inner: &mut TelegramInner) -> Result<(), TelegramError> {
         Self::refresh_service_data_dir(inner);
         // Предпроверка до создания секрета: без установленного движка
@@ -374,6 +408,8 @@ impl TelegramRuntime {
             Ok(secret) => secret,
             Err(error) => return Err(Self::fail_start(inner, error)),
         };
+        // Убираем возможные хвосты прошлого запуска до проверки/занятия порта.
+        Self::cleanup_stale_bridge(inner.adapter.data_dir());
         inner.state = TelegramBridgeState::Starting;
         match inner.adapter.start(secret) {
             Ok(running) => {
@@ -437,6 +473,9 @@ impl TelegramAdmin for TelegramRuntime {
         inner.next_retry = None;
         match inner.adapter.stop() {
             Ok(()) => {
+                // Добиваем возможные оставшиеся процессы (например, если адаптер
+                // не отслеживал процесс после PortBusy/прошлого сбоя).
+                Self::cleanup_stale_bridge(inner.adapter.data_dir());
                 inner.state = TelegramBridgeState::Stopped;
                 inner.restart_attempts = 0;
                 tracing::info!("Telegram-мост остановлен");

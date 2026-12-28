@@ -1317,6 +1317,16 @@ where
     /// Перед захватом мьютекса ядра отменяет идущий подбор стратегии.
     pub fn shutdown(&self) {
         self.pick_cancel.store(true, Ordering::SeqCst);
+        // Останавливаем Telegram-мост до выхода службы: иначе процесс
+        // TgWsProxy_windows.exe переживает перезапуск службы и занимает порт 1443.
+        if let Some(admin) = &self.telegram_admin {
+            if let Err(error) = admin.disconnect() {
+                tracing::warn!(
+                    "не удалось остановить Telegram-мост при выходе: {}",
+                    redact_text(&error.to_string())
+                );
+            }
+        }
         let now = SystemTime::now();
         let mut core = lock_unpoisoned(&self.core);
         core.orchestrator.stop_all();
