@@ -6,15 +6,18 @@
     Что делает скрипт:
       1. Если запущен не от администратора — сам перезапускается через UAC
          (PowerShell «Запуск от имени администратора») и продолжает установку.
-      2. Создаёт C:\ProgramData\Perehod и подкаталоги (ACL: SYSTEM + Administrators).
-      3. Копирует seed (services.json, engines.json, profiles\*.json) и бинарники
-         (perehod-daemon.exe, perehod-ui.exe, perehod-ctl.exe).
-      4. Регистрирует/обновляет службу perehod-daemon (автозапуск, восстановление).
-      5. Движки: если уже установлены — пропускает; иначе берёт из локального
+      2. Останавливает службу perehod-daemon (если установлена и запущена, ждёт
+         остановки) и завершает все процессы perehod-ui, чтобы заменить занятые файлы.
+      3. Создаёт C:\ProgramData\Perehod и подкаталоги (ACL: SYSTEM + Administrators;
+         обычным пользователям — только traverse корня и чтение+выполнение bin\*.exe).
+      4. Копирует seed (services.json, engines.json, profiles\*.json) и бинарники
+         (perehod-daemon.exe, perehod-ui.exe, perehod-ctl.exe) с повтором при занятости файлов.
+      5. Регистрирует/обновляет службу perehod-daemon (автозапуск, восстановление).
+      6. Движки: если уже установлены — пропускает; иначе берёт из локального
          оффлайн-кэша (zapret 2.0.0, sing-box 1.14.11, wintun 0.14.1), а если кэша
          нет — скачивает по pinned URL с проверкой SHA-256. tg-ws-proxy ставится
          из интернета (если недоступен — предупреждение, DPI продолжает работать).
-      6. Запускает службу и открывает UI (если не указан -NoUi).
+      7. Запускает службу и открывает UI из установленного каталога (если не указан -NoUi).
 
 .PARAMETER BinDir
     Каталог с бинарниками (по умолчанию ищет target\release, target\debug, bin\).
@@ -81,7 +84,7 @@ if (-not (Test-IsAdmin) -and -not $NoElevate) {
         if ($key -eq 'NoElevate') { continue }
         $value = $PSBoundParameters[$key]
         if ($value -is [switch]) {
-            if ($value.IsPresent) { $forward += "-$key"; if ($key -eq 'Pause') { $forward += '-NoElevate' } }
+            if ($value.IsPresent) { $forward += "-$key" }
         } else {
             $forward += "-$key"
             $forward += (Quote-Arg ([string]$value))
@@ -103,6 +106,108 @@ if (-not (Test-IsAdmin) -and -not $NoElevate) {
 if (-not (Test-IsAdmin)) {
     Write-Host 'Ошибка: нужны права администратора.' -ForegroundColor Red
     exit 1
+}
+
+function Copy-FileWithRetry {
+    param(
+        [Parameter(Mandatory = $true)][string]$Source,
+        [Parameter(Mandatory = $true)][string]$Destination,
+        [int]$Attempts = 8,
+        [int]$DelayMilliseconds = 500
+    )
+    $srcPath = [IO.Path]::GetFullPath($Source)
+    $dstPath = [IO.Path]::GetFullPath($Destination)
+    if ($srcPath -ieq $dstPath) { return }
+    $lastError = $null
+    for ($attempt = 1; $attempt -le $Attempts; $attempt++) {
+        try {
+            Copy-Item -LiteralPath $srcPath -Destination $dstPath -Force -ErrorAction Stop
+            return
+        }
+        catch {
+            $lastError = $_
+            if ($attempt -lt $Attempts) {
+                Start-Sleep -Milliseconds $DelayMilliseconds
+            }
+        }
+    }
+    throw "Не удалось скопировать ${srcPath} -> ${dstPath}: $($lastError.Exception.Message)"
+}
+
+function Stop-PerehodServiceIfNeeded {
+    param([Parameter(Mandatory = $true)][string]$Name)
+
+    $svc = Get-Service -Name $Name -ErrorAction SilentlyContinue
+    if ($null -eq $svc) {
+        Write-Host "  Служба $Name не установлена (первая установка)."
+        return
+    }
+    $svc.Refresh()
+    if ($svc.Status -eq 'Stopped') {
+        Write-Host "  Служба $Name уже остановлена."
+        return
+    }
+    Write-Host ("  Останавливаю службу {0} (состояние: {1})…" -f $Name, $svc.Status)
+    try {
+        Stop-Service -Name $Name -Force -ErrorAction SilentlyContinue
+    }
+    catch { }
+    $deadline = (Get-Date).AddSeconds(20)
+    while ((Get-Date) -lt $deadline) {
+        $svc.Refresh()
+        if ($svc.Status -eq 'Stopped') { break }
+        Start-Sleep -Milliseconds 250
+    }
+    if ($svc.Status -ne 'Stopped') {
+        Write-Host '  Stop-Service не завершился за 20 с, пробую sc.exe stop…' -ForegroundColor Yellow
+        & sc.exe stop $Name | Out-Null
+        $deadline = (Get-Date).AddSeconds(15)
+        while ((Get-Date) -lt $deadline) {
+            $svc.Refresh()
+            if ($svc.Status -eq 'Stopped') { break }
+            Start-Sleep -Milliseconds 250
+        }
+    }
+    if ($svc.Status -ne 'Stopped') {
+        $svcInfo = Get-CimInstance Win32_Service -Filter "Name='$Name'" -ErrorAction SilentlyContinue
+        if ($null -ne $svcInfo -and $svcInfo.ProcessId -gt 0) {
+            Write-Host ("  Служба не остановилась штатно, завершаю процесс perehod-daemon (PID {0})…" -f $svcInfo.ProcessId) -ForegroundColor Yellow
+            Stop-Process -Id $svcInfo.ProcessId -Force -ErrorAction SilentlyContinue
+            $deadline = (Get-Date).AddSeconds(5)
+            while ((Get-Date) -lt $deadline) {
+                $svc.Refresh()
+                if ($svc.Status -eq 'Stopped') { break }
+                Start-Sleep -Milliseconds 250
+            }
+        }
+    }
+    if ($svc.Status -ne 'Stopped') {
+        throw "Не удалось остановить службу $Name (состояние: $($svc.Status)). Остановите её вручную (sc.exe stop $Name) и повторите установку."
+    }
+    Write-Host "  Служба $Name остановлена."
+}
+
+function Stop-PerehodUiProcesses {
+    $procs = @(Get-Process -Name 'perehod-ui' -ErrorAction SilentlyContinue)
+    if ($procs.Count -eq 0) { return }
+    Write-Host ("  Завершаю запущенные perehod-ui (PID: {0})…" -f (($procs | ForEach-Object { $_.Id }) -join ', '))
+    foreach ($proc in $procs) {
+        try {
+            Stop-Process -Id $proc.Id -Force -ErrorAction Stop
+        }
+        catch {
+            Write-Host ("  Не удалось завершить perehod-ui (PID {0}): {1}" -f $proc.Id, $_.Exception.Message) -ForegroundColor Yellow
+        }
+    }
+    $deadline = (Get-Date).AddSeconds(10)
+    while ((Get-Date) -lt $deadline) {
+        if (@(Get-Process -Name 'perehod-ui' -ErrorAction SilentlyContinue).Count -eq 0) { return }
+        Start-Sleep -Milliseconds 200
+    }
+    $left = @(Get-Process -Name 'perehod-ui' -ErrorAction SilentlyContinue)
+    if ($left.Count -gt 0) {
+        Write-Host ("  Предупреждение: perehod-ui всё ещё запущен (PID: {0})." -f (($left | ForEach-Object { $_.Id }) -join ', ')) -ForegroundColor Yellow
+    }
 }
 
 $ServiceName = 'perehod-daemon'
@@ -144,6 +249,10 @@ try {
         }
     }
 
+    Write-Host '==> Подготовка к установке/обновлению'
+    Stop-PerehodServiceIfNeeded -Name $ServiceName
+    Stop-PerehodUiProcesses
+
     Write-Host '==> Каталоги и права доступа'
     foreach ($dir in @(
             $DataRoot,
@@ -164,24 +273,40 @@ try {
         & icacls.exe $dir '/inheritance:r' '/grant:r' '*S-1-5-18:(OI)(CI)F' '*S-1-5-32-544:(OI)(CI)F' | Out-Null
         if ($LASTEXITCODE -ne 0) { throw "icacls не смог настроить права на $dir" }
     }
+    # Обычным пользователям нужен только обход корня (traverse, без чтения содержимого:
+    # config/state/логи/секреты остаются закрыты), чтобы дойти до подкаталога bin.
+    # /grant (без :r) добавляет ACE и не сносит существующие права.
+    & icacls.exe $DataRoot '/grant' '*S-1-5-32-545:(X)' | Out-Null
+    if ($LASTEXITCODE -ne 0) { throw "icacls не смог выдать Users traverse на $DataRoot" }
 
     Write-Host '==> Seed-файлы'
-    Copy-Item -Force (Join-Path $SeedDir 'services.json') (Join-Path $DataRoot 'seed\services.json')
-    Copy-Item -Force (Join-Path $SeedDir 'engines.json') (Join-Path $DataRoot 'seed\engines.json')
+    Copy-FileWithRetry -Source (Join-Path $SeedDir 'services.json') -Destination (Join-Path $DataRoot 'seed\services.json')
+    Copy-FileWithRetry -Source (Join-Path $SeedDir 'engines.json') -Destination (Join-Path $DataRoot 'seed\engines.json')
     $profilesSrc = Join-Path $SeedDir 'profiles'
     $profilesDst = Join-Path $DataRoot 'seed\profiles'
     if (Test-Path $profilesSrc) {
         Get-ChildItem -Path $profilesSrc -Filter '*.json' -File | ForEach-Object {
-            Copy-Item -Force $_.FullName (Join-Path $profilesDst $_.Name)
+            Copy-FileWithRetry -Source $_.FullName -Destination (Join-Path $profilesDst $_.Name)
         }
     }
 
     Write-Host '==> Бинарники'
     foreach ($file in @($daemonSrc, $uiSrc, $ctlSrc)) {
-        Copy-Item -Force $file (Join-Path $InstallBin (Split-Path -Leaf $file))
+        Copy-FileWithRetry -Source $file -Destination (Join-Path $InstallBin (Split-Path -Leaf $file))
     }
     $daemonExe = Join-Path $InstallBin 'perehod-daemon.exe'
     $uiExe = Join-Path $InstallBin 'perehod-ui.exe'
+    Write-Host "  Установлены: $InstallBin"
+    # bin содержит только exe (без секретов): выдаём Users чтение+выполнение,
+    # иначе обычный пользователь (не админ) не сможет запустить perehod-ui.exe / perehod-ctl.exe.
+    # /grant (без :r) сохраняет SYSTEM/Administrators:F и не ломает существующий ACL.
+    & icacls.exe $InstallBin '/grant' '*S-1-5-32-545:(OI)(CI)RX' | Out-Null
+    if ($LASTEXITCODE -ne 0) { throw "icacls не смог выдать Users RX на $InstallBin" }
+    foreach ($exeName in @('perehod-daemon.exe', 'perehod-ui.exe', 'perehod-ctl.exe')) {
+        $exePath = Join-Path $InstallBin $exeName
+        & icacls.exe $exePath '/grant' '*S-1-5-32-545:RX' | Out-Null
+        if ($LASTEXITCODE -ne 0) { throw "icacls не смог выдать Users RX на $exePath" }
+    }
 
     Write-Host '==> Движки (DPI, VPN, Telegram)'
     $zapretExe = Join-Path $DataRoot 'engines\zapret\2.0.0\bin\winws2.exe'
@@ -251,7 +376,9 @@ try {
 
     if (-not $NoUi) {
         try {
-            # Запуск UI через оболочку пользователя (без прав администратора).
+            # Запуск UI из установленного каталога (C:\ProgramData\Perehod\bin), а не из dist/сборки.
+            # Через explorer.exe — в пользовательской сессии и без прав администратора.
+            Write-Host "Открываю UI: $uiExe"
             & explorer.exe $uiExe
         }
         catch {

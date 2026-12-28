@@ -7,9 +7,9 @@
     собирает `dist\perehod-<версия>-win64.zip`:
       * install.cmd / uninstall.cmd (запуск в один клик, сами запрашивают права администратора)
       * bin\perehod-daemon.exe, perehod-ui.exe, perehod-ctl.exe
-      * assets\seed\** (engines.json, services.json, profiles\*.json)
-      * scripts\install.ps1, uninstall.ps1, prepare-offline-engines.ps1
-      * README.md, docs\INSTALL.md, docs\THIRD_PARTY.md
+      * assets\seed\** (engines.json, services.json, profiles\*.json, ...)
+      * scripts\*.ps1 (install.ps1, uninstall.ps1, prepare-offline-engines.ps1 и служебные)
+      * docs\** (INSTALL.md, THIRD_PARTY.md, ...), README.md
     Бинари движков (winws2, sing-box, wintun, tg-ws-proxy) не входят — их ставит установщик.
 
 .PARAMETER SkipCheck
@@ -45,30 +45,39 @@ if ($cargoToml -match '(?ms)\[workspace\.package\].*?version\s*=\s*"([^"]+)"') {
 }
 $distRoot = Join-Path $RepoRoot 'dist'
 $packageName = "perehod-$version-win64"
-$stage = Join-Path $env:TEMP "perehod-release-$PID\$packageName"
-if (Test-Path $stage) { Remove-Item -Recurse -Force $stage }
-New-Item -ItemType Directory -Force -Path (Join-Path $stage 'bin'), (Join-Path $stage 'assets'), (Join-Path $stage 'scripts'), (Join-Path $stage 'docs') | Out-Null
+$stageRoot = Join-Path $env:TEMP "perehod-release-$PID"
+$stage = Join-Path $stageRoot $packageName
+if (Test-Path -LiteralPath $stageRoot) { Remove-Item -Recurse -Force -LiteralPath $stageRoot }
 
-foreach ($exe in @('perehod-daemon.exe', 'perehod-ui.exe', 'perehod-ctl.exe')) {
-    $src = Join-Path $RepoRoot "target\release\$exe"
-    if (-not (Test-Path $src)) { throw "Не найден $src" }
-    Copy-Item $src (Join-Path $stage "bin\$exe")
-}
-Copy-Item -Recurse (Join-Path $RepoRoot 'assets\seed') (Join-Path $stage 'assets\seed')
-foreach ($scriptName in @('install.ps1', 'uninstall.ps1', 'prepare-offline-engines.ps1')) {
-    Copy-Item (Join-Path $RepoRoot "scripts\$scriptName") (Join-Path $stage "scripts\$scriptName")
-}
-foreach ($cmdName in @('install.cmd', 'uninstall.cmd')) {
-    Copy-Item (Join-Path $RepoRoot $cmdName) (Join-Path $stage $cmdName)
-}
-Copy-Item (Join-Path $RepoRoot 'README.md') (Join-Path $stage 'README.md')
-Copy-Item (Join-Path $RepoRoot 'docs\INSTALL.md') (Join-Path $stage 'docs\INSTALL.md')
-Copy-Item (Join-Path $RepoRoot 'docs\THIRD_PARTY.md') (Join-Path $stage 'docs\THIRD_PARTY.md')
+try {
+    New-Item -ItemType Directory -Force -Path (Join-Path $stage 'bin'), (Join-Path $stage 'scripts'), (Join-Path $stage 'docs'), (Join-Path $stage 'assets\seed') | Out-Null
 
-New-Item -ItemType Directory -Force -Path $distRoot | Out-Null
-$zipPath = Join-Path $distRoot "$packageName.zip"
-if (Test-Path $zipPath) { Remove-Item -Force $zipPath }
-Compress-Archive -Path (Join-Path $stage '*') -DestinationPath $zipPath -CompressionLevel Optimal
-Remove-Item -Recurse -Force $stage -ErrorAction SilentlyContinue
+    foreach ($exe in @('perehod-daemon.exe', 'perehod-ui.exe', 'perehod-ctl.exe')) {
+        $src = Join-Path $RepoRoot "target\release\$exe"
+        if (-not (Test-Path -LiteralPath $src)) { throw "Не найден $src" }
+        Copy-Item -LiteralPath $src -Destination (Join-Path $stage "bin\$exe")
+    }
+    Copy-Item -Recurse -Force -Path (Join-Path $RepoRoot 'assets\seed\*') -Destination (Join-Path $stage 'assets\seed')
+    $scriptFiles = @(Get-ChildItem -LiteralPath (Join-Path $RepoRoot 'scripts') -Filter '*.ps1' -File)
+    if ($scriptFiles.Count -eq 0) { throw 'В scripts\ не найдено ни одного .ps1' }
+    foreach ($scriptFile in $scriptFiles) {
+        Copy-Item -LiteralPath $scriptFile.FullName -Destination (Join-Path $stage "scripts\$($scriptFile.Name)")
+    }
+    foreach ($cmdName in @('install.cmd', 'uninstall.cmd')) {
+        Copy-Item -LiteralPath (Join-Path $RepoRoot $cmdName) -Destination (Join-Path $stage $cmdName)
+    }
+    Copy-Item -LiteralPath (Join-Path $RepoRoot 'README.md') -Destination (Join-Path $stage 'README.md')
+    Copy-Item -Recurse -Force -Path (Join-Path $RepoRoot 'docs\*') -Destination (Join-Path $stage 'docs')
+
+    New-Item -ItemType Directory -Force -Path $distRoot | Out-Null
+    $zipPath = Join-Path $distRoot "$packageName.zip"
+    if (Test-Path -LiteralPath $zipPath) { Remove-Item -Force -LiteralPath $zipPath }
+    Compress-Archive -Path (Join-Path $stage '*') -DestinationPath $zipPath -CompressionLevel Optimal
+}
+finally {
+    if (Test-Path -LiteralPath $stageRoot) {
+        Remove-Item -Recurse -Force -LiteralPath $stageRoot -ErrorAction SilentlyContinue
+    }
+}
 Write-Host ("Готово: {0}" -f $zipPath)
 Write-Host ("Версия: {0}" -f $version)
