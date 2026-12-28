@@ -810,15 +810,48 @@ where
     ///
     /// Перед захватом мьютекса ядра запрашивает отмену идущего подбора стратегии,
     /// чтобы смена режима (в частности `Off`) не ждала завершения всех кандидатов.
-    pub fn op_set_mode(&self, mode: Mode) -> StateResult {
+    pub fn op_set_mode(self: &Arc<Self>, mode: Mode) -> StateResult {
         self.pick_cancel.store(true, Ordering::SeqCst);
-        let mut core = lock_unpoisoned(&self.core);
-        core.orchestrator.set_mode(mode);
-        let now = SystemTime::now();
-        self.finish_mutation(&mut core, now, PersistFlags::STATE_AND_CONFIG);
-        StateResult {
-            state: core.orchestrator.core_state().clone(),
+        let (result, start_pick) = {
+            let mut core = lock_unpoisoned(&self.core);
+            core.orchestrator.set_mode(mode);
+            let now = SystemTime::now();
+            self.finish_mutation(&mut core, now, PersistFlags::STATE_AND_CONFIG);
+            // Возврат в рабочий режим (Auto/Dpi) после «Выкл» не должен оставлять
+            // ядро активным без движка: если стратегия не активна, запускаем
+            // фоновое применение лучшей стратегии из истории (или полный подбор).
+            let start_pick = matches!(mode, Mode::Auto | Mode::Dpi)
+                && matches!(core.orchestrator.core_state(), CoreState::Active)
+                && core.orchestrator.active_strategy().is_none()
+                && !core.orchestrator.eligible_candidates(&[]).is_empty();
+            let result = StateResult {
+                state: core.orchestrator.core_state().clone(),
+            };
+            (result, start_pick)
+        };
+        if start_pick
+            && lock_unpoisoned(&self.pick_job).is_none()
+            && self.auto_apply_startup_best().is_none()
+        {
+            match self.launch_pick_job(PickRequest::All {
+                targets: Vec::new(),
+            }) {
+                Ok(result) => {
+                    tracing::info!(
+                        "режим {}: запущен фоновый подбор стратегии ({})",
+                        mode.as_str(),
+                        result.job_id
+                    );
+                }
+                Err(error) => {
+                    tracing::warn!(
+                        "подбор стратегии после смены режима не запущен: {}",
+                        redact_text(&error.message)
+                    );
+                }
+            }
         }
+        result
     }
 
     /// `set_service`: меняет включение/маршрут сервиса и сохраняет config/state.

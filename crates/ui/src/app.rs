@@ -128,6 +128,7 @@ impl PerehodApp {
         let system_is_light = settings::system_theme() == ThemeMode::Light;
         let resolved_theme = Theme::resolve(theme_mode, system_is_light);
         theme::setup_style(&cc.egui_ctx, resolved_theme);
+        sync_native_theme(&cc.egui_ctx, resolved_theme);
         let autostart_status = settings::autostart_status();
 
         let model = Arc::new(Mutex::new(UiModel::new()));
@@ -310,6 +311,7 @@ impl PerehodApp {
         self.system_is_light = settings::system_theme() == ThemeMode::Light;
         let resolved = Theme::resolve(mode, self.system_is_light);
         theme::setup_style(ctx, resolved);
+        sync_native_theme(ctx, resolved);
         let payload = UiSettings {
             schema_version: UI_SETTINGS_SCHEMA_VERSION,
             theme: mode,
@@ -418,6 +420,7 @@ impl PerehodApp {
                         if self.theme_mode == ThemeMode::System {
                             let resolved = Theme::resolve(self.theme_mode, self.system_is_light);
                             theme::setup_style(ctx, resolved);
+                            sync_native_theme(ctx, resolved);
                         }
                     }
                     if tab == Tab::Services {
@@ -610,7 +613,9 @@ impl eframe::App for PerehodApp {
                 let is_light = settings::system_theme() == ThemeMode::Light;
                 if is_light != self.system_is_light {
                     self.system_is_light = is_light;
-                    theme::setup_style(ctx, Theme::resolve(self.theme_mode, is_light));
+                    let resolved = Theme::resolve(self.theme_mode, is_light);
+                    theme::setup_style(ctx, resolved);
+                    sync_native_theme(ctx, resolved);
                     ctx.request_repaint();
                 }
             }
@@ -1144,6 +1149,16 @@ fn header_ui(ui: &mut Ui, model: &UiModel, tab: Tab) {
     });
 }
 
+/// Сообщает окну выбранную тему, чтобы заголовок окна и системные элементы
+/// (например, рамка в Windows) совпадали с темой приложения.
+fn sync_native_theme(ctx: &egui::Context, theme: Theme) {
+    let system_theme = match theme {
+        Theme::Light => egui::SystemTheme::Light,
+        Theme::Dark => egui::SystemTheme::Dark,
+    };
+    ctx.send_viewport_cmd(egui::ViewportCommand::SetTheme(system_theme));
+}
+
 fn toasts_ui(ctx: &egui::Context, model: &UiModel, actions: &mut Vec<UiAction>) {
     if model.toasts.is_empty() {
         return;
@@ -1155,19 +1170,26 @@ fn toasts_ui(ctx: &egui::Context, model: &UiModel, actions: &mut Vec<UiAction>) 
         .interactable(true)
         .show(ctx, |ui| {
             ui.set_width(340.0);
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if theme::button(
-                    ui,
-                    "Очистить",
-                    ButtonStyle::Ghost,
-                    true,
-                    Vec2::new(0.0, 24.0),
-                )
-                .clicked()
-                {
-                    actions.push(UiAction::ClearToasts);
-                }
-            });
+            // Фиксированная высота обязательна: `with_layout` с выравниванием
+            // по центру в auto-sized `Area` иначе бесконечно растягивает его
+            // по вертикали, и уведомление уезжает за пределы окна.
+            ui.allocate_ui_with_layout(
+                egui::vec2(ui.available_width(), 24.0),
+                Layout::right_to_left(Align::Center),
+                |ui| {
+                    if theme::button(
+                        ui,
+                        "Очистить",
+                        ButtonStyle::Ghost,
+                        true,
+                        Vec2::new(0.0, 24.0),
+                    )
+                    .clicked()
+                    {
+                        actions.push(UiAction::ClearToasts);
+                    }
+                },
+            );
             ui.add_space(4.0);
             for toast in &model.toasts {
                 let color = view_model::toast_level_color(toast.level);
@@ -1183,20 +1205,24 @@ fn toasts_ui(ctx: &egui::Context, model: &UiModel, actions: &mut Vec<UiAction>) 
                         ui.horizontal(|ui| {
                             theme::status_dot(ui, color, 8.0);
                             ui.label(RichText::new(level).size(11.5).color(accent));
-                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                if theme::button(
-                                    ui,
-                                    "×",
-                                    ButtonStyle::Ghost,
-                                    true,
-                                    Vec2::new(24.0, 22.0),
-                                )
-                                .on_hover_text("Закрыть уведомление")
-                                .clicked()
-                                {
-                                    actions.push(UiAction::DismissToast(toast.id));
-                                }
-                            });
+                            ui.allocate_ui_with_layout(
+                                egui::vec2(ui.available_width(), 22.0),
+                                Layout::right_to_left(Align::Center),
+                                |ui| {
+                                    if theme::button(
+                                        ui,
+                                        "×",
+                                        ButtonStyle::Ghost,
+                                        true,
+                                        Vec2::new(24.0, 22.0),
+                                    )
+                                    .on_hover_text("Закрыть уведомление")
+                                    .clicked()
+                                    {
+                                        actions.push(UiAction::DismissToast(toast.id));
+                                    }
+                                },
+                            );
                         });
                         ui.add_space(2.0);
                         ui.add(
@@ -4079,5 +4105,183 @@ mod tests {
             PathBuf::from(r"C:\PD\Perehod\reports")
         );
         assert_eq!(report_folder_for("report.zip"), PathBuf::from("report.zip"));
+    }
+
+    #[test]
+    fn toast_is_painted_near_top_right_and_does_not_drift() {
+        let mut model = UiModel::new();
+        model.push_notice(ToastLevel::Info, "Ссылка скопирована в буфер обмена");
+        let ctx = egui::Context::default();
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1343.0, 947.0),
+            )),
+            ..Default::default()
+        };
+        let mut positions = Vec::new();
+        for _ in 0..6 {
+            let mut output = ctx.run_ui(input.clone(), |ui| {
+                egui::Panel::left("test_nav")
+                    .exact_size(232.0)
+                    .show(ui, |ui| {
+                        ui.label("nav");
+                    });
+                egui::CentralPanel::default().show(ui, |ui| {
+                    ui.label("content");
+                });
+                let mut actions = Vec::new();
+                toasts_ui(ui.ctx(), &model, &mut actions);
+                assert!(actions.is_empty());
+            });
+            output.textures_delta.clear();
+            for clipped in &output.shapes {
+                if let egui::Shape::Text(text) = &clipped.shape {
+                    if text.galley.text() == "Ссылка скопирована в буфер обмена"
+                    {
+                        positions.push(text.pos);
+                    }
+                }
+            }
+        }
+        assert!(positions.len() >= 3, "toast not painted: {positions:?}");
+        let first = positions[0];
+        for pos in &positions {
+            assert!(
+                (pos.y - first.y).abs() < 0.5,
+                "toast y drifted: {positions:?}"
+            );
+            assert!(
+                pos.x > 900.0 && pos.y < 120.0,
+                "toast not near top-right: {positions:?}"
+            );
+        }
+    }
+    fn telegram_scroll_model() -> UiModel {
+        use perehod_common::{
+            GetStateResult, HealthSummary, SubscriptionStatusView, TelegramClientStats,
+            TelegramStatusView,
+        };
+        let mut model = UiModel::new();
+        model.set_connection(ConnectionState::Connected);
+        model.apply_state(GetStateResult {
+            core_state: CoreState::Active,
+            mode: Mode::Auto,
+            services: Vec::new(),
+            health: HealthSummary {
+                healthy: true,
+                last_check_at: None,
+                last_failure: None,
+            },
+            telegram: TelegramStatusView {
+                state: TelegramBridgeState::Running { pid: 1, port: 1443 },
+                port: 1443,
+                secret_configured: true,
+                client_stats: Some(TelegramClientStats::default()),
+                client_seen: true,
+            },
+            subscription: SubscriptionStatusView::default(),
+            quic_policy: QuicPolicy::default(),
+            pick: None,
+        });
+        model.telegram_link = Some(format!(
+            "tg://proxy?server=127.0.0.1&port=1443&secret={}",
+            "a".repeat(32)
+        ));
+        model
+    }
+
+    #[test]
+    fn telegram_screen_scrolls_to_link_section() {
+        let model = telegram_scroll_model();
+        let ctx = egui::Context::default();
+        theme::setup_style(&ctx, Theme::Dark);
+        let base = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1074.0, 757.0),
+            )),
+            ..Default::default()
+        };
+        let mut time = 0.0_f64;
+        let mut run_frames = |wheel: bool, frames: usize| -> Vec<(String, egui::Pos2)> {
+            let mut texts: Vec<(String, egui::Pos2)> = Vec::new();
+            for frame in 0..frames {
+                time += 0.05;
+                let mut input = base.clone();
+                input.time = Some(time);
+                input
+                    .events
+                    .push(egui::Event::PointerMoved(egui::pos2(700.0, 600.0)));
+                if wheel && frame == 0 {
+                    input.events.push(egui::Event::MouseWheel {
+                        unit: egui::MouseWheelUnit::Line,
+                        delta: egui::vec2(0.0, -100.0),
+                        phase: egui::TouchPhase::Move,
+                        source: egui::MouseWheelSource::Unknown,
+                        modifiers: egui::Modifiers::default(),
+                    });
+                }
+                let mut output = ctx.run_ui(input, |ui| {
+                    egui::Panel::left("test_nav")
+                        .exact_size(232.0)
+                        .show(ui, |ui| {
+                            ui.label("nav");
+                        });
+                    egui::CentralPanel::default()
+                        .frame(Frame::new().inner_margin(Margin::same(0)))
+                        .show(ui, |ui| {
+                            ScrollArea::vertical()
+                                .id_salt("telegram_scroll")
+                                .auto_shrink(egui::Vec2b::new(false, false))
+                                .show(ui, |ui| {
+                                    Frame::new()
+                                        .inner_margin(Margin {
+                                            left: 28,
+                                            right: 28,
+                                            top: 4,
+                                            bottom: 24,
+                                        })
+                                        .show(ui, |ui| {
+                                            let mut confirm = None;
+                                            let mut actions = Vec::new();
+                                            telegram_tab(ui, &model, &mut confirm, &mut actions);
+                                        });
+                                });
+                        });
+                });
+                output.textures_delta.clear();
+                texts.clear();
+                for clipped in &output.shapes {
+                    if let egui::Shape::Text(text) = &clipped.shape {
+                        let content = text.galley.text().to_owned();
+                        if content == "Как подключить"
+                            || content == "Открыть в Telegram"
+                            || content == "Ссылка для Telegram Desktop"
+                        {
+                            texts.push((content, text.pos));
+                        }
+                    }
+                }
+            }
+            texts
+        };
+        let before = run_frames(false, 4);
+        let after = run_frames(true, 8);
+        let y_of = |list: &[(String, egui::Pos2)], needle: &str| {
+            list.iter()
+                .find(|(text, _)| text == needle)
+                .map(|(_, pos)| pos.y)
+        };
+        eprintln!("before={before:?}\nafter={after:?}");
+        assert!(
+            y_of(&after, "Как подключить").unwrap_or(f32::INFINITY)
+                < y_of(&before, "Как подключить").unwrap_or(0.0) - 20.0,
+            "telegram screen did not scroll: before={before:?} after={after:?}"
+        );
+        assert!(
+            y_of(&after, "Открыть в Telegram").is_some(),
+            "link buttons not reachable after scroll: after={after:?}"
+        );
     }
 }

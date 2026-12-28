@@ -1273,14 +1273,14 @@ fn set_mode_off_cancels_running_pick_and_allows_new_pick() {
         .expect("youtube");
     assert_eq!(youtube.runtime, ServiceRuntime::Direct);
 
-    // Отмена сбрасывается: после возврата в Dpi новый подбор запускается и проходит.
+    // Отмена сбрасывается: после возврата в Dpi подбор запускается автоматически и проходит.
     let mode = env.shared.op_set_mode(Mode::Dpi);
     assert_eq!(mode.state, CoreState::Active);
-    let pick2 = env
-        .shared
-        .op_pick_strategy(None)
-        .expect("повторный подбор после отмены");
-    assert!(!pick2.job_id.is_empty());
+    let state_after_mode = env.shared.op_get_state();
+    let pick2 = state_after_mode
+        .pick
+        .expect("после возврата в Dpi должен автоматически запуститься подбор");
+    assert_ne!(pick2.job_id, pick.job_id);
     let deadline = Instant::now() + WAIT;
     while env.shared.is_pick_running() && Instant::now() < deadline {
         std::thread::sleep(Duration::from_millis(10));
@@ -1832,27 +1832,26 @@ fn set_quic_policy_persists_reports_in_state_and_reapplies_active_strategy() {
         QuicPolicy::BlockUdp443
     );
 
-    // Включаем DPI и активируем стратегию general.
+    // Включаем DPI: set_mode сам запускает фоновый подбор (истории для Dpi нет → полный перебор).
     let _ = ok_result(&client.request(
         "m1",
         methods::SET_MODE,
         serde_json::to_value(SetModeParams { mode: Mode::Dpi }).unwrap(),
     ));
-    let first: PickStrategyResult = serde_json::from_value(ok_result(&client.request(
-        "pick1",
-        methods::PICK_STRATEGY,
-        json!({}),
-    )))
-    .unwrap();
     let deadline = Instant::now() + WAIT;
     while env.shared.is_pick_running() && Instant::now() < deadline {
         std::thread::sleep(Duration::from_millis(10));
     }
     assert!(!env.shared.is_pick_running());
     let state = env.shared.op_get_state();
+    let first_job = state
+        .pick
+        .as_ref()
+        .map(|progress| progress.job_id.clone())
+        .expect("автоподбор после set_mode(Dpi)");
     assert_eq!(
         state.pick.as_ref().map(|progress| progress.job_id.as_str()),
-        Some(first.job_id.as_str())
+        Some(first_job.as_str())
     );
     let starts_before = env
         .engine_observed
@@ -1874,7 +1873,7 @@ fn set_quic_policy_persists_reports_in_state_and_reapplies_active_strategy() {
     while Instant::now() < deadline {
         let state = env.shared.op_get_state();
         if let Some(progress) = state.pick.as_ref() {
-            if progress.job_id != first.job_id
+            if progress.job_id != first_job
                 && progress.state == PickProgressState::Done
                 && !env.shared.is_pick_running()
             {
@@ -1981,27 +1980,26 @@ fn custom_sites_change_reapplies_active_strategy_only_when_active() {
         .starts
         .is_empty());
 
-    // Включаем DPI и активируем стратегию general.
+    // Включаем DPI: set_mode сам запускает фоновый подбор (истории для Dpi нет → полный перебор).
     let _ = ok_result(&client.request(
         "m1",
         methods::SET_MODE,
         serde_json::to_value(SetModeParams { mode: Mode::Dpi }).unwrap(),
     ));
-    let first: PickStrategyResult = serde_json::from_value(ok_result(&client.request(
-        "pick1",
-        methods::PICK_STRATEGY,
-        json!({}),
-    )))
-    .unwrap();
     let deadline = Instant::now() + WAIT;
     while env.shared.is_pick_running() && Instant::now() < deadline {
         std::thread::sleep(Duration::from_millis(10));
     }
     assert!(!env.shared.is_pick_running());
     let state = env.shared.op_get_state();
+    let first_job = state
+        .pick
+        .as_ref()
+        .map(|progress| progress.job_id.clone())
+        .expect("автоподбор после set_mode(Dpi)");
     assert_eq!(
         state.pick.as_ref().map(|progress| progress.job_id.as_str()),
-        Some(first.job_id.as_str())
+        Some(first_job.as_str())
     );
     assert_eq!(
         state.pick.as_ref().map(|progress| progress.state),
@@ -2028,7 +2026,7 @@ fn custom_sites_change_reapplies_active_strategy_only_when_active() {
     while Instant::now() < deadline {
         let state = env.shared.op_get_state();
         if let Some(progress) = state.pick.as_ref() {
-            if progress.job_id != first.job_id
+            if progress.job_id != first_job
                 && progress.state == PickProgressState::Done
                 && !env.shared.is_pick_running()
             {
