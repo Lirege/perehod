@@ -1,8 +1,8 @@
 # Perehod — архитектура
 
-Статус: канон для M1–M3 (сведён из `.director/PLAN.md`, решений `.director/DECISIONS.md` и спайков
-`docs/research/*.md`). Точные форматы и поля — `docs/formats.md`; тесты — `docs/testing.md`; лицензии/пины —
-`docs/THIRD_PARTY.md`.
+Статус: канон для M1–M5 (сведён из `.director/PLAN.md`, `.director/M5_PLAN.md`, решений `.director/DECISIONS.md`
+и спайков `docs/research/*.md`). Точные форматы и поля — `docs/formats.md`; тесты — `docs/testing.md`;
+лицензии/пины — `docs/THIRD_PARTY.md`; отчёт и баги M5 — `docs/qa/M5-REPORT.md`, `docs/qa/M5-BUGS.md`.
 
 ## 1. Назначение и инварианты
 
@@ -29,10 +29,15 @@ Perehod — нативное Windows-приложение (Rust), которое
 ## 2. Компоненты
 
 ```
-perehod-ui.exe (non-admin: egui/eframe + tray-icon)
+perehod.exe (M5; GUI-subsystem, non-admin: egui/eframe + tray-icon)
+   ├─ без аргументов — окно UI; --tray — скрытый старт в трей; --pipe-name <name> — dev
+   ├─ daemon <args> — консольный демон/операции движков (--console, --install-engines, feed)
+   ├─ ctl <args> / сокращения (hello, status, mode, pick, ...) — CLI поверх IPC
+   ├─ service status|start|stop|restart — управление службой Windows через SCM (start/stop/restart — UAC)
+   ├─ autostart status|on|off — HKCU\Software\Microsoft\Windows\CurrentVersion\Run\Perehod
    │  named pipe \\.\pipe\perehod-daemon-v1, JSON-lines, ACL
    ▼
-perehod-daemon.exe — служба Windows (SYSTEM), --console для разработки
+perehod.exe --service — служба Windows (SYSTEM, имя службы perehod-daemon; SCM), daemon --console для разработки
  ├─ Orchestrator / Policy / State Machine      crates/core (чистая логика, без WinAPI)
  ├─ Probe Engine + Health Monitor              crates/core::probes
  ├─ Validator/Compiler DPI + sing-box config   crates/core::dpi, core::proxy
@@ -41,22 +46,24 @@ perehod-daemon.exe — служба Windows (SYSTEM), --console для разр�
  ├─ DPI adapter → winws2.exe (zapret 2.0.0)    crates/engines::dpi
  ├─ Proxy adapter → sing-box.exe (1.14.11)     crates/engines::proxy
  ├─ Telegram adapter → tg-ws-proxy 1.12.0      crates/engines::telegram
- └─ ConfigStore (DPAPI) · Logs · Feed/Updater (M3) · Reports
+ └─ ConfigStore (DPAPI) · Logs · Feed/Updater (M3) · Reports · CustomSites · QUIC
 ```
 
 | Крат | Тип | Ответственность |
 |---|---|---|
-| `perehod-common` | lib | Модели данных, IPC-конверт и сообщения, коды ошибок, константы путей/лимитов; без WinAPI и I/O |
+| `perehod-common` | lib | Модели данных, IPC-конверт и сообщения (включая `custom_sites.*`, `set_quic_policy`, `TelegramClientStats`), коды ошибок, константы путей/лимитов; без WinAPI и I/O |
 | `perehod-core` | lib | Policy, state machine, scoring/classifier, компилятор `StrategyProfile` → argv winws2 + валидатор, генератор конфига sing-box, парсер подписок/`crypt1`, маска/redaction, интерфейсы проб (чистая логика; время/сеть — через инъекцию) |
-| `perehod-win` | lib | Служба Windows, named-pipe сервер (ACL), job supervisor, NetGuard, DPAPI, NLM-события (сеть/сон), single instance, запуск процесса в пользовательской сессии (`WTSQueryUserToken`), autostart |
-| `perehod-engines` | lib | Адаптеры внешних процессов: `dpi` (winws2), `proxy` (sing-box), `telegram` (tg-ws-proxy) + загрузчик/установщик движков с проверкой SHA-256 (feed/updater — M3) |
-| `perehod-daemon` | bin | Служба `perehod-daemon.exe` (+ `--console`), конфиг/состояние, логи, проводка всего, IPC-обработчики |
-| `perehod-ui` | bin | `perehod-ui.exe`: egui-экраны + трей, IPC-клиент, открытие `tg://` в пользовательской сессии |
-| `perehod-ctl` | bin | `perehod-ctl.exe`: CLI status/start/stop/probe/report поверх того же IPC |
+| `perehod-win` | lib | Служба Windows, named-pipe сервер (ACL), job supervisor, NetGuard, DPAPI, NLM-события (сеть/сон), single instance, запуск процесса в пользовательской сессии (`WTSQueryUserToken`), autostart (`HKCU Run\Perehod`) |
+| `perehod-engines` | lib | Адаптеры внешних процессов: `dpi` (winws2), `proxy` (sing-box), `telegram` (tg-ws-proxy, `pool_size: 0` по умолчанию) + загрузчик/установщик движков с проверкой SHA-256 (feed/updater — M3) |
+| `perehod-daemon` | lib (+ тестовая обёртка `perehod-daemon.exe`) | Служба (`entry::run_main` для `--service`/`daemon`), конфиг/состояние, логи, проводка всего, IPC-обработчики, `custom_sites`, QUIC-reapply, Telegram-runtime; тестовая обёртка в поставку не входит |
+| `perehod-ui` | lib (+ тестовая обёртка `perehod-ui.exe`) | egui-экраны + трей, темы (`Palette`/`ui-settings.json`), IPC-клиент, настройки/автозапуск, открытие `tg://` через `ShellExecuteW`; тестовая обёртка в поставку не входит |
+| `perehod-ctl` | lib (+ тестовая обёртка `perehod-ctl.exe`) | CLI status/mode/pick/probe/pause/diag/report/telegram/proxy/stop поверх того же IPC; тестовая обёртка в поставку не входит |
+| `perehod` | bin | Единый `perehod.exe`: диспетчер режимов UI/`--tray`/`--service`/`daemon`/`ctl`/`service`/`autostart`, консольный вывод при GUI-subsystem (`AttachConsole`/`SetStdHandle`), SCM-команды службы |
 
 Зависимости между кратами: `common` ← все; `core` ← `common` (без `win`, `engines`); `win` ← `common`;
 `engines` ← `common`, `core` (компилятор/модели); `daemon` ← все; `ui` ← `common` (и тонкий IPC-клиент, можно
-вынести в `common`/отдельный модуль); `ctl` ← `common`. Циклов нет; `core` тестируется без Windows API.
+вынести в `common`/отдельный модуль); `ctl` ← `common`; `perehod` ← `daemon`, `ui`, `ctl`, `common`, `win`.
+Циклов нет; `core` тестируется без Windows API.
 
 ## 3. Режимы и маршрутизация
 
@@ -122,6 +129,17 @@ min(1, latency_ms/1000))`; «моргающие» не выигрывают. К�
 После аварийного завершения при старте дополнительно добиваются оставшиеся процессы `winws2.exe` строго по
 точному пути нашего движка (`pids_for_executable`; Job Object остаётся основным механизмом).
 
+**[M5] Возврат в рабочий режим:** `op_set_mode` в `auto`/`dpi` при `CoreState::Active` без активной стратегии
+и при наличии подходящих кандидатов сам запускает `auto_apply_startup_best()` (лучшая из истории) либо фоновый
+подбор `PickRequest::All { targets: vec![] }`; при пустом seed подбор не стартует (исправление M5-BUG-02).
+
+**[M5] Пере-применение после настроек:** изменение своих сайтов (`custom-sites.json` → sync-блок в
+`list-general-user.txt`) или QUIC-политики (`set_quic_policy`) при активной DPI-стратегии запускает фоновый
+reapply одиночного кандидата (`PickRequest::SingleCandidate` с прогрессом/пробами/NetGuard; winws2 перечитывает
+список и политику только при старте). Если `pick_job` уже занят, пере-применение пропускается с записью в лог —
+новый список/политика применятся при следующем запуске стратегии. При `Off`/без активной стратегии
+перезапуска нет — синхронизируется только файл/политика.
+
 **NetGuard:** снапшот до включения и восстановление на всех путях выхода (включая «грязный» старт после падения
 службы): остановка/удаление только тех служб WinDivert, которые появились после нашего снапшота; возврат
 `netsh interface tcp set global timestamps=...` к значению снапшота; `hosts` — только если меняли мы (Perehod его не
@@ -155,7 +173,18 @@ Toolhelp32) и ищет `vgc.exe`, `vgtray.exe`, `faceitclient.exe`, `faceit.exe
   job object kill-on-close. Готовность: процесс жив + короткая контрольная проба (и/или `--dry-run` в тестах).
 - QUIC-политика (`config.quic_policy`): `fake` — профиль без изменений; `block_udp443` — `apply_quic_policy`
   заменяет UDP/443-фильтры на `drop` (`--lua-desync=drop`, payload `quic_initial`), TCP/Discord Voice не
-  затрагиваются; применяется `CoreDpiEngine` при каждом старте стратегии.
+  затрагиваются; применяется `CoreDpiEngine` при каждом старте стратегии. [M5] Меняется из UI/IPC
+  `set_quic_policy`: daemon сохраняет `config.json`, пишет лог «политика QUIC: …», обновляет handle движка и
+  пере-применяет активную стратегию; `get_state.quic_policy` отражает текущее значение.
+- [M5] Свои сайты и приложения: daemon хранит записи в `%ProgramData%\Perehod\custom-sites.json`
+  (`{"schema_version":1,"sites":[...]}`), нормализует/валидирует домены (lowercase, без схемы/пути/порта/`www.`/`*.`,
+  запрет IP/не-ASCII/битых меток/TLD/защищённых доменов, лимиты: имя 80, доменов 50, записей 100) и синхронизирует
+  `engines\zapret\<ver>\lists\list-general-user.txt`: ручные строки и `co.uk` вне управляемого блока сохраняются
+  дословно, домены включённых записей пишутся в блок `# >>> Perehod custom domains` …
+  `# <<< Perehod custom domains` (UTF-8 без BOM, атомарная запись, идемпотентно). Синхронизация выполняется при
+  старте daemon, после add/remove/set_enabled и при установке движка; при активной стратегии — reapply (см. §4).
+  IPC: `custom_sites.{list,add,remove,set_enabled,probe}`; проба — HTTP GET `https://<первый домен>/` с таймаутом
+  5 с активным исполнителем проб (учитывает текущий обход).
 - Ошибки/teardown: падение процесса → классификация → рестарт/следующий кандидат/Direct (fail-open ≤ 5 с);
   teardown идемпотентен: kill job → ожидание → проверка отсутствия `winws2.exe`/`winws.exe` → проверка/очистка
   WinDivert-служб (только созданных нами) → восстановление timestamps.
@@ -219,7 +248,9 @@ Toolhelp32) и ищет `vgc.exe`, `vgtray.exe`, `faceitclient.exe`, `faceit.exe
   в Flowseal zapret+tg-ws-proxy); при блокировке Telegram по IP без рабочего DPI нужен VPN-фолбэк.
   `secret` постоянный (32 hex), хранится в `%ProgramData%\Perehod\secrets\tg-ws-proxy.bin` (DPAPI machine scope,
   запись `current`); `check_updates: false`; заранее создаются `.first_run_done_mtproto` и `.ipv6_warned`, чтобы
-  не было модальных окон; старый `proxy.log.1` удаляется.
+  не было модальных окон; старый `proxy.log.1` удаляется. [M5] `config.telegram.enabled` по умолчанию `true`,
+  `TelegramOptions.pool_size = 0` (прямой WS-пул отключён, CF-фолбэк и H2-медиа остаются; `pool_size > 0` можно
+  вернуть конфигом).
 - Рантайм (`daemon::telegram_runtime::TelegramRuntime`, `TelegramAdmin` + `TelegramLauncher` поверх
   `perehod_win::session`): состояния `Stopped/Starting/Running/Degraded/Stopping/Failed`; подключение —
   `telegram.connect`, отключение — `telegram.disconnect`, ссылка — `telegram.get_link` (только пока мост
@@ -227,8 +258,21 @@ Toolhelp32) и ищет `vgc.exe`, `vgtray.exe`, `faceitclient.exe`, `faceit.exe
   и перезапуск с backoff 1/2/5/10/20 с (до 5 попыток), затем `Failed`; при `Running/Degraded` включается
   фолбэк CIDR Telegram через proxy-outbound (`RuntimeProxy::set_telegram_fallback`). При старте службы, если
   `config.telegram.enabled=true`, выполняется попытка автозапуска моста (ошибка не фатальна, fail-open).
-- `tg://`-ссылка открывается UI (`rundll32 url.dll,FileProtocolHandler <tg://...>`), кнопка «Показать ссылку»
-  доступна только при запущенном мосте; UI получает ссылку через колбэк IPC-клиента и не пишет её в логи.
+  [M5] При `SessionUnavailable` (служба стартовала до входа пользователя) `tick` повторяет `connect` с backoff
+  5/15/30/60 с (далее 60 с), пока сессия не появится; ошибка не `SessionUnavailable` повторения прекращает;
+  ручной `telegram.connect` сбрасывает расписание, `disconnect` очищает.
+- [M5] **Статус клиента:** при `Running` daemon не чаще раза в ~5 с читает хвост `proxy.log` (≤ 64 КиБ), вырезает
+  секреты и разбирает последнюю строку `stats:` в только числовые поля `TelegramClientStats`
+  (`total, active, ws, h2, h2_req, cf, tcp_fb, bad, err, up_bytes, down_bytes`); `client_seen = total > 1 ||
+  (cf + ws + h2 + tcp_fb) > 0`. Поля аддитивно отдаются в `get_state.telegram.client_stats/client_seen`; сырые
+  строки лога/секреты наружу не выходят, `proxy.log` в отчёт не включается.
+- [M5] `tg://`-ссылка открывается UI кнопкой «Открыть в Telegram» через `ShellExecuteW`: предварительно
+  проверяется существование exe из обработчика `tg://` в реестре, при необходимости ищется `Telegram.exe`
+  (App Paths, Uninstall, типовые пути, включая `D:\Telegram Desktop`); при неудаче/ошибке — понятный тост с
+  подсказкой (скопировать ссылку / «Избранное»), без «молчаливого успеха» (`rundll32` не используется).
+  Кнопка «Показать ссылку» доступна только при запущенном мосте, ссылка показывается только после неё;
+  «Скопировать ссылку» кладёт её в буфер обмена (+ тост), ссылка очищается при уходе моста из `Running`; UI
+  получает ссылку через колбэк IPC-клиента и не пишет её в логи.
 - Предпроверки до старта: движок установлен (`check_installed` до создания секрета), exe/LICENSE на месте, порт
   1443 (или настроенный) свободен, нет чужих `TgWsProxy*.exe`/lock/мьютекса. [M4] Осиротевшие процессы моста из
   нашего пользовательского каталога добиваются перед стартом/`disconnect` по точному пути exe
@@ -244,26 +288,49 @@ Toolhelp32) и ищет `vgc.exe`, `vgtray.exe`, `faceitclient.exe`, `faceit.exe
 
 ## 8. UI и IPC
 
-- `perehod-ui.exe` (egui/eframe + tray-icon, русский язык, non-admin). [M4] Тёмная тема, сайдбар с векторными
-  иконками и подписью **by Lirege** (также в заголовке окна, «О программе» и `--version`), single-instance:
-  мьютекс `Local\PerehodUi` + auto-reset событие `Local\PerehodUiShow` (повторный запуск показывает/фокусирует
-  существующее окно и выходит с кодом 0; поток-наблюдатель будит egui через `request_repaint`). Экраны:
-  **Статус** (hero-статус, режим Авто/Только DPI/Выкл, «Подобрать и включить»/«Стоп», карточка прогресса подбора
-  с прогресс-баром и «Отменить подбор» (`cancel_pick`), активные маршруты, здоровье), **Сервисы** (группы
-  Основные/Контрольные/Каталог: тумблер, маршрут, статус пробы, «Проверить»), **Telegram** (статус, пошаговая
-  инструкция, Подключить/Отключить/Показать ссылку/Открыть в Telegram, понятные ошибки и подсказки),
-  **Диагностика** (движки, сеть/NetGuard, последние пробы, журнал, «Обновить»/«Собрать отчёт»), **Настройки**
-  (подписка с маской, контрольные сервисы, QUIC, пауза, автозапуск, служба, About). Трей: иконка-статус,
-  меню (Открыть, Пауза 30/60 мин, Выкл, Выход). Если служба недоступна — карточка с инструкцией и «Повторить
-  подключение».
+- [M5] UI — часть единого `perehod.exe` (egui/eframe + tray-icon, русский язык, non-admin): без аргументов —
+  окно, `--tray` — скрытый старт в трей (`with_visible(false)`; если трей не создался — окно показывается),
+  повторный запуск `perehod.exe` сигналит существующему экземпляру показать/сфокусировать окно и выходит с
+  кодом 0 (single-instance: мьютекс `Local\PerehodUi` + событие `Local\PerehodUiShow`; поток-наблюдатель будит
+  egui через `request_repaint`). Крестик сворачивает окно в трей; «Выйти из приложения»/трей-«Выход» завершают
+  только UI — служба и обход продолжают работать. Старый `perehod-ui.exe` — тестовая обёртка, не поставляется.
+- [M5] Оформление: три темы — Тёмная / Светлая / Системная (`theme::Palette`, все цвета из палитры; цвета
+  статусов в трее фиксированные). Выбор хранится в `%LocalAppData%\Perehod\ui-settings.json`
+  (`{"schema_version":1,"theme":"dark|light|system"}`, по умолчанию `dark`; при отсутствии/повреждении —
+  `dark`), применяется сразу; тема заголовка окна синхронизируется `ViewportCommand::SetTheme(Light|Dark)`; в
+  режиме «Системная» тема Windows (`AppsUseLightTheme`) опрашивается раз в 2 с.
+- [M5] Экраны: **Статус** (hero-статус, режим Авто/Только DPI/Выкл, «Подобрать и включить»/«Остановить обход»
+  с двухшаговым подтверждением, карточка прогресса подбора с «Отменить подбор», активные маршруты, здоровье),
+  **Сервисы** («Мои сайты и приложения»: форма добавления, список, тумблер, «Проверить», удаление с
+  подтверждением; группы Основные/Контрольные/Каталог: тумблер, маршрут, статус пробы, «Проверить»; VPN-маршрут
+  disabled без подписки, контрольные сервисы always-on), **Telegram** (статус моста, статус клиента по
+  `client_stats`/`client_seen`, пошаговая инструкция, «Подключить/Отключить/Показать ссылку/Скопировать
+  ссылку/Открыть в Telegram», понятные ошибки и подсказки), **Диагностика** (движки, сеть/NetGuard, последние
+  пробы, журнал, «Обновить»/«Собрать отчёт», карточка «Отчёт готов» с «Открыть папку отчёта»/«Скопировать
+  путь»), **Настройки** (темы, автозапуск-тумблер через `HKCU Run\Perehod`, подписка с маской и подтверждением
+  удаления, QUIC-радио, пауза, служба: «Перезапустить службу…»/«Остановить службу…»/«Запустить службу…»,
+  «Выйти из приложения», About). Трей: иконка-статус, меню (Открыть, Пауза 30/60 мин, «Снять паузу», «Остановить
+  обход», Выход). Если служба недоступна — общая карточка с «Повторить подключение» (`IpcClient::reconnect()`,
+  не `GetState`) и «Запустить службу…».
+- [M5] Управление службой из UI: подтверждение (inline/модальное) →
+  `ShellExecuteW("runas", <perehod.exe>, "service restart|stop|start")` в фоновом потоке; отмена/ошибка UAC →
+  тост; после рестарта — один тост
+  «Служба перезапущена»; IPC `stop_daemon` для этого не используется. Тосты — правый верхний угол, максимум 3,
+  автоскрытие 6 с (инфо/успех) и 10 с (ошибки), «Очистить»/×; фиксированная высота элементов тоста (иначе
+  egui 0.38 растягивает `Area`). Адаптивный сайдбар (< 900 pt — только иконки), `Esc` закрывает
+  форму/подтверждения, AccessKit-имена/роли и видимая фокус-обводка у кастомных элементов.
 - IPC: `\\.\pipe\perehod-daemon-v1`, JSON-lines (≤ 1 МиБ), конверт `{v,id,kind:"cmd"|"resp"|"evt",method,params}`;
   ACL канала — SYSTEM, Administrators, интерактивные пользователи (чтение/запись); подробно — `formats.md` §9.
   [M4] `get_state.pick: Option<PickProgress>` (running/done/cancelled/failed, кандидат/проба/прогон/итог)
   обновляется вне core-lock; `cancel_pick` отменяет активный подбор без смены режима; `set_mode(off)` во время
-  подбора также выставляет cancel до захвата мьютекса ядра.
-- Секреты по IPC обратно не отдаются: только факт наличия, маска и (для Telegram) `tg://`-ссылка по запросу.
+  подбора также выставляет cancel до захвата мьютекса ядра. [M5] `get_state` дополнен `quic_policy` и
+  `telegram.client_stats/client_seen`; новые методы — `set_quic_policy`,
+  `custom_sites.{list,add,remove,set_enabled,probe}`.
+- Секреты по IPC обратно не отдаются: только факт наличия, маска и (для Telegram) `tg://`-ссылка по запросу
+  (`telegram.get_link`).
 - Логи: служба — `%ProgramData%\Perehod\logs\` (5×10 МБ), UI — `%LocalAppData%\Perehod\logs\`. Отчёт
-  `export_report` — zip с диагностикой и хвостом логов, прошедший redaction.
+  `export_report` — zip с диагностикой (`state.json`, `config.json`, `diagnostics.json`, `daemon.log`) и
+  хвостом логов, прошедший redaction; `proxy.log`, `secrets` и `TgWsProxy_data` в отчёт не включаются.
 
 ## 9. Безопасность и привилегии
 
@@ -287,13 +354,33 @@ Toolhelp32) и ищет `vgc.exe`, `vgtray.exe`, `faceitclient.exe`, `faceit.exe
 
 ## 10. Установка, запуск и автозапуск
 
-- `scripts/install.ps1` (M1, T1.8): создаёт каталоги с ACL, ставит службу `perehod-daemon` (LocalSystem,
-  auto-start, recovery restart), кладёт seed-файлы (`services.json`, профили, `engines.json`), при необходимости
-  скачивает/проверяет движки; `uninstall.ps1` — снимает службу, останавливает движки, чистит свои файлы
-  (секреты/логи — по подтверждению).
-- `perehod-daemon.exe --console` — dev-режим без установки службы (логи в консоль + файл; те же IPC-методы).
-- Single instance daemon: именованный мьютекс; повторный запуск завершается.
-- Автозапуск UI (опция): `HKCU\...\Run` — только по явному включению пользователем.
+- `scripts/build-release.ps1` собирает `dist\perehod-0.2.0-win64.zip`: в `bin\` один `perehod.exe` (+ `install.cmd`/
+  `uninstall.cmd`, `scripts\*.ps1`, seed, docs, README); бинари движков не входят.
+- `scripts/install.ps1` (M1; [M5] единый exe): создаёт каталоги с ACL, копирует `perehod.exe` в
+  `C:\ProgramData\Perehod\bin` (Users — RX), удаляет legacy `perehod-daemon.exe`/`perehod-ui.exe`/
+  `perehod-ctl.exe`, ставит/обновляет службу `perehod-daemon` (имя службы не меняем, DisplayName `Perehod`,
+  LocalSystem, auto-start, recovery restart) с `binPath = "\"C:\ProgramData\Perehod\bin\perehod.exe\" --service"`,
+  кладёт seed-файлы (`services.json`, профили, `engines.json`), при необходимости скачивает/проверяет движки
+  через `perehod.exe daemon --install-engines`, дописывает `co.uk` в `list-general-user.txt` вне управляемого
+  блока, **[M5] по умолчанию включает автозапуск UI в трей**:
+  `HKCU\Software\Microsoft\Windows\CurrentVersion\Run\Perehod` = `"C:\ProgramData\Perehod\bin\perehod.exe" --tray`
+  (`-NoAutostart` — не создавать и удалить существующую запись), открывает окно `perehod.exe` (`-NoUi` — не
+  открывать). Повторная установка = обновление: сохраняет `config.json`, `state.json`, DPAPI-секреты, движки;
+  `uninstall.ps1` — снимает службу, завершает процессы `perehod`/`perehod-ui` и движки из `DataRoot`, удаляет
+  `HKCU Run\Perehod` и `bin\perehod.exe`, данные/локальные данные — по флагам `-RemoveData`/`-RemoveLocalData`.
+  В поставку 0.2.0 входят только `perehod.exe`; `perehod-daemon.exe`/`perehod-ui.exe`/`perehod-ctl.exe` —
+  тестовые обёртки workspace и не устанавливаются.
+- `perehod.exe --service` — режим службы Windows для SCM (вне SCM — ошибка с подсказкой); `perehod.exe daemon
+  --console` — dev-режим без установки службы (логи в консоль + файл; те же IPC-методы). Консольный вывод при
+  GUI-subsystem: `AttachConsole(ATTACH_PARENT_PROCESS)` + сохранение перенаправленных `SetStdHandle`/`CONOUT$`,
+  без консоли — `NUL` (без паники); коды 0/1/2/3/5.
+- Single instance daemon: именованный мьютекс; повторный запуск завершается. `perehod.exe service
+  status|start|stop|restart` управляет службой через SCM API (`status` — без админа; `start/stop/restart` без
+  прав — сообщение и код 5). `perehod.exe autostart status|on|off` читает/пишет/удаляет `HKCU Run\Perehod`.
+- Автозапуск UI [M5]: по умолчанию (после установки) — `HKCU\...\Run\Perehod` = `"<путь>\perehod.exe" --tray`;
+  в UI — рабочий тумблер «Настройки → Автозапуск» (статусы включён/выключен/указывает на другую копию; ошибка
+  записи — тост и перечитывание). Служба `perehod-daemon` стартует автоматически и поднимает обход/Telegram
+  независимо от UI.
 
 ## 11. Этапы и границы
 
@@ -312,6 +399,19 @@ Toolhelp32) и ищет `vgc.exe`, `vgtray.exe`, `faceitclient.exe`, `faceit.exe
   `README.md`; UI-поля подписки и Telegram. Общие списки Re:filter/geosite и сетевой updater по URL не подключены
   (нет сети в автономном режиме; инфраструктура слотов/подписи готова); LAN-прокси и IPv6-политика — задел на
   следующий этап (mixed-inbound 127.0.0.1:2080 уже в конфиге sing-box).
+- **M4** (сделано): быстрый автоподбор (лучшая стратегия первой, ранний останов, 2 прогона, отмена, прогресс
+  в IPC/UI), health-переподбор с cooldown 300 с и обработкой сна, NetGuard-снапшот до старта движка, авто-старт
+  best из истории, `youtube_video` через InnerTube, CF-прокси `*.co.uk` в `list-general-user.txt`.
+- **M5** (сделано, версия 0.2.0): единый `perehod.exe` (UI/`--tray`/`--service`/`daemon`/`ctl`/`service`/
+  `autostart`), один exe в архиве/установке и удаление legacy exe при обновлении; автозапуск UI в трей по
+  умолчанию; темы Тёмная/Светлая/Системная (`ui-settings.json`) с синхронизацией заголовка окна; рабочий
+  тумблер автозапуска; «Мои сайты и приложения» (`custom-sites.json`, sync-блок в `list-general-user.txt`,
+  reapply активной стратегии); рабочие QUIC-радио (`set_quic_policy`) и `get_state.quic_policy`; Telegram:
+  `enabled=true`, `pool_size=0`, `client_stats`/`client_seen`, retry при `SessionUnavailable`, «Показать/
+  Скопировать ссылку», «Открыть в Telegram» через `ShellExecuteW` с проверкой обработчика; управление службой
+  из UI через UAC, «Остановить обход» с подтверждением, «Повторить подключение» через reconnect, тосты с
+  автоскрытием, адаптивный сайдбар/AccessKit; обновлённые скрипты и документация; отчёт и баги M5 —
+  `docs/qa/M5-REPORT.md`, `docs/qa/M5-BUGS.md`.
 - **Вне scope**: свой VPN-протокол/серверы, мобильные ОС, macOS/Linux, звонки Telegram и телефон, публичный
   коммерческий сервис, форк/замена zapret или sing-box, встраивание/модификация INCY.
 

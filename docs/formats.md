@@ -19,6 +19,8 @@
 | Seed (установка) | `assets/seed/` → копируется в `%ProgramData%\Perehod\seed\` | `engines.json`, `services.json`, `profiles/*.json` |
 | Данные tg-ws-proxy | `%LocalAppData%\Perehod\tg-ws-proxy\` | ACL: пользователь + SYSTEM + Administrators; `TgWsProxy_data` |
 | Логи UI | `%LocalAppData%\Perehod\logs\` | UI-процесс |
+| Свои сайты и приложения | `%ProgramData%\Perehod\custom-sites.json` | ACL SYSTEM+Administrators; пишет только daemon (temp + rename) |
+| Настройки UI | `%LocalAppData%\Perehod\ui-settings.json` | Пользовательский файл (тема), без секретов |
 | Канал IPC | `\\.\pipe\perehod-daemon-v1` | named pipe, JSON-lines |
 
 Версии схем: `config_version = 1`, `state_version = 1`, `schema_version = 1` (seed/feed), `envelope v = 1`.
@@ -345,6 +347,8 @@ Scoring кандидата: до 2 прогонов (`SCORING_RUNS = 2`); пер
 - `mode` ∈ `auto | dpi | off`; `route` сервиса ∈ `auto | dpi | vpn | direct | telegram`;
   `quic_policy` ∈ `fake | block_udp443` (по умолчанию `fake`, меняется IPC `set_quic_policy`);
 - `telegram.enabled` по умолчанию `true` (служба пытается автозапустить мост; ошибка не фатальна);
+- `autostart_ui` — устаревшее поле (оставлено для совместимости, не используется); автозапуск UI в 0.2.0 —
+  запись `HKCU\Software\Microsoft\Windows\CurrentVersion\Run\Perehod` = `"<путь к perehod.exe>" --tray` (см. §5.2);
 - `subscription` — только метаданные (факт наличия, имя, маска), сам секрет — в §7.
 - `dev.engine_root_override` — путь для разработки (вместо `%ProgramData%\Perehod\engines`).
 - Миграции: по `config_version` (пока 1); неизвестные поля сохраняются/игнорируются с предупреждением.
@@ -372,6 +376,71 @@ Scoring кандидата: до 2 прогонов (`SCORING_RUNS = 2`); пер
   из-за прежней пробы `youtube_video`), `best_strategy` сохраняется, выставляется `2` (с notice в лог).
 - `safe_mode`/`paused` — только runtime (`CoreState`), не персистентны (после рестарта — Off/Direct + проверка
   чистоты NetGuard'ом).
+
+### 5.1 `custom-sites.json` и блок в `list-general-user.txt`
+
+`%ProgramData%\Perehod\custom-sites.json` (ACL SYSTEM+Administrators; пишет только daemon, атомарно:
+temp в том же каталоге + `sync_all` + rename):
+
+```json
+{
+  "schema_version": 1,
+  "sites": [
+    {
+      "id": "custom-1",
+      "name": "Patreon",
+      "kind": "site",
+      "domains": ["patreon.com"],
+      "enabled": true
+    }
+  ]
+}
+```
+
+- `sites[]` — `CustomSiteView`: `id` (`custom-<n>`, генерирует daemon), `name` (trim, 1..=80 символов),
+  `kind` ∈ `"site" | "app"` (по умолчанию `site`), `domains` (нормализованные lowercase-домены без схемы/пути/
+  порта/`www.`/`*.`/завершающей точки, 1..=50 на запись, дубликаты внутри записи схлопываются),
+  `enabled` (в hostlist попадают домены только включённых записей). Лимит записей — 100.
+- Валидация (ошибки — `BadRequest` с русским текстом): не-ASCII/IDN → ошибка (латиница/punycode), IP-адрес/
+  IPv6/`localhost` → ошибка, метки 1..=63 `[a-z0-9-]` без дефиса по краям, TLD ≥ 2 букв, длина ≤ 253;
+  protected-домены (`PROTECTED_DOMAINS`: равенство, поддомен или родительский суффикс protected запрещены,
+  напр. `github.com`, `*.github.com`, `com`, `ru`; `co.uk` разрешён); дубликат домена в другой записи (включая
+  выключенные) → ошибка с именем записи; пустой список/битый JSON/неподдерживаемая `schema_version` при
+  загрузке → пустой список + notice в лог (файл перезаписывается валидным при следующей мутации).
+- `engines\zapret\<ver>\lists\list-general-user.txt` (UTF-8 без BOM, `\n`, атомарная запись; путь — по
+  манифесту движков `id="zapret"`, иначе `engines\zapret\2.0.0\lists`): всё вне управляемого блока (ручные
+  строки, комментарии, `co.uk`) сохраняется дословно; если `co.uk` отсутствует — добавляется; блок
+  `# >>> Perehod custom domains` … `# <<< Perehod custom domains` заменяется доменами включённых записей
+  (в порядке записей, без дублей) или удаляется, если включённых доменов нет. Синхронизация идемпотентна
+  (файл не переписывается, если содержимое совпало); выполняется при старте daemon, после
+  add/remove/set_enabled и при установке движка. Каталога `lists` нет — синхронизация пропускается (записи
+  сохраняются).
+- После изменения списка при активной DPI-стратегии daemon запускает фоновое пере-применение
+  (`PickRequest::SingleCandidate`); при `Off`/без активной стратегии — только синхронизация файла; при занятом
+  `pick_job` пере-применение пропускается с записью в лог (применится при следующем запуске стратегии).
+
+### 5.2 `ui-settings.json` и автозапуск
+
+`%LocalAppData%\Perehod\ui-settings.json` (пользовательский файл, без секретов; запись атомарная):
+
+```json
+{ "schema_version": 1, "theme": "dark" }
+```
+
+- `theme` ∈ `"dark" | "light" | "system"`; по умолчанию `dark`. Отсутствие файла, битый JSON или неизвестное
+  значение → тема `dark` (без падения). Неизвестные поля игнорируются; `schema_version: 0` трактуется как 1.
+- «Системная» определяет тему Windows по значению `AppsUseLightTheme` в ключе
+  `HKCU\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize` (`0` — тёмная, иначе светлая; при ошибке —
+  тёмная) и опрашивает её раз в 2 с; тема заголовка окна синхронизируется `ViewportCommand::SetTheme(Light|Dark)`.
+- Автозапуск UI (не файл, контракт реестра): `HKCU\Software\Microsoft\Windows\CurrentVersion\Run\Perehod`
+  (REG_SZ) = `"<путь к perehod.exe>" --tray`. `perehod.exe autostart status|on|off` и UI-тумблер читают/пишут/
+  удаляют это значение; статусы: включён (команда совпадает с текущим exe без учёта регистра), выключен
+  (значения нет), другая копия (путь/команда указывает на другой exe). После установки значение создаётся
+  установщиком по умолчанию (`-NoAutostart` — не создавать и удалить); `uninstall.ps1` его удаляет.
+- Служба Windows: имя `perehod-daemon` (не переименовывается), binPath
+  `"C:\ProgramData\Perehod\bin\perehod.exe" --service` (в SCM — строка с кавычками вокруг пути exe),
+  AUTO_START, recovery restart 5/10/30 с; `perehod.exe service status|start|stop|restart` работает через SCM
+  API (`status` — без админа; `start/stop/restart` без прав — сообщение и код 5).
 
 ## 6. Seed/feed движков (`engines.json`)
 
@@ -424,9 +493,9 @@ A/B-хранилище: `%ProgramData%\Perehod\feed\slots\{a,b}\feed.json`, ук
 подписи. Движки разных версий лежат в разных каталогах `engines/<id>/<version>/`, поэтому откат указателя
 возвращает и предыдущие движки без переустановки.
 
-CLI: `perehod-daemon --apply-feed <feed.json> [--data-dir ...]`, `--rollback-feed`, `--install-feed-engines`
-(устанавливает движки из активного слота через `SystemCurlFetcher` + SHA-256). Сетевого URL/расписания
-обновлений в автономной сборке нет — файл feed поставляется владельцем.
+CLI: `perehod.exe daemon --apply-feed <feed.json> [--data-dir ...]`, `--rollback-feed`,
+`--install-feed-engines` (устанавливает движки из активного слота через `SystemCurlFetcher` + SHA-256).
+Сетевого URL/расписания обновлений в автономной сборке нет — файл feed поставляется владельцем.
 
 **Ключ feed:** `FEED_PUBLIC_KEY_HEX` в `crates/engines/src/feed.rs` сейчас содержит **демо-ключ**
 (тестовый seed `[7u8;32]` известен в тестах). Перед реальным использованием владелец генерирует пару ключей
@@ -440,9 +509,12 @@ CLI: `perehod-daemon --apply-feed <feed.json> [--data-dir ...]`, `--rollback-fee
 UDP/443-фильтры (QUIC) заменяются шагом `drop` (`--lua-desync=drop`, payload `quic_initial`), TCP- и Discord
 Voice-фильтры не затрагиваются. Валидатор и golden-тесты покрывают оба варианта для всех 8 seed-профилей.
 Политика динамическая: `CoreDpiEngine` хранит `Arc<Mutex<QuicPolicy>>` (handle передаётся в `DaemonShared`),
-IPC `set_quic_policy` обновляет `config.quic_policy`, сохраняет `config.json` и при активной DPI-стратегии
-перезапускает её тем же механизмом одиночного кандидата (`reapply`), чтобы winws2 перечитал список с новой
-политикой; если подбор уже идёт — повторный не запускается.
+IPC `set_quic_policy` обновляет `config.quic_policy`, сохраняет `config.json`, пишет в лог
+«политика QUIC: <fake|block_udp443>» и при активной DPI-стратегии перезапускает её тем же механизмом
+одиночного кандидата (`PickRequest::SingleCandidate`, `reapply`), чтобы winws2 перечитал список/политику;
+если подбор уже идёт (`pick_job` занят) — пере-применение пропускается с записью в лог (применится при
+следующем запуске стратегии). `get_state.quic_policy` отражает текущее значение. UI-радио в «Настройках»:
+«Fake QUIC (подмена)» = `fake`, «Блокировать UDP/443» = `block_udp443`.
 
 ## 7. Подписка INCY и sing-box
 
@@ -578,7 +650,13 @@ DPAPI: `CryptProtectData` с `CRYPTPROTECT_LOCAL_MACHINE | CRYPTPROTECT_UI_FORBI
   `secret:"<32hex>"`, `dc_ip:["2:149.154.167.220","4:149.154.167.220"]`, `verbose:false`, `check_updates:false`,
   `log_max_mb:5`, `buf_kb:256`, `pool_size:0`, `cfproxy:true`, `h2:true`, `cfproxy_user_domain_enabled:false`,
   `cfproxy_user_domain:[]`, `cfproxy_worker_enabled:false`, `cfproxy_worker_domain:[]`, `force_test_dc:false`,
-  `no_secure:false`, `appearance:"auto"`, `language:"ru"`, `autostart:false`.
+  `no_secure:false`, `appearance:"auto"`, `language:"ru"`, `autostart:false`. Дефолты приложения (M5):
+  `TelegramPrefs::default().enabled = true` (служба автозапускает мост; явный `false` в `config.json`
+  сохраняется), `TelegramOptions::default().pool_size = 0` (прямой WS-пул отключён; `pool_size > 0` можно
+  вернуть конфигом). `config.json` движка и `proxy.log` содержат `secret` — в отчёт/логи не включаются.
+  Ссылка `tg://proxy?...` показывается в UI только после кнопки «Показать ссылку» (очищается при уходе моста
+  из `Running`), копируется в буфер обмена; «Открыть в Telegram» проверяет рабочий обработчик `tg://` и ищет
+  `Telegram.exe` (App Paths, Uninstall, типовые пути) и при неудаче показывает тост.
 - Ссылка: `tg://proxy?server=127.0.0.1&port=<port>&secret=dd<32hex>`. Вычисляется из конфига; в лог/отчёт не пишется.
 - `TelegramConfig { install_dir, data_dir, host, port, secret_ref, options }`;
   `TelegramBridgeState = Stopped | Starting | Running { pid, port } | Degraded { reason } | Stopping | Failed { reason }`.
@@ -609,13 +687,18 @@ DPAPI: `CryptProtectData` с `CRYPTPROTECT_LOCAL_MACHINE | CRYPTPROTECT_UI_FORBI
   целостности клиента/сессии по возможности; сообщения — JSON-lines UTF-8, ≤ 1 МиБ.
 - Конверт: `{"v":1,"id":"<uuid/строка>","kind":"cmd"|"resp"|"evt","method":"<имя>","params":{...}}`.
   `resp`: `params: {"ok": true, "result": {...}}` или `{"ok": false, "error": {"code":"<ErrorCode>","message":"..."}}`.
-- Методы (★ — M1, ☆ — M2, ◇ — M3):
+- Методы (★ — M1, ☆ — M2, ◇ — M3; M4/M5 — методы и аддитивные поля этих этапов):
 
 | Метод | Params | Result | Этап |
 |---|---|---|---|
 | `hello` | `{client:"ui"\|"ctl", version}` | `{daemon_version, protocol:1, service:true}` | ★ |
 | `get_state` | `{}` | `{core_state, mode, services:[...], health:{...}, telegram:{state, port, secret_configured, client_stats?, client_seen}, subscription:{...}, quic_policy: "fake"\|"block_udp443", pick?: PickProgress}` | ★ |
-| `set_quic_policy` | `{policy:"fake"\|"block_udp443"}` | `{policy}` (сохраняет `config.json`; при активной DPI-стратегии перезапускает её) | M5 |
+| `set_quic_policy` | `{policy:"fake"\|"block_udp443"}` | `{policy}` (сохраняет `config.json`; при активной DPI-стратегии перезапускает её; неверная политика — `BadRequest`) | M5 |
+| `custom_sites.list` | `{}` | `{sites:[CustomSiteView...]}` | M5 |
+| `custom_sites.add` | `{name, kind?:"site"\|"app", domains:"строка", enabled?:bool}` (`domains` — свободный текст: запятая, `;`, пробелы, переносы; `enabled` по умолчанию `true`) | `{site:CustomSiteView, sites:[CustomSiteView...]}` (ошибки валидации — `BadRequest` с русским текстом) | M5 |
+| `custom_sites.remove` | `{id}` | `{sites:[CustomSiteView...]}` (`NotFound` для неизвестного id) | M5 |
+| `custom_sites.set_enabled` | `{id, enabled}` | `{site:CustomSiteView, sites:[CustomSiteView...]}` | M5 |
+| `custom_sites.probe` | `{id}` | `{result: ProbeResult}` (HTTP GET `https://<первый домен>/`, таймаут 5 с, учитывает текущий обход) | M5 |
 | `subscribe` | `{topics:["state","service_status","probe_result","log","toast"]}` | `{ok:true}` | ★ |
 | `set_mode` | `{mode:"auto"\|"dpi"\|"off"}` | `{state}` (во время подбора отменяет его) | ★ |
 | `set_service` | `{id, enabled?, route?}` | `{service}` | ★ |
@@ -637,6 +720,11 @@ DPAPI: `CryptProtectData` с `CRYPTPROTECT_LOCAL_MACHINE | CRYPTPROTECT_UI_FORBI
 - Аддитивные поля `get_state`: `quic_policy` (старый JSON без поля → `fake`), `telegram.client_stats` (опционально,
   `skip_serializing_if=None`) и `telegram.client_seen` (старый JSON → `false`); `set_quic_policy` при неверном
   значении политики возвращает `BadRequest`.
+- [M5] `CustomSiteView = {id: "custom-<n>", name, kind: "site"|"app", domains: [string], enabled: bool}`.
+  `custom_sites.add/remove/set_enabled` сохраняют `custom-sites.json` и синхронизируют
+  `list-general-user.txt` (см. §5.1); при активной DPI-стратегии запускается фоновое пере-применение
+  (`SingleCandidate`, см. §6.2), результат возвращается до его завершения; `custom_sites.probe` — обычная
+  HTTP-проба первого домена записи (ошибка `NotFound`/`BadRequest`, если записи/домена нет).
 - `PickProgress` (аддитивное поле `get_state.pick`, отсутствует вне подбора, `skip_serializing_if=None`):
   `{job_id, state: "running"|"done"|"cancelled"|"failed", candidate_id?, candidate_index, candidate_total,
   run, runs_total, service_id?, probe_name?, started_at, finished_at?, message?}`; обновляется во время подбора
