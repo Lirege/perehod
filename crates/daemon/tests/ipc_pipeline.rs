@@ -10,11 +10,12 @@ use std::time::{Duration, Instant};
 
 use perehod_common::ipc::methods;
 use perehod_common::{
-    seed_services, ClientKind, Config, CoreState, DaemonPaths, DiagnosticsResult,
-    EngineProcessStatus, Envelope, EnvelopeKind, ExportReportResult, GetStateResult, HelloParams,
-    HelloResult, Mode, PauseParams, PickCancelResult, PickProgressState, PickStrategyParams,
-    PickStrategyResult, ProbeDef, ProbeResult, ProbeResultEvent, ProbeServiceParams,
-    ProbeServiceResult, ServiceRoute, ServiceRuntime, SetModeParams, SetServiceParams,
+    seed_services, ClientKind, Config, CoreState, CustomSiteKind, CustomSiteResult,
+    CustomSitesListResult, DaemonPaths, DiagnosticsResult, EngineProcessStatus, Envelope,
+    EnvelopeKind, ExportReportResult, GetStateResult, HelloParams, HelloResult, Mode, PauseParams,
+    PickCancelResult, PickProgressState, PickStrategyParams, PickStrategyResult, ProbeDef,
+    ProbeKind, ProbeResult, ProbeResultEvent, ProbeServiceParams, ProbeServiceResult, QuicPolicy,
+    ServiceRoute, ServiceRuntime, SetModeParams, SetQuicPolicyResult, SetServiceParams,
     SetServiceResult, State, StateResult, StopDaemonParams, StrategyProfile, SubscribeParams,
     SubscribeTopic,
 };
@@ -186,6 +187,7 @@ struct MockProbes {
     default: ProbeResult,
     overrides: HashMap<(String, String), ProbeResult>,
     calls: Arc<Mutex<Vec<(String, String)>>>,
+    seen_defs: Arc<Mutex<Vec<ProbeDef>>>,
     gate: Option<Arc<ProbeGate>>,
 }
 
@@ -195,6 +197,7 @@ impl MockProbes {
             default,
             overrides: HashMap::new(),
             calls: Arc::new(Mutex::new(Vec::new())),
+            seen_defs: Arc::new(Mutex::new(Vec::new())),
             gate: None,
         }
     }
@@ -213,6 +216,10 @@ impl MockProbes {
     fn calls_handle(&self) -> Arc<Mutex<Vec<(String, String)>>> {
         Arc::clone(&self.calls)
     }
+
+    fn probe_defs_handle(&self) -> Arc<Mutex<Vec<ProbeDef>>> {
+        Arc::clone(&self.seen_defs)
+    }
 }
 
 impl ProbeExecutor for MockProbes {
@@ -221,6 +228,10 @@ impl ProbeExecutor for MockProbes {
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .push((service_id.to_owned(), probe.name.clone()));
+        self.seen_defs
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .push(probe.clone());
         if let Some(gate) = &self.gate {
             let mut state = gate.state.lock().unwrap_or_else(|p| p.into_inner());
             state.entered = true;
@@ -1595,4 +1606,464 @@ fn tick_detects_network_change_and_does_not_probe_in_off() {
     );
     assert!(state.network.history.is_empty());
     assert_eq!(state.last_mode, Mode::Off);
+}
+
+#[test]
+fn custom_sites_ipc_crud_validation_file_sync_and_probe() {
+    let probes = MockProbes::new(ProbeResult::Ok {
+        latency_ms: 30,
+        mbps: None,
+    });
+    let probe_defs = probes.probe_defs_handle();
+    let env = TestEnv::start("custom-sites-ipc", Mode::Off, Vec::new(), probes, false);
+    let lists_dir = env
+        .shared
+        .paths()
+        .program_data()
+        .join("engines")
+        .join("zapret")
+        .join("2.0.0")
+        .join("lists");
+    fs::create_dir_all(&lists_dir).expect("lists dir");
+    let list_path = lists_dir.join("list-general-user.txt");
+    let store_path = env.shared.paths().program_data().join("custom-sites.json");
+    let mut client = env.client();
+
+    let empty: CustomSitesListResult = serde_json::from_value(ok_result(&client.request(
+        "l0",
+        methods::CUSTOM_SITES_LIST,
+        json!({}),
+    )))
+    .unwrap();
+    assert!(empty.sites.is_empty());
+
+    let added: CustomSiteResult = serde_json::from_value(ok_result(&client.request(
+        "a1",
+        methods::CUSTOM_SITES_ADD,
+        json!({
+            "name": "  Example  ",
+            "domains": "https://www.Example.com/path, example.org"
+        }),
+    )))
+    .unwrap();
+    assert_eq!(added.site.id, "custom-1");
+    assert_eq!(added.site.name, "Example");
+    assert_eq!(added.site.kind, CustomSiteKind::Site);
+    assert_eq!(
+        added.site.domains,
+        vec!["example.com".to_owned(), "example.org".to_owned()]
+    );
+    assert!(added.site.enabled);
+    assert_eq!(added.sites.len(), 1);
+    let content = fs::read_to_string(&list_path).unwrap();
+    assert!(content.starts_with("co.uk\n"));
+    assert!(content.contains(
+        "# >>> Perehod custom domains\nexample.com\nexample.org\n# <<< Perehod custom domains\n"
+    ));
+
+    let listed: CustomSitesListResult = serde_json::from_value(ok_result(&client.request(
+        "l1",
+        methods::CUSTOM_SITES_LIST,
+        json!({}),
+    )))
+    .unwrap();
+    assert_eq!(listed.sites, added.sites);
+
+    // Ошибки валидации → BadRequest с русским сообщением.
+    let ip_error = client.request(
+        "a2",
+        methods::CUSTOM_SITES_ADD,
+        json!({"name": "Bad", "domains": "1.2.3.4"}),
+    );
+    assert_eq!(err_code(&ip_error), "bad_request");
+    assert!(error_body(&ip_error)["message"]
+        .as_str()
+        .unwrap()
+        .contains("IP-адреса"));
+    let protected_error = client.request(
+        "a3",
+        methods::CUSTOM_SITES_ADD,
+        json!({"name": "GH", "domains": "api.github.com"}),
+    );
+    assert_eq!(err_code(&protected_error), "bad_request");
+    assert!(error_body(&protected_error)["message"]
+        .as_str()
+        .unwrap()
+        .contains("контрольным сервисам"));
+    assert_eq!(env.shared.op_custom_sites_list().sites.len(), 1);
+
+    // set_enabled(false): домены исчезают из hostlist, запись остаётся.
+    let disabled: CustomSiteResult = serde_json::from_value(ok_result(&client.request(
+        "e1",
+        methods::CUSTOM_SITES_SET_ENABLED,
+        json!({"id": "custom-1", "enabled": false}),
+    )))
+    .unwrap();
+    assert!(!disabled.site.enabled);
+    assert_eq!(disabled.sites.len(), 1);
+    let content = fs::read_to_string(&list_path).unwrap();
+    assert!(!content.contains("example.com"));
+    assert!(!content.contains("example.org"));
+    assert!(content.contains("co.uk"));
+    let enabled: CustomSiteResult = serde_json::from_value(ok_result(&client.request(
+        "e2",
+        methods::CUSTOM_SITES_SET_ENABLED,
+        json!({"id": "custom-1", "enabled": true}),
+    )))
+    .unwrap();
+    assert!(enabled.site.enabled);
+    let content = fs::read_to_string(&list_path).unwrap();
+    assert!(content.contains("example.com\nexample.org"));
+
+    // probe: mock-проба получает HTTP GET https://<первый домен>/ с таймаутом 5000.
+    let probe: ProbeServiceResult = serde_json::from_value(ok_result(&client.request(
+        "p1",
+        methods::CUSTOM_SITES_PROBE,
+        json!({"id": "custom-1"}),
+    )))
+    .unwrap();
+    assert_eq!(
+        probe.result,
+        ProbeResult::Ok {
+            latency_ms: 30,
+            mbps: None
+        }
+    );
+    {
+        let defs = probe_defs.lock().unwrap_or_else(|p| p.into_inner());
+        assert_eq!(defs.len(), 1);
+        assert_eq!(defs[0].kind, ProbeKind::Http);
+        assert_eq!(defs[0].name, "web");
+        assert_eq!(defs[0].url.as_deref(), Some("https://example.com/"));
+        assert_eq!(defs[0].timeout_ms, Some(5000));
+    }
+    {
+        let calls = env.probe_calls.lock().unwrap_or_else(|p| p.into_inner());
+        assert_eq!(
+            calls.as_slice(),
+            &[("custom:custom-1".to_owned(), "web".to_owned())]
+        );
+    }
+
+    // Неизвестный id → NotFound.
+    for (id, method, params) in [
+        ("n1", methods::CUSTOM_SITES_PROBE, json!({"id": "nope"})),
+        ("n2", methods::CUSTOM_SITES_REMOVE, json!({"id": "nope"})),
+        (
+            "n3",
+            methods::CUSTOM_SITES_SET_ENABLED,
+            json!({"id": "nope", "enabled": false}),
+        ),
+    ] {
+        assert_eq!(err_code(&client.request(id, method, params)), "not_found");
+    }
+
+    // remove: запись исчезает, hostlist остаётся с базовой строкой co.uk.
+    let removed: CustomSitesListResult = serde_json::from_value(ok_result(&client.request(
+        "r1",
+        methods::CUSTOM_SITES_REMOVE,
+        json!({"id": "custom-1"}),
+    )))
+    .unwrap();
+    assert!(removed.sites.is_empty());
+    assert_eq!(fs::read_to_string(&list_path).unwrap(), "co.uk\n");
+    let stored: Value = serde_json::from_str(&fs::read_to_string(&store_path).unwrap()).unwrap();
+    assert_eq!(stored["schema_version"], json!(1));
+    assert_eq!(stored["sites"], json!([]));
+    assert!(env.shared.op_custom_sites_list().sites.is_empty());
+}
+
+#[test]
+fn set_quic_policy_persists_reports_in_state_and_reapplies_active_strategy() {
+    let probes = MockProbes::new(ProbeResult::Ok {
+        latency_ms: 20,
+        mbps: Some(12.0),
+    });
+    let env = TestEnv::start(
+        "quic-policy",
+        Mode::Off,
+        vec![load_general_profile()],
+        probes,
+        false,
+    );
+    let mut client = env.client();
+
+    let state: GetStateResult = serde_json::from_value(ok_result(&client.request(
+        "g0",
+        methods::GET_STATE,
+        json!({}),
+    )))
+    .unwrap();
+    assert_eq!(state.quic_policy, QuicPolicy::Fake);
+
+    let changed: SetQuicPolicyResult = serde_json::from_value(ok_result(&client.request(
+        "q1",
+        methods::SET_QUIC_POLICY,
+        json!({"policy": "block_udp443"}),
+    )))
+    .unwrap();
+    assert_eq!(changed.policy, QuicPolicy::BlockUdp443);
+    let persisted: Config = serde_json::from_str(
+        &fs::read_to_string(env.shared.paths().config_file()).expect("config.json"),
+    )
+    .unwrap();
+    assert_eq!(persisted.quic_policy, QuicPolicy::BlockUdp443);
+    let state: GetStateResult = serde_json::from_value(ok_result(&client.request(
+        "g1",
+        methods::GET_STATE,
+        json!({}),
+    )))
+    .unwrap();
+    assert_eq!(state.quic_policy, QuicPolicy::BlockUdp443);
+    // В Off активной стратегии нет — фоновый reapply не запускается.
+    assert!(!env.shared.is_pick_running());
+    assert!(env.shared.op_get_state().pick.is_none());
+    assert!(env
+        .engine_observed
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .starts
+        .is_empty());
+
+    let invalid = client.request("q2", methods::SET_QUIC_POLICY, json!({"policy": "warp"}));
+    assert_eq!(err_code(&invalid), "bad_request");
+    assert_eq!(
+        env.shared.op_get_state().quic_policy,
+        QuicPolicy::BlockUdp443
+    );
+
+    // Включаем DPI и активируем стратегию general.
+    let _ = ok_result(&client.request(
+        "m1",
+        methods::SET_MODE,
+        serde_json::to_value(SetModeParams { mode: Mode::Dpi }).unwrap(),
+    ));
+    let first: PickStrategyResult = serde_json::from_value(ok_result(&client.request(
+        "pick1",
+        methods::PICK_STRATEGY,
+        json!({}),
+    )))
+    .unwrap();
+    let deadline = Instant::now() + WAIT;
+    while env.shared.is_pick_running() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(!env.shared.is_pick_running());
+    let state = env.shared.op_get_state();
+    assert_eq!(
+        state.pick.as_ref().map(|progress| progress.job_id.as_str()),
+        Some(first.job_id.as_str())
+    );
+    let starts_before = env
+        .engine_observed
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .starts
+        .len();
+    assert!(starts_before >= 2);
+
+    let changed: SetQuicPolicyResult = serde_json::from_value(ok_result(&client.request(
+        "q3",
+        methods::SET_QUIC_POLICY,
+        json!({"policy": "fake"}),
+    )))
+    .unwrap();
+    assert_eq!(changed.policy, QuicPolicy::Fake);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut reapplied = false;
+    while Instant::now() < deadline {
+        let state = env.shared.op_get_state();
+        if let Some(progress) = state.pick.as_ref() {
+            if progress.job_id != first.job_id
+                && progress.state == PickProgressState::Done
+                && !env.shared.is_pick_running()
+            {
+                reapplied = true;
+                break;
+            }
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(
+        reapplied,
+        "переприменение активной стратегии после set_quic_policy не завершилось"
+    );
+    let starts_after = env
+        .engine_observed
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .starts
+        .clone();
+    assert!(starts_after.iter().all(|id| id == "general"));
+    assert!(starts_after.len() > starts_before);
+    assert_eq!(env.shared.op_get_state().quic_policy, QuicPolicy::Fake);
+    env.shared.shutdown();
+}
+
+#[test]
+fn custom_sites_syncs_hostlist_on_daemon_startup() {
+    let dir = TempDir::new("custom-startup");
+    let paths = dir.paths();
+    let lists_dir = paths
+        .program_data()
+        .join("engines")
+        .join("zapret")
+        .join("2.0.0")
+        .join("lists");
+    fs::create_dir_all(&lists_dir).expect("lists dir");
+    let list_path = lists_dir.join("list-general-user.txt");
+    fs::write(&list_path, "manual.example.net\n").expect("existing hostlist");
+    fs::write(
+        paths.program_data().join("custom-sites.json"),
+        br#"{"schema_version":1,"sites":[{"id":"custom-1","name":"Saved","kind":"app","domains":["saved.example.com"],"enabled":true}]}"#,
+    )
+    .expect("saved custom sites");
+
+    let shared = DaemonShared::new(
+        DaemonInit::new(paths, unique_pipe("custom-startup"), false),
+        Config::default(),
+        State::default(),
+        seed_services(),
+        Vec::new(),
+        MockEngine::new(
+            Arc::new(Mutex::new(EngineObserved::default())),
+            Arc::new(Mutex::new(Vec::new())),
+        ),
+        MockProbes::new(ProbeResult::Unknown),
+        NoProxy,
+        Box::new(MockNetGuard::new(
+            Arc::new(Mutex::new(NetGuardLog::default())),
+            Arc::new(Mutex::new(Vec::new())),
+        )),
+    );
+    let content = fs::read_to_string(&list_path).unwrap();
+    assert!(content.contains("manual.example.net\n"));
+    assert!(content.contains("co.uk\n"));
+    assert!(content.contains(
+        "# >>> Perehod custom domains\nsaved.example.com\n# <<< Perehod custom domains\n"
+    ));
+    let list = shared.op_custom_sites_list();
+    assert_eq!(list.sites.len(), 1);
+    assert_eq!(list.sites[0].id, "custom-1");
+    assert_eq!(list.sites[0].kind, CustomSiteKind::App);
+    drop(shared);
+}
+
+#[test]
+fn custom_sites_change_reapplies_active_strategy_only_when_active() {
+    let probes = MockProbes::new(ProbeResult::Ok {
+        latency_ms: 20,
+        mbps: Some(12.0),
+    });
+    let env = TestEnv::start(
+        "custom-reapply",
+        Mode::Off,
+        vec![load_general_profile()],
+        probes,
+        false,
+    );
+    let mut client = env.client();
+
+    // В Off активной стратегии нет: добавление записи не запускает подбор.
+    let added: CustomSiteResult = serde_json::from_value(ok_result(&client.request(
+        "a1",
+        methods::CUSTOM_SITES_ADD,
+        json!({"name": "Example", "domains": "example.com"}),
+    )))
+    .unwrap();
+    assert_eq!(added.site.id, "custom-1");
+    assert!(!env.shared.is_pick_running());
+    assert!(env.shared.op_get_state().pick.is_none());
+    assert!(env
+        .engine_observed
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .starts
+        .is_empty());
+
+    // Включаем DPI и активируем стратегию general.
+    let _ = ok_result(&client.request(
+        "m1",
+        methods::SET_MODE,
+        serde_json::to_value(SetModeParams { mode: Mode::Dpi }).unwrap(),
+    ));
+    let first: PickStrategyResult = serde_json::from_value(ok_result(&client.request(
+        "pick1",
+        methods::PICK_STRATEGY,
+        json!({}),
+    )))
+    .unwrap();
+    let deadline = Instant::now() + WAIT;
+    while env.shared.is_pick_running() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(!env.shared.is_pick_running());
+    let state = env.shared.op_get_state();
+    assert_eq!(
+        state.pick.as_ref().map(|progress| progress.job_id.as_str()),
+        Some(first.job_id.as_str())
+    );
+    assert_eq!(
+        state.pick.as_ref().map(|progress| progress.state),
+        Some(PickProgressState::Done)
+    );
+    let starts_before = env
+        .engine_observed
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .starts
+        .len();
+    assert!(starts_before >= 2);
+
+    // Изменение списка при активной стратегии перезапускает движок тем же кандидатом.
+    let added2: CustomSiteResult = serde_json::from_value(ok_result(&client.request(
+        "a2",
+        methods::CUSTOM_SITES_ADD,
+        json!({"name": "Second", "domains": "second.example.org"}),
+    )))
+    .unwrap();
+    assert_eq!(added2.site.id, "custom-2");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut reapplied = false;
+    while Instant::now() < deadline {
+        let state = env.shared.op_get_state();
+        if let Some(progress) = state.pick.as_ref() {
+            if progress.job_id != first.job_id
+                && progress.state == PickProgressState::Done
+                && !env.shared.is_pick_running()
+            {
+                reapplied = true;
+                break;
+            }
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(
+        reapplied,
+        "переприменение активной стратегии не завершилось"
+    );
+    let starts_after = env
+        .engine_observed
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .starts
+        .clone();
+    assert!(
+        starts_after.len() > starts_before,
+        "движок не перезапускался: {starts_after:?}"
+    );
+    assert!(starts_after.iter().all(|id| id == "general"));
+    let state = env.shared.op_get_state();
+    let youtube = state
+        .services
+        .iter()
+        .find(|service| service.id == "youtube")
+        .expect("youtube");
+    assert_eq!(
+        youtube.runtime,
+        ServiceRuntime::Dpi {
+            strategy_id: "general".to_owned()
+        }
+    );
+    env.shared.shutdown();
 }

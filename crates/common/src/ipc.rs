@@ -10,7 +10,7 @@ use serde_json::Value;
 use crate::error::{InstallError, IpcValidationError, SubscriptionError, TelegramError};
 use crate::paths::{ENVELOPE_VERSION, IPC_MAX_MESSAGE_BYTES, IPC_PROTOCOL_VERSION};
 use crate::probe::ProbeResult;
-use crate::state::{CoreState, HealthSummary, Mode, ServiceRoute, ServiceRuntime};
+use crate::state::{CoreState, HealthSummary, Mode, QuicPolicy, ServiceRoute, ServiceRuntime};
 use crate::subscription::{SubscriptionInput, SubscriptionView};
 use crate::telegram::TelegramBridgeState;
 
@@ -486,6 +486,86 @@ pub struct ProbeServiceResult {
     pub result: ProbeResult,
 }
 
+/// Вид пользовательской записи «Мои сайты и приложения».
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CustomSiteKind {
+    /// Сайт.
+    #[default]
+    Site,
+    /// Приложение.
+    App,
+}
+
+/// Пользовательская запись «Мои сайты и приложения».
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CustomSiteView {
+    /// Стабильный идентификатор записи (`custom-<n>`).
+    pub id: String,
+    /// Отображаемое название.
+    pub name: String,
+    /// Вид записи (сайт/приложение).
+    #[serde(default)]
+    pub kind: CustomSiteKind,
+    /// Нормализованные домены (нижний регистр, без схемы/пути/`www.`).
+    #[serde(default)]
+    pub domains: Vec<String>,
+    /// Включена ли запись (домены попадают в hostlist только у включённых).
+    #[serde(default)]
+    pub enabled: bool,
+}
+
+/// Параметры `custom_sites.list` (`{}`).
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct CustomSitesParams {}
+
+/// Параметры `custom_sites.add`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CustomSiteAddParams {
+    /// Название записи (1–80 символов после trim).
+    pub name: String,
+    /// Вид записи (по умолчанию — сайт).
+    #[serde(default)]
+    pub kind: CustomSiteKind,
+    /// Свободный текст с доменами/URL (через запятую, пробел, перенос строки, `;`).
+    pub domains: String,
+    /// Включить ли запись сразу (по умолчанию `true`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enabled: Option<bool>,
+}
+
+/// Параметры `custom_sites.remove` и `custom_sites.probe`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CustomSiteParams {
+    /// Идентификатор записи.
+    pub id: String,
+}
+
+/// Параметры `custom_sites.set_enabled`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CustomSiteSetEnabledParams {
+    /// Идентификатор записи.
+    pub id: String,
+    /// Новое состояние включённости.
+    pub enabled: bool,
+}
+
+/// Результат `custom_sites.list` и `custom_sites.remove`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CustomSitesListResult {
+    /// Все записи в порядке хранения.
+    pub sites: Vec<CustomSiteView>,
+}
+
+/// Результат `custom_sites.add` и `custom_sites.set_enabled`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CustomSiteResult {
+    /// Добавленная/изменённая запись.
+    pub site: CustomSiteView,
+    /// Полный список записей после изменения.
+    pub sites: Vec<CustomSiteView>,
+}
+
 /// Параметры `pause` (`minutes = 0` — снять паузу).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PauseParams {
@@ -557,6 +637,34 @@ pub struct ExportReportResult {
     pub path: String,
 }
 
+/// Безопасная статистика клиента Telegram из `proxy.log` (только счётчики).
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct TelegramClientStats {
+    /// Всего клиентских подключений.
+    pub total: u64,
+    /// Активных подключений сейчас.
+    pub active: u64,
+    /// Прямых WebSocket-соединений.
+    pub ws: u64,
+    /// H2-медиа соединений.
+    pub h2: u64,
+    /// H2-запросов.
+    pub h2_req: u64,
+    /// Соединений через Cloudflare-фолбэк.
+    pub cf: u64,
+    /// TCP-фолбэков.
+    pub tcp_fb: u64,
+    /// Ошибок рукопожатия/клиента.
+    pub bad: u64,
+    /// Ошибок прогрева/пула.
+    pub err: u64,
+    /// Отдано байт.
+    pub up_bytes: u64,
+    /// Принято байт.
+    pub down_bytes: u64,
+}
+
 /// Статус Telegram для `get_state` (без ссылки/секрета).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TelegramStatusView {
@@ -566,6 +674,12 @@ pub struct TelegramStatusView {
     pub port: u16,
     /// Настроен ли секрет в DPAPI.
     pub secret_configured: bool,
+    /// Последняя безопасная статистика клиента из `proxy.log` (если известна).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_stats: Option<TelegramClientStats>,
+    /// Был ли клиент Telegram подключён (по безопасной статистике).
+    #[serde(default)]
+    pub client_seen: bool,
 }
 
 /// Результат `telegram.connect`/`disconnect`/`status` (`{"state": ...}`).
@@ -627,9 +741,26 @@ pub struct GetStateResult {
     pub telegram: TelegramStatusView,
     /// Метаданные подписки (без секретов).
     pub subscription: SubscriptionStatusView,
+    /// Текущая политика QUIC (`config.quic_policy`).
+    #[serde(default)]
+    pub quic_policy: QuicPolicy,
     /// Прогресс текущего/последнего автоподбора (если был).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pick: Option<PickProgress>,
+}
+
+/// Параметры `set_quic_policy`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SetQuicPolicyParams {
+    /// Новая политика QUIC (`fake | block_udp443`).
+    pub policy: QuicPolicy,
+}
+
+/// Результат `set_quic_policy`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SetQuicPolicyResult {
+    /// Применённая политика QUIC.
+    pub policy: QuicPolicy,
 }
 
 /// Параметры `proxy.import_subscription` (секрет передаётся только внутрь).
@@ -816,6 +947,18 @@ pub mod methods {
     pub const UPDATES_CHECK: &str = "updates.check";
     /// `updates.apply`.
     pub const UPDATES_APPLY: &str = "updates.apply";
+    /// `set_quic_policy`.
+    pub const SET_QUIC_POLICY: &str = "set_quic_policy";
+    /// `custom_sites.list`.
+    pub const CUSTOM_SITES_LIST: &str = "custom_sites.list";
+    /// `custom_sites.add`.
+    pub const CUSTOM_SITES_ADD: &str = "custom_sites.add";
+    /// `custom_sites.remove`.
+    pub const CUSTOM_SITES_REMOVE: &str = "custom_sites.remove";
+    /// `custom_sites.set_enabled`.
+    pub const CUSTOM_SITES_SET_ENABLED: &str = "custom_sites.set_enabled";
+    /// `custom_sites.probe`.
+    pub const CUSTOM_SITES_PROBE: &str = "custom_sites.probe";
     /// `stop_daemon`.
     pub const STOP_DAEMON: &str = "stop_daemon";
 }
@@ -1260,6 +1403,20 @@ mod tests {
                 state: TelegramBridgeState::Running { pid: 7, port: 1443 },
                 port: 1443,
                 secret_configured: true,
+                client_stats: Some(TelegramClientStats {
+                    total: 260,
+                    active: 2,
+                    ws: 0,
+                    h2: 5,
+                    h2_req: 12,
+                    cf: 257,
+                    tcp_fb: 0,
+                    bad: 0,
+                    err: 3,
+                    up_bytes: 1_572_864,
+                    down_bytes: 10_445,
+                }),
+                client_seen: true,
             },
             subscription: SubscriptionStatusView {
                 configured: true,
@@ -1268,11 +1425,24 @@ mod tests {
                 updated_at: Some("2026-12-27T10:00:00Z".to_owned()),
                 servers_count: 3,
             },
+            quic_policy: QuicPolicy::BlockUdp443,
             pick: None,
         };
 
         let value = serde_json::to_value(&result).unwrap();
         assert!(value.get("pick").is_none(), "pick=None не сериализуется");
+        assert_eq!(value["quic_policy"], json!("block_udp443"));
+        assert_eq!(value["telegram"]["client_seen"], json!(true));
+        assert_eq!(value["telegram"]["client_stats"]["total"], json!(260));
+        assert_eq!(value["telegram"]["client_stats"]["cf"], json!(257));
+        assert_eq!(
+            value["telegram"]["client_stats"]["up_bytes"],
+            json!(1_572_864)
+        );
+        assert_eq!(
+            value["telegram"]["client_stats"]["down_bytes"],
+            json!(10_445)
+        );
         assert_eq!(
             value["services"][0],
             json!({
@@ -1404,10 +1574,17 @@ mod tests {
             state: TelegramBridgeState::Stopped,
             port: 1443,
             secret_configured: false,
+            client_stats: None,
+            client_seen: false,
         };
         assert_eq!(
             serde_json::to_value(&status).unwrap(),
-            json!({"state": {"status": "stopped"}, "port": 1443, "secret_configured": false})
+            json!({
+                "state": {"status": "stopped"},
+                "port": 1443,
+                "secret_configured": false,
+                "client_seen": false
+            })
         );
         let sub_status = SubscriptionStatusView::default();
         assert_eq!(
@@ -1525,6 +1702,10 @@ mod tests {
         });
         let without_pick: GetStateResult = serde_json::from_value(state_value.clone()).unwrap();
         assert!(without_pick.pick.is_none());
+        // Старый JSON без новых полей: quic_policy=Fake, client_stats=None, client_seen=false.
+        assert_eq!(without_pick.quic_policy, QuicPolicy::Fake);
+        assert!(without_pick.telegram.client_stats.is_none());
+        assert!(!without_pick.telegram.client_seen);
         state_value["pick"] = serde_json::to_value(&done).unwrap();
         let with_pick: GetStateResult = serde_json::from_value(state_value).unwrap();
         assert_eq!(with_pick.pick, Some(done));
@@ -1541,5 +1722,190 @@ mod tests {
             serde_json::to_value(PickCancelResult { cancelled: false }).unwrap(),
             json!({"cancelled": false})
         );
+    }
+
+    #[test]
+    fn quic_policy_and_telegram_client_stats_serde() {
+        let params = SetQuicPolicyParams {
+            policy: QuicPolicy::BlockUdp443,
+        };
+        assert_eq!(
+            serde_json::to_value(&params).unwrap(),
+            json!({"policy": "block_udp443"})
+        );
+        let parsed: SetQuicPolicyParams =
+            serde_json::from_value(json!({"policy": "block_udp443"})).unwrap();
+        assert_eq!(parsed, params);
+        let fake: SetQuicPolicyParams = serde_json::from_value(json!({"policy": "fake"})).unwrap();
+        assert_eq!(fake.policy, QuicPolicy::Fake);
+        assert!(serde_json::from_value::<SetQuicPolicyParams>(json!({"policy": "warp"})).is_err());
+
+        let result = SetQuicPolicyResult {
+            policy: QuicPolicy::BlockUdp443,
+        };
+        assert_eq!(
+            serde_json::to_value(&result).unwrap(),
+            json!({"policy": "block_udp443"})
+        );
+        let back: SetQuicPolicyResult =
+            serde_json::from_value(json!({"policy": "block_udp443"})).unwrap();
+        assert_eq!(back, result);
+        assert_eq!(methods::SET_QUIC_POLICY, "set_quic_policy");
+
+        let stats = TelegramClientStats {
+            total: 4,
+            active: 0,
+            ws: 0,
+            h2: 1,
+            h2_req: 0,
+            cf: 3,
+            tcp_fb: 0,
+            bad: 0,
+            err: 576,
+            up_bytes: 100,
+            down_bytes: 200,
+        };
+        let value = serde_json::to_value(&stats).unwrap();
+        assert_eq!(value["total"], json!(4));
+        assert_eq!(value["h2_req"], json!(0));
+        assert_eq!(value["err"], json!(576));
+        assert_eq!(value["up_bytes"], json!(100));
+        assert_eq!(value["down_bytes"], json!(200));
+        let back: TelegramClientStats = serde_json::from_value(value).unwrap();
+        assert_eq!(back, stats);
+        // Частичный/пустой JSON → отсутствующие поля 0.
+        let empty: TelegramClientStats = serde_json::from_value(json!({})).unwrap();
+        assert_eq!(empty, TelegramClientStats::default());
+        let partial: TelegramClientStats =
+            serde_json::from_value(json!({"total": 5, "cf": 2})).unwrap();
+        assert_eq!(partial.total, 5);
+        assert_eq!(partial.cf, 2);
+        assert_eq!(partial.active, 0);
+    }
+
+    #[test]
+    fn custom_sites_types_serde_and_defaults() {
+        assert_eq!(CustomSiteKind::default(), CustomSiteKind::Site);
+        assert_eq!(
+            serde_json::to_value(CustomSiteKind::Site).unwrap(),
+            json!("site")
+        );
+        assert_eq!(
+            serde_json::to_value(CustomSiteKind::App).unwrap(),
+            json!("app")
+        );
+        for (kind, name) in [(CustomSiteKind::Site, "site"), (CustomSiteKind::App, "app")] {
+            let back: CustomSiteKind = serde_json::from_value(json!(name)).unwrap();
+            assert_eq!(back, kind);
+        }
+
+        let view = CustomSiteView {
+            id: "custom-1".to_owned(),
+            name: "YouTube".to_owned(),
+            kind: CustomSiteKind::App,
+            domains: vec!["youtube.com".to_owned(), "googlevideo.com".to_owned()],
+            enabled: true,
+        };
+        let value = serde_json::to_value(&view).unwrap();
+        assert_eq!(
+            value,
+            json!({
+                "id": "custom-1",
+                "name": "YouTube",
+                "kind": "app",
+                "domains": ["youtube.com", "googlevideo.com"],
+                "enabled": true
+            })
+        );
+        let back: CustomSiteView = serde_json::from_value(value).unwrap();
+        assert_eq!(back, view);
+
+        assert_eq!(
+            serde_json::to_value(CustomSitesParams::default()).unwrap(),
+            json!({})
+        );
+        let minimal = CustomSiteAddParams {
+            name: "Example".to_owned(),
+            kind: CustomSiteKind::default(),
+            domains: "example.com".to_owned(),
+            enabled: None,
+        };
+        assert_eq!(
+            serde_json::to_value(&minimal).unwrap(),
+            json!({"name": "Example", "kind": "site", "domains": "example.com"})
+        );
+        let parsed: CustomSiteAddParams =
+            serde_json::from_value(json!({"name": "Example", "domains": "example.com"})).unwrap();
+        assert_eq!(parsed, minimal);
+        let with_enabled = CustomSiteAddParams {
+            enabled: Some(false),
+            ..minimal.clone()
+        };
+        assert_eq!(
+            serde_json::to_value(&with_enabled).unwrap(),
+            json!({
+                "name": "Example",
+                "kind": "site",
+                "domains": "example.com",
+                "enabled": false
+            })
+        );
+        let parsed: CustomSiteAddParams = serde_json::from_value(json!({
+            "name": "Example",
+            "kind": "app",
+            "domains": "example.com, example.org",
+            "enabled": true
+        }))
+        .unwrap();
+        assert_eq!(parsed.kind, CustomSiteKind::App);
+        assert_eq!(parsed.enabled, Some(true));
+
+        let params = CustomSiteParams {
+            id: "custom-1".to_owned(),
+        };
+        assert_eq!(
+            serde_json::to_value(&params).unwrap(),
+            json!({"id": "custom-1"})
+        );
+        let back: CustomSiteParams = serde_json::from_value(json!({"id": "custom-1"})).unwrap();
+        assert_eq!(back, params);
+
+        let set_enabled = CustomSiteSetEnabledParams {
+            id: "custom-1".to_owned(),
+            enabled: false,
+        };
+        assert_eq!(
+            serde_json::to_value(&set_enabled).unwrap(),
+            json!({"id": "custom-1", "enabled": false})
+        );
+        let back: CustomSiteSetEnabledParams =
+            serde_json::from_value(json!({"id": "custom-1", "enabled": false})).unwrap();
+        assert_eq!(back, set_enabled);
+
+        let list = CustomSitesListResult {
+            sites: vec![view.clone()],
+        };
+        let back: CustomSitesListResult =
+            serde_json::from_value(serde_json::to_value(&list).unwrap()).unwrap();
+        assert_eq!(back, list);
+
+        let result = CustomSiteResult {
+            site: view,
+            sites: vec![],
+        };
+        let value = serde_json::to_value(&result).unwrap();
+        assert_eq!(value["site"]["id"], json!("custom-1"));
+        assert_eq!(value["sites"], json!([]));
+        let back: CustomSiteResult = serde_json::from_value(value).unwrap();
+        assert_eq!(back, result);
+
+        assert_eq!(methods::CUSTOM_SITES_LIST, "custom_sites.list");
+        assert_eq!(methods::CUSTOM_SITES_ADD, "custom_sites.add");
+        assert_eq!(methods::CUSTOM_SITES_REMOVE, "custom_sites.remove");
+        assert_eq!(
+            methods::CUSTOM_SITES_SET_ENABLED,
+            "custom_sites.set_enabled"
+        );
+        assert_eq!(methods::CUSTOM_SITES_PROBE, "custom_sites.probe");
     }
 }

@@ -19,6 +19,10 @@
 pub mod app;
 pub mod cli;
 pub mod config;
+/// Пользовательские сайты/приложения (домены в `list-general-user.txt`).
+pub mod custom_sites;
+/// Единая точка входа CLI/службы (используется мультиколл-бинарями `perehod.exe`).
+pub mod entry;
 pub mod feed_cli;
 pub mod install_engines;
 pub mod ipc_handler;

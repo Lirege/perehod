@@ -3,17 +3,17 @@
 //! `perehod_win::session`, watchdog с backoff, статус/ссылка для IPC и
 //! фолбэк CIDR Telegram через proxy-outbound.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 
 use perehod_common::paths::{
     perehod_local_app_data_dir, DEFAULT_TELEGRAM_PORT, TG_WS_PROXY_DIR_NAME,
 };
 use perehod_common::{
     tg_proxy_link, DaemonPaths, EngineManifest, EngineProcessStatus, SecretHex32,
-    TelegramBridgeState, TelegramError, TelegramGetLinkResult, TelegramStateResult,
-    TelegramStatusView,
+    TelegramBridgeState, TelegramClientStats, TelegramError, TelegramGetLinkResult,
+    TelegramStateResult, TelegramStatusView,
 };
 use perehod_engines::dpi::{LaunchError, LaunchSpec};
 use perehod_engines::telegram::{
@@ -35,6 +35,12 @@ pub const DEFAULT_TELEGRAM_VERSION: &str = "1.12.0";
 pub const RESTART_BACKOFF_SECS: [u64; 5] = [1, 2, 5, 10, 20];
 /// Максимум попыток перезапуска перед `Failed`.
 pub const MAX_RESTART_ATTEMPTS: u32 = 5;
+/// Backoff повторных попыток запуска моста при отсутствии сессии пользователя, сек.
+pub const SESSION_RETRY_BACKOFF_SECS: [u64; 4] = [5, 15, 30, 60];
+/// Интервал обновления статистики клиента из `proxy.log`, сек.
+pub const CLIENT_STATS_INTERVAL_SECS: u64 = 5;
+/// Максимальный размер читаемого хвоста `proxy.log`, байт (64 КиБ).
+pub const PROXY_LOG_TAIL_BYTES: usize = 64 * 1024;
 
 /// Запуск `TgWsProxy_windows.exe` в пользовательской сессии через WinAPI
 /// (`WTSQueryUserToken` + `CreateProcessAsUserW`).
@@ -127,6 +133,10 @@ struct TelegramInner {
     restart_attempts: u32,
     next_retry: Option<SystemTime>,
     last_failure_reason: Option<String>,
+    session_retry_at: Option<SystemTime>,
+    session_retry_attempt: u32,
+    client_stats: Option<TelegramClientStats>,
+    last_stats_at: Option<Instant>,
 }
 
 /// Разделяемый рантайм Telegram-моста.
@@ -228,6 +238,133 @@ fn describe_error_for_port(error: &TelegramError, port: u16) -> String {
     }
 }
 
+fn parse_u64_stat(value: &str) -> Option<u64> {
+    value.trim().parse::<u64>().ok()
+}
+
+fn parse_byte_size(value: &str) -> Option<u64> {
+    let upper = value.trim().to_ascii_uppercase();
+    let (number, multiplier) = if let Some(rest) = upper.strip_suffix("TB") {
+        (rest, 1024u64.pow(4))
+    } else if let Some(rest) = upper.strip_suffix("GB") {
+        (rest, 1024u64.pow(3))
+    } else if let Some(rest) = upper.strip_suffix("MB") {
+        (rest, 1024u64.pow(2))
+    } else if let Some(rest) = upper.strip_suffix("KB") {
+        (rest, 1024u64)
+    } else if let Some(rest) = upper.strip_suffix('B') {
+        (rest, 1u64)
+    } else {
+        (upper.as_str(), 1u64)
+    };
+    let parsed = number.trim().parse::<f64>().ok()?;
+    if !parsed.is_finite() || parsed < 0.0 {
+        return None;
+    }
+    let bytes = (parsed * multiplier as f64).round();
+    if bytes >= u64::MAX as f64 {
+        Some(u64::MAX)
+    } else {
+        Some(bytes as u64)
+    }
+}
+
+/// Разбирает последнюю строку `stats:` из лога `tg-ws-proxy` в безопасные
+/// счётчики (только числа, без сырых строк лога/секретов).
+///
+/// Отсутствующие ключи считаются нулевыми; если строки `stats:` нет или в ней
+/// нет ни одного распознанного счётчика — `None`.
+pub fn parse_proxy_stats(text: &str) -> Option<TelegramClientStats> {
+    const MARKER: &str = "stats:";
+    let stats_tail = text
+        .lines()
+        .filter_map(|line| line.find(MARKER).map(|index| &line[index + MARKER.len()..]))
+        .next_back()?;
+    let mut stats = TelegramClientStats::default();
+    let mut parsed_any = false;
+    for token in stats_tail.split_whitespace() {
+        let Some((key, value)) = token.split_once('=') else {
+            continue;
+        };
+        let applied = match key {
+            "total" => parse_u64_stat(value).map(|v| stats.total = v),
+            "active" => parse_u64_stat(value).map(|v| stats.active = v),
+            "ws" => parse_u64_stat(value).map(|v| stats.ws = v),
+            "h2" => parse_u64_stat(value).map(|v| stats.h2 = v),
+            "h2_req" => parse_u64_stat(value).map(|v| stats.h2_req = v),
+            "cf" => parse_u64_stat(value).map(|v| stats.cf = v),
+            "tcp_fb" => parse_u64_stat(value).map(|v| stats.tcp_fb = v),
+            "bad" => parse_u64_stat(value).map(|v| stats.bad = v),
+            "err" => parse_u64_stat(value).map(|v| stats.err = v),
+            "up" => parse_byte_size(value).map(|v| stats.up_bytes = v),
+            "down" => parse_byte_size(value).map(|v| stats.down_bytes = v),
+            _ => None,
+        };
+        if applied.is_some() {
+            parsed_any = true;
+        }
+    }
+    parsed_any.then_some(stats)
+}
+
+/// Признак того, что Telegram-клиент реально подключался к мосту: `total > 1`
+/// либо есть соединения через CF/WS/H2/TCP-фолбэк.
+pub fn client_seen(stats: Option<&TelegramClientStats>) -> bool {
+    stats.is_some_and(|stats| {
+        stats.total > 1
+            || stats
+                .cf
+                .saturating_add(stats.ws)
+                .saturating_add(stats.h2)
+                .saturating_add(stats.tcp_fb)
+                > 0
+    })
+}
+
+/// Читает последнюю статистику клиента из `proxy.log` (только хвост ≤ 64 КиБ).
+pub(crate) fn read_client_stats(log_path: &Path) -> Option<TelegramClientStats> {
+    let bytes = std::fs::read(log_path).ok()?;
+    let tail = if bytes.len() > PROXY_LOG_TAIL_BYTES {
+        &bytes[bytes.len() - PROXY_LOG_TAIL_BYTES..]
+    } else {
+        &bytes[..]
+    };
+    let text = String::from_utf8_lossy(tail);
+    parse_proxy_stats(&text)
+}
+
+fn session_retry_delay(attempt: u32) -> Duration {
+    let index = (attempt as usize).min(SESSION_RETRY_BACKOFF_SECS.len() - 1);
+    Duration::from_secs(SESSION_RETRY_BACKOFF_SECS[index])
+}
+
+fn next_session_retry(attempt: u32, now: SystemTime) -> (SystemTime, u32) {
+    (
+        now + session_retry_delay(attempt),
+        attempt.saturating_add(1),
+    )
+}
+
+fn clear_session_retry(inner: &mut TelegramInner) {
+    inner.session_retry_at = None;
+    inner.session_retry_attempt = 0;
+}
+
+fn schedule_session_retry(
+    inner: &mut TelegramInner,
+    error: &TelegramError,
+    now: SystemTime,
+) -> bool {
+    if !matches!(error, TelegramError::SessionUnavailable) {
+        clear_session_retry(inner);
+        return false;
+    }
+    let (retry_at, next_attempt) = next_session_retry(inner.session_retry_attempt, now);
+    inner.session_retry_at = Some(retry_at);
+    inner.session_retry_attempt = next_attempt;
+    true
+}
+
 fn read_manifest(paths: &DaemonPaths) -> Option<EngineManifest> {
     std::fs::read_to_string(paths.seed_engines_manifest())
         .ok()
@@ -289,6 +426,10 @@ impl TelegramRuntime {
                 restart_attempts: 0,
                 next_retry: None,
                 last_failure_reason: None,
+                session_retry_at: None,
+                session_retry_attempt: 0,
+                client_stats: None,
+                last_stats_at: None,
             })),
         }
     }
@@ -330,21 +471,52 @@ impl TelegramRuntime {
     }
 
     /// Фиксирует ошибку запуска: понятная причина в состоянии, лог без секретов.
-    fn fail_start(inner: &mut TelegramInner, error: TelegramError) -> TelegramError {
+    ///
+    /// `warn = false` используется для фоновых повторных попыток, чтобы не спамить
+    /// журнал (warn остаётся при первой/ручной попытке).
+    fn fail_start(inner: &mut TelegramInner, error: TelegramError, warn: bool) -> TelegramError {
         let reason = describe_error_for_port(&error, inner.port);
         let message = perehod_common::redact::redact_text(&error.to_string());
-        tracing::warn!(
-            "Telegram-мост не запущен ({}): {}; причина: {}",
-            error.code(),
-            message,
-            reason
-        );
+        if warn {
+            tracing::warn!(
+                "Telegram-мост не запущен ({}): {}; причина: {}",
+                error.code(),
+                message,
+                reason
+            );
+        } else {
+            tracing::debug!(
+                "Telegram-мост не запущен ({}): {}; причина: {}",
+                error.code(),
+                message,
+                reason
+            );
+        }
         inner.state = TelegramBridgeState::Failed {
             reason: reason.clone(),
         };
         inner.last_failure_reason = Some(reason);
         inner.next_retry = None;
         error
+    }
+
+    /// Обновляет безопасную статистику клиента из `proxy.log` не чаще раза в
+    /// [`CLIENT_STATS_INTERVAL_SECS`] секунд (только при живом Running-мосте).
+    fn refresh_client_stats_locked(inner: &mut TelegramInner) {
+        let now = Instant::now();
+        let due = inner
+            .last_stats_at
+            .map(|last| {
+                now.saturating_duration_since(last)
+                    >= Duration::from_secs(CLIENT_STATS_INTERVAL_SECS)
+            })
+            .unwrap_or(true);
+        if !due {
+            return;
+        }
+        inner.last_stats_at = Some(now);
+        let path = inner.adapter.log_path();
+        inner.client_stats = read_client_stats(&path);
     }
 
     /// Для службы повторно уточняет каталог данных в профиле активного
@@ -397,16 +569,16 @@ impl TelegramRuntime {
         }
     }
 
-    fn start_locked(inner: &mut TelegramInner) -> Result<(), TelegramError> {
+    fn start_locked(inner: &mut TelegramInner, warn: bool) -> Result<(), TelegramError> {
         Self::refresh_service_data_dir(inner);
         // Предпроверка до создания секрета: без установленного движка
         // постоянный секрет не создаётся.
         if let Err(error) = inner.adapter.check_installed() {
-            return Err(Self::fail_start(inner, error));
+            return Err(Self::fail_start(inner, error, warn));
         }
         let secret = match Self::ensure_secret(inner) {
             Ok(secret) => secret,
-            Err(error) => return Err(Self::fail_start(inner, error)),
+            Err(error) => return Err(Self::fail_start(inner, error, warn)),
         };
         // Убираем возможные хвосты прошлого запуска до проверки/занятия порта.
         Self::cleanup_stale_bridge(inner.adapter.data_dir());
@@ -440,9 +612,12 @@ impl TelegramRuntime {
                 inner.restart_attempts = 0;
                 inner.next_retry = None;
                 inner.last_failure_reason = None;
+                clear_session_retry(inner);
+                inner.client_stats = None;
+                inner.last_stats_at = None;
                 Ok(())
             }
-            Err(error) => Err(Self::fail_start(inner, error)),
+            Err(error) => Err(Self::fail_start(inner, error, warn)),
         }
     }
 }
@@ -450,6 +625,8 @@ impl TelegramRuntime {
 impl TelegramAdmin for TelegramRuntime {
     fn connect(&self) -> Result<TelegramStateResult, TelegramError> {
         let mut inner = lock_inner(&self.inner);
+        // Ручной connect начинает расписание повторных попыток заново.
+        clear_session_retry(&mut inner);
         if inner.adapter.is_running() {
             if let Some(running) = inner.adapter.running() {
                 inner.state = TelegramBridgeState::Running {
@@ -461,7 +638,14 @@ impl TelegramAdmin for TelegramRuntime {
                 state: inner.state.clone(),
             });
         }
-        Self::start_locked(&mut inner)?;
+        if let Err(error) = Self::start_locked(&mut inner, true) {
+            if schedule_session_retry(&mut inner, &error, SystemTime::now()) {
+                tracing::debug!(
+                    "Telegram-мост: сессия пользователя пока недоступна — повторные попытки по расписанию"
+                );
+            }
+            return Err(error);
+        }
         Ok(TelegramStateResult {
             state: inner.state.clone(),
         })
@@ -471,6 +655,9 @@ impl TelegramAdmin for TelegramRuntime {
         let mut inner = lock_inner(&self.inner);
         inner.state = TelegramBridgeState::Stopping;
         inner.next_retry = None;
+        clear_session_retry(&mut inner);
+        inner.client_stats = None;
+        inner.last_stats_at = None;
         match inner.adapter.stop() {
             Ok(()) => {
                 // Добиваем возможные оставшиеся процессы (например, если адаптер
@@ -493,10 +680,14 @@ impl TelegramAdmin for TelegramRuntime {
 
     fn status(&self) -> TelegramStatusView {
         let inner = lock_inner(&self.inner);
+        let stats = inner.client_stats.clone();
+        let seen = client_seen(stats.as_ref());
         TelegramStatusView {
             state: inner.state.clone(),
             port: inner.port,
             secret_configured: inner.secret.is_some(),
+            client_stats: stats,
+            client_seen: seen,
         }
     }
 
@@ -543,6 +734,7 @@ impl TelegramAdmin for TelegramRuntime {
         match inner.state.clone() {
             TelegramBridgeState::Running { .. } => {
                 if inner.adapter.is_running() {
+                    Self::refresh_client_stats_locked(&mut inner);
                     return false;
                 }
                 tracing::warn!("Telegram-мост: процесс завершился — перезапуск по backoff");
@@ -568,12 +760,20 @@ impl TelegramAdmin for TelegramRuntime {
                     inner.next_retry = None;
                     return true;
                 }
-                match Self::start_locked(&mut inner) {
+                match Self::start_locked(&mut inner, false) {
                     Ok(()) => {
                         tracing::info!("Telegram-мост перезапущен watchdog'ом");
                         true
                     }
                     Err(error) => {
+                        if matches!(error, TelegramError::SessionUnavailable) {
+                            schedule_session_retry(&mut inner, &error, now);
+                            inner.restart_attempts = 0;
+                            tracing::debug!(
+                                "Telegram-мост: сессия пользователя недоступна — повторные попытки по расписанию"
+                            );
+                            return true;
+                        }
                         inner.restart_attempts = inner.restart_attempts.saturating_add(1);
                         let detail = describe_error_for_port(&error, inner.port);
                         if inner.restart_attempts >= MAX_RESTART_ATTEMPTS {
@@ -593,14 +793,44 @@ impl TelegramAdmin for TelegramRuntime {
                             };
                             inner.next_retry = Some(now + Duration::from_secs(delay));
                         }
+                        clear_session_retry(&mut inner);
                         true
+                    }
+                }
+            }
+            TelegramBridgeState::Failed { .. } => {
+                let Some(retry_at) = inner.session_retry_at else {
+                    return false;
+                };
+                if now < retry_at {
+                    return false;
+                }
+                match Self::start_locked(&mut inner, false) {
+                    Ok(()) => {
+                        tracing::info!("Telegram-мост запущен после появления сессии пользователя");
+                        true
+                    }
+                    Err(error) => {
+                        if matches!(error, TelegramError::SessionUnavailable) {
+                            schedule_session_retry(&mut inner, &error, now);
+                            tracing::debug!(
+                                "Telegram-мост: сессия пользователя пока недоступна, следующая попытка отложена"
+                            );
+                            false
+                        } else {
+                            clear_session_retry(&mut inner);
+                            tracing::warn!(
+                                "Telegram-мост: повторный запуск при появлении сессии не удался ({})",
+                                error.code()
+                            );
+                            true
+                        }
                     }
                 }
             }
             TelegramBridgeState::Stopped
             | TelegramBridgeState::Starting
-            | TelegramBridgeState::Stopping
-            | TelegramBridgeState::Failed { .. } => false,
+            | TelegramBridgeState::Stopping => false,
         }
     }
 
@@ -886,6 +1116,215 @@ mod tests {
             }
             other => panic!("ожидалось Failed, получено {other:?}"),
         }
+    }
+
+    #[test]
+    fn parse_proxy_stats_extracts_last_stats_line_and_flags_client_seen() {
+        let warmup = concat!(
+            "2026-12-28 13:45:00  INFO   tg-mtproto-proxy  Listening on 127.0.0.1:1443\n",
+            "2026-12-28 13:46:43  INFO   tg-mtproto-proxy  stats: total=1 active=0 ws=0 h2=0 h2_tcp=0 h2_req=0 h2_err=0 tcp_fb=0 cf=0 front=0 bad=0 masked=0 err=576 pool=n/a cf_pool=n/a up=0.0B down=0.0B"
+        );
+        let stats = parse_proxy_stats(warmup).expect("stats из строки прогрева");
+        assert_eq!(stats.total, 1);
+        assert_eq!(stats.active, 0);
+        assert_eq!(stats.ws, 0);
+        assert_eq!(stats.h2, 0);
+        assert_eq!(stats.h2_req, 0);
+        assert_eq!(stats.cf, 0);
+        assert_eq!(stats.tcp_fb, 0);
+        assert_eq!(stats.bad, 0);
+        assert_eq!(stats.err, 576);
+        assert_eq!(stats.up_bytes, 0);
+        assert_eq!(stats.down_bytes, 0);
+        assert!(!client_seen(Some(&stats)));
+
+        let after_client = concat!(
+            "2026-12-28 13:46:43  INFO   tg-mtproto-proxy  stats: total=1 active=0 ws=0 h2=0 h2_tcp=0 h2_req=0 h2_err=0 tcp_fb=0 cf=0 front=0 bad=0 masked=0 err=576 pool=0/2 cf_pool=n/a up=0.0B down=0.0B\n",
+            "2026-12-28 13:48:10  INFO   tg-mtproto-proxy  stats: total=260 active=2 ws=0 h2=5 h2_tcp=1 h2_req=12 h2_err=0 tcp_fb=0 cf=257 front=0 bad=0 masked=0 err=576 pool=0/2 cf_pool=n/a up=1.5MB down=10.2KB"
+        );
+        let stats = parse_proxy_stats(after_client).expect("stats после клиента");
+        assert_eq!(stats.total, 260);
+        assert_eq!(stats.active, 2);
+        assert_eq!(stats.ws, 0);
+        assert_eq!(stats.h2, 5);
+        assert_eq!(stats.h2_req, 12);
+        assert_eq!(stats.cf, 257);
+        assert_eq!(stats.tcp_fb, 0);
+        assert_eq!(stats.bad, 0);
+        assert_eq!(stats.err, 576);
+        assert_eq!(stats.up_bytes, 1_572_864);
+        assert_eq!(stats.down_bytes, 10_445);
+        assert!(client_seen(Some(&stats)));
+        // h2-соединение без total>1 тоже считается признаком клиента.
+        let h2_only = TelegramClientStats {
+            total: 1,
+            h2: 1,
+            ..TelegramClientStats::default()
+        };
+        assert!(client_seen(Some(&h2_only)));
+        assert!(!client_seen(None));
+    }
+
+    #[test]
+    fn parse_proxy_stats_handles_broken_lines_and_does_not_leak_secret() {
+        assert_eq!(parse_proxy_stats(""), None);
+        assert_eq!(
+            parse_proxy_stats("2026-12-28 INFO Listening on 127.0.0.1:1443"),
+            None
+        );
+        assert_eq!(
+            parse_proxy_stats("2026-12-28 INFO stats: garbage without fields"),
+            None
+        );
+        let secret = "dd00112233445566778899aabbccddeeff";
+        let text = format!(
+            "2026-12-28 INFO Secret: {secret}\n2026-12-28 INFO stats: total=3 cf=2 extra=secret={secret} up=2GB down=3TB"
+        );
+        let stats = parse_proxy_stats(&text).expect("stats");
+        assert_eq!(stats.total, 3);
+        assert_eq!(stats.cf, 2);
+        assert_eq!(stats.up_bytes, 2 * 1024 * 1024 * 1024);
+        assert_eq!(stats.down_bytes, 3 * 1024u64.pow(4));
+        let serialized = serde_json::to_string(&stats).unwrap();
+        assert!(!serialized.contains(secret));
+        assert_eq!(parse_byte_size("0.0B"), Some(0));
+        assert_eq!(parse_byte_size("512B"), Some(512));
+        assert_eq!(parse_byte_size("0.5MB"), Some(524_288));
+        assert_eq!(parse_byte_size("bad"), None);
+        assert_eq!(parse_byte_size("-1MB"), None);
+    }
+
+    #[test]
+    fn read_client_stats_reads_tail_of_proxy_log() {
+        let dir = TempDir::new("proxy-stats");
+        let log_path = dir.path.join("proxy.log");
+        assert_eq!(read_client_stats(&log_path), None);
+        let mut content = String::new();
+        for index in 0..4000 {
+            content.push_str(&format!(
+                "2026-12-28 13:00:{:02} INFO old line {index} padding padding padding padding\n",
+                index % 60
+            ));
+        }
+        content.push_str(
+            "2026-12-28 13:48:10 INFO stats: total=260 active=2 ws=0 h2=5 h2_req=12 cf=257 tcp_fb=0 bad=0 err=576 up=1.5MB down=10.2KB\n",
+        );
+        assert!(content.len() > PROXY_LOG_TAIL_BYTES);
+        std::fs::write(&log_path, content).unwrap();
+        let stats = read_client_stats(&log_path).expect("stats из хвоста");
+        assert_eq!(stats.total, 260);
+        assert_eq!(stats.cf, 257);
+        assert_eq!(stats.up_bytes, 1_572_864);
+        assert_eq!(stats.down_bytes, 10_445);
+    }
+
+    #[test]
+    fn session_retry_backoff_schedule() {
+        let t0 = SystemTime::UNIX_EPOCH + Duration::from_secs(10_000);
+        for (attempt, expected) in [5u64, 15, 30, 60, 60, 60].into_iter().enumerate() {
+            let attempt = attempt as u32;
+            assert_eq!(session_retry_delay(attempt), Duration::from_secs(expected));
+            let (next_at, next_attempt) = next_session_retry(attempt, t0);
+            assert_eq!(next_at, t0 + Duration::from_secs(expected));
+            assert_eq!(next_attempt, attempt + 1);
+        }
+
+        let dir = TempDir::new("retry-schedule");
+        let runtime = TelegramRuntime::new(&dir.paths(), None, 1443);
+        let mut inner = lock_inner(&runtime.inner);
+        assert!(schedule_session_retry(
+            &mut inner,
+            &TelegramError::SessionUnavailable,
+            t0
+        ));
+        assert_eq!(inner.session_retry_at, Some(t0 + Duration::from_secs(5)));
+        assert_eq!(inner.session_retry_attempt, 1);
+        let t1 = t0 + Duration::from_secs(5);
+        assert!(schedule_session_retry(
+            &mut inner,
+            &TelegramError::SessionUnavailable,
+            t1
+        ));
+        assert_eq!(inner.session_retry_at, Some(t1 + Duration::from_secs(15)));
+        assert_eq!(inner.session_retry_attempt, 2);
+        // Ошибка не SessionUnavailable очищает расписание.
+        assert!(!schedule_session_retry(
+            &mut inner,
+            &TelegramError::EngineNotInstalled,
+            t1
+        ));
+        assert!(inner.session_retry_at.is_none());
+        assert_eq!(inner.session_retry_attempt, 0);
+    }
+
+    #[test]
+    fn status_exposes_client_stats_and_disconnect_clears_retry_and_stats() {
+        let dir = TempDir::new("stats-status");
+        let paths = dir.paths();
+        let runtime = TelegramRuntime::new(&paths, None, 1443);
+        let stats = TelegramClientStats {
+            total: 260,
+            active: 2,
+            h2: 5,
+            cf: 257,
+            err: 3,
+            up_bytes: 1_572_864,
+            down_bytes: 10_445,
+            ..TelegramClientStats::default()
+        };
+        let t0 = SystemTime::UNIX_EPOCH + Duration::from_secs(100);
+        {
+            let mut inner = lock_inner(&runtime.inner);
+            inner.client_stats = Some(stats.clone());
+            inner.state = TelegramBridgeState::Failed {
+                reason: "нет сессии".to_owned(),
+            };
+            inner.session_retry_at = Some(t0 + Duration::from_secs(5));
+            inner.session_retry_attempt = 1;
+        }
+        let status = runtime.status();
+        assert_eq!(status.client_stats, Some(stats));
+        assert!(status.client_seen);
+        // До срока повторной попытки watchdog ничего не меняет.
+        assert!(!runtime.watchdog_tick(t0));
+        {
+            let inner = lock_inner(&runtime.inner);
+            assert_eq!(inner.session_retry_at, Some(t0 + Duration::from_secs(5)));
+            assert_eq!(inner.session_retry_attempt, 1);
+        }
+
+        let stopped = runtime.disconnect().unwrap();
+        assert_eq!(stopped.state, TelegramBridgeState::Stopped);
+        {
+            let inner = lock_inner(&runtime.inner);
+            assert!(inner.session_retry_at.is_none());
+            assert_eq!(inner.session_retry_attempt, 0);
+            assert!(inner.client_stats.is_none());
+        }
+        let status = runtime.status();
+        assert!(status.client_stats.is_none());
+        assert!(!status.client_seen);
+    }
+
+    #[test]
+    fn session_retry_stops_on_non_session_error() {
+        let dir = TempDir::new("retry-stop");
+        let runtime = TelegramRuntime::new(&dir.paths(), None, 1443);
+        let t0 = SystemTime::UNIX_EPOCH + Duration::from_secs(1_000);
+        {
+            let mut inner = lock_inner(&runtime.inner);
+            inner.state = TelegramBridgeState::Failed {
+                reason: "нет сессии".to_owned(),
+            };
+            inner.session_retry_at = Some(t0);
+            inner.session_retry_attempt = 1;
+        }
+        // Движок не установлен → повторная попытка прекращает расписание.
+        assert!(runtime.watchdog_tick(t0));
+        let inner = lock_inner(&runtime.inner);
+        assert!(inner.session_retry_at.is_none());
+        assert_eq!(inner.session_retry_attempt, 0);
+        assert!(matches!(inner.state, TelegramBridgeState::Failed { .. }));
     }
 
     #[test]

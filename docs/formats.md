@@ -336,14 +336,15 @@ Scoring кандидата: до 2 прогонов (`SCORING_RUNS = 2`); пер
   },
   "quic_policy": "fake",
   "paused_until": null,
-  "telegram": {"enabled": false, "port": 1443},
+  "telegram": {"enabled": true, "port": 1443},
   "subscription": {"configured": false, "display_name": null, "masked_source": null},
   "autostart_ui": false,
   "dev": {"engine_root_override": null, "console": false}
 }
 ```
 - `mode` ∈ `auto | dpi | off`; `route` сервиса ∈ `auto | dpi | vpn | direct | telegram`;
-  `quic_policy` ∈ `fake | block_udp443` (M1: `fake`);
+  `quic_policy` ∈ `fake | block_udp443` (по умолчанию `fake`, меняется IPC `set_quic_policy`);
+- `telegram.enabled` по умолчанию `true` (служба пытается автозапустить мост; ошибка не фатальна);
 - `subscription` — только метаданные (факт наличия, имя, маска), сам секрет — в §7.
 - `dev.engine_root_override` — путь для разработки (вместо `%ProgramData%\Perehod\engines`).
 - Миграции: по `config_version` (пока 1); неизвестные поля сохраняются/игнорируются с предупреждением.
@@ -434,10 +435,14 @@ CLI: `perehod-daemon --apply-feed <feed.json> [--data-dir ...]`, `--rollback-fee
 
 ### 6.2 QUIC-политика
 
-`config.quic_policy` ∈ `fake` (по умолчанию) | `block_udp443`. При запуске DPI-стратегии daemon применяет
-`core::dpi::apply_quic_policy`: для `fake` профиль не меняется; для `block_udp443` UDP/443-фильтры (QUIC)
-заменяются шагом `drop` (`--lua-desync=drop`, payload `quic_initial`), TCP- и Discord Voice-фильтры не
-затрагиваются. Валидатор и golden-тесты покрывают оба варианта для всех 8 seed-профилей.
+`config.quic_policy` ∈ `fake` (по умолчанию) | `block_udp443`. При каждом запуске DPI-стратегии daemon применяет
+актуальную политику через `core::dpi::apply_quic_policy`: для `fake` профиль не меняется; для `block_udp443`
+UDP/443-фильтры (QUIC) заменяются шагом `drop` (`--lua-desync=drop`, payload `quic_initial`), TCP- и Discord
+Voice-фильтры не затрагиваются. Валидатор и golden-тесты покрывают оба варианта для всех 8 seed-профилей.
+Политика динамическая: `CoreDpiEngine` хранит `Arc<Mutex<QuicPolicy>>` (handle передаётся в `DaemonShared`),
+IPC `set_quic_policy` обновляет `config.quic_policy`, сохраняет `config.json` и при активной DPI-стратегии
+перезапускает её тем же механизмом одиночного кандидата (`reapply`), чтобы winws2 перечитал список с новой
+политикой; если подбор уже идёт — повторный не запускается.
 
 ## 7. Подписка INCY и sing-box
 
@@ -571,7 +576,7 @@ DPAPI: `CryptProtectData` с `CRYPTPROTECT_LOCAL_MACHINE | CRYPTPROTECT_UI_FORBI
   UTF-8 под `CRYPTPROTECT_LOCAL_MACHINE`), `[u8;16]` hex.
 - `config.json` tg-ws-proxy (все ключи явно; значения по умолчанию): `host:"127.0.0.1"`, `port:1443`,
   `secret:"<32hex>"`, `dc_ip:["2:149.154.167.220","4:149.154.167.220"]`, `verbose:false`, `check_updates:false`,
-  `log_max_mb:5`, `buf_kb:256`, `pool_size:4`, `cfproxy:true`, `h2:true`, `cfproxy_user_domain_enabled:false`,
+  `log_max_mb:5`, `buf_kb:256`, `pool_size:0`, `cfproxy:true`, `h2:true`, `cfproxy_user_domain_enabled:false`,
   `cfproxy_user_domain:[]`, `cfproxy_worker_enabled:false`, `cfproxy_worker_domain:[]`, `force_test_dc:false`,
   `no_secure:false`, `appearance:"auto"`, `language:"ru"`, `autostart:false`.
 - Ссылка: `tg://proxy?server=127.0.0.1&port=<port>&secret=dd<32hex>`. Вычисляется из конфига; в лог/отчёт не пишется.
@@ -583,6 +588,17 @@ DPAPI: `CryptProtectData` с `CRYPTPROTECT_LOCAL_MACHINE | CRYPTPROTECT_UI_FORBI
   `install_dir`, аргумент `--portable` (или наличие `TgWsProxy_data`). Готовность: процесс жив + TCP-connect
   `127.0.0.1:<port>` ≤ 8–10 с + `Listening on` в `proxy.log`. Watchdog 15–30 с; рестарты с backoff (1/2/5/10 с,
   ≤ 5 за 5 мин), затем `Failed`.
+- Статистика клиента (`client_stats`/`client_seen`): daemon при `Running` не чаще раза в 5 с читает хвост
+  `TgWsProxy_data\proxy.log` (≤ 64 КиБ) и разбирает последнюю строку `stats: total=… active=… ws=… h2=… h2_req=…
+  tcp_fb=… cf=… bad=… err=… up=… down=…` (байты с суффиксами B/KB/MB/GB/TB). Наружу идут только числа
+  (`TelegramClientStats`: `total, active, ws, h2, h2_req, cf, tcp_fb, bad, err, up_bytes, down_bytes`), без сырых
+  строк лога/секретов; отсутствующие ключи — 0, нет строки `stats:` — `None`. `client_seen = total > 1 ||
+  (cf + ws + h2 + tcp_fb) > 0`. При disconnect/Stopped статистика сбрасывается.
+- Повторные попытки при отсутствии сессии пользователя: ошибка `SessionUnavailable` (на старте службы до входа
+  пользователя) планирует повторные запуски в `watchdog_tick` с backoff 5/15/30/60 с (далее 60 с); успех очищает
+  расписание, ошибка не `SessionUnavailable` (`EngineNotInstalled`/`PortBusy`/… ) — прекращает попытки. Ручной
+  `telegram.connect` сбрасывает расписание и начинает его заново; `telegram.disconnect` очищает. Логи: первая
+  ошибка — `warn`, повторные попытки — `debug`, без спама и секретов.
 - Teardown (идемпотентно): снять watchdog → kill процесса (проверить, что путь = наш exe) → ждать ≤ 3–5 с →
   проверить порт/процессы → удалить протухший `<pid>.lock`; `TgWsProxy_data` при обычной остановке оставить
   (секрет/быстрый рестарт), при деинсталляции/смене версии — удалить каталог целиком.
@@ -598,7 +614,8 @@ DPAPI: `CryptProtectData` с `CRYPTPROTECT_LOCAL_MACHINE | CRYPTPROTECT_UI_FORBI
 | Метод | Params | Result | Этап |
 |---|---|---|---|
 | `hello` | `{client:"ui"\|"ctl", version}` | `{daemon_version, protocol:1, service:true}` | ★ |
-| `get_state` | `{}` | `{core_state, mode, services:[...], health:{...}, telegram:{...}, subscription:{...}, pick?: PickProgress}` | ★ |
+| `get_state` | `{}` | `{core_state, mode, services:[...], health:{...}, telegram:{state, port, secret_configured, client_stats?, client_seen}, subscription:{...}, quic_policy: "fake"\|"block_udp443", pick?: PickProgress}` | ★ |
+| `set_quic_policy` | `{policy:"fake"\|"block_udp443"}` | `{policy}` (сохраняет `config.json`; при активной DPI-стратегии перезапускает её) | M5 |
 | `subscribe` | `{topics:["state","service_status","probe_result","log","toast"]}` | `{ok:true}` | ★ |
 | `set_mode` | `{mode:"auto"\|"dpi"\|"off"}` | `{state}` (во время подбора отменяет его) | ★ |
 | `set_service` | `{id, enabled?, route?}` | `{service}` | ★ |
@@ -617,6 +634,9 @@ DPAPI: `CryptProtectData` с `CRYPTPROTECT_LOCAL_MACHINE | CRYPTPROTECT_UI_FORBI
 | `updates.check` / `updates.apply` | `{}` | `{available, version?}` / `{ok}` | ◇ |
 | `stop_daemon` | `{confirm:true}` | `{ok:true}` (dev/ctl) | ★ (ctl) |
 
+- Аддитивные поля `get_state`: `quic_policy` (старый JSON без поля → `fake`), `telegram.client_stats` (опционально,
+  `skip_serializing_if=None`) и `telegram.client_seen` (старый JSON → `false`); `set_quic_policy` при неверном
+  значении политики возвращает `BadRequest`.
 - `PickProgress` (аддитивное поле `get_state.pick`, отсутствует вне подбора, `skip_serializing_if=None`):
   `{job_id, state: "running"|"done"|"cancelled"|"failed", candidate_id?, candidate_index, candidate_total,
   run, runs_total, service_id?, probe_name?, started_at, finished_at?, message?}`; обновляется во время подбора

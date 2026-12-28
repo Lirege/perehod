@@ -8,7 +8,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use perehod_common::{
     seed_services, Config, CoreState, LogLevel, Mode, PickProgressState, ProbeClass, ProbeDef,
-    ProbeResult, ServiceHistory, ServiceRoute, ServiceRuntime, State, StrategyProfile,
+    ProbeResult, QuicPolicy, ServiceHistory, ServiceRoute, ServiceRuntime, State, StrategyProfile,
     SubscribeTopic, ToastLevel,
 };
 use perehod_core::orchestrator::{
@@ -282,6 +282,16 @@ fn has_toast(events: &[CoreEvent], level: ToastLevel) -> bool {
 }
 
 // --- Автоподбор -------------------------------------------------------------------------
+
+#[test]
+fn set_quic_policy_updates_config() {
+    let mut orch = setup(vec![profile("alpha")], false);
+    assert_eq!(orch.config().quic_policy, QuicPolicy::Fake);
+    orch.set_quic_policy(QuicPolicy::BlockUdp443);
+    assert_eq!(orch.config().quic_policy, QuicPolicy::BlockUdp443);
+    orch.set_quic_policy(QuicPolicy::Fake);
+    assert_eq!(orch.config().quic_policy, QuicPolicy::Fake);
+}
 
 #[test]
 fn pick_selects_best_candidate_and_marks_bad_after_two_failures() {

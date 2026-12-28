@@ -30,9 +30,9 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use perehod_common::ipc::events;
 use perehod_common::{
     Config, CoreState, Envelope, HealthSummary, LogEvent, LogLevel, Mode, PickProgressState,
-    ProbeClass, ProbeDef, ProbeKind, ProbeResult, ProbeResultEvent, ServiceConfig, ServiceDef,
-    ServiceHistory, ServiceRoute, ServiceRuntime, ServiceStateView, ServiceStatusEvent, State,
-    StateEvent, StrategyProfile, SubscribeTopic, ToastEvent, ToastLevel,
+    ProbeClass, ProbeDef, ProbeKind, ProbeResult, ProbeResultEvent, QuicPolicy, ServiceConfig,
+    ServiceDef, ServiceHistory, ServiceRoute, ServiceRuntime, ServiceStateView, ServiceStatusEvent,
+    State, StateEvent, StrategyProfile, SubscribeTopic, ToastEvent, ToastLevel,
 };
 use thiserror::Error;
 
@@ -412,6 +412,14 @@ where
     /// Текущий режим пользователя.
     pub fn mode(&self) -> Mode {
         self.config.mode
+    }
+
+    /// Устанавливает политику QUIC в конфигурации (`config.quic_policy`).
+    ///
+    /// Применение к запущенному движку выполняет вызывающая сторона (daemon
+    /// обновляет handle `CoreDpiEngine` и перезапускает активную стратегию).
+    pub fn set_quic_policy(&mut self, policy: QuicPolicy) {
+        self.config.quic_policy = policy;
     }
 
     /// Runtime-состояние ядра.

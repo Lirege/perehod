@@ -1451,6 +1451,8 @@ mod tests {
                 state: perehod_common::TelegramBridgeState::Stopped,
                 port: 1443,
                 secret_configured: false,
+                client_stats: None,
+                client_seen: false,
             },
             subscription: perehod_common::SubscriptionStatusView {
                 configured: false,
@@ -1459,6 +1461,7 @@ mod tests {
                 updated_at: None,
                 servers_count: 0,
             },
+            quic_policy: Default::default(),
             pick: None,
         }
     }

@@ -4,11 +4,12 @@
 use std::fmt;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
 use perehod_common::{
-    seed_services, Config, DaemonPaths, EngineManifest, EngineProcessStatus, ServicesManifest,
-    StrategyProfile,
+    seed_services, Config, DaemonPaths, EngineManifest, EngineProcessStatus, QuicPolicy,
+    ServicesManifest, StrategyProfile,
 };
 use perehod_core::dpi::{validate_with_stem, ValidationContext, PROTECTED_DOMAINS};
 use perehod_core::orchestrator::{DpiEngine, EngineError as CoreEngineError, ProxyStub};
@@ -408,12 +409,18 @@ impl ProcessLauncher for JobLauncher {
     }
 }
 
+fn lock_quic_policy(mutex: &Mutex<QuicPolicy>) -> MutexGuard<'_, QuicPolicy> {
+    mutex
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
 /// DPI-движок оркестратора поверх [`DpiAdapter`] и [`JobLauncher`].
 pub struct CoreDpiEngine {
     adapter: DpiAdapter<JobLauncher>,
     profiles: Vec<StrategyProfile>,
     engine_version: String,
-    quic_policy: perehod_common::QuicPolicy,
+    quic_policy: Arc<Mutex<QuicPolicy>>,
 }
 
 impl CoreDpiEngine {
@@ -427,15 +434,39 @@ impl CoreDpiEngine {
             adapter: DpiAdapter::new(JobLauncher::new(), engine_root),
             profiles,
             engine_version: engine_version.into(),
-            quic_policy: perehod_common::QuicPolicy::default(),
+            quic_policy: Arc::new(Mutex::new(QuicPolicy::default())),
         }
     }
 
-    /// Задаёт политику QUIC (`Fake` — профили как есть, `BlockUdp443` — UDP/443
-    /// QUIC Initial заменяется на `drop`, см. [`perehod_core::dpi::apply_quic_policy`]).
-    pub fn with_quic_policy(mut self, policy: perehod_common::QuicPolicy) -> Self {
-        self.quic_policy = policy;
+    /// Задаёт начальную политику QUIC (`Fake` — профили как есть, `BlockUdp443` —
+    /// UDP/443 QUIC Initial заменяется на `drop`, см.
+    /// [`perehod_core::dpi::apply_quic_policy`]).
+    pub fn with_quic_policy(self, policy: QuicPolicy) -> Self {
+        *lock_quic_policy(&self.quic_policy) = policy;
         self
+    }
+
+    /// Разделяемый handle актуальной политики QUIC: daemon обновляет его через
+    /// `set_quic_policy`, а [`DpiEngine::start`] читает при каждом запуске движка.
+    pub fn quic_policy_handle(&self) -> Arc<Mutex<QuicPolicy>> {
+        Arc::clone(&self.quic_policy)
+    }
+
+    /// Профиль стратегии с применённой текущей политикой QUIC (читает handle).
+    fn effective_profile(&self, strategy_id: &str) -> Result<StrategyProfile, CoreEngineError> {
+        let Some(profile) = self
+            .profiles
+            .iter()
+            .find(|profile| profile.id == strategy_id)
+            .cloned()
+        else {
+            return Err(CoreEngineError::Unavailable(format!(
+                "профиль стратегии «{strategy_id}» не найден"
+            )));
+        };
+        let policy = *lock_quic_policy(&self.quic_policy);
+        perehod_core::dpi::apply_quic_policy(&profile, policy)
+            .map_err(|error| CoreEngineError::Start(error.to_string()))
     }
 
     /// Корень установленного движка.
@@ -472,18 +503,7 @@ fn map_engine_error(error: DpiEngineError) -> CoreEngineError {
 
 impl DpiEngine for CoreDpiEngine {
     fn start(&mut self, strategy_id: &str) -> Result<(), CoreEngineError> {
-        let Some(profile) = self
-            .profiles
-            .iter()
-            .find(|profile| profile.id == strategy_id)
-            .cloned()
-        else {
-            return Err(CoreEngineError::Unavailable(format!(
-                "профиль стратегии «{strategy_id}» не найден"
-            )));
-        };
-        let profile = perehod_core::dpi::apply_quic_policy(&profile, self.quic_policy)
-            .map_err(|error| CoreEngineError::Start(error.to_string()))?;
+        let profile = self.effective_profile(strategy_id)?;
         self.adapter
             .start(&profile)
             .map(|_| ())
@@ -677,6 +697,54 @@ mod tests {
         config.dev.engine_root_override = Some(r"C:\custom\zapret".to_owned());
         let seed = load_seed(&paths, &config);
         assert_eq!(seed.engine_root, PathBuf::from(r"C:\custom\zapret"));
+    }
+
+    #[test]
+    fn quic_policy_handle_changes_effective_profile_for_next_start() {
+        use perehod_common::{Protocol, QuicPolicy};
+        let dir = TempDir::new("quic");
+        let paths = dir.paths();
+        copy_asset_seed(&paths);
+        let seed = load_seed(&paths, &Config::default());
+        let engine = CoreDpiEngine::new(&seed.engine_root, "2.0.0", seed.profiles)
+            .with_quic_policy(QuicPolicy::Fake);
+        let fake = engine
+            .effective_profile("general")
+            .expect("general profile");
+        assert!(!fake.filters.iter().any(|filter| {
+            filter.proto == Protocol::Udp && filter.desync.iter().any(|step| step.r#type == "drop")
+        }));
+
+        let handle = engine.quic_policy_handle();
+        *handle.lock().unwrap_or_else(|p| p.into_inner()) = QuicPolicy::BlockUdp443;
+        let blocked = engine
+            .effective_profile("general")
+            .expect("general profile");
+        let udp_drop = blocked
+            .filters
+            .iter()
+            .filter(|filter| filter.proto == Protocol::Udp)
+            .flat_map(|filter| filter.desync.iter())
+            .any(|step| step.r#type == "drop");
+        assert!(udp_drop, "BlockUdp443 должен давать drop в UDP-фильтре");
+        assert!(
+            !blocked
+                .filters
+                .iter()
+                .filter(|filter| filter.proto == Protocol::Tcp)
+                .any(|filter| filter.desync.iter().any(|step| step.r#type == "drop")),
+            "TCP-фильтры не должны заменяться на drop"
+        );
+
+        // with_quic_policy задаёт начальное значение через тот же handle.
+        let engine = engine.with_quic_policy(QuicPolicy::Fake);
+        assert_eq!(
+            *engine
+                .quic_policy_handle()
+                .lock()
+                .unwrap_or_else(|p| p.into_inner()),
+            QuicPolicy::Fake
+        );
     }
 
     #[test]

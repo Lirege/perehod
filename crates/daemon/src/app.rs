@@ -28,11 +28,12 @@ use std::time::{Duration, Instant, SystemTime};
 
 use perehod_common::redact::redact_text;
 use perehod_common::{
-    Config, CoreState, DaemonPaths, DiagnosticsResult, EngineManifest, EngineProcessStatus,
-    EngineStatus, Envelope, ErrorBody, ErrorCode, ExportReportResult, GetStateResult, LogEvent,
-    LogLevel, Mode, PickCancelResult, PickProgress, PickProgressState, PickStrategyResult,
-    ProbeKind, ProbeRecord, ProbeResult, ProbeResultEvent, ProbeServiceResult,
-    ProxySubscriptionResult, ServiceDef, ServiceRoute, SetServiceResult, State, StateEvent,
+    Config, CoreState, CustomSiteKind, CustomSiteResult, CustomSitesListResult, DaemonPaths,
+    DiagnosticsResult, EngineManifest, EngineProcessStatus, EngineStatus, Envelope, ErrorBody,
+    ErrorCode, ExportReportResult, GetStateResult, LogEvent, LogLevel, Mode, PickCancelResult,
+    PickProgress, PickProgressState, PickStrategyResult, ProbeDef, ProbeKind, ProbeRecord,
+    ProbeResult, ProbeResultEvent, ProbeServiceResult, ProxySubscriptionResult, QuicPolicy,
+    ServiceDef, ServiceRoute, SetQuicPolicyResult, SetServiceResult, State, StateEvent,
     StateResult, StrategyProfile, SubscribeTopic, SubscriptionInput, SubscriptionStatusView,
     TelegramBridgeState, TelegramGetLinkResult, TelegramStateResult, TelegramStatusView,
     ToastEvent,
@@ -57,6 +58,7 @@ use tracing_subscriber::filter::LevelFilter;
 
 use crate::cli::RunOptions;
 use crate::config::{resolve_paths, ConfigStore};
+use crate::custom_sites::{CustomSitesStore, UserListSyncOutcome};
 use crate::logging::{init_logging, parse_log_level, read_log_tail, LOG_LEVEL_ENV};
 use crate::proxy_runtime::{ProxyAdmin, ProxyAdminError, RuntimeProxy};
 use crate::report::{engine_report_entries, write_report, ReportData, REPORT_LOG_TAIL_BYTES};
@@ -102,6 +104,8 @@ pub const NETWORK_CHECK_INTERVAL: Duration = Duration::from_secs(15);
 pub const SHUTDOWN_RESPONSE_GRACE: Duration = Duration::from_millis(100);
 /// Задержка запроса shutdown после отправки ответа `stop_daemon`.
 pub const STOP_DAEMON_DELAY: Duration = Duration::from_millis(80);
+/// Таймаут HTTP-пробы пользовательского сайта/приложения (`custom_sites.probe`), мс.
+pub const CUSTOM_SITE_PROBE_TIMEOUT_MS: u32 = 5000;
 
 /// Имя single-instance мьютекса для штатного режима службы.
 pub const SERVICE_MUTEX_NAME: &str = "Global\\PerehodDaemon";
@@ -484,6 +488,9 @@ pub struct DaemonInit {
     pub telegram_admin: Option<Arc<dyn TelegramAdmin>>,
     /// Конкретный handle proxy-рантайма для управления фолбэком CIDR Telegram.
     pub proxy_runtime: Option<RuntimeProxy>,
+    /// Разделяемый handle политики QUIC DPI-движка (`None` — движок без handle,
+    /// например в тестах с mock-движком; демон создаст свой).
+    pub quic_policy_handle: Option<Arc<Mutex<QuicPolicy>>>,
 }
 
 impl fmt::Debug for DaemonInit {
@@ -495,6 +502,7 @@ impl fmt::Debug for DaemonInit {
             .field("engine_installed", &self.engine_installed)
             .field("proxy_admin", &self.proxy_admin.is_some())
             .field("telegram_admin", &self.telegram_admin.is_some())
+            .field("quic_policy_handle", &self.quic_policy_handle.is_some())
             .finish_non_exhaustive()
     }
 }
@@ -513,6 +521,7 @@ impl DaemonInit {
             proxy_admin: None,
             telegram_admin: None,
             proxy_runtime: None,
+            quic_policy_handle: None,
         }
     }
 
@@ -607,6 +616,8 @@ where
     proxy_runtime: Option<RuntimeProxy>,
     proxy_health: Mutex<ProxyProbeHealth>,
     anticheat: Mutex<AntiCheatState>,
+    custom_sites: Mutex<CustomSitesStore>,
+    quic_policy_handle: Arc<Mutex<QuicPolicy>>,
 }
 
 #[derive(Default)]
@@ -643,6 +654,10 @@ impl PersistFlags {
         state: true,
         config: false,
     };
+    const CONFIG: Self = Self {
+        state: false,
+        config: true,
+    };
     const STATE_AND_CONFIG: Self = Self {
         state: true,
         config: true,
@@ -669,6 +684,38 @@ where
         netguard: Box<dyn NetGuardBackend>,
     ) -> Arc<Self> {
         let store = ConfigStore::new(init.paths.clone());
+        let quic_policy_handle = match init.quic_policy_handle.clone() {
+            Some(handle) => {
+                *lock_unpoisoned(&handle) = config.quic_policy;
+                handle
+            }
+            None => Arc::new(Mutex::new(config.quic_policy)),
+        };
+        let custom_sites = CustomSitesStore::open(&init.paths, init.engine_manifest.as_ref());
+        for notice in custom_sites.notices() {
+            tracing::warn!("{notice}");
+        }
+        // После перезапуска/обновления hostlist должен соответствовать сохранённым
+        // записям; если каталога списков ещё нет — синхронизация пропускается.
+        match custom_sites.sync_user_list() {
+            Ok(UserListSyncOutcome::Synced { path }) => {
+                tracing::info!(
+                    "custom_sites: hostlist синхронизирован при старте: {}",
+                    path.display()
+                );
+            }
+            Ok(UserListSyncOutcome::SkippedMissingDir { dir }) => {
+                tracing::debug!(
+                    "custom_sites: каталог списков не найден ({}), синхронизация при старте пропущена",
+                    dir.display()
+                );
+            }
+            Err(error) => {
+                tracing::warn!(
+                    "custom_sites: не удалось синхронизировать list-general-user.txt при старте: {error}"
+                );
+            }
+        }
         let orchestrator = Orchestrator::new(
             config,
             services.clone(),
@@ -708,6 +755,8 @@ where
             proxy_runtime: init.proxy_runtime,
             proxy_health: Mutex::new(ProxyProbeHealth::default()),
             anticheat: Mutex::new(AntiCheatState::default()),
+            custom_sites: Mutex::new(custom_sites),
+            quic_policy_handle,
         })
     }
 
@@ -851,6 +900,184 @@ where
         Ok(ProbeServiceResult {
             result: aggregate.unwrap_or(ProbeResult::Unknown),
         })
+    }
+
+    /// `set_quic_policy`: меняет политику QUIC, сохраняет `config.json` и при
+    /// активной DPI-стратегии инициирует перезапуск движка с новой политикой.
+    pub fn op_set_quic_policy(
+        self: &Arc<Self>,
+        policy: QuicPolicy,
+    ) -> Result<SetQuicPolicyResult, ErrorBody> {
+        {
+            let mut core = lock_unpoisoned(&self.core);
+            core.orchestrator.set_quic_policy(policy);
+            *lock_unpoisoned(&self.quic_policy_handle) = policy;
+            let now = SystemTime::now();
+            self.finish_mutation(&mut core, now, PersistFlags::CONFIG);
+        }
+        let label = match policy {
+            QuicPolicy::Fake => "fake",
+            QuicPolicy::BlockUdp443 => "block_udp443",
+        };
+        tracing::info!("политика QUIC: {label}");
+        self.reapply_active_dpi_if_needed("set_quic_policy");
+        Ok(SetQuicPolicyResult { policy })
+    }
+
+    /// `custom_sites.list`: список записей «Мои сайты и приложения».
+    pub fn op_custom_sites_list(&self) -> CustomSitesListResult {
+        lock_unpoisoned(&self.custom_sites).list()
+    }
+
+    /// `custom_sites.add`: добавляет запись, сохраняет JSON и синхронизирует hostlist.
+    ///
+    /// Если у оркестратора есть активная DPI-стратегия, в фоне запускается её
+    /// повторное применение (движок перечитает `list-general-user.txt`).
+    pub fn op_custom_sites_add(
+        self: &Arc<Self>,
+        name: &str,
+        kind: CustomSiteKind,
+        domains: &str,
+        enabled: Option<bool>,
+    ) -> Result<CustomSiteResult, ErrorBody> {
+        let result = {
+            let mut store = lock_unpoisoned(&self.custom_sites);
+            store
+                .add(name, kind, domains, enabled)
+                .map_err(|error| error.to_error_body())?
+        };
+        tracing::info!(
+            "custom_sites: добавлена запись «{}» ({}, доменов: {})",
+            result.site.name,
+            result.site.id,
+            result.site.domains.len()
+        );
+        self.reapply_active_dpi_if_needed("custom_sites.add");
+        Ok(result)
+    }
+
+    /// `custom_sites.remove`: удаляет запись, сохраняет JSON и синхронизирует hostlist.
+    pub fn op_custom_sites_remove(
+        self: &Arc<Self>,
+        id: &str,
+    ) -> Result<CustomSitesListResult, ErrorBody> {
+        let result = {
+            let mut store = lock_unpoisoned(&self.custom_sites);
+            store.remove(id).map_err(|error| error.to_error_body())?
+        };
+        tracing::info!("custom_sites: удалена запись «{id}»");
+        self.reapply_active_dpi_if_needed("custom_sites.remove");
+        Ok(result)
+    }
+
+    /// `custom_sites.set_enabled`: включает/выключает запись и синхронизирует hostlist.
+    pub fn op_custom_sites_set_enabled(
+        self: &Arc<Self>,
+        id: &str,
+        enabled: bool,
+    ) -> Result<CustomSiteResult, ErrorBody> {
+        let result = {
+            let mut store = lock_unpoisoned(&self.custom_sites);
+            store
+                .set_enabled(id, enabled)
+                .map_err(|error| error.to_error_body())?
+        };
+        tracing::info!(
+            "custom_sites: запись «{id}» {}",
+            if enabled {
+                "включена"
+            } else {
+                "выключена"
+            }
+        );
+        self.reapply_active_dpi_if_needed("custom_sites.set_enabled");
+        Ok(result)
+    }
+
+    /// `custom_sites.probe`: HTTP GET `https://<первый_домен>/` активным исполнителем
+    /// проб (учитывает текущий обход DPI).
+    pub fn op_custom_sites_probe(&self, id: &str) -> Result<ProbeServiceResult, ErrorBody> {
+        let site = {
+            let store = lock_unpoisoned(&self.custom_sites);
+            store.get(id).cloned()
+        };
+        let Some(site) = site else {
+            return Err(ErrorBody::new(
+                ErrorCode::NotFound,
+                format!("запись «{id}» не найдена"),
+            ));
+        };
+        let Some(domain) = site.domains.first() else {
+            return Err(ErrorBody::new(
+                ErrorCode::BadRequest,
+                "у записи нет доменов для проверки",
+            ));
+        };
+        let probe = ProbeDef {
+            kind: ProbeKind::Http,
+            name: "web".to_owned(),
+            url: Some(format!("https://{domain}/")),
+            timeout_ms: Some(CUSTOM_SITE_PROBE_TIMEOUT_MS),
+            min_mbps: None,
+            host: None,
+            port: None,
+        };
+        let mut core = lock_unpoisoned(&self.core);
+        let result = core
+            .orchestrator
+            .probe_executor_mut()
+            .run(&format!("custom:{id}"), &probe);
+        Ok(ProbeServiceResult { result })
+    }
+
+    /// Перезапускает активную DPI-стратегию после изменения пользовательского
+    /// hostlist (winws2 перечитывает `list-general-user.txt` только при старте).
+    ///
+    /// Использует существующий механизм одиночного кандидата (`pick_job` + прогресс):
+    /// полный перебор не запускается. Если ядро не `Active`, активной стратегии нет
+    /// или подбор уже идёт — ничего не делает (следующий подбор/рестарт подхватит файл).
+    pub fn reapply_active_dpi_if_needed(self: &Arc<Self>, reason: &str) {
+        let active = {
+            let core = lock_unpoisoned(&self.core);
+            if !matches!(core.orchestrator.core_state(), CoreState::Active) {
+                return;
+            }
+            core.orchestrator.active_strategy().map(str::to_owned)
+        };
+        let Some(candidate_id) = active else {
+            tracing::debug!(
+                "DPI: активной стратегии нет — перезапуск движка после {reason} не требуется"
+            );
+            return;
+        };
+        let pick_busy = lock_unpoisoned(&self.pick_job).is_some();
+        if pick_busy {
+            tracing::info!(
+                "DPI: подбор уже выполняется — переприменение стратегии «{candidate_id}» после {reason} отложено"
+            );
+            return;
+        }
+        match self.launch_pick_job(PickRequest::SingleCandidate {
+            targets: Vec::new(),
+            candidate_id: candidate_id.clone(),
+        }) {
+            Ok(result) => tracing::info!(
+                "DPI: запущено фоновое применение стратегии «{candidate_id}» после {reason} (job {})",
+                result.job_id
+            ),
+            Err(error) => {
+                if error.code == ErrorCode::Conflict {
+                    tracing::info!(
+                        "DPI: подбор уже выполняется — переприменение стратегии «{candidate_id}» пропущено"
+                    );
+                } else {
+                    tracing::warn!(
+                        "DPI: не удалось перезапустить стратегию «{candidate_id}» после {reason}: {}",
+                        redact_text(&error.message)
+                    );
+                }
+            }
+        }
     }
 
     /// `pick_strategy`: запускает автоподбор в отдельном потоке и сразу
@@ -1493,6 +1720,8 @@ where
                 state: TelegramBridgeState::Stopped,
                 port: core.orchestrator.config().telegram.port,
                 secret_configured: core.orchestrator.state().telegram.secret_configured,
+                client_stats: None,
+                client_seen: false,
             },
         }
     }
@@ -1810,6 +2039,7 @@ where
             updated_at: state.subscription.updated_at.clone(),
             servers_count: state.subscription.servers_count,
         },
+        quic_policy: config.quic_policy,
         pick: None,
     }
 }
@@ -2028,6 +2258,7 @@ pub fn run_daemon(
         seed.profiles.clone(),
     )
     .with_quic_policy(config.quic_policy);
+    let quic_policy_handle = engine.quic_policy_handle();
     let probes = ProbeEngine::new(perehod_core::probes::SystemTransport::new());
     let proxy_runtime = RuntimeProxy::for_paths(&paths, seed.services.clone());
     let telegram_runtime =
@@ -2056,6 +2287,7 @@ pub fn run_daemon(
         proxy_admin: Some(proxy_admin),
         telegram_admin: Some(telegram_admin),
         proxy_runtime: Some(proxy_runtime.clone()),
+        quic_policy_handle: Some(quic_policy_handle),
     };
     let shared = DaemonShared::new(
         init,

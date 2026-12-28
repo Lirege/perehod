@@ -41,6 +41,8 @@ fn sample_state() -> GetStateResult {
             state: TelegramBridgeState::Stopped,
             port: 1443,
             secret_configured: false,
+            client_stats: None,
+            client_seen: false,
         },
         subscription: SubscriptionStatusView {
             configured: false,
@@ -49,6 +51,7 @@ fn sample_state() -> GetStateResult {
             updated_at: None,
             servers_count: 0,
         },
+        quic_policy: Default::default(),
         pick: None,
     }
 }

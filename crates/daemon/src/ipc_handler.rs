@@ -15,12 +15,13 @@ use std::time::Duration;
 use perehod_common::ipc::{methods, ExportReportParams};
 use perehod_common::redact::redact_text;
 use perehod_common::{
-    validate_envelope, EmptyParams, Envelope, EnvelopeKind, ErrorBody, ErrorCode,
+    validate_envelope, CustomSiteAddParams, CustomSiteParams, CustomSiteSetEnabledParams,
+    CustomSitesParams, EmptyParams, Envelope, EnvelopeKind, ErrorBody, ErrorCode,
     GetDiagnosticsParams, HelloParams, HelloResult, OkResult, PauseParams, PickCancelParams,
     PickStrategyParams, ProbeServiceParams, ProxyImportSubscriptionParams,
     ProxyRefreshSubscriptionParams, ProxyRemoveSubscriptionParams, ResponseError, SetModeParams,
-    SetServiceParams, StopDaemonParams, SubscribeParams, SubscribeTopic, TelegramConnectParams,
-    TelegramDisconnectParams, TelegramGetLinkParams, TelegramStatusParams,
+    SetQuicPolicyParams, SetServiceParams, StopDaemonParams, SubscribeParams, SubscribeTopic,
+    TelegramConnectParams, TelegramDisconnectParams, TelegramGetLinkParams, TelegramStatusParams,
 };
 use perehod_core::orchestrator::{DpiEngine, ProbeExecutor, ProxyStub};
 use perehod_win::pipe::{ClientId, PipeError, PipeEvent, PipeServer, PipeServerHandle};
@@ -302,6 +303,9 @@ where
         methods::SET_MODE => {
             with_params::<SetModeParams, _, _>(params, |parsed| Ok(shared.op_set_mode(parsed.mode)))
         }
+        methods::SET_QUIC_POLICY => with_params::<SetQuicPolicyParams, _, _>(params, |parsed| {
+            shared.op_set_quic_policy(parsed.policy)
+        }),
         methods::SET_SERVICE => with_params::<SetServiceParams, _, _>(params, |parsed| {
             shared.op_set_service(&parsed.id, parsed.enabled, parsed.route)
         }),
@@ -313,6 +317,23 @@ where
         }
         methods::PROBE_SERVICE => with_params::<ProbeServiceParams, _, _>(params, |parsed| {
             shared.op_probe_service(&parsed.id)
+        }),
+        methods::CUSTOM_SITES_LIST => with_params::<CustomSitesParams, _, _>(params, |_parsed| {
+            Ok(shared.op_custom_sites_list())
+        }),
+        methods::CUSTOM_SITES_ADD => with_params::<CustomSiteAddParams, _, _>(params, |parsed| {
+            shared.op_custom_sites_add(&parsed.name, parsed.kind, &parsed.domains, parsed.enabled)
+        }),
+        methods::CUSTOM_SITES_REMOVE => with_params::<CustomSiteParams, _, _>(params, |parsed| {
+            shared.op_custom_sites_remove(&parsed.id)
+        }),
+        methods::CUSTOM_SITES_SET_ENABLED => {
+            with_params::<CustomSiteSetEnabledParams, _, _>(params, |parsed| {
+                shared.op_custom_sites_set_enabled(&parsed.id, parsed.enabled)
+            })
+        }
+        methods::CUSTOM_SITES_PROBE => with_params::<CustomSiteParams, _, _>(params, |parsed| {
+            shared.op_custom_sites_probe(&parsed.id)
         }),
         methods::PAUSE => {
             with_params::<PauseParams, _, _>(params, |parsed| Ok(shared.op_pause(parsed.minutes)))
