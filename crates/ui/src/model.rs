@@ -8,9 +8,10 @@ use std::collections::VecDeque;
 
 use perehod_common::{
     CoreState, DiagnosticsResult, EngineStatus, ExportReportResult, GetStateResult, HealthSummary,
-    HelloResult, LogEvent, LogLevel, Mode, ProbeRecord, ProbeResultEvent, ServiceRoute,
-    ServiceRuntime, ServiceStateView, ServiceStatusEvent, StateEvent, TelegramBridgeState,
-    TelegramStatusView, ToastEvent, ToastLevel, DEFAULT_TELEGRAM_PORT,
+    HelloResult, LogEvent, LogLevel, Mode, PickCancelResult, PickProgress, PickProgressState,
+    ProbeRecord, ProbeResultEvent, ServiceRoute, ServiceRuntime, ServiceStateView,
+    ServiceStatusEvent, StateEvent, TelegramBridgeState, TelegramStatusView, ToastEvent,
+    ToastLevel, DEFAULT_TELEGRAM_PORT,
 };
 
 /// Максимальное число записей журнала, хранимых в модели.
@@ -91,8 +92,14 @@ pub struct UiModel {
     pub report_path: Option<String>,
     /// Идентификатор задачи подбора стратегии (`pick_strategy`).
     pub job_id: Option<String>,
-    /// Идёт ли подбор стратегии (ждём завершения по событию `state`).
+    /// Идёт ли подбор стратегии (прогресс `Running` или ожидание первого прогресса).
     pub picking: bool,
+    /// Последний известный прогресс автоподбора из `GetStateResult.pick`.
+    pub pick: Option<PickProgress>,
+    /// Запрошена ли отмена активного подбора (ждём завершения задачи).
+    pub pick_cancel_requested: bool,
+    /// Номер последнего применённого снимка `get_state` (для планирования опроса).
+    pub(crate) state_revision: u64,
     /// Последняя полученная ссылка `tg://proxy?...` (только в памяти UI, по
     /// кнопке «Показать ссылку»; очищается при отключении моста).
     pub telegram_link: Option<String>,
@@ -114,6 +121,9 @@ impl Default for UiModel {
             report_path: None,
             job_id: None,
             picking: false,
+            pick: None,
+            pick_cancel_requested: false,
+            state_revision: 0,
             telegram_link: None,
             next_toast_id: 1,
         }
@@ -139,6 +149,11 @@ impl UiModel {
             }
             self.picking = false;
             self.job_id = None;
+            self.pick = None;
+            self.pick_cancel_requested = false;
+            if let Some(snapshot) = &mut self.snapshot {
+                snapshot.pick = None;
+            }
         }
         self.connection = connection;
     }
@@ -150,14 +165,90 @@ impl UiModel {
     }
 
     /// Применяет полный снимок `get_state`.
-    pub fn apply_state(&mut self, state: GetStateResult) {
+    ///
+    /// Прогресс подбора (`pick`) сохраняется в модели; переход `Running` →
+    /// `Done`/`Cancelled`/`Failed` один раз порождает итоговое уведомление.
+    pub fn apply_state(&mut self, mut state: GetStateResult) {
+        self.state_revision = self.state_revision.wrapping_add(1);
+        let progress = state.pick.clone();
+        self.apply_pick(progress);
+        // Актуальный прогресс всегда синхронизирован с полем `pick`.
+        state.pick = self.pick.clone();
         self.snapshot = Some(state);
     }
 
+    fn apply_pick(&mut self, pick: Option<PickProgress>) {
+        let previous = self.pick.as_ref();
+        let previous_running =
+            previous.filter(|progress| progress.state == PickProgressState::Running);
+        let was_active = self.picking || previous_running.is_some();
+        let active_job = previous_running
+            .map(|progress| progress.job_id.clone())
+            .or_else(|| self.job_id.clone());
+
+        match pick {
+            Some(progress) if progress.state == PickProgressState::Running => {
+                if self.job_id.as_deref() != Some(progress.job_id.as_str()) {
+                    // Новая задача подбора — старая отмена больше не относится к ней.
+                    self.pick_cancel_requested = false;
+                }
+                self.picking = true;
+                self.job_id = Some(progress.job_id.clone());
+                self.pick = Some(progress);
+            }
+            Some(progress) => {
+                let belongs_to_active = was_active
+                    && active_job
+                        .as_deref()
+                        .is_none_or(|job_id| job_id == progress.job_id);
+                if belongs_to_active {
+                    let (level, text) = crate::view_model::pick_completion_notice(&progress);
+                    self.push_notice(level, text);
+                    self.picking = false;
+                    self.job_id = None;
+                    self.pick_cancel_requested = false;
+                }
+                self.pick = Some(progress);
+            }
+            None => {
+                if self.picking || previous_running.is_some() {
+                    // Служба не сообщает прогресс (старая версия/перезапуск) — снимаем ожидание.
+                    self.picking = false;
+                    self.job_id = None;
+                    self.pick_cancel_requested = false;
+                }
+                self.pick = None;
+            }
+        }
+    }
+
+    /// Применяет результат `cancel_pick`.
+    pub fn apply_pick_cancel_result(&mut self, result: PickCancelResult) {
+        if result.cancelled {
+            self.pick_cancel_requested = true;
+        } else {
+            self.pick_cancel_requested = false;
+            self.push_notice(
+                ToastLevel::Info,
+                "Активный подбор уже завершён — отменять нечего",
+            );
+        }
+    }
+
+    /// Идёт ли подбор стратегии прямо сейчас (включая запуск до первого прогресса).
+    pub fn pick_is_running(&self) -> bool {
+        self.picking
+            || matches!(
+                self.pick.as_ref().map(|progress| progress.state),
+                Some(PickProgressState::Running)
+            )
+    }
+
     /// Применяет новое runtime-состояние ядра (ответ `set_mode`/`pause`).
+    ///
+    /// Прогресс подбора не сбрасывается: задача завершится по `pick.state`
+    /// (или по следующему `get_state`).
     pub fn apply_core_state(&mut self, state: CoreState) {
-        self.picking = false;
-        self.job_id = None;
         if let Some(snapshot) = &mut self.snapshot {
             snapshot.core_state = state;
         }
@@ -165,12 +256,18 @@ impl UiModel {
 
     /// Применяет событие `state` (обновляет ядро и режим; при отсутствии снимка
     /// создаёт минимальный снимок, который позже заменит `get_state`).
+    ///
+    /// Прогресс подбора не сбрасывается: если он уже известен, задача
+    /// завершится по `pick.state`, а не по событию `state`.
     pub fn apply_state_event(&mut self, event: StateEvent) {
-        self.picking = false;
+        let pick = self.pick.clone();
         match &mut self.snapshot {
             Some(snapshot) => {
                 snapshot.core_state = event.core_state;
                 snapshot.mode = event.mode;
+                if snapshot.pick.is_none() {
+                    snapshot.pick = pick;
+                }
             }
             None => {
                 self.snapshot = Some(GetStateResult {
@@ -184,7 +281,7 @@ impl UiModel {
                         secret_configured: false,
                     },
                     subscription: Default::default(),
-                    pick: None,
+                    pick,
                 });
             }
         }
@@ -289,9 +386,17 @@ impl UiModel {
     }
 
     /// Запоминает идентификатор задачи подбора и включает признак подбора.
+    ///
+    /// Старый прогресс (например, `Done` от предыдущего подбора) сбрасывается,
+    /// чтобы не путать его с новым подбором; первый `get_state` принесёт `Running`.
     pub fn set_job(&mut self, job_id: String) {
         self.job_id = Some(job_id);
         self.picking = true;
+        self.pick = None;
+        self.pick_cancel_requested = false;
+        if let Some(snapshot) = &mut self.snapshot {
+            snapshot.pick = None;
+        }
     }
 
     /// Применяет результат `export_report`.
@@ -625,5 +730,200 @@ mod tests {
         // Сам тип ссылки не печатает секрет в Debug.
         let link_debug = format!("{link:?}");
         assert!(!link_debug.contains("00112233445566778899aabbccddeeff"));
+    }
+
+    fn pick_progress(
+        state: PickProgressState,
+        job_id: &str,
+        message: Option<&str>,
+    ) -> PickProgress {
+        PickProgress {
+            job_id: job_id.to_owned(),
+            state,
+            candidate_id: Some("general".to_owned()),
+            candidate_index: 1,
+            candidate_total: 4,
+            run: 1,
+            runs_total: 2,
+            service_id: Some("youtube".to_owned()),
+            probe_name: Some("web".to_owned()),
+            started_at: "2026-12-28T10:00:00Z".to_owned(),
+            finished_at: None,
+            message: message.map(str::to_owned),
+        }
+    }
+
+    fn snapshot_with_pick(pick: Option<PickProgress>) -> GetStateResult {
+        let mut snapshot = sample_snapshot();
+        snapshot.pick = pick;
+        snapshot
+    }
+
+    #[test]
+    fn pick_progress_applied_and_completion_toast_sent_once() {
+        let mut model = UiModel::new();
+        model.set_connection(ConnectionState::Connected);
+        model.apply_state(snapshot_with_pick(Some(pick_progress(
+            PickProgressState::Running,
+            "job-1",
+            None,
+        ))));
+        assert!(model.picking);
+        assert!(model.pick_is_running());
+        assert_eq!(model.job_id.as_deref(), Some("job-1"));
+        let stored = model.pick.as_ref().expect("прогресс сохранён");
+        assert_eq!(stored.candidate_total, 4);
+        assert_eq!(
+            model.snapshot.as_ref().and_then(|s| s.pick.as_ref()),
+            Some(stored)
+        );
+
+        // Событие state не теряет прогресс подбора.
+        model.apply_state_event(StateEvent {
+            core_state: CoreState::Active,
+            mode: Mode::Auto,
+        });
+        assert!(model.pick_is_running());
+        assert_eq!(
+            model.pick.as_ref().map(|pick| pick.job_id.as_str()),
+            Some("job-1")
+        );
+
+        // Промежуточный опрос не порождает уведомлений.
+        let mut second = pick_progress(PickProgressState::Running, "job-1", None);
+        second.candidate_index = 2;
+        model.apply_state(snapshot_with_pick(Some(second)));
+        assert!(model.toasts.is_empty());
+        assert_eq!(
+            model.pick.as_ref().map(|pick| pick.candidate_index),
+            Some(2)
+        );
+
+        // Переход Running → Done: ровно один Info-toast с итогом.
+        model.apply_state(snapshot_with_pick(Some(pick_progress(
+            PickProgressState::Done,
+            "job-1",
+            Some("выбрана стратегия «general»"),
+        ))));
+        assert!(!model.picking);
+        assert!(!model.pick_is_running());
+        assert_eq!(model.job_id, None);
+        assert_eq!(model.toasts.len(), 1);
+        assert_eq!(model.toasts[0].level, ToastLevel::Info);
+        assert!(model.toasts[0].text.contains("Подбор завершён"));
+        assert!(model.toasts[0].text.contains("general"));
+
+        // Повторный опрос с тем же Done не дублирует toast.
+        model.apply_state(snapshot_with_pick(Some(pick_progress(
+            PickProgressState::Done,
+            "job-1",
+            Some("выбрана стратегия «general»"),
+        ))));
+        assert_eq!(model.toasts.len(), 1);
+
+        // Новый подбор: старый Done не мешает, приоритет у нового Running.
+        model.set_job("job-2".to_owned());
+        assert!(model.pick.is_none());
+        assert!(model.snapshot.as_ref().is_some_and(|s| s.pick.is_none()));
+        assert!(model.pick_is_running());
+        model.apply_state(snapshot_with_pick(Some(pick_progress(
+            PickProgressState::Running,
+            "job-2",
+            None,
+        ))));
+        assert_eq!(model.job_id.as_deref(), Some("job-2"));
+        assert!(model.pick_is_running());
+        assert_eq!(model.toasts.len(), 1);
+
+        // Провал нового подбора → Error-toast с причиной.
+        model.apply_state(snapshot_with_pick(Some(pick_progress(
+            PickProgressState::Failed,
+            "job-2",
+            Some("нет подходящих стратегий"),
+        ))));
+        assert!(!model.pick_is_running());
+        assert_eq!(model.toasts.len(), 2);
+        assert_eq!(model.toasts[0].level, ToastLevel::Error);
+        assert_eq!(
+            model.toasts[0].text,
+            "Не удалось подобрать: нет подходящих стратегий"
+        );
+    }
+
+    #[test]
+    fn finished_pick_from_previous_session_does_not_toast() {
+        let mut model = UiModel::new();
+        model.apply_state(snapshot_with_pick(Some(pick_progress(
+            PickProgressState::Done,
+            "job-old",
+            Some("выбрана стратегия «general»"),
+        ))));
+        assert!(model.toasts.is_empty());
+        assert!(!model.pick_is_running());
+        assert!(model.pick.is_some());
+    }
+
+    #[test]
+    fn cancel_pick_flag_and_cleanup() {
+        let mut model = UiModel::new();
+        model.set_connection(ConnectionState::Connected);
+        model.apply_state(snapshot_with_pick(Some(pick_progress(
+            PickProgressState::Running,
+            "job-1",
+            None,
+        ))));
+        model.apply_pick_cancel_result(PickCancelResult { cancelled: true });
+        assert!(model.pick_cancel_requested);
+        // Промежуточный Running не сбрасывает запрошенную отмену.
+        model.apply_state(snapshot_with_pick(Some(pick_progress(
+            PickProgressState::Running,
+            "job-1",
+            None,
+        ))));
+        assert!(model.pick_cancel_requested);
+
+        model.apply_state(snapshot_with_pick(Some(pick_progress(
+            PickProgressState::Cancelled,
+            "job-1",
+            Some("откат: подбор отменён"),
+        ))));
+        assert!(!model.pick_cancel_requested);
+        assert!(!model.pick_is_running());
+        assert_eq!(model.toasts.len(), 1);
+        assert_eq!(model.toasts[0].level, ToastLevel::Info);
+        assert_eq!(model.toasts[0].text, "Подбор отменён");
+
+        // Ответ cancelled=false: снимаем флаг и сообщаем, что отменять нечего.
+        model.apply_pick_cancel_result(PickCancelResult { cancelled: false });
+        assert!(!model.pick_cancel_requested);
+        assert_eq!(model.toasts.len(), 2);
+        assert!(model.toasts[0].text.contains("уже завершён"));
+
+        // Отключение очищает прогресс и флаги.
+        model.apply_state(snapshot_with_pick(Some(pick_progress(
+            PickProgressState::Running,
+            "job-3",
+            None,
+        ))));
+        model.apply_pick_cancel_result(PickCancelResult { cancelled: true });
+        assert!(model.pick_is_running());
+        model.set_connection(ConnectionState::Disconnected {
+            reason: "нет связи".to_owned(),
+        });
+        assert!(!model.pick_is_running());
+        assert!(model.pick.is_none());
+        assert!(!model.pick_cancel_requested);
+        assert!(model.snapshot.as_ref().is_some_and(|s| s.pick.is_none()));
+    }
+
+    #[test]
+    fn pick_progress_missing_clears_pending_start() {
+        let mut model = UiModel::new();
+        model.set_job("job-9".to_owned());
+        assert!(model.pick_is_running());
+        model.apply_state(snapshot_with_pick(None));
+        assert!(!model.pick_is_running());
+        assert_eq!(model.job_id, None);
+        assert!(model.pick.is_none());
     }
 }

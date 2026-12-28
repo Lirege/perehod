@@ -9,10 +9,11 @@ use perehod_common::ipc::{events, methods};
 use perehod_common::{
     CoreState, DiagnosticsResult, EngineProcessStatus, EngineStatus, Envelope, EnvelopeKind,
     ErrorBody, ErrorCode, ExportReportResult, GetStateResult, HealthSummary, HelloResult, LogEvent,
-    LogLevel, Mode, OkResult, PauseParams, PickStrategyParams, PickStrategyResult, ProbeRecord,
-    ProbeResult, ProbeResultEvent, ProbeServiceParams, ProbeServiceResult, ResponseError,
-    ServiceRoute, ServiceRuntime, ServiceStateView, ServiceStatusEvent, SetModeParams,
-    SetServiceParams, SetServiceResult, StateEvent, StateResult, StopDaemonParams, SubscribeParams,
+    LogLevel, Mode, OkResult, PauseParams, PickCancelParams, PickCancelResult, PickProgress,
+    PickProgressState, PickStrategyParams, PickStrategyResult, ProbeRecord, ProbeResult,
+    ProbeResultEvent, ProbeServiceParams, ProbeServiceResult, ResponseError, ServiceRoute,
+    ServiceRuntime, ServiceStateView, ServiceStatusEvent, SetModeParams, SetServiceParams,
+    SetServiceResult, StateEvent, StateResult, StopDaemonParams, SubscribeParams,
     TelegramBridgeState, TelegramGetLinkResult, TelegramStateResult, TelegramStatusView,
     ToastEvent, ToastLevel,
 };
@@ -31,6 +32,7 @@ struct MockState {
     ignore_methods: Mutex<Vec<String>>,
     reject_hello: bool,
     telegram_unavailable: bool,
+    pick: Mutex<Option<PickProgress>>,
 }
 
 impl MockState {
@@ -41,6 +43,7 @@ impl MockState {
             ignore_methods: Mutex::new(Vec::new()),
             reject_hello: false,
             telegram_unavailable: false,
+            pick: Mutex::new(None),
         }
     }
 
@@ -113,7 +116,9 @@ fn build_reply(state: &MockState, envelope: &Envelope) -> Result<Envelope, serde
             Envelope::response_ok(id, method, &result)
         }
         methods::GET_STATE => {
-            let result = serde_json::to_value(sample_state())?;
+            let mut snapshot = sample_state();
+            snapshot.pick = state.pick.lock().unwrap().clone();
+            let result = serde_json::to_value(snapshot)?;
             Envelope::response_ok(id, method, &result)
         }
         methods::SET_MODE => {
@@ -153,6 +158,12 @@ fn build_reply(state: &MockState, envelope: &Envelope) -> Result<Envelope, serde
             let result = serde_json::to_value(PickStrategyResult {
                 job_id: "job-42".to_owned(),
             })?;
+            Envelope::response_ok(id, method, &result)
+        }
+        methods::CANCEL_PICK => {
+            let _: PickCancelParams =
+                serde_json::from_value(envelope.params.clone()).expect("cancel_pick params");
+            let result = serde_json::to_value(PickCancelResult { cancelled: true })?;
             Envelope::response_ok(id, method, &result)
         }
         methods::PROBE_SERVICE => {
@@ -709,6 +720,17 @@ fn commands_reach_server_with_methods_and_params() {
         serde_json::json!({"minutes": 30})
     );
 
+    // cancel_pick: запрос доходит до службы, ответ {"cancelled": true}
+    // выставляет признак запрошенной отмены в модели.
+    client.cancel_pick().expect("cancel_pick");
+    wait_for(Duration::from_secs(3), "cancel_pick", || {
+        with_model(&model, |m| m.pick_cancel_requested)
+    });
+    assert_eq!(
+        find_request(&state, "cancel_pick").params,
+        serde_json::json!({})
+    );
+
     client
         .send(IpcCommand::GetDiagnostics)
         .expect("get_diagnostics");
@@ -1005,6 +1027,100 @@ fn rejected_hello_disconnects_with_reason() {
         assert!(!m.connection.is_connected());
         assert!(m.snapshot.is_none());
     });
+
+    drop(client);
+    drop(server);
+}
+
+#[test]
+fn pick_progress_flows_through_get_state_and_completes_once() {
+    let pipe = unique_pipe("pick-progress");
+    let state = Arc::new(MockState::new("0.1.0-pick"));
+    let server = spawn_mock_server(&pipe, state.clone());
+    let model = Arc::new(Mutex::new(UiModel::new()));
+    let client = IpcClient::start(fast_config(&pipe), model.clone(), None);
+    wait_for(Duration::from_secs(3), "подключение", || {
+        with_model(&model, |m| {
+            m.connection == ConnectionState::Connected && m.snapshot.is_some()
+        })
+    });
+
+    let running = PickProgress {
+        job_id: "job-7".to_owned(),
+        state: PickProgressState::Running,
+        candidate_id: Some("general".to_owned()),
+        candidate_index: 2,
+        candidate_total: 5,
+        run: 1,
+        runs_total: 2,
+        service_id: Some("youtube".to_owned()),
+        probe_name: Some("web".to_owned()),
+        started_at: "2026-12-28T10:00:00Z".to_owned(),
+        finished_at: None,
+        message: None,
+    };
+    *state.pick.lock().unwrap() = Some(running.clone());
+    client
+        .send(IpcCommand::GetState)
+        .expect("get_state running");
+    wait_for(Duration::from_secs(3), "прогресс Running", || {
+        with_model(&model, |m| {
+            m.pick.as_ref().is_some_and(|pick| {
+                pick.state == PickProgressState::Running && pick.job_id == "job-7"
+            }) && m.picking
+        })
+    });
+    with_model(&model, |m| {
+        assert!(m.pick_is_running());
+        assert_eq!(m.job_id.as_deref(), Some("job-7"));
+        assert!(m.snapshot.as_ref().and_then(|s| s.pick.as_ref()).is_some());
+        assert!(m.toasts.is_empty());
+    });
+
+    *state.pick.lock().unwrap() = Some(PickProgress {
+        state: PickProgressState::Done,
+        finished_at: Some("2026-12-28T10:00:08Z".to_owned()),
+        message: Some("выбрана стратегия «general-simple-fake»".to_owned()),
+        ..running
+    });
+    client.send(IpcCommand::GetState).expect("get_state done");
+    wait_for(Duration::from_secs(3), "прогресс Done", || {
+        with_model(&model, |m| {
+            m.pick
+                .as_ref()
+                .is_some_and(|pick| pick.state == PickProgressState::Done)
+                && !m.picking
+                && m.toasts
+                    .iter()
+                    .any(|toast| toast.text.contains("Подбор завершён"))
+        })
+    });
+    with_model(&model, |m| {
+        assert!(!m.pick_is_running());
+        assert_eq!(m.job_id, None);
+        assert_eq!(m.toasts.len(), 1);
+        assert_eq!(m.toasts[0].level, ToastLevel::Info);
+        assert!(m.toasts[0].text.contains("general-simple-fake"));
+    });
+
+    // Повторный опрос с тем же Done не дублирует уведомление.
+    client
+        .send(IpcCommand::GetState)
+        .expect("get_state done again");
+    wait_for(
+        Duration::from_secs(3),
+        "повторный get_state",
+        || {
+            state
+                .request_methods()
+                .iter()
+                .filter(|method| method.as_str() == "get_state")
+                .count()
+                >= 4
+        },
+    );
+    std::thread::sleep(Duration::from_millis(80));
+    with_model(&model, |m| assert_eq!(m.toasts.len(), 1));
 
     drop(client);
     drop(server);

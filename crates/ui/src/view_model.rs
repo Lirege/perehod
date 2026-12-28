@@ -5,8 +5,9 @@
 
 use perehod_common::{
     CoreState, EngineProcessStatus, EngineStatus, GetStateResult, HealthSummary, LogLevel, Mode,
-    ProbeClass, ProbeRecord, ProbeResult, QuicPolicy, ServiceRoute, ServiceRuntime,
-    ServiceStateView, SubscriptionStatusView, TelegramBridgeState, TelegramStatusView, ToastLevel,
+    PickProgress, PickProgressState, ProbeClass, ProbeRecord, ProbeResult, QuicPolicy,
+    ServiceRoute, ServiceRuntime, ServiceStateView, SubscriptionStatusView, TelegramBridgeState,
+    TelegramStatusView, ToastLevel,
 };
 
 use crate::model::{ConnectionState, LogEntry};
@@ -328,7 +329,16 @@ pub fn hero_subtitle(connection: &ConnectionState, snapshot: Option<&GetStateRes
             Some(snapshot) => match &snapshot.core_state {
                 CoreState::Active => {
                     if health_is_green(&snapshot.health) {
-                        "Трафик защищён: DPI-обход и VPN-фолбэк работают автоматически.".to_owned()
+                        if snapshot.mode == Mode::Dpi {
+                            "Трафик защищён: активен DPI-обход (режим «Только DPI», без VPN)."
+                                .to_owned()
+                        } else if snapshot.subscription.configured {
+                            "Трафик защищён: DPI-обход и VPN-фолбэк работают автоматически."
+                                .to_owned()
+                        } else {
+                            "Трафик защищён: DPI-обход активен · VPN-фолбэк не настроен."
+                                .to_owned()
+                        }
                     } else {
                         "Обход включён, но последняя проверка нашла проблему — попробуйте подобрать стратегию заново."
                             .to_owned()
@@ -517,6 +527,136 @@ pub fn active_service_summaries(snapshot: &GetStateResult) -> Vec<String> {
         .filter(|service| service.enabled)
         .map(service_summary)
         .collect()
+}
+
+/// Человекочитаемая строка прогресса автоподбора стратегии.
+///
+/// Для `Running`: «Подбираем: стратегия 3 из 8 (id) · проба YouTube / web · прогон 1 из 2»
+/// (части показываются, только если известны). Для `Done` возвращает итоговое
+/// `message` или «Подбор завершён», для `Cancelled` — «Подбор отменён»,
+/// для `Failed` — «Не удалось подобрать: …».
+pub fn pick_progress_line(pick: &PickProgress) -> String {
+    match pick.state {
+        PickProgressState::Running => {
+            let mut parts = Vec::new();
+            let candidate_id = pick
+                .candidate_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|id| !id.is_empty());
+            if pick.candidate_total > 0 {
+                let mut candidate = format!(
+                    "стратегия {} из {}",
+                    pick.candidate_index.min(pick.candidate_total),
+                    pick.candidate_total
+                );
+                if let Some(id) = candidate_id {
+                    candidate.push_str(&format!(" ({id})"));
+                }
+                parts.push(candidate);
+            } else if let Some(id) = candidate_id {
+                parts.push(format!("стратегия {id}"));
+            }
+            let service = pick
+                .service_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|id| !id.is_empty())
+                .map(service_title);
+            let probe = pick
+                .probe_name
+                .as_deref()
+                .map(str::trim)
+                .filter(|name| !name.is_empty());
+            match (service, probe) {
+                (Some(service), Some(probe)) => parts.push(format!("проба {service} / {probe}")),
+                (Some(service), None) => parts.push(format!("проба {service}")),
+                (None, Some(probe)) => parts.push(format!("проба {probe}")),
+                (None, None) => {}
+            }
+            if pick.run > 0 && pick.runs_total > 0 {
+                parts.push(format!(
+                    "прогон {} из {}",
+                    pick.run.min(pick.runs_total),
+                    pick.runs_total
+                ));
+            }
+            if parts.is_empty() {
+                "Подбираем стратегии…".to_owned()
+            } else {
+                format!("Подбираем: {}", parts.join(" · "))
+            }
+        }
+        PickProgressState::Done => pick
+            .message
+            .as_deref()
+            .map(str::trim)
+            .filter(|message| !message.is_empty())
+            .map(str::to_owned)
+            .unwrap_or_else(|| "Подбор завершён".to_owned()),
+        PickProgressState::Cancelled => "Подбор отменён".to_owned(),
+        PickProgressState::Failed => match pick
+            .message
+            .as_deref()
+            .map(str::trim)
+            .filter(|message| !message.is_empty())
+        {
+            Some(message) => format!("Не удалось подобрать: {message}"),
+            None => "Не удалось подобрать стратегию".to_owned(),
+        },
+    }
+}
+
+/// Доля выполнения автоподбора (`0.0..=1.0`) для прогресс-бара.
+///
+/// Считается как `(candidate_index - 1 + run / runs_total) / candidate_total`;
+/// для `Done` всегда `1.0`, при отсутствии данных о кандидатах — `0.0`.
+/// Для `Cancelled`/`Failed` возвращает достигнутую долю (без скачка к 1.0).
+pub fn pick_progress_fraction(pick: &PickProgress) -> f32 {
+    if pick.state == PickProgressState::Done {
+        return 1.0;
+    }
+    if pick.candidate_total == 0 {
+        return 0.0;
+    }
+    let completed = pick.candidate_index.saturating_sub(1) as f32;
+    let run_fraction = if pick.runs_total > 0 {
+        (f32::from(pick.run) / f32::from(pick.runs_total)).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    ((completed + run_fraction) / pick.candidate_total as f32).clamp(0.0, 1.0)
+}
+
+/// Цвет индикатора состояния подбора.
+pub fn pick_state_color(state: PickProgressState) -> StatusColor {
+    match state {
+        PickProgressState::Running => StatusColor::Yellow,
+        PickProgressState::Done => StatusColor::Green,
+        PickProgressState::Cancelled => StatusColor::Gray,
+        PickProgressState::Failed => StatusColor::Red,
+    }
+}
+
+/// Текст и уровень уведомления о завершении подбора (одно на задачу).
+pub fn pick_completion_notice(pick: &PickProgress) -> (ToastLevel, String) {
+    match pick.state {
+        PickProgressState::Done => {
+            let message = pick
+                .message
+                .as_deref()
+                .map(str::trim)
+                .filter(|message| !message.is_empty());
+            let text = match message {
+                Some(message) => format!("Подбор завершён: {message}"),
+                None => "Подбор завершён".to_owned(),
+            };
+            (ToastLevel::Info, text)
+        }
+        PickProgressState::Cancelled => (ToastLevel::Info, "Подбор отменён".to_owned()),
+        PickProgressState::Failed => (ToastLevel::Error, pick_progress_line(pick)),
+        PickProgressState::Running => (ToastLevel::Info, pick_progress_line(pick)),
+    }
 }
 
 /// Русская подпись класса сбоя пробы.
@@ -735,6 +875,45 @@ pub fn telegram_status_text(status: &TelegramStatusView) -> String {
             "секрет сохранён"
         } else {
             "секрет не настроен"
+        }
+    )
+}
+
+/// Короткий заголовок состояния Telegram-моста для hero-карточки.
+///
+/// В отличие от [`telegram_state_label`] не добавляет префикс «Ошибка:» —
+/// причина показывается отдельной строкой ([`telegram_reason`]).
+pub fn telegram_hero_label(state: &TelegramBridgeState) -> String {
+    match state {
+        TelegramBridgeState::Stopped => "Остановлен".to_owned(),
+        TelegramBridgeState::Starting => "Запускается…".to_owned(),
+        TelegramBridgeState::Running { .. } => "Работает".to_owned(),
+        TelegramBridgeState::Degraded { .. } => "Работает нестабильно".to_owned(),
+        TelegramBridgeState::Stopping => "Останавливается…".to_owned(),
+        TelegramBridgeState::Failed { .. } => "Мост не запущен".to_owned(),
+    }
+}
+
+/// Причина сбоя/деградации Telegram-моста без служебного префикса.
+pub fn telegram_reason(state: &TelegramBridgeState) -> Option<&str> {
+    match state {
+        TelegramBridgeState::Failed { reason } | TelegramBridgeState::Degraded { reason } => {
+            let trimmed = reason.trim();
+            (!trimmed.is_empty()).then_some(trimmed)
+        }
+        _ => None,
+    }
+}
+
+/// Мета-строка Telegram-моста без повторения состояния: порт и секрет.
+pub fn telegram_meta_line(status: &TelegramStatusView) -> String {
+    format!(
+        "порт {} · {}",
+        status.port,
+        if status.secret_configured {
+            "секрет сохранён"
+        } else {
+            "секрет не сохранён"
         }
     )
 }
@@ -1641,5 +1820,247 @@ mod tests {
         assert!(port.contains("порт"));
         let default = telegram_failure_help("unknown error");
         assert!(default.contains("Диагностику"));
+    }
+
+    #[test]
+    fn hero_subtitle_mentions_subscription_state() {
+        let connected = ConnectionState::Connected;
+        let active = sample_snapshot(CoreState::Active, true);
+        let subtitle = hero_subtitle(&connected, Some(&active));
+        assert!(subtitle.contains("DPI-обход активен"));
+        assert!(subtitle.contains("VPN-фолбэк не настроен"));
+
+        let mut configured = sample_snapshot(CoreState::Active, true);
+        configured.subscription.configured = true;
+        assert_eq!(
+            hero_subtitle(&connected, Some(&configured)),
+            "Трафик защищён: DPI-обход и VPN-фолбэк работают автоматически."
+        );
+
+        let mut dpi_only = sample_snapshot(CoreState::Active, true);
+        dpi_only.mode = Mode::Dpi;
+        dpi_only.subscription.configured = true;
+        let dpi_subtitle = hero_subtitle(&connected, Some(&dpi_only));
+        assert!(dpi_subtitle.contains("Только DPI"));
+        assert!(dpi_subtitle.contains("без VPN"));
+
+        // Без подписки даже при проблеме со здоровьем текст про проблему важнее.
+        let unhealthy = sample_snapshot(CoreState::Active, false);
+        assert!(hero_subtitle(&connected, Some(&unhealthy)).contains("проблему"));
+    }
+
+    fn pick_progress(state: PickProgressState) -> PickProgress {
+        PickProgress {
+            job_id: "job-1".to_owned(),
+            state,
+            candidate_id: None,
+            candidate_index: 0,
+            candidate_total: 0,
+            run: 0,
+            runs_total: 0,
+            service_id: None,
+            probe_name: None,
+            started_at: "2026-12-28T10:00:00Z".to_owned(),
+            finished_at: None,
+            message: None,
+        }
+    }
+
+    #[test]
+    fn pick_progress_line_variants() {
+        let running = PickProgress {
+            state: PickProgressState::Running,
+            candidate_id: Some("general-simple-fake".to_owned()),
+            candidate_index: 3,
+            candidate_total: 8,
+            run: 1,
+            runs_total: 2,
+            service_id: Some("youtube".to_owned()),
+            probe_name: Some("web".to_owned()),
+            ..pick_progress(PickProgressState::Running)
+        };
+        assert_eq!(
+            pick_progress_line(&running),
+            "Подбираем: стратегия 3 из 8 (general-simple-fake) · проба YouTube / web · прогон 1 из 2"
+        );
+
+        let minimal = pick_progress(PickProgressState::Running);
+        assert_eq!(pick_progress_line(&minimal), "Подбираем стратегии…");
+
+        let partial = PickProgress {
+            state: PickProgressState::Running,
+            candidate_id: Some("fast".to_owned()),
+            probe_name: Some("gateway".to_owned()),
+            ..pick_progress(PickProgressState::Running)
+        };
+        assert_eq!(
+            pick_progress_line(&partial),
+            "Подбираем: стратегия fast · проба gateway"
+        );
+
+        let mut done = pick_progress(PickProgressState::Done);
+        assert_eq!(pick_progress_line(&done), "Подбор завершён");
+        done.message = Some("выбрана стратегия «general»".to_owned());
+        assert_eq!(pick_progress_line(&done), "выбрана стратегия «general»");
+
+        let cancelled = PickProgress {
+            message: Some("откат".to_owned()),
+            ..pick_progress(PickProgressState::Cancelled)
+        };
+        assert_eq!(pick_progress_line(&cancelled), "Подбор отменён");
+
+        let mut failed = pick_progress(PickProgressState::Failed);
+        assert_eq!(
+            pick_progress_line(&failed),
+            "Не удалось подобрать стратегию"
+        );
+        failed.message = Some("нет подходящих стратегий".to_owned());
+        assert_eq!(
+            pick_progress_line(&failed),
+            "Не удалось подобрать: нет подходящих стратегий"
+        );
+    }
+
+    #[test]
+    fn pick_progress_fraction_and_notices() {
+        assert_eq!(
+            pick_progress_fraction(&pick_progress(PickProgressState::Running)),
+            0.0
+        );
+        assert_eq!(
+            pick_progress_fraction(&pick_progress(PickProgressState::Done)),
+            1.0
+        );
+
+        let base = PickProgress {
+            candidate_total: 8,
+            runs_total: 2,
+            ..pick_progress(PickProgressState::Running)
+        };
+        let first = PickProgress {
+            candidate_index: 1,
+            run: 1,
+            ..base.clone()
+        };
+        assert!((pick_progress_fraction(&first) - 0.0625).abs() < 1e-6);
+        let mid = PickProgress {
+            candidate_index: 3,
+            run: 1,
+            ..base.clone()
+        };
+        assert!((pick_progress_fraction(&mid) - 0.3125).abs() < 1e-6);
+        let last = PickProgress {
+            candidate_index: 8,
+            run: 2,
+            ..base.clone()
+        };
+        assert!((pick_progress_fraction(&last) - 1.0).abs() < 1e-6);
+        let clamped = PickProgress {
+            candidate_index: 99,
+            run: 5,
+            ..base.clone()
+        };
+        assert_eq!(pick_progress_fraction(&clamped), 1.0);
+
+        let cancelled = PickProgress {
+            state: PickProgressState::Cancelled,
+            candidate_index: 3,
+            run: 1,
+            ..base.clone()
+        };
+        assert!((pick_progress_fraction(&cancelled) - 0.3125).abs() < 1e-6);
+        let failed_no_total = pick_progress(PickProgressState::Failed);
+        assert_eq!(pick_progress_fraction(&failed_no_total), 0.0);
+
+        assert_eq!(
+            pick_state_color(PickProgressState::Running),
+            StatusColor::Yellow
+        );
+        assert_eq!(
+            pick_state_color(PickProgressState::Done),
+            StatusColor::Green
+        );
+        assert_eq!(
+            pick_state_color(PickProgressState::Cancelled),
+            StatusColor::Gray
+        );
+        assert_eq!(
+            pick_state_color(PickProgressState::Failed),
+            StatusColor::Red
+        );
+
+        let done = PickProgress {
+            message: Some("выбрана стратегия «general»".to_owned()),
+            ..pick_progress(PickProgressState::Done)
+        };
+        assert_eq!(
+            pick_completion_notice(&done),
+            (
+                ToastLevel::Info,
+                "Подбор завершён: выбрана стратегия «general»".to_owned()
+            )
+        );
+        assert_eq!(
+            pick_completion_notice(&pick_progress(PickProgressState::Done)),
+            (ToastLevel::Info, "Подбор завершён".to_owned())
+        );
+        assert_eq!(
+            pick_completion_notice(&pick_progress(PickProgressState::Cancelled)),
+            (ToastLevel::Info, "Подбор отменён".to_owned())
+        );
+        let failed = PickProgress {
+            message: Some("таймаут".to_owned()),
+            ..pick_progress(PickProgressState::Failed)
+        };
+        assert_eq!(
+            pick_completion_notice(&failed),
+            (
+                ToastLevel::Error,
+                "Не удалось подобрать: таймаут".to_owned()
+            )
+        );
+    }
+
+    #[test]
+    fn telegram_hero_helpers_deduplicate_state() {
+        let failed_state = TelegramBridgeState::Failed {
+            reason: "Порт 1443 уже занят другим приложением".to_owned(),
+        };
+        assert_eq!(telegram_hero_label(&failed_state), "Мост не запущен");
+        assert_eq!(
+            telegram_reason(&failed_state),
+            Some("Порт 1443 уже занят другим приложением")
+        );
+        // Старая функция не меняется (используется в тестах/других местах).
+        assert_eq!(
+            telegram_state_label(&failed_state),
+            "Ошибка: Порт 1443 уже занят другим приложением"
+        );
+        assert_eq!(
+            telegram_hero_label(&TelegramBridgeState::Running { pid: 1, port: 1443 }),
+            "Работает"
+        );
+        let degraded = TelegramBridgeState::Degraded {
+            reason: "watchdog".to_owned(),
+        };
+        assert_eq!(telegram_hero_label(&degraded), "Работает нестабильно");
+        assert_eq!(telegram_reason(&degraded), Some("watchdog"));
+        assert_eq!(telegram_reason(&TelegramBridgeState::Stopped), None);
+        let empty_failed = TelegramBridgeState::Failed {
+            reason: "   ".to_owned(),
+        };
+        assert_eq!(telegram_reason(&empty_failed), None);
+
+        let mut status = TelegramStatusView {
+            state: failed_state,
+            port: 1443,
+            secret_configured: true,
+        };
+        assert_eq!(telegram_meta_line(&status), "порт 1443 · секрет сохранён");
+        status.secret_configured = false;
+        assert_eq!(
+            telegram_meta_line(&status),
+            "порт 1443 · секрет не сохранён"
+        );
     }
 }

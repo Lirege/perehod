@@ -18,10 +18,11 @@ use perehod_common::ipc::{events, methods};
 use perehod_common::{
     ClientKind, DiagnosticsResult, EmptyParams, Envelope, EnvelopeKind, ErrorBody,
     ExportReportResult, GetStateResult, HelloParams, HelloResult, Mode, OkResult, PauseParams,
-    PickStrategyParams, PickStrategyResult, ProbeResultEvent, ProbeServiceParams,
-    ProbeServiceResult, ServiceRoute, ServiceStatusEvent, SetModeParams, SetServiceParams,
-    SetServiceResult, StateEvent, StateResult, SubscribeParams, SubscribeTopic, SubscriptionInput,
-    TelegramGetLinkResult, TelegramStateResult, ToastEvent, ToastLevel, PIPE_NAME,
+    PickCancelParams, PickCancelResult, PickStrategyParams, PickStrategyResult, ProbeResultEvent,
+    ProbeServiceParams, ProbeServiceResult, ServiceRoute, ServiceStatusEvent, SetModeParams,
+    SetServiceParams, SetServiceResult, StateEvent, StateResult, SubscribeParams, SubscribeTopic,
+    SubscriptionInput, TelegramGetLinkResult, TelegramStateResult, ToastEvent, ToastLevel,
+    PIPE_NAME,
 };
 use perehod_win::{PipeClient, PipeError};
 
@@ -46,6 +47,8 @@ pub enum IpcCommand {
         /// Подмножество сервисов (пусто — все активные).
         services: Option<Vec<String>>,
     },
+    /// `cancel_pick {}` — отменить активный подбор, не меняя режим.
+    CancelPick,
     /// `probe_service { id }`.
     ProbeService {
         /// Идентификатор сервиса.
@@ -85,6 +88,7 @@ impl IpcCommand {
             Self::SetMode(_) => methods::SET_MODE,
             Self::SetService { .. } => methods::SET_SERVICE,
             Self::PickStrategy { .. } => methods::PICK_STRATEGY,
+            Self::CancelPick => methods::CANCEL_PICK,
             Self::ProbeService { .. } => methods::PROBE_SERVICE,
             Self::Pause { .. } => methods::PAUSE,
             Self::GetState => methods::GET_STATE,
@@ -106,6 +110,7 @@ impl IpcCommand {
             Self::SetMode(_) => "смена режима",
             Self::SetService { .. } => "настройка сервиса",
             Self::PickStrategy { .. } => "подбор стратегии",
+            Self::CancelPick => "отмена подбора",
             Self::ProbeService { .. } => "проверка сервиса",
             Self::Pause { .. } => "пауза",
             Self::GetState => "запрос состояния",
@@ -133,6 +138,7 @@ impl IpcCommand {
             Self::PickStrategy { services } => serde_json::to_value(PickStrategyParams {
                 services: services.clone(),
             }),
+            Self::CancelPick => serde_json::to_value(PickCancelParams::default()),
             Self::ProbeService { id } => {
                 serde_json::to_value(ProbeServiceParams { id: id.clone() })
             }
@@ -357,6 +363,15 @@ impl IpcClient {
     /// Отправляет команду службе (не блокирует вызывающий поток).
     pub fn send(&self, command: IpcCommand) -> Result<(), IpcClientError> {
         self.commands.send(command)
+    }
+
+    /// Запрашивает отмену активного подбора (`cancel_pick`).
+    ///
+    /// Не блокирует UI-поток: результат [`PickCancelResult`] применяется в
+    /// фоновом потоке (см. [`UiModel::apply_pick_cancel_result`]); при ошибке
+    /// или таймауте появляется уведомление.
+    pub fn cancel_pick(&self) -> Result<(), IpcClientError> {
+        self.send(IpcCommand::CancelPick)
     }
 
     /// Клонируемая ручка отправки команд.
@@ -679,7 +694,11 @@ fn run_session(
                     };
                 }
                 PendingKind::Command(command) => {
+                    let is_cancel_pick = matches!(&command, IpcCommand::CancelPick);
                     ctx.update(|state| {
+                        if is_cancel_pick {
+                            state.pick_cancel_requested = false;
+                        }
                         state.push_notice(
                             ToastLevel::Error,
                             format!(
@@ -890,7 +909,11 @@ fn handle_response(
                 });
             }
             PendingKind::Command(command) => {
+                let is_cancel_pick = matches!(&command, IpcCommand::CancelPick);
                 ctx.update(|state| {
+                    if is_cancel_pick {
+                        state.pick_cancel_requested = false;
+                    }
                     state.push_command_error(command.label_ru(), &message);
                 });
                 return None;
@@ -1001,6 +1024,13 @@ fn apply_command_result(command: IpcCommand, result: serde_json::Value, ctx: &Se
                 }),
             }
         }
+        IpcCommand::CancelPick => match serde_json::from_value::<PickCancelResult>(result) {
+            Ok(response) => ctx.update(|state| state.apply_pick_cancel_result(response)),
+            Err(err) => ctx.update(|state| {
+                state.pick_cancel_requested = false;
+                state.push_command_error("отмена подбора", &err.to_string());
+            }),
+        },
         IpcCommand::ProbeService { id } => {
             match serde_json::from_value::<ProbeServiceResult>(result) {
                 Ok(response) => {

@@ -3,15 +3,15 @@
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use eframe::egui::{
     self, Align, Align2, Color32, CornerRadius, CursorIcon, FontId, Frame, Layout, Margin,
     RichText, ScrollArea, Sense, Stroke, Ui, Vec2,
 };
 use perehod_common::{
-    CoreState, LogLevel, Mode, QuicPolicy, ServiceRoute, ServiceStateView, TelegramBridgeState,
-    ToastLevel,
+    CoreState, LogLevel, Mode, PickProgressState, QuicPolicy, ServiceRoute, ServiceStateView,
+    TelegramBridgeState, ToastLevel,
 };
 
 use crate::ipc_client::{classify_subscription_input, IpcClient, IpcClientConfig, IpcCommand};
@@ -50,6 +50,8 @@ pub struct PerehodApp {
     show_requested: Arc<AtomicBool>,
     _show_watcher: Option<ShowWatcher>,
     tray_hint_shown: bool,
+    last_state_poll_at: Option<Instant>,
+    pending_state_poll: Option<(u64, Instant)>,
 }
 
 impl PerehodApp {
@@ -107,6 +109,70 @@ impl PerehodApp {
             show_requested,
             _show_watcher: show_watcher,
             tray_hint_shown: false,
+            last_state_poll_at: Some(Instant::now()),
+            pending_state_poll: None,
+        }
+    }
+
+    /// Фоновый опрос состояния службы: раз в 5 с в покое и чаще (400 мс) во
+    /// время подбора стратегии. Не допускает накопления запросов в очереди IPC:
+    /// новый `get_state` отправляется только после ответа на предыдущий
+    /// (или по таймауту ожидания). UI-поток не блокируется.
+    fn poll_state(&mut self, ctx: &egui::Context) {
+        let now = Instant::now();
+        let (connected, pick_running, revision) = {
+            let model = lock_model(&self.model);
+            (
+                model.is_connected(),
+                model.pick_is_running(),
+                model.state_revision,
+            )
+        };
+        if !connected {
+            self.pending_state_poll = None;
+            return;
+        }
+        if let Some((sent_revision, sent_at)) = self.pending_state_poll {
+            if revision != sent_revision || now.duration_since(sent_at) >= Duration::from_secs(6) {
+                self.pending_state_poll = None;
+            }
+        }
+        let interval = if pick_running {
+            Duration::from_millis(400)
+        } else {
+            Duration::from_secs(5)
+        };
+        let last_poll = self.last_state_poll_at.unwrap_or(now);
+        let due_at = last_poll + interval;
+        if self.pending_state_poll.is_none() && now >= due_at {
+            match self.client.send(IpcCommand::GetState) {
+                Ok(()) => {
+                    self.last_state_poll_at = Some(now);
+                    self.pending_state_poll = Some((revision, now));
+                }
+                Err(err) => {
+                    lock_model(&self.model).push_notice(
+                        ToastLevel::Error,
+                        format!("Не удалось запросить состояние службы: {err}"),
+                    );
+                }
+            }
+        }
+        let next_poll = self.last_state_poll_at.unwrap_or(now) + interval;
+        let until_poll = next_poll
+            .saturating_duration_since(now)
+            .max(Duration::from_millis(50));
+        if pick_running {
+            // Спиннер и прогресс-бар обновляются плавно, а к моменту следующего
+            // опроса (400 мс) будим logic точно в срок.
+            let wait = if self.pending_state_poll.is_some() {
+                Duration::from_millis(250)
+            } else {
+                until_poll.min(Duration::from_millis(250))
+            };
+            ctx.request_repaint_after(wait);
+        } else {
+            ctx.request_repaint_after(until_poll);
         }
     }
 
@@ -122,15 +188,24 @@ impl PerehodApp {
             match action {
                 UiAction::SelectTab(tab) => self.tab = tab,
                 UiAction::Send(command) => {
+                    let is_cancel_pick = matches!(command, IpcCommand::CancelPick);
                     match &command {
                         IpcCommand::ProxyImport(_) => self.subscription_input.clear(),
                         IpcCommand::TelegramDisconnect => {
                             lock_model(&self.model).telegram_link = None;
                         }
+                        IpcCommand::CancelPick => {
+                            // Сразу показываем «Отмена…», не дожидаясь ответа службы.
+                            lock_model(&self.model).pick_cancel_requested = true;
+                        }
                         _ => {}
                     }
                     if let Err(err) = self.client.send(command) {
-                        lock_model(&self.model).push_notice(
+                        let mut model = lock_model(&self.model);
+                        if is_cancel_pick {
+                            model.pick_cancel_requested = false;
+                        }
+                        model.push_notice(
                             ToastLevel::Error,
                             format!("Не удалось отправить команду: {err}"),
                         );
@@ -199,6 +274,7 @@ impl PerehodApp {
 
 impl eframe::App for PerehodApp {
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.poll_state(ctx);
         let show_from_second_instance = self.show_requested.swap(false, Ordering::SeqCst);
         if show_from_second_instance || self.signals.take_open() {
             self.show_window(ctx);
@@ -286,8 +362,8 @@ impl eframe::App for PerehodApp {
             });
         toasts_ui(ui.ctx(), &model, &mut actions);
         self.apply_actions(ui.ctx(), actions);
-        if model.picking {
-            // Анимация спиннера во время подбора стратегии.
+        if model.pick_is_running() {
+            // Анимация спиннера и прогресс-бара во время подбора стратегии.
             ui.ctx().request_repaint_after(Duration::from_millis(120));
         }
     }
@@ -789,6 +865,103 @@ fn unavailable_card(ui: &mut Ui, connection: &ConnectionState, actions: &mut Vec
     }
 }
 
+fn pick_progress_card(ui: &mut Ui, model: &UiModel, actions: &mut Vec<UiAction>) {
+    let connected = model.connection.is_connected();
+    let cancel_requested = model.pick_cancel_requested;
+    let running_pick = model
+        .pick
+        .as_ref()
+        .filter(|pick| pick.state == PickProgressState::Running);
+    theme::accent_card(ui, theme::ACCENT, |ui| {
+        ui.horizontal(|ui| {
+            theme::section_title(ui, "Подбор стратегии");
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                theme::status_pill(ui, "Идёт подбор", StatusColor::Yellow);
+            });
+        });
+        ui.add_space(10.0);
+        match running_pick {
+            Some(pick) => {
+                let fraction = view_model::pick_progress_fraction(pick);
+                let percent = format!("{:.0}%", (fraction * 100.0).clamp(0.0, 100.0));
+                let bar_width = (ui.available_width() - 64.0).max(80.0);
+                ui.horizontal(|ui| {
+                    ui.add(
+                        egui::ProgressBar::new(fraction)
+                            .desired_width(bar_width)
+                            .desired_height(14.0)
+                            .fill(theme::ACCENT)
+                            .corner_radius(CornerRadius::same(7)),
+                    );
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        ui.label(RichText::new(percent).size(12.5).color(theme::TEXT_MUTED));
+                    });
+                });
+                ui.add_space(8.0);
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(view_model::pick_progress_line(pick))
+                            .size(14.5)
+                            .color(theme::TEXT),
+                    )
+                    .wrap(),
+                );
+            }
+            None => {
+                ui.horizontal(|ui| {
+                    ui.spinner();
+                    ui.add_space(4.0);
+                    ui.label(
+                        RichText::new("Запускаем подбор стратегий…")
+                            .size(14.5)
+                            .color(theme::TEXT),
+                    );
+                });
+                ui.add_space(4.0);
+                theme::caption(ui, "Первый прогресс появится через пару секунд.");
+            }
+        }
+        ui.add_space(6.0);
+        ui.add(
+            egui::Label::new(
+                RichText::new(
+                    "Перебираем профили и проверяем YouTube и Discord — это может занять 1–2 минуты. Окно можно свернуть в трей, подбор продолжится.",
+                )
+                .size(12.0)
+                .color(theme::TEXT_MUTED),
+            )
+            .wrap(),
+        );
+        ui.add_space(12.0);
+        ui.horizontal_wrapped(|ui| {
+            let cancel_label = if cancel_requested {
+                "Отмена…"
+            } else {
+                "Отменить подбор"
+            };
+            let cancel = theme::danger_button(
+                ui,
+                cancel_label,
+                connected && !cancel_requested,
+                Vec2::new(0.0, 36.0),
+            );
+            if cancel.clicked() {
+                actions.push(UiAction::Send(IpcCommand::CancelPick));
+            }
+            ui.add_space(4.0);
+            if cancel_requested {
+                theme::caption(ui, "Отмена запрошена — дождитесь завершения подбора.");
+            } else {
+                theme::caption(
+                    ui,
+                    "Отмена не меняет режим и текущие маршруты — подбор просто остановится.",
+                );
+            }
+        });
+    });
+    ui.add_space(12.0);
+}
+
 fn status_tab(ui: &mut Ui, model: &UiModel, actions: &mut Vec<UiAction>) {
     let connected = model.connection.is_connected();
     let snapshot = model.snapshot.as_ref();
@@ -805,6 +978,7 @@ fn status_tab(ui: &mut Ui, model: &UiModel, actions: &mut Vec<UiAction>) {
     let status_color = theme::status_color(status);
     let title = view_model::hero_title(&model.connection, Some(snapshot));
     let subtitle = view_model::hero_subtitle(&model.connection, Some(snapshot));
+    let pick_running = model.pick_is_running();
 
     theme::accent_card(ui, status_color, |ui| {
         ui.horizontal_top(|ui| {
@@ -860,6 +1034,10 @@ fn status_tab(ui: &mut Ui, model: &UiModel, actions: &mut Vec<UiAction>) {
     });
     ui.add_space(12.0);
 
+    if pick_running {
+        pick_progress_card(ui, model, actions);
+    }
+
     // Управление: режим и главные действия.
     theme::card(ui, |ui| {
         theme::section_title(ui, "Режим работы");
@@ -897,7 +1075,7 @@ fn status_tab(ui: &mut Ui, model: &UiModel, actions: &mut Vec<UiAction>) {
             let pick = theme::primary_button(
                 ui,
                 "Подобрать и включить",
-                connected && !model.picking,
+                connected && !pick_running,
                 Vec2::new(0.0, 46.0),
             );
             if pick.clicked() {
@@ -908,29 +1086,22 @@ fn status_tab(ui: &mut Ui, model: &UiModel, actions: &mut Vec<UiAction>) {
             if stop.clicked() {
                 actions.push(UiAction::Send(IpcCommand::SetMode(Mode::Off)));
             }
-            if model.picking {
-                ui.add_space(10.0);
-                ui.spinner();
-                ui.add_space(2.0);
-                ui.label(
-                    RichText::new("Идёт подбор стратегий…")
-                        .size(14.5)
-                        .color(theme::ACCENT),
-                );
-            }
         });
-        if model.picking {
-            ui.add_space(8.0);
-            ui.add(
-                egui::Label::new(
-                    RichText::new(
-                        "Перебираем профили и проверяем YouTube и Discord — это может занять 1–2 минуты. Окно можно свернуть в трей, подбор продолжится.",
-                    )
-                    .size(12.5)
-                    .color(theme::TEXT_MUTED),
-                )
-                .wrap(),
-            );
+        if !pick_running {
+            if let Some(pick) = model.pick.as_ref() {
+                ui.add_space(10.0);
+                ui.horizontal(|ui| {
+                    theme::status_dot(ui, view_model::pick_state_color(pick.state), 8.0);
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(view_model::pick_completion_notice(pick).1)
+                                .size(12.5)
+                                .color(theme::TEXT_MUTED),
+                        )
+                        .wrap(),
+                    );
+                });
+            }
         }
     });
     ui.add_space(12.0);
@@ -1316,7 +1487,9 @@ fn telegram_tab(ui: &mut Ui, model: &UiModel, actions: &mut Vec<UiAction>) {
     let state = &snapshot.telegram.state;
     let status = view_model::telegram_color(state);
     let status_color = theme::status_color(status);
-    let label = view_model::telegram_state_label(state);
+    let label = view_model::telegram_hero_label(state);
+    let reason = view_model::telegram_reason(state);
+    let failed = matches!(state, TelegramBridgeState::Failed { .. });
 
     theme::accent_card(ui, status_color, |ui| {
         ui.horizontal_top(|ui| {
@@ -1330,9 +1503,21 @@ fn telegram_tab(ui: &mut Ui, model: &UiModel, actions: &mut Vec<UiAction>) {
                 );
                 ui.add_space(3.0);
                 ui.label(RichText::new(&label).size(15.0).color(status_color));
+                if let Some(reason) = reason {
+                    ui.add_space(3.0);
+                    let reason_color = if failed {
+                        theme::RED_SOFT
+                    } else {
+                        theme::TEXT_SOFT
+                    };
+                    ui.add(
+                        egui::Label::new(RichText::new(reason).size(13.0).color(reason_color))
+                            .wrap(),
+                    );
+                }
                 ui.add_space(2.0);
                 ui.label(
-                    RichText::new(view_model::telegram_status_text(&snapshot.telegram))
+                    RichText::new(view_model::telegram_meta_line(&snapshot.telegram))
                         .size(12.0)
                         .color(theme::TEXT_MUTED),
                 );
@@ -1352,65 +1537,34 @@ fn telegram_tab(ui: &mut Ui, model: &UiModel, actions: &mut Vec<UiAction>) {
     });
     ui.add_space(12.0);
 
-    match state {
-        TelegramBridgeState::Failed { reason } => {
-            theme::accent_card(ui, theme::RED, |ui| {
-                ui.horizontal(|ui| {
-                    theme::status_dot(ui, StatusColor::Red, 10.0);
-                    ui.label(
-                        RichText::new("Мост не запустился")
-                            .size(15.0)
-                            .color(theme::RED_SOFT),
-                    );
-                });
-                if !reason.trim().is_empty() {
-                    ui.add_space(6.0);
-                    ui.add(
-                        egui::Label::new(
-                            RichText::new(format!("Причина: {reason}"))
-                                .size(13.0)
-                                .color(theme::TEXT_SOFT),
-                        )
-                        .wrap(),
-                    );
-                }
-                ui.add_space(6.0);
-                ui.add(
-                    egui::Label::new(
-                        RichText::new(view_model::telegram_failure_help(reason))
-                            .size(13.0)
-                            .color(theme::TEXT_MUTED),
-                    )
-                    .wrap(),
-                );
+    let help: Option<(Color32, Color32, StatusColor, String)> = match state {
+        TelegramBridgeState::Failed { reason } => Some((
+            theme::RED,
+            theme::RED_SOFT,
+            StatusColor::Red,
+            view_model::telegram_failure_help(reason),
+        )),
+        TelegramBridgeState::Degraded { .. } => Some((
+            theme::YELLOW,
+            theme::YELLOW,
+            StatusColor::Yellow,
+            "Попробуйте отключить и снова подключить мост; если не поможет — загляните в «Диагностику»."
+                .to_owned(),
+        )),
+        _ => None,
+    };
+    if let Some((accent, title_color, dot_color, text)) = help {
+        theme::accent_card(ui, accent, |ui| {
+            ui.horizontal(|ui| {
+                theme::status_dot(ui, dot_color, 10.0);
+                ui.label(RichText::new("Что сделать").size(15.0).color(title_color));
             });
-            ui.add_space(12.0);
-        }
-        TelegramBridgeState::Degraded { reason } => {
-            theme::accent_card(ui, theme::YELLOW, |ui| {
-                ui.horizontal(|ui| {
-                    theme::status_dot(ui, StatusColor::Yellow, 10.0);
-                    ui.label(
-                        RichText::new("Мост работает нестабильно")
-                            .size(15.0)
-                            .color(theme::YELLOW),
-                    );
-                });
-                if !reason.trim().is_empty() {
-                    ui.add_space(6.0);
-                    ui.add(
-                        egui::Label::new(
-                            RichText::new(format!("Причина: {reason}"))
-                                .size(13.0)
-                                .color(theme::TEXT_SOFT),
-                        )
-                        .wrap(),
-                    );
-                }
-            });
-            ui.add_space(12.0);
-        }
-        _ => {}
+            ui.add_space(6.0);
+            ui.add(
+                egui::Label::new(RichText::new(text).size(13.0).color(theme::TEXT_MUTED)).wrap(),
+            );
+        });
+        ui.add_space(12.0);
     }
 
     theme::card(ui, |ui| {
@@ -1438,7 +1592,6 @@ fn telegram_tab(ui: &mut Ui, model: &UiModel, actions: &mut Vec<UiAction>) {
     ui.add_space(12.0);
 
     let running = matches!(state, TelegramBridgeState::Running { .. });
-    let failed = matches!(state, TelegramBridgeState::Failed { .. });
     theme::card(ui, |ui| {
         ui.horizontal_wrapped(|ui| {
             if theme::primary_button(
