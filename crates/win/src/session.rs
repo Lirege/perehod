@@ -8,17 +8,24 @@
 //! рабочим столом `winsta0\default`.
 //!
 //! Под обычным пользователем `WTSQueryUserToken` возвращает отказ
-//! (`ERROR_PRIVILEGE_NOT_HELD`/`ERROR_ACCESS_DENIED`) — функция возвращает
+//! (`ERROR_PRIVILEGE_NOT_HELD`/`ERROR_ACCESS_DENIED`) — функции возвращают
 //! [`SessionError::SessionUnavailable`]/[`SessionError::AccessDenied`] без запуска
 //! процесса и без паники.
+//!
+//! [`active_user_profile_dir`] использует то же получение токена и
+//! `GetUserProfileDirectoryW`, чтобы служба готовила данные в профиле активного
+//! пользователя, а не в профиле SYSTEM.
 
-use std::ffi::c_void;
-use std::path::Path;
+use std::ffi::{c_void, OsString};
+use std::os::windows::ffi::OsStringExt;
+use std::os::windows::io::OwnedHandle;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use windows::core::{PCWSTR, PWSTR};
 use windows::Win32::Foundation::{
-    ERROR_ACCESS_DENIED, ERROR_INVALID_PARAMETER, ERROR_NO_TOKEN, ERROR_PRIVILEGE_NOT_HELD, HANDLE,
+    ERROR_ACCESS_DENIED, ERROR_INSUFFICIENT_BUFFER, ERROR_INVALID_PARAMETER, ERROR_NO_TOKEN,
+    ERROR_PRIVILEGE_NOT_HELD, HANDLE,
 };
 use windows::Win32::Security::{
     DuplicateTokenEx, SecurityImpersonation, TokenPrimary, TOKEN_ALL_ACCESS,
@@ -29,6 +36,7 @@ use windows::Win32::System::Threading::{
     CreateProcessAsUserW, CREATE_NO_WINDOW, CREATE_UNICODE_ENVIRONMENT, PROCESS_CREATION_FLAGS,
     PROCESS_INFORMATION, STARTUPINFOW,
 };
+use windows::Win32::UI::Shell::GetUserProfileDirectoryW;
 
 use crate::handle::{handle_of, last_error_code, os_to_wide, owned_from_handle, win32_code};
 use crate::process::{
@@ -143,47 +151,9 @@ pub fn launch_in_active_user_session(
     if exe.as_os_str().is_empty() {
         return Err(SessionError::InvalidArgument("пустой путь к программе"));
     }
-    // SAFETY: функция не имеет предусловий; возвращает id активной
-    // консольной сессии или 0xFFFFFFFF, если сессии нет.
-    let session_id = unsafe { WTSGetActiveConsoleSessionId() };
-    if session_id == u32::MAX {
-        return Err(SessionError::NoActiveSession);
-    }
-
-    // 1. Токен пользователя активной сессии.
-    let mut raw_token = HANDLE(std::ptr::null_mut());
-    // SAFETY: session_id валиден; WTSQueryUserToken пишет новый handle токена
-    // в raw_token (владение переходит нам) или возвращает ошибку.
-    if let Err(err) = unsafe { WTSQueryUserToken(session_id, &mut raw_token) } {
-        let code = win32_code(&err);
-        return Err(map_token_error("WTSQueryUserToken", code));
-    }
-    let token = owned_from_handle(raw_token).ok_or(SessionError::Api {
-        operation: "WTSQueryUserToken",
-        code: last_error_code(),
-    })?;
-
-    // 2. Дублируем токен как primary для CreateProcessAsUserW.
-    let mut raw_primary = HANDLE(std::ptr::null_mut());
-    // SAFETY: token — валидный handle пользовательского токена; DuplicateTokenEx
-    // создаёт новый primary-токен с полным доступом.
-    if let Err(err) = unsafe {
-        DuplicateTokenEx(
-            handle_of(&token),
-            TOKEN_ALL_ACCESS,
-            None,
-            SecurityImpersonation,
-            TokenPrimary,
-            &mut raw_primary,
-        )
-    } {
-        let code = win32_code(&err);
-        return Err(map_token_error("DuplicateTokenEx", code));
-    }
-    let primary = owned_from_handle(raw_primary).ok_or(SessionError::Api {
-        operation: "DuplicateTokenEx",
-        code: last_error_code(),
-    })?;
+    let session_id = active_console_session_id()?;
+    let token = query_user_token(session_id)?;
+    let primary = duplicate_primary_token(&token)?;
 
     // 3. Окружение пользователя (+ переопределения вызывающего).
     let mut env_ptr: *mut c_void = std::ptr::null_mut();
@@ -278,6 +248,121 @@ pub fn launch_in_active_user_session(
     Ok(SessionProcess {
         process: ProcessHandle::from_owned(process_handle, info.dwProcessId),
         session_id,
+    })
+}
+
+/// Возвращает каталог профиля активного пользователя консольной сессии
+/// (например, `C:\Users\gents`).
+///
+/// Последовательность: `WTSGetActiveConsoleSessionId` → `WTSQueryUserToken`
+/// (требует SYSTEM/`SeTcbPrivilege`) → `DuplicateTokenEx(TokenPrimary)` →
+/// `GetUserProfileDirectoryW` (двухфазно: сначала размер буфера, затем путь).
+///
+/// Нужен службе SYSTEM, чтобы готовить пользовательские данные (например,
+/// `tg-ws-proxy`) в профиле активного пользователя, а не в профиле SYSTEM.
+/// Под обычным пользователем возвращает [`SessionError::SessionUnavailable`]
+/// или [`SessionError::AccessDenied`] без паники.
+pub fn active_user_profile_dir() -> Result<PathBuf, SessionError> {
+    let session_id = active_console_session_id()?;
+    let token = query_user_token(session_id)?;
+    let primary = duplicate_primary_token(&token)?;
+
+    let mut size: u32 = 0;
+    // SAFETY: primary — валидный primary-токен пользователя с доступом
+    // TOKEN_QUERY; первый вызов с NULL-буфером по документации заполняет size
+    // требуемым размером (включая завершающий NUL, в TCHAR) и возвращает
+    // ERROR_INSUFFICIENT_BUFFER.
+    let first = unsafe { GetUserProfileDirectoryW(handle_of(&primary), None, &mut size) };
+    if let Err(err) = first {
+        let code = win32_code(&err);
+        if code != ERROR_INSUFFICIENT_BUFFER.0 || size == 0 {
+            return Err(map_token_error("GetUserProfileDirectoryW", code));
+        }
+    }
+    if size == 0 {
+        return Err(SessionError::Api {
+            operation: "GetUserProfileDirectoryW",
+            code: ERROR_INVALID_PARAMETER.0,
+        });
+    }
+    let mut buffer: Vec<u16> = vec![0u16; size as usize];
+    // SAFETY: buffer содержит ровно size элементов u16 (для wide-функции
+    // размер в TCHAR равен числу u16); функция пишет путь с завершающим NUL
+    // в пределах буфера, primary остаётся валидным до конца вызова.
+    if let Err(err) = unsafe {
+        GetUserProfileDirectoryW(
+            handle_of(&primary),
+            Some(PWSTR(buffer.as_mut_ptr())),
+            &mut size,
+        )
+    } {
+        let code = win32_code(&err);
+        return Err(map_token_error("GetUserProfileDirectoryW", code));
+    }
+    let len = buffer
+        .iter()
+        .position(|&unit| unit == 0)
+        .unwrap_or(buffer.len());
+    if len == 0 {
+        return Err(SessionError::InvalidArgument("пустой профиль пользователя"));
+    }
+    Ok(PathBuf::from(OsString::from_wide(&buffer[..len])))
+}
+
+/// Возвращает `<профиль активного пользователя>\AppData\Local` — базу для
+/// пользовательских данных процессов, запускаемых службой в сессии
+/// пользователя (например, `C:\Users\gents\AppData\Local`).
+pub fn active_user_local_app_data_dir() -> Result<PathBuf, SessionError> {
+    Ok(active_user_profile_dir()?.join("AppData").join("Local"))
+}
+
+/// Возвращает id активной консольной сессии или [`SessionError::NoActiveSession`].
+fn active_console_session_id() -> Result<u32, SessionError> {
+    // SAFETY: функция не имеет предусловий; возвращает id активной
+    // консольной сессии или 0xFFFFFFFF, если сессии нет.
+    let session_id = unsafe { WTSGetActiveConsoleSessionId() };
+    if session_id == u32::MAX {
+        return Err(SessionError::NoActiveSession);
+    }
+    Ok(session_id)
+}
+
+/// Запрашивает токен пользователя активной консольной сессии (`WTSQueryUserToken`).
+fn query_user_token(session_id: u32) -> Result<OwnedHandle, SessionError> {
+    let mut raw_token = HANDLE(std::ptr::null_mut());
+    // SAFETY: session_id валиден; WTSQueryUserToken пишет новый handle токена
+    // в raw_token (владение переходит нам) или возвращает ошибку.
+    if let Err(err) = unsafe { WTSQueryUserToken(session_id, &mut raw_token) } {
+        let code = win32_code(&err);
+        return Err(map_token_error("WTSQueryUserToken", code));
+    }
+    owned_from_handle(raw_token).ok_or(SessionError::Api {
+        operation: "WTSQueryUserToken",
+        code: last_error_code(),
+    })
+}
+
+/// Дублирует токен пользователя как primary (`DuplicateTokenEx`).
+fn duplicate_primary_token(token: &OwnedHandle) -> Result<OwnedHandle, SessionError> {
+    let mut raw_primary = HANDLE(std::ptr::null_mut());
+    // SAFETY: token — валидный handle пользовательского токена; DuplicateTokenEx
+    // создаёт новый primary-токен с полным доступом.
+    if let Err(err) = unsafe {
+        DuplicateTokenEx(
+            handle_of(token),
+            TOKEN_ALL_ACCESS,
+            None,
+            SecurityImpersonation,
+            TokenPrimary,
+            &mut raw_primary,
+        )
+    } {
+        let code = win32_code(&err);
+        return Err(map_token_error("DuplicateTokenEx", code));
+    }
+    owned_from_handle(raw_primary).ok_or(SessionError::Api {
+        operation: "DuplicateTokenEx",
+        code: last_error_code(),
     })
 }
 
@@ -377,5 +462,42 @@ mod tests {
         assert!(msg.contains("SYSTEM"));
         let msg = SessionError::Spawn { code: 2 }.to_string();
         assert!(msg.contains("2"));
+    }
+
+    #[test]
+    fn active_user_profile_dir_under_regular_user_returns_error_or_valid_path() {
+        match active_user_profile_dir() {
+            Err(SessionError::SessionUnavailable { .. })
+            | Err(SessionError::AccessDenied { .. }) => {}
+            Err(other) => panic!("неожиданная ошибка профиля активной сессии: {other}"),
+            Ok(path) => {
+                // Так может случиться только если тесты запущены из SYSTEM;
+                // проверяем, что путь валиден, и не паникуем.
+                assert!(
+                    path.is_absolute(),
+                    "ожидался абсолютный путь: {}",
+                    path.display()
+                );
+                assert!(
+                    path.is_dir(),
+                    "профиль должен существовать: {}",
+                    path.display()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn active_user_local_app_data_dir_is_profile_subdir() {
+        match active_user_local_app_data_dir() {
+            Err(SessionError::SessionUnavailable { .. })
+            | Err(SessionError::AccessDenied { .. }) => {}
+            Err(other) => panic!("неожиданная ошибка LocalAppData активной сессии: {other}"),
+            Ok(local) => {
+                assert!(local.ends_with(Path::new("AppData").join("Local")));
+                let profile = active_user_profile_dir().unwrap();
+                assert_eq!(local, profile.join("AppData").join("Local"));
+            }
+        }
     }
 }

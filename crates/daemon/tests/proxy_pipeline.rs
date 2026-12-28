@@ -223,13 +223,17 @@ fn telegram_connect_without_engine_fails_open_and_persists_intent() {
         Some("engine_error")
     );
     assert_eq!(error.detail_code.as_deref(), Some("engine_not_installed"));
-    // Намерение включить мост сохранено, секрет создан, состояние Failed.
+    // Намерение включить мост сохранено, состояние Failed; секрет не создан,
+    // потому что движок не установлен (предпроверка до создания секрета).
     let state = shared.op_get_state();
-    assert!(state.telegram.secret_configured);
-    assert!(matches!(
-        state.telegram.state,
-        perehod_common::TelegramBridgeState::Failed { .. }
-    ));
+    assert!(!state.telegram.secret_configured);
+    match &state.telegram.state {
+        perehod_common::TelegramBridgeState::Failed { reason } => {
+            assert!(reason.contains("не установлен"), "reason: {reason}");
+        }
+        other => panic!("ожидалось Failed, получено {other:?}"),
+    }
+    assert!(!paths.telegram_secret_file().exists());
     let config_text = std::fs::read_to_string(paths.config_file()).unwrap_or_default();
     let config: serde_json::Value = serde_json::from_str(&config_text).unwrap();
     assert_eq!(config["telegram"]["enabled"], true);
@@ -252,9 +256,8 @@ fn telegram_connect_without_engine_fails_open_and_persists_intent() {
     let config_text = std::fs::read_to_string(paths.config_file()).unwrap_or_default();
     let config: serde_json::Value = serde_json::from_str(&config_text).unwrap();
     assert_eq!(config["telegram"]["enabled"], false);
-    // Секрет в DPAPI-файле, но не в открытом config.json/state.json.
-    let secret_raw = std::fs::read(paths.telegram_secret_file()).unwrap();
-    assert_eq!(&secret_raw[0..4], b"PRHD");
+    // Секрет не создавался (движок не установлен) и не попал в state.json.
+    assert!(!paths.telegram_secret_file().exists());
     let state_text = std::fs::read_to_string(paths.state_file()).unwrap_or_default();
     assert!(!state_text.contains("tg://proxy"));
     shared.shutdown();

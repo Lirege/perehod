@@ -230,15 +230,17 @@ pub enum TelegramError {
     #[error("tg-ws-proxy уже запущен")]
     AlreadyRunning,
     /// Нет интерактивной сессии пользователя для запуска tray-exe.
-    #[error("Нет доступной пользовательской сессии для запуска tg-ws-proxy")]
+    #[error(
+        "Не удалось запустить tg-ws-proxy в сессии пользователя (нет активной сессии или недостаточно прав службы)"
+    )]
     SessionUnavailable,
     /// Процесс не стал готов за 8–10 с (порт/`Listening on`).
     #[error("tg-ws-proxy не готов за отведённое время")]
     StartTimeout,
     /// Процесс завершился; хвост лога передаётся уже прошедшим redaction.
     #[error(
-        "Процесс tg-ws-proxy завершился с кодом {code}: {}",
-        redact_text(.log_tail_redacted)
+        "Процесс tg-ws-proxy завершился с кодом {code}{}",
+        format_process_exit_tail(.log_tail_redacted)
     )]
     ProcessExited {
         /// Код выхода процесса.
@@ -249,6 +251,19 @@ pub enum TelegramError {
     /// После kill процесс/порт не освободились за 3–5 с.
     #[error("Не удалось остановить tg-ws-proxy за отведённое время")]
     StopTimeout,
+}
+
+/// Форматирует хвост лога завершившегося процесса для `Display`:
+/// пустой (или пробельный) хвост заменяется на «(лог пуст)», непустой
+/// выводится после двоеточия и проходит redaction.
+fn format_process_exit_tail(tail: &str) -> String {
+    let redacted = redact_text(tail);
+    let trimmed = redacted.trim();
+    if trimmed.is_empty() {
+        " (лог пуст)".to_owned()
+    } else {
+        format!(": {trimmed}")
+    }
 }
 
 impl TelegramError {
@@ -394,4 +409,38 @@ pub enum IpcValidationError {
         /// Причина без секретов.
         reason: String,
     },
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn telegram_process_exited_display_handles_empty_tail() {
+        let error = TelegramError::ProcessExited {
+            code: -1,
+            log_tail_redacted: "   \n".to_owned(),
+        };
+        let text = error.to_string();
+        assert!(text.contains("кодом -1"), "текст: {text}");
+        assert!(text.contains("(лог пуст)"), "текст: {text}");
+        assert!(!text.ends_with(": "), "текст: {text}");
+
+        const SECRET: &str = "00112233445566778899aabbccddeeff";
+        let error = TelegramError::ProcessExited {
+            code: 3,
+            log_tail_redacted: format!("Config: {{'secret': '{SECRET}'}}\n"),
+        };
+        let text = error.to_string();
+        assert!(text.contains("кодом 3"), "текст: {text}");
+        assert!(text.contains("Config:"), "текст: {text}");
+        assert!(!text.contains(SECRET), "секрет утёк в Display: {text}");
+    }
+
+    #[test]
+    fn telegram_session_unavailable_display_is_readable() {
+        let text = TelegramError::SessionUnavailable.to_string();
+        assert!(text.contains("сессии пользователя"), "текст: {text}");
+        assert!(text.contains("службы"), "текст: {text}");
+    }
 }

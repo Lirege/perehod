@@ -9,7 +9,8 @@
 //! - [`netguard`] — снапшот/восстановление сетевого состояния (TCP timestamps,
 //!   службы WinDivert, хэш `hosts`, маршрут/DNS);
 //! - [`session`] — запуск процесса в активной пользовательской сессии
-//!   (`WTSQueryUserToken` + `CreateProcessAsUserW`);
+//!   (`WTSQueryUserToken` + `CreateProcessAsUserW`) и определение профиля
+//!   активного пользователя (`GetUserProfileDirectoryW`);
 //! - [`mutex`] — single instance через именованный мьютекс;
 //! - [`process`] — запуск дочерних процессов без окна, захват вывода с
 //!   таймаутом, инъекция команд ([`process::CommandRunner`]).
@@ -48,4 +49,7 @@ pub use process::{
     ProcessHandle, ProcessSpec, SystemCommandRunner, WaitStatus,
 };
 pub use secrets::{LoadedSecrets, SecretStore, SecretsError};
-pub use session::{launch_in_active_user_session, SessionError, SessionProcess};
+pub use session::{
+    active_user_local_app_data_dir, active_user_profile_dir, launch_in_active_user_session,
+    SessionError, SessionProcess,
+};

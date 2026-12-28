@@ -7,6 +7,9 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, SystemTime};
 
+use perehod_common::paths::{
+    perehod_local_app_data_dir, DEFAULT_TELEGRAM_PORT, TG_WS_PROXY_DIR_NAME,
+};
 use perehod_common::{
     tg_proxy_link, DaemonPaths, EngineManifest, EngineProcessStatus, SecretHex32,
     TelegramBridgeState, TelegramError, TelegramGetLinkResult, TelegramStateResult,
@@ -18,7 +21,9 @@ use perehod_engines::telegram::{
 };
 use perehod_win::process::WaitStatus;
 use perehod_win::secrets::SecretStore;
-use perehod_win::session::{launch_in_active_user_session, SessionError, SessionProcess};
+use perehod_win::session::{
+    active_user_local_app_data_dir, launch_in_active_user_session, SessionError, SessionProcess,
+};
 
 /// Идентификатор записи секрета `tg-ws-proxy` в DPAPI-хранилище.
 pub const TELEGRAM_SECRET_RECORD_ID: &str = "current";
@@ -91,12 +96,15 @@ pub trait TelegramAdmin: Send + Sync {
 struct TelegramInner {
     adapter: TelegramAdapter<SessionTelegramLauncher>,
     store: SecretStore,
+    paths: DaemonPaths,
+    is_service: bool,
     host: String,
     port: u16,
     secret: Option<SecretHex32>,
     state: TelegramBridgeState,
     restart_attempts: u32,
     next_retry: Option<SystemTime>,
+    last_failure_reason: Option<String>,
 }
 
 /// Разделяемый рантайм Telegram-моста.
@@ -130,14 +138,97 @@ pub fn resolve_telegram_install_dir(
     (dir, version)
 }
 
+/// Разрешает пользовательский каталог данных `tg-ws-proxy`.
+///
+/// В консольном режиме (`is_service = false`) используется
+/// `%LocalAppData%\Perehod\tg-ws-proxy` из переданных путей.
+///
+/// Служба SYSTEM (`is_service = true`) запускает мост в интерактивной сессии
+/// пользователя, поэтому каталог данных должен находиться в профиле активного
+/// пользователя (`<profile>\AppData\Local\Perehod\tg-ws-proxy`): туда
+/// копируется exe и пишутся `config.json`/лог, доступные пользователю. Если
+/// профиль активной сессии определить не удалось (например, пользователь ещё
+/// не вошёл), пишется предупреждение и используется fallback
+/// `paths.local_app_data()\tg-ws-proxy`; при `connect` каталог уточняется
+/// повторно.
+pub fn resolve_telegram_data_dir(paths: &DaemonPaths, is_service: bool) -> PathBuf {
+    let fallback = paths.local_app_data().join(TG_WS_PROXY_DIR_NAME);
+    if !is_service {
+        return fallback;
+    }
+    match active_user_local_app_data_dir() {
+        Ok(local_app_data) => {
+            let dir = perehod_local_app_data_dir(&local_app_data).join(TG_WS_PROXY_DIR_NAME);
+            tracing::debug!(
+                "каталог данных tg-ws-proxy в профиле активного пользователя: {}",
+                dir.display()
+            );
+            dir
+        }
+        Err(error) => {
+            tracing::warn!(
+                "не удалось определить профиль активного пользователя для tg-ws-proxy ({error}); fallback: {}",
+                fallback.display()
+            );
+            fallback
+        }
+    }
+}
+
+/// Человекопонятное описание ошибки Telegram-моста для состояния
+/// `TelegramBridgeState::Failed` и UI (без секретов: `Display` уже redaction-safe).
+///
+/// Возвращает описание для порта по умолчанию (1443); рантайм использует
+/// фактический порт конфигурации через внутренний вариант.
+pub fn describe_error(error: &TelegramError) -> String {
+    describe_error_for_port(error, DEFAULT_TELEGRAM_PORT)
+}
+
+fn describe_error_for_port(error: &TelegramError, port: u16) -> String {
+    match error {
+        TelegramError::EngineNotInstalled => {
+            "Движок tg-ws-proxy не установлен. Запустите install.cmd (нужен интернет) или: perehod-daemon.exe --install-engines --only tg-ws-proxy".to_owned()
+        }
+        TelegramError::SessionUnavailable => {
+            "Нет активной сессии пользователя (или служба не может запустить процесс в вашей сессии) — войдите в Windows и повторите".to_owned()
+        }
+        TelegramError::StartTimeout => format!(
+            "Мост не ответил за отведённое время — порт {port} занят или приложение не запустилось"
+        ),
+        TelegramError::PortBusy => format!("Порт {port} уже занят другим приложением"),
+        TelegramError::ProcessExited {
+            log_tail_redacted, ..
+        } if log_tail_redacted.trim().is_empty() => {
+            "Процесс моста завершился сразу после запуска. Проверьте, что служба запущена от администратора и пользователь вошёл в Windows".to_owned()
+        }
+        TelegramError::AlreadyRunning => "Мост уже запущен".to_owned(),
+        other => other.to_string(),
+    }
+}
+
+fn read_manifest(paths: &DaemonPaths) -> Option<EngineManifest> {
+    std::fs::read_to_string(paths.seed_engines_manifest())
+        .ok()
+        .and_then(|text| serde_json::from_str::<EngineManifest>(&text).ok())
+}
+
 impl TelegramRuntime {
     /// Создаёт рантайм; загружает сохранённый `secret` из DPAPI (ошибки не
-    /// фатальны — секрет будет создан при первом `connect`).
+    /// фатальны — секрет будет создан при первом успешном `connect`).
     pub fn new(paths: &DaemonPaths, manifest: Option<&EngineManifest>, port: u16) -> Self {
+        let data_dir = paths.local_app_data().join(TG_WS_PROXY_DIR_NAME);
+        Self::new_with_data_dir(paths, manifest, port, data_dir, false)
+    }
+
+    /// Создаёт рантайм с явным каталогом данных и признаком службы.
+    fn new_with_data_dir(
+        paths: &DaemonPaths,
+        manifest: Option<&EngineManifest>,
+        port: u16,
+        data_dir: PathBuf,
+        is_service: bool,
+    ) -> Self {
         let (install_dir, _version) = resolve_telegram_install_dir(paths, manifest);
-        let data_dir = paths
-            .local_app_data()
-            .join(perehod_common::paths::TG_WS_PROXY_DIR_NAME);
         let store = SecretStore::new(paths.telegram_secret_file());
         let secret = match store.get(TELEGRAM_SECRET_RECORD_ID) {
             Ok(Some(bytes)) => match std::str::from_utf8(&bytes)
@@ -167,22 +258,32 @@ impl TelegramRuntime {
             inner: Arc::new(Mutex::new(TelegramInner {
                 adapter,
                 store,
+                paths: paths.clone(),
+                is_service,
                 host: "127.0.0.1".to_owned(),
                 port,
                 secret,
                 state: TelegramBridgeState::Stopped,
                 restart_attempts: 0,
                 next_retry: None,
+                last_failure_reason: None,
             })),
         }
     }
 
     /// Создаёт рантайм, разрешая движок из `seed/engines.json`.
     pub fn for_paths(paths: &DaemonPaths, port: u16) -> Self {
-        let manifest = std::fs::read_to_string(paths.seed_engines_manifest())
-            .ok()
-            .and_then(|text| serde_json::from_str::<EngineManifest>(&text).ok());
+        let manifest = read_manifest(paths);
         Self::new(paths, manifest.as_ref(), port)
+    }
+
+    /// Создаёт рантайм для запуска в daemon: движок разрешается из
+    /// `seed/engines.json`, каталог данных — с учётом режима (служба или
+    /// консоль).
+    pub fn for_runtime(paths: &DaemonPaths, port: u16, is_service: bool) -> Self {
+        let manifest = read_manifest(paths);
+        let data_dir = resolve_telegram_data_dir(paths, is_service);
+        Self::new_with_data_dir(paths, manifest.as_ref(), port, data_dir, is_service)
     }
 
     /// Установлен ли `TgWsProxy_windows.exe`.
@@ -206,11 +307,69 @@ impl TelegramRuntime {
         Ok(secret)
     }
 
+    /// Фиксирует ошибку запуска: понятная причина в состоянии, лог без секретов.
+    fn fail_start(inner: &mut TelegramInner, error: TelegramError) -> TelegramError {
+        let reason = describe_error_for_port(&error, inner.port);
+        let message = perehod_common::redact::redact_text(&error.to_string());
+        tracing::warn!(
+            "Telegram-мост не запущен ({}): {}; причина: {}",
+            error.code(),
+            message,
+            reason
+        );
+        inner.state = TelegramBridgeState::Failed {
+            reason: reason.clone(),
+        };
+        inner.last_failure_reason = Some(reason);
+        inner.next_retry = None;
+        error
+    }
+
+    /// Для службы повторно уточняет каталог данных в профиле активного
+    /// пользователя (профиль может стать доступен после старта службы).
+    fn refresh_service_data_dir(inner: &mut TelegramInner) {
+        if !inner.is_service {
+            return;
+        }
+        let resolved = resolve_telegram_data_dir(&inner.paths, true);
+        if inner.adapter.data_dir() != resolved.as_path() {
+            tracing::info!(
+                "каталог данных tg-ws-proxy уточнён для активной сессии: {}",
+                resolved.display()
+            );
+            inner.adapter.set_data_dir(resolved);
+        }
+    }
+
     fn start_locked(inner: &mut TelegramInner) -> Result<(), TelegramError> {
-        let secret = Self::ensure_secret(inner)?;
+        Self::refresh_service_data_dir(inner);
+        // Предпроверка до создания секрета: без установленного движка
+        // постоянный секрет не создаётся.
+        if let Err(error) = inner.adapter.check_installed() {
+            return Err(Self::fail_start(inner, error));
+        }
+        let secret = match Self::ensure_secret(inner) {
+            Ok(secret) => secret,
+            Err(error) => return Err(Self::fail_start(inner, error)),
+        };
         inner.state = TelegramBridgeState::Starting;
         match inner.adapter.start(secret) {
             Ok(running) => {
+                // Проверяем, что адаптер сохранил запущенный мост и корректную
+                // ссылку (саму ссылку не логируем — в ней секрет).
+                match inner.adapter.running() {
+                    Some(active) => {
+                        let expected_link = tg_proxy_link(&inner.host, inner.port, &secret);
+                        if active.link != expected_link || active.port != running.port {
+                            tracing::warn!(
+                                "Telegram-мост: параметры запущенного моста не совпадают с ожидаемыми"
+                            );
+                        }
+                    }
+                    None => {
+                        tracing::warn!("Telegram-мост: адаптер не сохранил запущенный мост");
+                    }
+                }
                 tracing::info!(
                     "Telegram-мост запущен: pid {:?}, порт {}",
                     running.pid,
@@ -222,19 +381,10 @@ impl TelegramRuntime {
                 };
                 inner.restart_attempts = 0;
                 inner.next_retry = None;
+                inner.last_failure_reason = None;
                 Ok(())
             }
-            Err(error) => {
-                let message = error.to_string();
-                tracing::warn!(
-                    "Telegram-мост не запущен ({}): {}",
-                    error.code(),
-                    perehod_common::redact::redact_text(&message)
-                );
-                inner.state = TelegramBridgeState::Failed { reason: message };
-                inner.next_retry = None;
-                Err(error)
-            }
+            Err(error) => Err(Self::fail_start(inner, error)),
         }
     }
 }
@@ -273,8 +423,8 @@ impl TelegramAdmin for TelegramRuntime {
                 })
             }
             Err(error) => {
-                let message = error.to_string();
-                inner.state = TelegramBridgeState::Failed { reason: message };
+                let reason = describe_error_for_port(&error, inner.port);
+                inner.state = TelegramBridgeState::Failed { reason };
                 Err(error)
             }
         }
@@ -349,7 +499,10 @@ impl TelegramAdmin for TelegramRuntime {
                 }
                 if inner.restart_attempts >= MAX_RESTART_ATTEMPTS {
                     inner.state = TelegramBridgeState::Failed {
-                        reason: "мост не удалось перезапустить".to_owned(),
+                        reason: inner
+                            .last_failure_reason
+                            .clone()
+                            .unwrap_or_else(|| "Мост не удалось перезапустить".to_owned()),
                     };
                     inner.next_retry = None;
                     return true;
@@ -359,11 +512,15 @@ impl TelegramAdmin for TelegramRuntime {
                         tracing::info!("Telegram-мост перезапущен watchdog'ом");
                         true
                     }
-                    Err(_) => {
+                    Err(error) => {
                         inner.restart_attempts = inner.restart_attempts.saturating_add(1);
+                        let detail = describe_error_for_port(&error, inner.port);
                         if inner.restart_attempts >= MAX_RESTART_ATTEMPTS {
                             inner.state = TelegramBridgeState::Failed {
-                                reason: "мост не удалось перезапустить".to_owned(),
+                                reason: format!(
+                                    "Мост не удалось перезапустить после {} попыток: {detail}",
+                                    inner.restart_attempts
+                                ),
                             };
                             inner.next_retry = None;
                         } else {
@@ -438,6 +595,43 @@ mod tests {
         }
     }
 
+    fn free_port() -> u16 {
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        listener.local_addr().unwrap().port()
+    }
+
+    fn install_fake_engine(paths: &DaemonPaths, version: &str, install_dir: &str) {
+        let dir = if install_dir.is_empty() {
+            paths.engine_dir(TELEGRAM_ENGINE_ID, version)
+        } else {
+            paths.program_data().join(install_dir)
+        };
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join(TG_WS_PROXY_EXE), b"MZ fake tg-ws-proxy").unwrap();
+    }
+
+    fn sample_manifest(version: &str, install_dir: &str) -> EngineManifest {
+        EngineManifest {
+            schema_version: 1,
+            updated_at: "2026-12-27".to_owned(),
+            engines: vec![perehod_common::EngineEntry {
+                id: TELEGRAM_ENGINE_ID.to_owned(),
+                version: version.to_owned(),
+                url: "https://example.invalid/x".to_owned(),
+                size: 1,
+                sha256: "0".repeat(64),
+                license: "MIT".to_owned(),
+                archive: perehod_common::ArchiveKind::Exe,
+                archive_root: None,
+                install_dir: install_dir.to_owned(),
+                entry: TG_WS_PROXY_EXE.to_owned(),
+                source: "https://example.invalid".to_owned(),
+                commit: None,
+                notes: None,
+            }],
+        }
+    }
+
     #[test]
     fn connect_without_engine_fails_and_creates_no_secret_on_failed_precheck() {
         let dir = TempDir::new("noengine");
@@ -452,17 +646,18 @@ mod tests {
         assert!(runtime.link().is_none());
         let error = runtime.connect().unwrap_err();
         assert_eq!(error, TelegramError::EngineNotInstalled);
-        // Секрет создан и сохранён в DPAPI до попытки запуска (постоянный).
+        // Предпроверка движка срабатывает до создания секрета.
         let status = runtime.status();
-        assert!(status.secret_configured);
-        assert!(matches!(status.state, TelegramBridgeState::Failed { .. }));
-        // Секрет хранится в DPAPI-файле (на диске нет hex-строки).
-        let raw = std::fs::read(paths.telegram_secret_file()).unwrap();
-        assert_eq!(&raw[0..4], b"PRHD");
-        assert!(!raw.windows(4).any(|w| w == b"tgws"));
-        // Секрет переживает пересоздание рантайма (ссылка не изменится).
-        let _reopened = TelegramRuntime::new(&paths, None, 1443);
-        assert!(runtime.status().secret_configured);
+        assert!(!status.secret_configured);
+        assert!(!paths.telegram_secret_file().exists());
+        match &status.state {
+            TelegramBridgeState::Failed { reason } => {
+                assert!(reason.contains("не установлен"), "reason: {reason}");
+                assert!(reason.contains("install.cmd"), "reason: {reason}");
+            }
+            other => panic!("ожидалось Failed, получено {other:?}"),
+        }
+        assert!(describe_error(&error).contains("не установлен"));
         // disconnect из Failed → Stopped
         let state = runtime.disconnect().unwrap();
         assert_eq!(state.state, TelegramBridgeState::Stopped);
@@ -472,6 +667,126 @@ mod tests {
         assert!(engine.detail.is_some());
         // watchdog в Stopped ничего не делает
         assert!(!runtime.watchdog_tick(SystemTime::now()));
+    }
+
+    #[test]
+    fn connect_with_installed_engine_creates_and_persists_secret() {
+        let dir = TempDir::new("wengine");
+        let paths = dir.paths();
+        install_fake_engine(&paths, DEFAULT_TELEGRAM_VERSION, "");
+        let port = free_port();
+        let runtime = TelegramRuntime::new(&paths, None, port);
+        assert!(runtime.engine_installed());
+        // Движок есть, но запуск в пользовательской сессии под обычным
+        // пользователем недоступен (либо фиктивный exe падает под SYSTEM).
+        let error = runtime.connect().unwrap_err();
+        assert!(
+            matches!(
+                error,
+                TelegramError::SessionUnavailable | TelegramError::ProcessExited { .. }
+            ),
+            "неожиданная ошибка: {error:?}"
+        );
+        let status = runtime.status();
+        assert!(status.secret_configured);
+        assert!(paths.telegram_secret_file().is_file());
+        // Секрет хранится в DPAPI-файле (на диске нет hex-строки).
+        let raw = std::fs::read(paths.telegram_secret_file()).unwrap();
+        assert_eq!(&raw[0..4], b"PRHD");
+        assert!(!raw.windows(4).any(|w| w == b"tgws"));
+        match &status.state {
+            TelegramBridgeState::Failed { reason } => {
+                assert!(!reason.is_empty());
+                if error == TelegramError::SessionUnavailable {
+                    assert!(reason.contains("сессии пользователя"), "reason: {reason}");
+                }
+            }
+            other => panic!("ожидалось Failed, получено {other:?}"),
+        }
+        // Секрет переживает пересоздание рантайма.
+        let reopened = TelegramRuntime::new(&paths, None, port);
+        assert!(reopened.status().secret_configured);
+    }
+
+    #[test]
+    fn describe_error_produces_readable_messages() {
+        let cases = [
+            (TelegramError::EngineNotInstalled, "не установлен"),
+            (TelegramError::SessionUnavailable, "сессии пользователя"),
+            (TelegramError::StartTimeout, "за отведённое время"),
+            (TelegramError::PortBusy, "занят"),
+            (TelegramError::AlreadyRunning, "уже запущен"),
+            (
+                TelegramError::ProcessExited {
+                    code: -1,
+                    log_tail_redacted: String::new(),
+                },
+                "завершился сразу после запуска",
+            ),
+        ];
+        for (error, needle) in cases {
+            let text = describe_error(&error);
+            assert!(text.contains(needle), "для {error:?} получено: {text}");
+        }
+        assert!(describe_error(&TelegramError::StartTimeout).contains("1443"));
+        assert!(describe_error(&TelegramError::PortBusy).contains("1443"));
+
+        let with_tail = TelegramError::ProcessExited {
+            code: 1,
+            log_tail_redacted: "failed to bind".to_owned(),
+        };
+        assert!(describe_error(&with_tail).contains("failed to bind"));
+
+        let stopped = TelegramError::StopTimeout;
+        assert_eq!(describe_error(&stopped), stopped.to_string());
+    }
+
+    #[test]
+    fn resolve_data_dir_console_and_service_paths() {
+        let paths = DaemonPaths::from_bases(
+            std::path::Path::new(r"C:\PD"),
+            std::path::Path::new(r"C:\LAD"),
+        );
+        let console = resolve_telegram_data_dir(&paths, false);
+        assert_eq!(console, paths.local_app_data().join(TG_WS_PROXY_DIR_NAME));
+        assert_eq!(console, std::path::Path::new(r"C:\LAD\Perehod\tg-ws-proxy"));
+
+        // Служба: профиль активного пользователя, а при его недоступности —
+        // fallback на paths.local_app_data().
+        let service = resolve_telegram_data_dir(&paths, true);
+        match active_user_local_app_data_dir() {
+            Ok(local) => {
+                let expected = perehod_local_app_data_dir(&local).join(TG_WS_PROXY_DIR_NAME);
+                assert_eq!(service, expected);
+                assert!(service.ends_with(TG_WS_PROXY_DIR_NAME));
+            }
+            Err(_) => assert_eq!(service, console),
+        }
+    }
+
+    #[test]
+    fn for_runtime_reads_manifest_and_uses_local_app_data_for_console() {
+        let dir = TempDir::new("forruntime");
+        let paths = dir.paths();
+        let manifest = sample_manifest("1.13.0", "engines/tg-ws-proxy/1.13.0");
+        std::fs::create_dir_all(paths.seed_dir()).unwrap();
+        std::fs::write(
+            paths.seed_engines_manifest(),
+            serde_json::to_vec_pretty(&manifest).unwrap(),
+        )
+        .unwrap();
+        install_fake_engine(&paths, "1.13.0", "engines/tg-ws-proxy/1.13.0");
+        let runtime = TelegramRuntime::for_runtime(&paths, 2443, false);
+        assert!(runtime.engine_installed());
+        let expected_data_dir = paths.local_app_data().join(TG_WS_PROXY_DIR_NAME);
+        {
+            let inner = lock_inner(&runtime.inner);
+            assert_eq!(inner.adapter.data_dir(), expected_data_dir.as_path());
+            assert_eq!(inner.port, 2443);
+            assert!(!inner.is_service);
+        }
+        assert_eq!(runtime.status().port, 2443);
+        assert_eq!(runtime.status().state, TelegramBridgeState::Stopped);
     }
 
     #[test]
@@ -504,10 +819,12 @@ mod tests {
             }
         }
         assert!(changed);
-        assert!(matches!(
-            runtime.status().state,
-            TelegramBridgeState::Failed { .. }
-        ));
+        match runtime.status().state {
+            TelegramBridgeState::Failed { reason } => {
+                assert!(reason.contains("не установлен"), "reason: {reason}");
+            }
+            other => panic!("ожидалось Failed, получено {other:?}"),
+        }
     }
 
     #[test]

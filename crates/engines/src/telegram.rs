@@ -63,10 +63,18 @@ impl From<TelegramLaunchError> for TelegramError {
     fn from(error: TelegramLaunchError) -> Self {
         match error {
             TelegramLaunchError::SessionUnavailable(_) => TelegramError::SessionUnavailable,
-            TelegramLaunchError::Spawn(reason) => TelegramError::ProcessExited {
-                code: -1,
-                log_tail_redacted: redact_text(&reason),
-            },
+            TelegramLaunchError::Spawn(reason) => {
+                let reason = redact_text(&reason);
+                let log_tail_redacted = if reason.trim().is_empty() {
+                    "не удалось запустить процесс tg-ws-proxy".to_owned()
+                } else {
+                    reason
+                };
+                TelegramError::ProcessExited {
+                    code: -1,
+                    log_tail_redacted,
+                }
+            }
         }
     }
 }
@@ -159,6 +167,15 @@ impl<L: TelegramProcessLauncher> TelegramAdapter<L> {
     /// Меняет порт локального прокси.
     pub fn set_port(&mut self, port: u16) {
         self.port = port;
+    }
+
+    /// Меняет пользовательский каталог данных.
+    ///
+    /// Используется службой, когда профиль активного пользователя становится
+    /// доступен уже после создания рантайма (например, вход после старта
+    /// службы). Вызывать до запуска моста.
+    pub fn set_data_dir(&mut self, data_dir: impl Into<PathBuf>) {
+        self.data_dir = data_dir.into();
     }
 
     /// Каталог данных (`LocalAppData`).
@@ -587,6 +604,69 @@ mod tests {
         assert_eq!(adapter.start(secret()), Err(TelegramError::PortBusy));
         drop(blocker);
         assert!(state.borrow().launches.is_empty());
+        // Предпроверки не создают пользовательский каталог данных.
+        assert!(!data.exists());
+    }
+
+    #[test]
+    fn launch_error_conversion_produces_readable_messages() {
+        let error: TelegramError = TelegramLaunchError::Spawn(String::new()).into();
+        match &error {
+            TelegramError::ProcessExited {
+                code,
+                log_tail_redacted,
+            } => {
+                assert_eq!(*code, -1);
+                assert!(!log_tail_redacted.trim().is_empty());
+            }
+            other => panic!("ожидался ProcessExited, получено {other:?}"),
+        }
+        assert!(error.to_string().contains("кодом -1"));
+        assert!(!error.to_string().contains(": ."));
+
+        let error: TelegramError = TelegramLaunchError::Spawn("доступ запрещён".to_owned()).into();
+        assert!(error.to_string().contains("доступ запрещён"));
+
+        let error: TelegramError =
+            TelegramLaunchError::SessionUnavailable("нет токена".to_owned()).into();
+        assert_eq!(error, TelegramError::SessionUnavailable);
+        assert!(error.to_string().contains("сессии пользователя"));
+    }
+
+    #[test]
+    fn set_data_dir_moves_runtime_files_to_new_user_directory() {
+        let dir = TempDir::new("setdir");
+        let install = dir.path.join("install");
+        let first_data = dir.path.join("profile-a").join("AppData").join("Local");
+        let second_data = dir.path.join("profile-b").join("AppData").join("Local");
+        install_fake_engine(&install);
+        let port = free_port();
+        let state = Rc::new(RefCell::new(MockState {
+            listen_on_launch: true,
+            listen_port: port,
+            ..MockState::default()
+        }));
+        let mut adapter = TelegramAdapter::new(
+            MockLauncher::new(Rc::clone(&state)),
+            &install,
+            &first_data,
+            "127.0.0.1",
+            port,
+        )
+        .with_start_timeout(Duration::from_millis(300));
+        adapter.start(secret()).unwrap();
+        assert!(first_data.join(TG_WS_PROXY_EXE).is_file());
+        adapter.stop().unwrap();
+        adapter.set_data_dir(&second_data);
+        assert_eq!(adapter.data_dir(), second_data.as_path());
+        let running = adapter.start(secret()).unwrap();
+        assert_eq!(running.exe_path, second_data.join(TG_WS_PROXY_EXE));
+        assert!(second_data.join(TG_WS_PROXY_EXE).is_file());
+        assert!(second_data
+            .join(TG_WS_PROXY_DATA_DIR)
+            .join(TG_WS_PROXY_CONFIG_FILE)
+            .is_file());
+        adapter.stop().unwrap();
     }
 
     #[test]
