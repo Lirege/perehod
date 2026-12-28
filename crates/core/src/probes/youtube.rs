@@ -1,11 +1,16 @@
-//! Извлечение `videoplayback`-URL из HTML watch-страницы YouTube.
+//! Извлечение `videoplayback`-URL из HTML watch-страницы YouTube и разбор ответа
+//! InnerTube player API.
 //!
-//! Watch-страница YouTube содержит URL потоков в JSON (`ytInitialPlayerResponse`)
-//! в экранированном виде: `https:\/\/rr1---sn-....googlevideo.com\/videoplayback?...\u0026...`.
-//! Функция [`extract_videoplayback_url`] поддерживает:
+//! HTML watch-страницы YouTube для большинства клиентов содержат только
+//! `signatureCipher` (зашифрованную подпись, требующую расшифровки JS-плеером) — прямой
+//! URL без параметра `sig`/`lsig` отдаёт 403. Поэтому основной путь пробы
+//! `youtube_video` — InnerTube `youtubei/v1/player` (клиент `ANDROID_VR`), а
+//! [`extract_videoplayback_url`] используется как фолбэк для HTML:
 //! - экранированные JSON-слэши `\/` и unicode-escape `\u0026`/`\u003d` и т.п.;
 //! - обычные (`https://...&...`) URL, в том числе в HTML-атрибутах с `&amp;`;
 //! - percent-encoded вариант `.../videoplayback%3F...%26...` (декодируется один раз);
+//! - URL обязан содержать подпись (`sig=` или `lsig=`) — URL из `signatureCipher`
+//!   без подписи отклоняется;
 //! - несколько вхождений — возвращается первый валидный абсолютный URL.
 
 /// URL тестового ролика YouTube (watch-страница).
@@ -107,9 +112,10 @@ fn unescape_url_in_html(raw: &str) -> String {
     out
 }
 
-/// Проверяет, что это абсолютный URL с путём `/videoplayback?...`; при необходимости
-/// декодирует percent-encoded разделители запроса (`%3F`/`%26`/`%3D`).
-fn normalize_videoplayback_url(url: &str) -> Option<String> {
+/// Проверяет, что это абсолютный URL с путём `/videoplayback?...` и подписью
+/// (`sig=` или `lsig=`); при необходимости декодирует percent-encoded разделители
+/// запроса (`%3F`/`%26`/`%3D`).
+pub(crate) fn normalize_videoplayback_url(url: &str) -> Option<String> {
     let scheme_len = if url.starts_with("https://") {
         "https://".len()
     } else if url.starts_with("http://") {
@@ -128,7 +134,23 @@ fn normalize_videoplayback_url(url: &str) -> Option<String> {
     } else {
         url.to_owned()
     };
-    decoded.contains("/videoplayback?").then_some(decoded)
+    if !decoded.contains("/videoplayback?") || !has_signature_param(&decoded) {
+        return None;
+    }
+    Some(decoded)
+}
+
+/// Есть ли в query-строке параметр подписи `sig` или `lsig` (именно ключ, а не
+/// значение или часть другого имени).
+fn has_signature_param(url: &str) -> bool {
+    let Some((_, query)) = url.split_once('?') else {
+        return false;
+    };
+    let query = query.split('#').next().unwrap_or(query);
+    query.split('&').any(|pair| {
+        let key = pair.split_once('=').map(|(key, _)| key).unwrap_or(pair);
+        key == "sig" || key == "lsig"
+    })
 }
 
 /// Минимальное декодирование percent-encoding для query-разделителей
@@ -228,5 +250,27 @@ mod tests {
     fn keeps_percent_escapes_inside_query_values() {
         let html = "https://rr1---sn-test.googlevideo.com/videoplayback?expire=1&sig=AB%3DCD";
         assert_eq!(extract_videoplayback_url(html).as_deref(), Some(html));
+    }
+
+    #[test]
+    fn accepts_lsig_signature_and_exact_key_only() {
+        let with_lsig = "https://rr1---sn-test.googlevideo.com/videoplayback?expire=1&lsig=XYZ";
+        assert_eq!(
+            extract_videoplayback_url(with_lsig).as_deref(),
+            Some(with_lsig)
+        );
+        let no_sig = "https://rr1---sn-test.googlevideo.com/videoplayback?expire=1&signature=XYZ";
+        assert_eq!(extract_videoplayback_url(no_sig), None);
+        let partial_key = "https://rr1---sn-test.googlevideo.com/videoplayback?expire=1&nosig=XYZ";
+        assert_eq!(extract_videoplayback_url(partial_key), None);
+    }
+
+    #[test]
+    fn rejects_signature_cipher_url_without_signature() {
+        let html = r#""signatureCipher":"s=ABC&sp=sig&url=https%3A%2F%2Frr2---sn-test.googlevideo.com%2Fvideoplayback%3Fexpire%3D1%26itag%3D18""#;
+        assert_eq!(extract_videoplayback_url(html), None);
+        // Percent-encoded query без подписи (как url= внутри signatureCipher).
+        let raw = "https://rr2---sn-test.googlevideo.com/videoplayback%3Fexpire%3D1%26itag%3D18";
+        assert_eq!(extract_videoplayback_url(raw), None);
     }
 }

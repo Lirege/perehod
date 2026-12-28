@@ -10,7 +10,7 @@
       "ports": [443, 80],
       "probes": [
         {"kind": "http", "name": "web", "url": "https://www.youtube.com/", "timeout_ms": 4000},
-        {"kind": "youtube_video", "name": "video", "timeout_ms": 10000, "min_mbps": 2.0}
+        {"kind": "youtube_video", "name": "video", "timeout_ms": 15000, "min_mbps": 2.0}
       ],
       "policy": {"prefer": "dpi", "proxy_fallback": true, "protected": false}
     },
@@ -23,6 +23,7 @@
       "ports": [443, 80],
       "probes": [
         {"kind": "discord_gateway", "name": "gateway", "url": "https://discord.com/api/v9/gateway", "timeout_ms": 4000},
+        {"kind": "http", "name": "cdn", "url": "https://cdn.discordapp.com/", "timeout_ms": 4000},
         {"kind": "udp_stun", "name": "voice", "host": "stun.l.google.com", "port": 19302, "timeout_ms": 3000}
       ],
       "policy": {"prefer": "dpi", "proxy_fallback": true, "protected": false}

@@ -6,7 +6,9 @@
 //!   транспорт [`SystemTransport`] (`curl.exe` для HTTP(S), `std::net` для TCP/UDP/DNS);
 //! - [`engine`] — [`ProbeEngine`] (реализует `ProbeExecutor` для оркестратора);
 //! - [`stun`] — построение STUN Binding Request и разбор Binding Success Response;
-//! - [`youtube`] — извлечение `videoplayback`-URL из watch-страницы и константы пробы;
+//! - [`youtube`] — извлечение подписанного `videoplayback`-URL из watch-страницы
+//!   (фолбэк) и константы пробы; основной путь `youtube_video` — InnerTube player API
+//!   в [`engine`];
 //! - [`curl`] — чистые хелперы HTTP-транспорта через `curl.exe` (argv, заголовки,
 //!   коды выхода, чтение stdout с лимитом).
 //!
@@ -21,7 +23,9 @@ pub mod youtube;
 
 pub use engine::{
     ProbeEngine, DEFAULT_DISCORD_GATEWAY_URL, DEFAULT_STUN_HOST, DEFAULT_STUN_PORT,
-    DEFAULT_TCP_PORT, HTTP_PROBE_MAX_BYTES,
+    DEFAULT_TCP_PORT, HTTP_PROBE_MAX_BYTES, YOUTUBE_PLAYER_CLIENT_ID, YOUTUBE_PLAYER_CLIENT_NAME,
+    YOUTUBE_PLAYER_CLIENT_VERSION, YOUTUBE_PLAYER_MAX_BYTES, YOUTUBE_PLAYER_TIMEOUT_CAP,
+    YOUTUBE_PLAYER_URL, YOUTUBE_PLAYER_USER_AGENT,
 };
 pub use stun::{
     build_stun_binding_request, build_stun_binding_request_random,

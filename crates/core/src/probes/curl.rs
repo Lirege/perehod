@@ -83,6 +83,32 @@ pub fn build_curl_args(request: &HttpRequest) -> Result<Vec<OsString>, Transport
     Ok(args)
 }
 
+/// Собирает аргументы `curl.exe` для HTTP(S) POST с телом из stdin (`--data-binary @-`).
+///
+/// Заголовок `Content-Type` должен быть передан в `request.headers`; `Range` для
+/// POST не поддерживается. Опции `--request POST` и `--data-binary @-` вставляются
+/// перед `--url`.
+pub fn build_curl_post_args(request: &HttpRequest) -> Result<Vec<OsString>, TransportError> {
+    if request.range.is_some() {
+        return Err(TransportError::Http(
+            "POST-запрос с Range не поддерживается".to_owned(),
+        ));
+    }
+    let mut args = build_curl_args(request)?;
+    let insert_at = args
+        .iter()
+        .position(|arg| arg == "--url")
+        .unwrap_or(args.len());
+    let extra: Vec<OsString> = vec![
+        OsString::from("--request"),
+        OsString::from("POST"),
+        OsString::from("--data-binary"),
+        OsString::from("@-"),
+    ];
+    args.splice(insert_at..insert_at, extra);
+    Ok(args)
+}
+
 fn validate_header(name: &str, value: &str) -> Result<(), TransportError> {
     let name_ok = !name.is_empty()
         && !name
@@ -332,6 +358,33 @@ mod tests {
         let max_pos = text.iter().position(|v| v == "--max-time").unwrap();
         assert_eq!(text[max_pos + 1], "1.500");
         assert!(!text.iter().any(|value| value.starts_with("Range:")));
+    }
+
+    #[test]
+    fn build_post_args_uses_stdin_body_and_rejects_range() {
+        let mut request = sample_request();
+        request.range = None;
+        request
+            .headers
+            .push(("Content-Type".to_owned(), "application/json".to_owned()));
+        let text = args_to_strings(&build_curl_post_args(&request).unwrap());
+        let data_pos = text
+            .iter()
+            .position(|v| v == "--data-binary")
+            .expect("--data-binary");
+        assert_eq!(text[data_pos + 1], "@-");
+        let request_pos = text.iter().position(|v| v == "--request").unwrap();
+        assert_eq!(text[request_pos + 1], "POST");
+        let url_pos = text.iter().position(|v| v == "--url").unwrap();
+        assert!(data_pos < url_pos, "--data-binary должен идти до --url");
+        assert!(text.iter().any(|v| v == "Content-Type: application/json"));
+        assert!(!text.iter().any(|v| v.starts_with("Range:")));
+
+        let with_range = sample_request();
+        assert!(matches!(
+            build_curl_post_args(&with_range),
+            Err(TransportError::Http(_))
+        ));
     }
 
     #[test]

@@ -21,12 +21,15 @@ use perehod_core::probes::{
     HttpRequest, HttpResponse, ProbeEngine, ProbeTransport, TransportError,
     DEFAULT_CONNECT_TIMEOUT, DEFAULT_DISCORD_GATEWAY_URL, DEFAULT_STUN_HOST, DEFAULT_STUN_PORT,
     DEFAULT_TCP_PORT, DEFAULT_TOTAL_TIMEOUT, HTTP_PROBE_MAX_BYTES, STUN_BINDING_REQUEST,
-    STUN_HEADER_LEN, STUN_MAGIC_COOKIE, VIDEO_RANGE_BYTES, WATCH_PAGE_MAX_BYTES, YOUTUBE_WATCH_URL,
+    STUN_HEADER_LEN, STUN_MAGIC_COOKIE, VIDEO_RANGE_BYTES, WATCH_PAGE_MAX_BYTES,
+    YOUTUBE_PLAYER_CLIENT_ID, YOUTUBE_PLAYER_CLIENT_NAME, YOUTUBE_PLAYER_MAX_BYTES,
+    YOUTUBE_PLAYER_URL, YOUTUBE_WATCH_URL,
 };
 
 const WATCH_HTML: &str = r#"<html><script>var ytInitialPlayerResponse = {"streamingData":{"formats":[{"url":"https:\/\/rr1---sn-test.googlevideo.com\/videoplayback?expire=1700000000\u0026ei=test\u0026itag=18\u0026sig=FAKE"}]}};</script></html>"#;
 const VIDEO_URL: &str =
     "https://rr1---sn-test.googlevideo.com/videoplayback?expire=1700000000&ei=test&itag=18&sig=FAKE";
+const PLAYER_JSON_DIRECT: &str = r#"{"playabilityStatus":{"status":"OK"},"streamingData":{"formats":[{"itag":18,"url":"https://rr1---sn-test.googlevideo.com/videoplayback?expire=1700000000&ei=test&itag=18&sig=FAKE"}]}}"#;
 
 #[derive(Debug, Clone)]
 enum UdpBehavior {
@@ -46,8 +49,10 @@ struct UdpCall {
 
 struct MockTransport {
     http: VecDeque<Result<HttpResponse, TransportError>>,
+    post: VecDeque<Result<HttpResponse, TransportError>>,
     smart_http: bool,
     http_requests: Vec<HttpRequest>,
+    post_requests: Vec<(HttpRequest, Vec<u8>)>,
     tcp: VecDeque<Result<Duration, TransportError>>,
     tcp_calls: Vec<(String, u16, Duration)>,
     udp: UdpBehavior,
@@ -60,8 +65,10 @@ impl MockTransport {
     fn new() -> Self {
         Self {
             http: VecDeque::new(),
+            post: VecDeque::new(),
             smart_http: false,
             http_requests: Vec::new(),
+            post_requests: Vec::new(),
             tcp: VecDeque::new(),
             tcp_calls: Vec::new(),
             udp: UdpBehavior::Timeout,
@@ -86,6 +93,14 @@ impl MockTransport {
         results: impl IntoIterator<Item = Result<HttpResponse, TransportError>>,
     ) -> Self {
         self.http.extend(results);
+        self
+    }
+
+    fn with_post(
+        mut self,
+        results: impl IntoIterator<Item = Result<HttpResponse, TransportError>>,
+    ) -> Self {
+        self.post.extend(results);
         self
     }
 
@@ -120,6 +135,17 @@ impl ProbeTransport for MockTransport {
         self.http
             .pop_front()
             .unwrap_or_else(|| Err(TransportError::Io("mock: нет сценария http".to_owned())))
+    }
+
+    fn http_post(
+        &mut self,
+        request: &HttpRequest,
+        body: &[u8],
+    ) -> Result<HttpResponse, TransportError> {
+        self.post_requests.push((request.clone(), body.to_vec()));
+        self.post
+            .pop_front()
+            .unwrap_or_else(|| Err(TransportError::Http("mock: нет сценария post".to_owned())))
     }
 
     fn tcp_connect(
@@ -633,6 +659,112 @@ fn youtube_video_failure_paths() {
 }
 
 #[test]
+fn youtube_video_uses_innertube_player_and_direct_url() {
+    let player = http_response(200, PLAYER_JSON_DIRECT.as_bytes(), 120);
+    let range = range_response(206, VIDEO_RANGE_BYTES, Duration::from_secs(2));
+    let mut engine = ProbeEngine::new(MockTransport::new().with_post([player]).with_http([range]));
+    let probe = video_probe(Some(2.0), Some(10_000));
+    let result = engine.run_probe("youtube", &probe);
+    match result {
+        ProbeResult::Ok { latency_ms, mbps } => {
+            assert_eq!(latency_ms, 2000);
+            let mbps = mbps.expect("у youtube_video должен быть mbps");
+            assert!((mbps - 8.388_608).abs() < 1e-3);
+        }
+        other => panic!("ожидался Ok, получено {other:?}"),
+    }
+
+    let posts = &engine.transport().post_requests;
+    assert_eq!(posts.len(), 1, "InnerTube-запрос должен быть один");
+    let (request, body) = &posts[0];
+    assert_eq!(request.url, YOUTUBE_PLAYER_URL);
+    assert_eq!(request.range, None);
+    assert_eq!(request.max_bytes, Some(YOUTUBE_PLAYER_MAX_BYTES));
+    assert_eq!(request.total_timeout, Duration::from_secs(5));
+    assert_eq!(request.connect_timeout, DEFAULT_CONNECT_TIMEOUT);
+    assert!(request
+        .headers
+        .iter()
+        .any(|(name, value)| name == "Content-Type" && value == "application/json"));
+    assert!(request
+        .headers
+        .iter()
+        .any(|(name, value)| name == "X-YouTube-Client-Name" && value == YOUTUBE_PLAYER_CLIENT_ID));
+    let body_json: serde_json::Value = serde_json::from_slice(body).expect("JSON тела запроса");
+    assert_eq!(body_json["videoId"], "dQw4w9WgXcQ");
+    assert_eq!(
+        body_json["context"]["client"]["clientName"],
+        YOUTUBE_PLAYER_CLIENT_NAME
+    );
+
+    // При прямом URL из InnerTube watch-страница не запрашивается: один GET — Range.
+    let gets = &engine.transport().http_requests;
+    assert_eq!(gets.len(), 1);
+    assert_eq!(gets[0].url, VIDEO_URL);
+    assert_eq!(gets[0].range, Some((0, VIDEO_RANGE_BYTES - 1)));
+    assert_eq!(gets[0].max_bytes, Some(VIDEO_RANGE_BYTES));
+    assert_eq!(gets[0].total_timeout, Duration::from_millis(10_000));
+}
+
+#[test]
+fn youtube_video_falls_back_to_watch_page_when_player_has_no_direct_url() {
+    let cipher_only = br#"{"streamingData":{"formats":[{"itag":18,"signatureCipher":"s=ABC&sp=sig&url=https%3A%2F%2Frr1---sn-test.googlevideo.com%2Fvideoplayback%3Fexpire%3D1"}]}}"#;
+    let player = http_response(200, cipher_only, 90);
+    let watch = http_response(200, WATCH_HTML.as_bytes(), 150);
+    let range = range_response(206, VIDEO_RANGE_BYTES, Duration::from_secs(2));
+    let mut engine = ProbeEngine::new(
+        MockTransport::new()
+            .with_post([player])
+            .with_http([watch, range]),
+    );
+    let probe = video_probe(Some(2.0), Some(10_000));
+    assert!(engine.run_probe("youtube", &probe).is_ok());
+    assert_eq!(engine.transport().post_requests.len(), 1);
+    let gets = &engine.transport().http_requests;
+    assert_eq!(gets.len(), 2);
+    assert_eq!(gets[0].url, YOUTUBE_WATCH_URL);
+    assert_eq!(gets[1].url, VIDEO_URL);
+}
+
+#[test]
+fn youtube_video_falls_back_to_watch_page_when_player_post_fails() {
+    let watch = http_response(200, WATCH_HTML.as_bytes(), 150);
+    let range = range_response(206, 250_000, Duration::from_secs(1));
+    let mut engine = ProbeEngine::new(
+        MockTransport::new()
+            .with_post([Err(TransportError::Timeout("t".into()))])
+            .with_http([watch, range]),
+    );
+    let probe = video_probe(None, None);
+    match engine.run_probe("youtube", &probe) {
+        ProbeResult::Ok { latency_ms, mbps } => {
+            assert_eq!(latency_ms, 1000);
+            assert!((mbps.unwrap() - 2.0).abs() < 1e-6);
+        }
+        other => panic!("ожидался Ok через фолбэк, получено {other:?}"),
+    }
+    assert_eq!(engine.transport().post_requests.len(), 1);
+    assert_eq!(engine.transport().http_requests.len(), 2);
+    // Таймаут плеера 3 с из probe.timeout_ms=None ограничен дефолтом 8 с → 5 с.
+    assert_eq!(
+        engine.transport().post_requests[0].0.total_timeout,
+        Duration::from_secs(5)
+    );
+}
+
+#[test]
+fn youtube_video_player_timeout_is_capped_by_probe_timeout() {
+    let player = http_response(200, PLAYER_JSON_DIRECT.as_bytes(), 50);
+    let range = range_response(206, VIDEO_RANGE_BYTES, Duration::from_secs(2));
+    let mut engine = ProbeEngine::new(MockTransport::new().with_post([player]).with_http([range]));
+    let probe = video_probe(Some(2.0), Some(1500));
+    assert!(engine.run_probe("youtube", &probe).is_ok());
+    let request = &engine.transport().post_requests[0].0;
+    assert_eq!(request.total_timeout, Duration::from_millis(1500));
+    assert_eq!(request.connect_timeout, Duration::from_millis(1500));
+}
+
+#[test]
 fn discord_gateway_probe_scenarios() {
     let probe = discord_probe(None, Some(4000));
     let mut engine = ProbeEngine::new(MockTransport::new().with_http([http_response(
@@ -1001,16 +1133,16 @@ fn orchestrator_with_probe_engine_on_seed_services() {
             _ => None,
         })
         .collect();
-    // 3 прогона × (4 целевые пробы youtube/discord + 5 контрольных protected-сервисов).
-    assert_eq!(probe_results.len(), 3 * (4 + 5));
+    // 3 прогона × (5 целевых проб youtube/discord + 5 контрольных protected-сервисов).
+    assert_eq!(probe_results.len(), 3 * (5 + 5));
     assert!(
         probe_results.iter().all(|event| event.result.is_ok()),
         "все пробы сценария должны быть зелёными"
     );
 
     let transport = orchestrator.probe_executor().transport();
-    // 3 прогона × (youtube web + video watch + video range + discord gateway + 5 контролей).
-    assert_eq!(transport.http_requests.len(), 3 * 9);
+    // 3 прогона × (youtube web + video watch + video range + discord gateway + discord cdn + 5 контролей).
+    assert_eq!(transport.http_requests.len(), 3 * 10);
     assert_eq!(transport.udp_calls.len(), 3);
     assert!(transport
         .udp_calls

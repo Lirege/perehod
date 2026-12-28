@@ -425,7 +425,7 @@ pub fn seed_services() -> Vec<ServiceDef> {
                     kind: ProbeKind::YoutubeVideo,
                     name: "video".to_owned(),
                     url: None,
-                    timeout_ms: Some(10_000),
+                    timeout_ms: Some(15_000),
                     min_mbps: Some(2.0),
                     host: None,
                     port: None,
@@ -452,6 +452,7 @@ pub fn seed_services() -> Vec<ServiceDef> {
                     host: None,
                     port: None,
                 },
+                http_probe("cdn", "https://cdn.discordapp.com/", 4000),
                 ProbeDef {
                     kind: ProbeKind::UdpStun,
                     name: "voice".to_owned(),
@@ -703,19 +704,26 @@ mod tests {
         assert_eq!(youtube.probes[0].timeout_ms, Some(4000));
         assert_eq!(youtube.probes[1].kind, ProbeKind::YoutubeVideo);
         assert_eq!(youtube.probes[1].min_mbps, Some(2.0));
-        assert_eq!(youtube.probes[1].timeout_ms, Some(10_000));
+        assert_eq!(youtube.probes[1].timeout_ms, Some(15_000));
 
         let discord = services.iter().find(|s| s.id == "discord").unwrap();
-        assert_eq!(discord.probes.len(), 2);
+        assert_eq!(discord.probes.len(), 3);
         assert_eq!(discord.probes[0].kind, ProbeKind::DiscordGateway);
         assert_eq!(
             discord.probes[0].url.as_deref(),
             Some("https://discord.com/api/v9/gateway")
         );
-        assert_eq!(discord.probes[1].kind, ProbeKind::UdpStun);
-        assert_eq!(discord.probes[1].host.as_deref(), Some("stun.l.google.com"));
-        assert_eq!(discord.probes[1].port, Some(19302));
-        assert_eq!(discord.probes[1].timeout_ms, Some(3000));
+        assert_eq!(discord.probes[1].kind, ProbeKind::Http);
+        assert_eq!(discord.probes[1].name, "cdn");
+        assert_eq!(
+            discord.probes[1].url.as_deref(),
+            Some("https://cdn.discordapp.com/")
+        );
+        assert_eq!(discord.probes[1].timeout_ms, Some(4000));
+        assert_eq!(discord.probes[2].kind, ProbeKind::UdpStun);
+        assert_eq!(discord.probes[2].host.as_deref(), Some("stun.l.google.com"));
+        assert_eq!(discord.probes[2].port, Some(19302));
+        assert_eq!(discord.probes[2].timeout_ms, Some(3000));
     }
 
     #[test]

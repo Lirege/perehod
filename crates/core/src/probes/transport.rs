@@ -6,7 +6,7 @@
 //! mock-реализацию [`ProbeTransport`]. `curl.exe` входит в Windows 10/11, поэтому
 //! новых зависимостей нет (креп `reqwest`/TLS-стек не подключается).
 
-use std::io::Read;
+use std::io::{Read, Write};
 use std::net::{IpAddr, SocketAddr, TcpStream, ToSocketAddrs, UdpSocket};
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::mpsc::{self, RecvTimeoutError};
@@ -19,7 +19,8 @@ use thiserror::Error;
 #[cfg(windows)]
 use super::curl::CREATE_NO_WINDOW;
 use super::curl::{
-    build_curl_args, classify_curl_exit, parse_curl_response_headers, read_curl_stdout,
+    build_curl_args, build_curl_post_args, classify_curl_exit, parse_curl_response_headers,
+    read_curl_stdout,
 };
 
 /// Таймаут установления соединения по умолчанию (3 с).
@@ -129,6 +130,22 @@ pub trait ProbeTransport {
     /// и число полученных байт.
     fn http_get(&mut self, request: &HttpRequest) -> Result<HttpResponse, TransportError>;
 
+    /// Выполняет HTTP(S) POST с телом запроса (InnerTube player API и т.п.);
+    /// по умолчанию не поддерживается — вызывающий код должен иметь фолбэк.
+    ///
+    /// `request.headers` должен содержать нужный `Content-Type`; тело передаётся
+    /// отдельным аргументом, чтобы не менять существующий [`HttpRequest`].
+    fn http_post(
+        &mut self,
+        request: &HttpRequest,
+        body: &[u8],
+    ) -> Result<HttpResponse, TransportError> {
+        let _ = (request, body);
+        Err(TransportError::Http(
+            "POST не поддерживается транспортом".to_owned(),
+        ))
+    }
+
     /// Устанавливает TCP-соединение с таймаутом; возвращает задержку установления.
     fn tcp_connect(
         &mut self,
@@ -175,14 +192,24 @@ impl SystemTransport {
     }
 }
 
-impl ProbeTransport for SystemTransport {
-    fn http_get(&mut self, request: &HttpRequest) -> Result<HttpResponse, TransportError> {
-        let args = build_curl_args(request)?;
+impl SystemTransport {
+    fn curl_request(
+        request: &HttpRequest,
+        body: Option<&[u8]>,
+    ) -> Result<HttpResponse, TransportError> {
+        let args = match body {
+            Some(_) => build_curl_post_args(request)?,
+            None => build_curl_args(request)?,
+        };
         let started = Instant::now();
         let mut command = Command::new("curl.exe");
         command
             .args(&args)
-            .stdin(Stdio::null())
+            .stdin(if body.is_some() {
+                Stdio::piped()
+            } else {
+                Stdio::null()
+            })
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
         #[cfg(windows)]
@@ -193,6 +220,22 @@ impl ProbeTransport for SystemTransport {
         let mut child = command.spawn().map_err(|error| {
             TransportError::Io(format!("не удалось запустить curl.exe: {error}"))
         })?;
+        if let Some(payload) = body {
+            let Some(mut stdin) = child.stdin.take() else {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(TransportError::Io("у curl.exe нет stdin".to_owned()));
+            };
+            if let Err(error) = stdin.write_all(payload) {
+                drop(stdin);
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(TransportError::Io(format!(
+                    "не удалось передать тело запроса curl.exe: {error}"
+                )));
+            }
+            drop(stdin);
+        }
         let Some(stdout) = child.stdout.take() else {
             let _ = child.kill();
             let _ = child.wait();
@@ -279,6 +322,20 @@ impl ProbeTransport for SystemTransport {
             bytes_received,
             truncated: capture.truncated,
         })
+    }
+}
+
+impl ProbeTransport for SystemTransport {
+    fn http_get(&mut self, request: &HttpRequest) -> Result<HttpResponse, TransportError> {
+        Self::curl_request(request, None)
+    }
+
+    fn http_post(
+        &mut self,
+        request: &HttpRequest,
+        body: &[u8],
+    ) -> Result<HttpResponse, TransportError> {
+        Self::curl_request(request, Some(body))
     }
 
     fn tcp_connect(
