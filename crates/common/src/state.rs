@@ -92,7 +92,8 @@ pub struct ServiceConfig {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct TelegramPrefs {
-    /// Включён ли Telegram-мост.
+    /// Включён ли Telegram-мост. По умолчанию `true`: служба пытается
+    /// автозапустить мост при старте (ошибка не фатальна, fail-open).
     pub enabled: bool,
     /// Порт локального MTProto-прокси.
     pub port: u16,
@@ -101,7 +102,7 @@ pub struct TelegramPrefs {
 impl Default for TelegramPrefs {
     fn default() -> Self {
         Self {
-            enabled: false,
+            enabled: true,
             port: DEFAULT_TELEGRAM_PORT,
         }
     }
@@ -373,10 +374,11 @@ mod tests {
         assert_eq!(
             config.telegram,
             TelegramPrefs {
-                enabled: false,
+                enabled: true,
                 port: 1443
             }
         );
+        assert!(TelegramPrefs::default().enabled);
         assert!(!config.subscription.configured);
         assert_eq!(config.subscription.display_name, None);
         assert_eq!(config.subscription.masked_source, None);
@@ -392,7 +394,7 @@ mod tests {
                 "services": {},
                 "quic_policy": "fake",
                 "paused_until": null,
-                "telegram": {"enabled": false, "port": 1443},
+                "telegram": {"enabled": true, "port": 1443},
                 "subscription": {"configured": false, "display_name": null, "masked_source": null},
                 "autostart_ui": false,
                 "dev": {"engine_root_override": null, "console": false}
@@ -403,12 +405,18 @@ mod tests {
         let from_empty: Config = serde_json::from_str("{}").unwrap();
         assert_eq!(from_empty, config);
 
-        // Частичный JSON дополняется.
+        // Частичный JSON дополняется, явный `enabled: false` сохраняется.
         let partial: Config =
-            serde_json::from_str(r#"{"mode":"dpi","telegram":{"enabled":true}}"#).unwrap();
+            serde_json::from_str(r#"{"mode":"dpi","telegram":{"enabled":false,"port":2443}}"#)
+                .unwrap();
         assert_eq!(partial.mode, Mode::Dpi);
-        assert_eq!(partial.telegram.port, 1443);
+        assert!(!partial.telegram.enabled);
+        assert_eq!(partial.telegram.port, 2443);
         assert_eq!(partial.config_version, 1);
+        let partial_default_port: Config =
+            serde_json::from_str(r#"{"telegram":{"enabled":false}}"#).unwrap();
+        assert!(!partial_default_port.telegram.enabled);
+        assert_eq!(partial_default_port.telegram.port, 1443);
     }
 
     #[test]
@@ -432,6 +440,9 @@ mod tests {
         assert_eq!(config.services["youtube"].route, ServiceRoute::Auto);
         assert_eq!(config.services["opencode"].route, ServiceRoute::Direct);
         assert!(config.services["youtube"].enabled);
+        // Явный `false` из старого config.json уважается (не заменяется дефолтом).
+        assert!(!config.telegram.enabled);
+        assert_eq!(config.telegram.port, 1443);
         assert_eq!(
             serde_json::from_str::<Config>(&serde_json::to_string(&config).unwrap()).unwrap(),
             config

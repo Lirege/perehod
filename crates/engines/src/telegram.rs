@@ -566,6 +566,13 @@ mod tests {
         assert_eq!(config["check_updates"], false);
         assert_eq!(config["secret"], "00112233445566778899aabbccddeeff");
         assert_eq!(config["language"], "ru");
+        // Рабочий профиль для CF-прокси через DPI: прямой WS-пул отключён
+        // (pool_size=0), CF-прокси и H2 медиа включены, TLS не отключён.
+        assert_eq!(config["pool_size"], 0);
+        assert_eq!(config["cfproxy"], true);
+        assert_eq!(config["h2"], true);
+        assert_eq!(config["no_secure"], false);
+        assert_eq!(config["verbose"], false);
         let launches = state.borrow().launches.clone();
         assert_eq!(launches.len(), 1);
         assert_eq!(launches[0].program, data.join(TG_WS_PROXY_EXE));

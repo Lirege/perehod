@@ -119,12 +119,20 @@ pub fn tg_proxy_link_from_hex(
 
 /// Опции `config.json` tg-ws-proxy 1.12.0 (все ключи, кроме `host`/`port`/`secret`).
 ///
-/// Значения по умолчанию соответствуют `docs/formats.md` §8: `check_updates: false`,
-/// `dc_ip: ["2:149.154.167.220", "4:149.154.167.220"]`, `language: "ru"` и т.д.
+/// Значения по умолчанию рассчитаны на работу через CF-прокси с обходом DPI:
+/// `cfproxy: true`, `h2: true`, `no_secure: false`, `verbose: false`,
+/// `check_updates: false`, `pool_size: 0` (прямой WS-пул к IP Telegram отключён:
+/// на целевых сетях IP Telegram заблокированы, а пул только создаёт шум
+/// `WS pool refill failed` и ошибки в `stats.err`; CF-фолбэк и встроенный
+/// TCP-фолбэк движка при этом продолжают работать; `dc_ip` остаётся для
+/// явного включения прямого пула при `pool_size > 0`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct TelegramOptions {
-    /// Прямые IP дата-центров Telegram (`"DC:IPv4"`).
+    /// Прямые IP дата-центров Telegram (`"DC:IPv4"`) для пула прямых WS.
+    ///
+    /// Используются только при `pool_size > 0`; по умолчанию пул отключён
+    /// (`pool_size: 0`), и мост идёт через CF-прокси (`.co.uk` через DPI).
     pub dc_ip: Vec<String>,
     /// Подробный лог.
     pub verbose: bool,
@@ -171,7 +179,7 @@ impl Default for TelegramOptions {
             check_updates: false,
             log_max_mb: 5,
             buf_kb: 256,
-            pool_size: 4,
+            pool_size: 0,
             cfproxy: true,
             h2: true,
             cfproxy_user_domain_enabled: false,
@@ -359,7 +367,7 @@ mod tests {
                 "check_updates": false,
                 "log_max_mb": 5,
                 "buf_kb": 256,
-                "pool_size": 4,
+                "pool_size": 0,
                 "cfproxy": true,
                 "h2": true,
                 "cfproxy_user_domain_enabled": false,
@@ -421,6 +429,17 @@ mod tests {
         assert_eq!(object["port"], json!(1443));
         assert_eq!(object["secret"], json!(HEX));
         assert_eq!(object["check_updates"], json!(false));
+        // Конфиг для работы через CF-прокси под DPI: прямой WS-пул отключён
+        // (pool_size=0), TLS включён (no_secure=false), CF-прокси и H2 медиа включены.
+        assert_eq!(
+            object["dc_ip"],
+            json!(["2:149.154.167.220", "4:149.154.167.220"])
+        );
+        assert_eq!(object["cfproxy"], json!(true));
+        assert_eq!(object["h2"], json!(true));
+        assert_eq!(object["no_secure"], json!(false));
+        assert_eq!(object["verbose"], json!(false));
+        assert_eq!(object["pool_size"], json!(0));
 
         let back: TgWsProxyConfig = serde_json::from_value(value).unwrap();
         assert_eq!(back, tg_config);
