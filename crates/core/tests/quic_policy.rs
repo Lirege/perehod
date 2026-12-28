@@ -17,6 +17,7 @@ fn permissive_ctx() -> ValidationContext<'static> {
     let mut ctx = ValidationContext::new(perehod_core::dpi::PROTECTED_DOMAINS);
     for list in [
         "lists/list-general.txt",
+        "lists/list-general-user.txt",
         "lists/list-google.txt",
         "lists/list-exclude.txt",
         "lists/protected-exclude.txt",

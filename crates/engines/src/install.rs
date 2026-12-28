@@ -45,6 +45,11 @@ pub const MAX_ARCHIVE_ENTRIES: usize = 4096;
 
 /// Содержимое `lists/ipset-all.txt` для zapret (режим `none`).
 pub const ZAPRET_IPSET_NONE: &str = "203.0.113.113/32\n";
+/// Содержимое по умолчанию для `lists/list-general-user.txt`.
+///
+/// `co.uk` нужен, чтобы DPI-обход применялся к CF-прокси-доменам `tg-ws-proxy`
+/// (Flowseal CF proxy использует зону `.co.uk`; без этого ТСПУ обрывает TLS).
+pub const ZAPRET_USER_LIST_DEFAULT: &str = "co.uk\n";
 /// Заголовок генерируемого `lists/protected-exclude.txt`.
 pub const PROTECTED_EXCLUDE_HEADER: &str = "# Perehod protected exclude";
 /// Обязательные Lua-файлы zapret относительно каталога движка.
@@ -571,6 +576,13 @@ fn apply_zapret_post_install(root: &Path) -> Result<(), InstallError> {
         &lists.join("protected-exclude.txt"),
         protected_exclude_content().as_bytes(),
     )?;
+    // Пользовательский список Flowseal: создаём с `co.uk` (CF-прокси tg-ws-proxy),
+    // если его ещё нет. Существующий файл не перезаписываем — пользователь может
+    // дополнять его сам.
+    let user_list = lists.join("list-general-user.txt");
+    if !user_list.exists() {
+        write_bytes(&user_list, ZAPRET_USER_LIST_DEFAULT.as_bytes())?;
+    }
     Ok(())
 }
 
@@ -1206,6 +1218,10 @@ mod tests {
         assert_eq!(
             fs::read_to_string(outcome.install_dir.join("lists/ipset-all.txt")).unwrap(),
             "203.0.113.113/32\n"
+        );
+        assert_eq!(
+            fs::read_to_string(outcome.install_dir.join("lists/list-general-user.txt")).unwrap(),
+            ZAPRET_USER_LIST_DEFAULT
         );
         let protected =
             fs::read_to_string(outcome.install_dir.join("lists/protected-exclude.txt")).unwrap();

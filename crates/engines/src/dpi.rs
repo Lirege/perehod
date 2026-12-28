@@ -538,6 +538,7 @@ mod tests {
             write(&dir.path().join(relative), b"stub");
         }
         write(&dir.path().join("lists/list-general.txt"), b"youtube.com\n");
+        write(&dir.path().join("lists/list-general-user.txt"), b"co.uk\n");
         write(&dir.path().join("lists/list-google.txt"), b"google.com\n");
         write(&dir.path().join("lists/list-exclude.txt"), b"example.com\n");
         let protected = perehod_core::dpi::PROTECTED_DOMAINS.join("\n");

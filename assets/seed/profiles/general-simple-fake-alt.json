@@ -12,7 +12,7 @@
     {
       "proto": "udp",
       "ports": [443],
-      "hostlist": ["lists/list-general.txt"],
+      "hostlist": ["lists/list-general.txt", "lists/list-general-user.txt"],
       "hostlist_domains": null,
       "hostlist_exclude": ["lists/list-exclude.txt"],
       "filter_l7": null,
@@ -83,7 +83,7 @@
     {
       "proto": "tcp",
       "ports": [80, 443],
-      "hostlist": ["lists/list-general.txt"],
+      "hostlist": ["lists/list-general.txt", "lists/list-general-user.txt"],
       "hostlist_domains": null,
       "hostlist_exclude": ["lists/list-exclude.txt"],
       "filter_l7": null,

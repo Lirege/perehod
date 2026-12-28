@@ -53,12 +53,17 @@ pub fn seeds_ctx() -> ValidationContext<'static> {
     let mut available = BTreeSet::new();
     for path in [
         "lists/list-general.txt",
+        "lists/list-general-user.txt",
         "lists/list-google.txt",
         "lists/list-exclude.txt",
     ] {
         available.insert(path.to_owned());
     }
     let mut contents = BTreeMap::new();
+    contents.insert(
+        "lists/list-general-user.txt".to_owned(),
+        vec!["co.uk".to_owned()],
+    );
     contents.insert(
         "lists/list-general.txt".to_owned(),
         vec![
