@@ -6,11 +6,12 @@
 M0 — завершён. M1 (код) завершён (T1.1–T1.8). M2 (код) завершён (T2.1–T2.4). M3 — код завершён (T3.1–T3.3, часть
 возможностей отложена из-за отсутствия сети: Re:filter/geosite, сетевой updater, LAN-прокси, IPv6-политика).
 **M4 — завершён** (`.director/AUTONOMOUS_PLAN.md`, коммит `5e85ba5`, 498 тестов, zip 0.1.0).
-**M5 — выполнен и принят (2026-12-28)**: единый `perehod.exe` (UI/`--tray`/`--service`/`daemon`/`ctl`/`service`/`autostart`),
-версия 0.2.0; Telegram-обход подтверждён живым Telegram Desktop (CF WS + H2 медиа); темы Тёмная/Светлая/Системная,
+**M5 / M5.1 — выполнено и принято (2026-12-29)**: единый `perehod.exe` (UI/`--tray`/`--service`/`daemon`/`ctl`/`service`/`autostart`),
+версия **0.2.1**; Telegram-обход подтверждён живым Telegram Desktop (CF WS + H2 медиа); темы Тёмная/Светлая/Системная,
 свои сайты/приложения, рабочие QUIC/автозапуск/кнопки службы; исправлены найденные живым QA баги (тосты, «Выкл»→«Авто»,
-заголовок окна). Детали — раздел M5 ниже, `docs/qa/M5-REPORT.md`, `docs/qa/M5-BUGS.md`. Ручные проверки — за владельцем
-(`docs/manual-smoke.md`); итоговая оценка — `.director/EVALUATION.md`.
+заголовок окна). M5.1: профиль `general-mixed`, самовосстановление истории стратегий и авто-запуск полного подбора
+(лечение «постоянных ошибок подбора» YouTube/Discord). Детали — раздел M5/M5.1 ниже, `docs/qa/M5-REPORT.md`,
+`docs/qa/M5-BUGS.md`. Ручные проверки — за владельцем (`docs/manual-smoke.md`); итоговая оценка — `.director/EVALUATION.md`.
 
 ## Сделано
 - Планирование завершено, план заморожен (`.director/PLAN.md`).
@@ -400,3 +401,37 @@ M1 (код) завершён: все задачи T1.1–T1.8 приняты; ж
 - Карточка NetGuard в «Диагностике» при отсутствии активного снапшота показывает «нажмите Обновить» — мелкий UX-нитенс.
 - Portable Telegram для проверки лежит во временном каталоге `%LOCALAPPDATA%\Temp\perehod-diag\telegram-portable`
   (вход выполнен владельцем); `tg://` в реестре указывает на него — при удалении temp-каталога переназначить/установить Telegram Desktop.
+## M5.1 (0.2.1) — постоянные сбои автоподбора YouTube/Discord (2026-12-29, выполнено)
+
+### Что было
+- 28.12 после 14:32 UTC health-проба youtube периодически падала (timeout), а к 19:16 все 8 профилей получили
+  `bad_strategies` для youtube/discord. Подбор отвечал «DPI недоступно… нет доступных DPI-кандидатов» без попыток;
+  после перезагрузки 29.12 служба поднялась без стратегии (в истории не было `best_strategy`) — обход не работал.
+- Диагностика 29.12: сеть/winws2 исправны (ручной запуск general-simple-fake — YouTube 200). Полный подбор с чистой
+  историей: все 8 профилей fail; `general-fake-tls-auto` проходит YouTube (web+video ~36 Мбит/с) и Twitch, но падает на
+  `discord cdn`; `general-alt3` проходит Discord, Twitch и youtube web, но падает на `youtube video` (googlevideo Range).
+  Ни один штатный профиль не покрывал YouTube+Discord одновременно.
+
+### Что сделано
+- **Профиль `general-mixed`** (`assets/seed/profiles/general-mixed.json`, 9-й seed-профиль): правило `list-google.txt`
+  от `general-fake-tls-auto` (zero4+fake_default_tls+multidisorder — YouTube/Google/googlevideo) + общее правило от
+  `general-alt3` (fake_default_tls+hostfakesplit ya.ru — Discord и др.) + QUIC/Discord Voice/`discord.media`.
+- **Защита истории** (`crates/core/src/orchestrator.rs`): пометки «плохая» копятся в `pending_bad` и применяются только
+  при успешном выборе стратегии; при неуспехе/контрольной пробе/отмене `target_streaks` откатываются; если кандидатов
+  не осталось — `bad_strategies` целей автоматически сбрасываются (самолечение); health-откат по контрольным пробам
+  помечает стратегию плохой только если Direct-пробы проходят.
+- **Авто-старт** (`crates/daemon/src/app.rs`): `auto_start_on_boot()` — `best` из истории, иначе полный подбор (если
+  есть покрывающие профили); `PickRequest::SingleCandidate { fallback_full: true }` — провал best автоматически
+  запускает полный подбор (reapply после QUIC/custom sites — `fallback_full: false`).
+- Тесты: seed 9 профилей (common/daemon), core: `all_candidates_bad_is_self_healed_on_pick`, обновлены
+  `unknown_between_real_failures…`, `all_candidates_fail_uses_proxy_fallback…`, health-тесты; daemon:
+  `auto_start_on_boot_without_history_best_runs_full_pick`,
+  `auto_start_failed_best_falls_back_to_full_pick_and_failed_direct`. Гейты: **ALL CHECKS PASSED, 597 тестов**
+  (33 набора; было 595). Версия 0.2.1, zip `dist\perehod-0.2.1-win64.zip` (8 218 935 байт).
+- **Живая проверка 0.2.1** (установка из zip, хеш совпал): `seed: профилей 9`; полный подбор → `general-mixed` (0.927);
+  `ctl probe youtube` (web+video ~36 Мбит/с), `discord` (gateway/cdn/voice), `twitch` — OK; curl YouTube 200,
+  Discord gateway 200, cdn 403 (TLS ok). Симуляция отравленной истории (все 9 профилей bad для youtube/discord/twitch,
+  best=null, рестарт службы): лог «авто-старт: … полный подбор» → «bad_strategies целей сброшены» → выбран
+  `general-mixed` за 37.6 с, обход работает. Повторный старт с best=general-mixed — применение за ~10 с.
+- Документы обновлены: README, docs/{architecture,formats,testing,manual-smoke}.md, docs/qa/M5-{REPORT,BUGS}.md (§0.2.1);
+  релиз GitHub: `v0.2.1` с zip.

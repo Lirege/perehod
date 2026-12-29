@@ -507,7 +507,7 @@ CLI: `perehod.exe daemon --apply-feed <feed.json> [--data-dir ...]`, `--rollback
 `config.quic_policy` ∈ `fake` (по умолчанию) | `block_udp443`. При каждом запуске DPI-стратегии daemon применяет
 актуальную политику через `core::dpi::apply_quic_policy`: для `fake` профиль не меняется; для `block_udp443`
 UDP/443-фильтры (QUIC) заменяются шагом `drop` (`--lua-desync=drop`, payload `quic_initial`), TCP- и Discord
-Voice-фильтры не затрагиваются. Валидатор и golden-тесты покрывают оба варианта для всех 8 seed-профилей.
+Voice-фильтры не затрагиваются. Валидатор и golden-тесты покрывают оба варианта для всех 9 seed-профилей.
 Политика динамическая: `CoreDpiEngine` хранит `Arc<Mutex<QuicPolicy>>` (handle передаётся в `DaemonShared`),
 IPC `set_quic_policy` обновляет `config.quic_policy`, сохраняет `config.json`, пишет в лог
 «политика QUIC: <fake|block_udp443>» и при активной DPI-стратегии перезапускает её тем же механизмом

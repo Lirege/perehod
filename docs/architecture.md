@@ -354,7 +354,7 @@ Toolhelp32) и ищет `vgc.exe`, `vgtray.exe`, `faceitclient.exe`, `faceit.exe
 
 ## 10. Установка, запуск и автозапуск
 
-- `scripts/build-release.ps1` собирает `dist\perehod-0.2.0-win64.zip`: в `bin\` один `perehod.exe` (+ `install.cmd`/
+- `scripts/build-release.ps1` собирает `dist\perehod-0.2.1-win64.zip`: в `bin\` один `perehod.exe` (+ `install.cmd`/
   `uninstall.cmd`, `scripts\*.ps1`, seed, docs, README); бинари движков не входят.
 - `scripts/install.ps1` (M1; [M5] единый exe): создаёт каталоги с ACL, копирует `perehod.exe` в
   `C:\ProgramData\Perehod\bin` (Users — RX), удаляет legacy `perehod-daemon.exe`/`perehod-ui.exe`/
@@ -425,3 +425,26 @@ Toolhelp32) и ищет `vgc.exe`, `vgtray.exe`, `faceitclient.exe`, `faceit.exe
 - Антивирус/SmartScreen на WinDivert/PyInstaller → документация, запасные ассеты, позже подпись.
 - Секреты в чужих логах (`tg-ws-proxy` пишет secret в `proxy.log`) → отдельный ACL-каталог, redaction, не
   включать эти файлы в отчёты без очистки.
+
+## M5.1 (0.2.1) — устойчивость автоподбора DPI
+
+- **Профиль `general-mixed`** (`assets/seed/profiles/general-mixed.json`, девятый seed-профиль): правило
+  `list-google.txt` (443/tcp) взято от `general-fake-tls-auto` (zero4 + fake_default_tls +
+  multidisorder — проходит YouTube web/video и `googlevideo.com`), общее правило (80,443/tcp) — от
+  `general-alt3` (fake_default_tls + hostfakesplit по `ya.ru` — проходит Discord gateway/cdn и др.),
+  QUIC/Discord Voice/порты `discord.media` — как в `general-alt3`. Один профиль одновременно проходит
+  YouTube, Discord и Twitch.
+- **История стратегий не «травится» неудачными подборами** (`crates/core/src/orchestrator.rs`):
+  - пометки «плохая для сети» (`mark_strategy_bad`) накапливаются в `pending_bad` и применяются к
+    `state.network.history` только когда подбор нашёл и включил рабочую стратегию; при провале всех
+    кандидатов/контрольной пробы/отмене история и серии провалов (`target_streaks`) откатываются;
+  - если для целей не осталось ни одного кандидата (все профили помечены плохими), `bad_strategies`
+    целевых сервисов автоматически сбрасываются и подбор повторяется (самолечение);
+  - в health-цикле откат по контрольным пробам помечает активную стратегию плохой только если Direct
+    контрольные пробы проходят; при недоступном Direct (сбой сети) стратегия не штрафуется.
+- **Авто-старт службы** (`crates/daemon/src/app.rs`): `DaemonShared::auto_start_on_boot()` применяет
+  `best_strategy` из истории; если лучшей стратегии нет (или профили не покрывают цели) — запускает полный
+  подбор; если `best` не прошёл проверку (`PickRequest::SingleCandidate { fallback_full: true }`), после
+  освобождения слота задачи автоматически запускается полный подбор (`PickRequest::All`). Пере-применение
+  активной стратегии после `custom_sites.*`/`set_quic_policy` (`fallback_full: false`) полный подбор не
+  запускает.

@@ -10,7 +10,7 @@
 
 ## Установка из готовой сборки — в один клик
 
-1. Распакуйте архив `perehod-0.2.0-win64.zip` (или `perehod-<версия>-win64.zip`) в любую папку (например
+1. Распакуйте архив `perehod-0.2.1-win64.zip` (или `perehod-<версия>-win64.zip`) в любую папку (например
    `C:\Perehod`). В архиве в `bin\` лежит один исполняемый файл — `perehod.exe`.
 2. **Дважды кликните `install.cmd`** (или в уже открытой PowerShell выполните
    `powershell -ExecutionPolicy Bypass -File .\scripts\install.ps1`).
@@ -69,7 +69,7 @@ $perehod = "$env:ProgramData\Perehod\bin\perehod.exe"
 ```powershell
 cargo build --release
 powershell -ExecutionPolicy Bypass -File scripts\check.ps1
-powershell -ExecutionPolicy Bypass -File scripts\build-release.ps1   # dist\perehod-0.2.0-win64.zip
+powershell -ExecutionPolicy Bypass -File scripts\build-release.ps1   # dist\perehod-0.2.1-win64.zip
 ```
 
 `install.ps1` сам найдёт `target\release\perehod.exe` (или передайте `-BinDir <path>`).

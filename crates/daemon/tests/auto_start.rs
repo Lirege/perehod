@@ -406,7 +406,7 @@ fn auto_start_skips_without_best_wrong_mode_or_bad_strategy() {
 }
 
 #[test]
-fn auto_start_failed_best_leaves_failed_direct_without_full_pick() {
+fn auto_start_failed_best_falls_back_to_full_pick_and_failed_direct() {
     let harness = Harness::start(
         "fail",
         Mode::Auto,
@@ -419,20 +419,39 @@ fn auto_start_failed_best_leaves_failed_direct_without_full_pick() {
         .auto_apply_startup_best()
         .expect("автостарт должен попробовать best");
     assert!(pick.job_id.starts_with("job-"));
-    harness.wait_pick_done();
+    // После провала best автоматически запускается полный подбор остальных
+    // кандидатов (general уже пробовали, затем general-alt).
+    let deadline = Instant::now() + WAIT;
+    while (harness.starts().len() < 3 || harness.shared.is_pick_running())
+        && Instant::now() < deadline
+    {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(
+        !harness.shared.is_pick_running(),
+        "задача подбора не завершилась за {WAIT:?}"
+    );
 
     let state = harness.shared.op_get_state();
     let progress = state.pick.as_ref().expect("прогресс подбора");
     assert_eq!(progress.state, perehod_common::PickProgressState::Failed);
-    assert_eq!(progress.candidate_total, 1);
+    assert_ne!(
+        progress.job_id, pick.job_id,
+        "должен быть запущен новый подбор"
+    );
+    assert_eq!(progress.candidate_total, 2);
     assert_eq!(
         harness.starts(),
-        vec!["general".to_owned()],
-        "полный перебор кандидатов не должен запускаться"
+        vec![
+            "general".to_owned(),
+            "general".to_owned(),
+            "general-alt".to_owned()
+        ],
+        "после провала best должен запускаться полный перебор кандидатов"
     );
     assert!(
         matches!(runtime_of(&state, "youtube"), ServiceRuntime::Failed { .. }),
-        "провал best должен оставить Failed+Direct: {:?}",
+        "провал подбора должен оставить Failed+Direct: {:?}",
         runtime_of(&state, "youtube")
     );
     assert!(matches!(
@@ -443,9 +462,65 @@ fn auto_start_failed_best_leaves_failed_direct_without_full_pick() {
     let dpi = diag.engine_status.dpi.expect("статус dpi");
     assert!(!dpi.running);
     assert!(diag.netguard_snapshot_summary.is_none());
+    // Первый (single best) и fallback (полный) подборы снимают и восстанавливают
+    // снапшот NetGuard каждый раз, когда активной стратегии нет.
     let counts = harness.netguard.lock().unwrap_or_else(|p| p.into_inner());
-    assert_eq!(counts.captures, 1);
-    assert_eq!(counts.restores, 1);
+    assert_eq!(counts.captures, 2);
+    assert_eq!(counts.restores, 2);
     drop(counts);
+    harness.shared.shutdown();
+}
+
+#[test]
+fn auto_start_on_boot_without_history_best_runs_full_pick() {
+    // Нет истории best, но есть покрывающий профиль: при старте службы в auto
+    // запускается полный подбор, а не простой Direct.
+    let harness = Harness::start(
+        "boot-full",
+        Mode::Auto,
+        State::default(),
+        vec![load_profile("general-mixed")],
+        false,
+    );
+    let pick = harness
+        .shared
+        .auto_start_on_boot()
+        .expect("авто-старт без истории best должен запустить полный подбор");
+    assert!(pick.job_id.starts_with("job-"));
+    harness.wait_pick_done();
+    let state = harness.shared.op_get_state();
+    let progress = state.pick.as_ref().expect("прогресс подбора");
+    assert_eq!(progress.state, perehod_common::PickProgressState::Done);
+    assert_eq!(progress.candidate_id.as_deref(), Some("general-mixed"));
+    assert_eq!(
+        runtime_of(&state, "youtube"),
+        ServiceRuntime::Dpi {
+            strategy_id: "general-mixed".to_owned()
+        }
+    );
+    harness.shared.shutdown();
+
+    // В режиме Off/Dpi или без профилей авто-старт не запускается.
+    for (tag, mode) in [("boot-off", Mode::Off), ("boot-dpi", Mode::Dpi)] {
+        let harness = Harness::start(
+            tag,
+            mode,
+            State::default(),
+            vec![load_profile("general-mixed")],
+            false,
+        );
+        assert!(harness.shared.auto_start_on_boot().is_none());
+        assert!(!harness.shared.is_pick_running());
+        harness.shared.shutdown();
+    }
+    let harness = Harness::start(
+        "boot-noprofiles",
+        Mode::Auto,
+        State::default(),
+        Vec::new(),
+        false,
+    );
+    assert!(harness.shared.auto_start_on_boot().is_none());
+    assert!(!harness.shared.is_pick_running());
     harness.shared.shutdown();
 }

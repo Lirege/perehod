@@ -14,7 +14,7 @@
 - Детерминизм: время/сеть/процессы — через инъекцию (traits/функции), фиксированные фикстуры; никаких
   `sleep`-гонок в тестах (ожидания — с таймаутом и polling).
 - Каждая задача M1/M2/M3/M4/M5 несёт свои юнит-тесты и, где применимо, интеграционные с mock-движками.
-- Состояние гейта на 0.2.0 (M5): `ALL CHECKS PASSED`, **595 passed / 0 failed / 0 ignored** (33 строки
+- Состояние гейта на 0.2.1 (M5.1): `ALL CHECKS PASSED`, **597 passed / 0 failed / 0 ignored** (33 строки
   `test result: ok`); отчёт и баги живого прогона — `docs/qa/M5-REPORT.md`, `docs/qa/M5-BUGS.md`.
 
 ## 2. Тесты по кратам/модулям (что и как проверяем)
@@ -37,7 +37,7 @@
   каждое правило (raw_args, ipset, protected-домен во включающем списке, фильтр без hostlist кроме Discord Voice,
   инъекции `: @ % # " \n`, путь с `..`/абсолютный, неизвестный blob/type/opts, `repeats` 0/13, `seqovl` вне
   диапазона, `payload=all`, несовпадение `capture` с union).
-- **Компилятор winws2**: golden argv для всех 8 seed-профилей (полный массив аргументов; проверяются:
+- **Компилятор winws2**: golden argv для всех 9 seed-профилей (полный массив аргументов; проверяются:
   `--wf-tcp-out`/`--wf-udp-out`, порядок `--lua-init`, `--blob=zero4:0x00000000` для `general-fake-tls-auto*`,
   `--hostlist-exclude` с `protected-exclude.txt`, отсутствие `--ipset/--template/--import`, step-level `payload`
   в multi-phase профилях, `tls_mod` с `=` и запятыми, порядок desync, cwd=bin, длина argv ≤ 30000).
@@ -100,7 +100,7 @@
   идемпотентен; redaction `proxy.log` хвоста.
 
 ### `perehod` (единый `perehod.exe`, M5)
-- Диспетчер режимов: `--version`/`--help` (`perehod 0.2.0 (by Lirege)`), `ctl` и сокращения ctl
+- Диспетчер режимов: `--version`/`--help` (`perehod 0.2.1 (by Lirege)`), `ctl` и сокращения ctl
   (`status`, `mode`, `pick`, …), `daemon` (проброс аргументов, `--version`/`--help`, ошибка аргументов — код 2),
   `--tray --version` без открытия окна, `service`/`autostart` (usage/коды 2; `service status` — SCM без админа;
   `autostart status` — чтение реестра без изменений), legacy-диспетчер по `argv[0]`; перенаправленный
@@ -205,6 +205,7 @@
 | M5: управление службой из UI через UAC, «Остановить обход», тосты | Тест `shell_execute_error_mapping`, регрессия тостов `toast_is_painted_near_top_right_and_does_not_drift`; живой прогон restart/stop/start и mode off/auto |
 | M5: в отчёт не попадают секреты (`tg://proxy`, `secret`, `dd<hex>`, `incy://`, `proxy.log`) | Тесты redaction/`export_report` + живая проверка zip из 4 файлов (`M5-REPORT.md` §3.6) |
 | M5: QA-отчёт и баги | `docs/qa/M5-REPORT.md` (78 строк кейсов, P0 29/33), `docs/qa/M5-BUGS.md` (M5-BUG-01…09) |
+| M5.1 (0.2.1): `general-mixed`, самовосстановление истории, авто-старт полного подбора | `crates/common/tests/seed_files.rs` (9 профилей), `crates/daemon/src/runtime.rs` (9 профилей), `crates/core/tests/orchestrator.rs` (`all_candidates_bad_is_self_healed_on_pick`, `unknown_between_real_failures_does_not_increment_streak`, `all_candidates_fail_uses_proxy_fallback_when_available`, health-тесты), `crates/daemon/tests/auto_start.rs` (`auto_start_failed_best_falls_back_to_full_pick_and_failed_direct`, `auto_start_on_boot_without_history_best_runs_full_pick`); живой прогон 0.2.1: `general-mixed` выбран полным подбором (score 0.927), симуляция «все 9 профилей bad, best=null» → самолечение и восстановление за 37.6 с |
 
 ## 5. Фикстуры и организация
 

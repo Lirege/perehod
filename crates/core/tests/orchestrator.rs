@@ -858,7 +858,9 @@ fn all_candidates_fail_uses_proxy_fallback_when_available() {
             .unwrap_or(false),
         "один провальный подбор не помечает стратегию плохой"
     );
-    // Второй провал подряд → alpha помечается плохой (и снова proxy-фолбэк).
+    // Второй провал подряд при отсутствии рабочей альтернативы тоже не помечает
+    // alpha плохой: причина может быть в сети, а не в стратегии (защита от
+    // «отравления» истории серией сбоев).
     let outcome = orch.pick_and_enable_strategy(&targets(&["youtube"]), None, t0());
     assert_eq!(
         outcome,
@@ -866,8 +868,13 @@ fn all_candidates_fail_uses_proxy_fallback_when_available() {
             services: vec!["youtube".to_owned()]
         }
     );
-    let history = orch.history_for("youtube").expect("история youtube");
-    assert!(history.bad_strategies.contains(&"alpha".to_owned()));
+    assert!(
+        !orch
+            .history_for("youtube")
+            .map(|history| history.bad_strategies.contains(&"alpha".to_owned()))
+            .unwrap_or(false),
+        "неудачный подбор без рабочей альтернативы не должен помечать стратегию плохой"
+    );
 
     // В режиме «Только DPI» proxy-фолбэк запрещён → Failed + Direct.
     let mut config = config_auto();
@@ -907,6 +914,33 @@ fn pick_skips_bad_strategy_from_history() {
     let outcome = orch.pick_and_enable_strategy(&targets(&["youtube"]), None, t0());
     assert!(matches!(outcome, PickOutcome::Dpi { ref strategy_id, .. } if strategy_id == "beta"));
     assert_eq!(starts(&orch), vec!["beta".to_owned(), "beta".to_owned()]);
+}
+
+#[test]
+fn all_candidates_bad_is_self_healed_on_pick() {
+    let mut state = State::default();
+    state.network.fingerprint = "net-a".to_owned();
+    state.network.history.insert(
+        "youtube".to_owned(),
+        ServiceHistory {
+            best_strategy: None,
+            bad_strategies: vec!["alpha".to_owned(), "beta".to_owned()],
+        },
+    );
+    let mut orch = setup_with(
+        vec![profile("alpha"), profile("beta")],
+        false,
+        config_auto(),
+        state,
+    );
+    assert!(orch.eligible_candidates(&targets(&["youtube"])).is_empty());
+    // Если плохими помечены все кандидаты, подбор сбрасывает историю bad и пробует снова.
+    let outcome = orch.pick_and_enable_strategy(&targets(&["youtube"]), None, t0());
+    assert!(matches!(outcome, PickOutcome::Dpi { .. }));
+    let history = orch.history_for("youtube").expect("история youtube");
+    assert!(!history.bad_strategies.contains(&"alpha".to_owned()));
+    assert!(!history.bad_strategies.contains(&"beta".to_owned()));
+    assert!(history.best_strategy.is_some());
 }
 
 #[test]
@@ -1171,17 +1205,20 @@ fn unknown_target_does_not_make_candidate_pass_but_next_candidate_works() {
 
 #[test]
 fn unknown_between_real_failures_does_not_increment_streak() {
-    let mut orch = setup(vec![profile("alpha")], false);
+    let mut orch = setup(vec![profile("alpha"), profile("beta")], false);
     orch.probe_executor_mut().enqueue(
         "alpha",
         "youtube",
         "web",
         [timeout(), ProbeResult::Unknown, timeout()],
     );
-    // 1-й реальный Fail: streak=1, ещё не bad.
+    let candidates = vec!["alpha".to_owned(), "beta".to_owned()];
+    // Пометки «плохая» фиксируются в истории только когда подбор выбрал рабочую
+    // стратегию (beta проходит, alpha — нет).
+    // 1-й реальный Fail alpha: streak=1, ещё не bad.
     assert!(matches!(
-        orch.pick_and_enable_strategy(&targets(&["youtube"]), None, t0()),
-        PickOutcome::Failed { .. }
+        orch.pick_and_enable_strategy(&targets(&["youtube"]), Some(&candidates), t0()),
+        PickOutcome::Dpi { .. }
     ));
     assert!(!orch
         .history_for("youtube")
@@ -1189,22 +1226,21 @@ fn unknown_between_real_failures_does_not_increment_streak() {
         .unwrap_or(false));
     // Unknown: streak не увеличивается и не сбрасывается.
     assert!(matches!(
-        orch.pick_and_enable_strategy(&targets(&["youtube"]), None, t0()),
-        PickOutcome::Failed { .. }
+        orch.pick_and_enable_strategy(&targets(&["youtube"]), Some(&candidates), t0()),
+        PickOutcome::Dpi { .. }
     ));
     assert!(!orch
         .history_for("youtube")
         .map(|history| history.bad_strategies.contains(&"alpha".to_owned()))
         .unwrap_or(false));
-    // 2-й реальный Fail подряд (с учётом 1-го) → bad.
+    // 2-й реальный Fail подряд (с учётом 1-го) → bad при успешном выборе beta.
     assert!(matches!(
-        orch.pick_and_enable_strategy(&targets(&["youtube"]), None, t0()),
-        PickOutcome::Failed { .. }
+        orch.pick_and_enable_strategy(&targets(&["youtube"]), Some(&candidates), t0()),
+        PickOutcome::Dpi { .. }
     ));
-    assert!(orch
-        .history_for("youtube")
-        .map(|history| history.bad_strategies.contains(&"alpha".to_owned()))
-        .unwrap_or(false));
+    let history = orch.history_for("youtube").expect("история youtube");
+    assert!(history.bad_strategies.contains(&"alpha".to_owned()));
+    assert_eq!(history.best_strategy.as_deref(), Some("beta"));
 }
 
 #[test]
@@ -1632,9 +1668,9 @@ fn health_two_target_failures_without_more_candidates_falls_back() {
     // Без подписки → Failed + Direct.
     let mut orch = setup(vec![profile("alpha")], false);
     activate_alpha(&mut orch, &["youtube"]);
+    orch.probe_executor_mut()
+        .enqueue_fail("alpha", "youtube", "web", 50, ProbeClass::Timeout);
     for tick in [45_u64, 90] {
-        orch.probe_executor_mut()
-            .enqueue_fail("alpha", "youtube", "web", 2, ProbeClass::Timeout);
         assert!(matches!(
             orch.health_tick(after(tick)),
             HealthTickResult::Unhealthy { .. }
@@ -1646,7 +1682,10 @@ fn health_two_target_failures_without_more_candidates_falls_back() {
         runtime(&orch, "youtube"),
         ServiceRuntime::Failed { .. }
     ));
-    assert!(orch
+    // Единственный кандидат помечен плохим после двух провалов, но health-переподбор
+    // сбрасывает bad_strategies (самолечение), повторно проверяет alpha и, раз он
+    // снова не прошёл, оставляет Failed + Direct без «отравления» истории.
+    assert!(!orch
         .history_for("youtube")
         .map(|history| history.bad_strategies.contains(&"alpha".to_owned()))
         .unwrap_or(false));
@@ -1654,9 +1693,9 @@ fn health_two_target_failures_without_more_candidates_falls_back() {
     // С подпиской → proxy-фолбэк.
     let mut orch = setup(vec![profile("alpha")], true);
     activate_alpha(&mut orch, &["youtube"]);
+    orch.probe_executor_mut()
+        .enqueue_fail("alpha", "youtube", "web", 50, ProbeClass::Timeout);
     for tick in [45_u64, 90] {
-        orch.probe_executor_mut()
-            .enqueue_fail("alpha", "youtube", "web", 2, ProbeClass::Timeout);
         assert!(matches!(
             orch.health_tick(after(tick)),
             HealthTickResult::Unhealthy { .. }
@@ -1825,9 +1864,9 @@ fn health_repick_cooldown_blocks_repeated_repicks_and_allows_after_expiry() {
 fn health_failed_repick_retries_after_cooldown() {
     let mut orch = setup(vec![profile("alpha")], false);
     activate_alpha(&mut orch, &["youtube"]);
+    orch.probe_executor_mut()
+        .enqueue_fail("alpha", "youtube", "web", 50, ProbeClass::Timeout);
     for tick in [45_u64, 90] {
-        orch.probe_executor_mut()
-            .enqueue_fail("alpha", "youtube", "web", 2, ProbeClass::Timeout);
         assert_eq!(
             orch.health_tick(after(tick)),
             HealthTickResult::Unhealthy {

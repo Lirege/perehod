@@ -640,6 +640,10 @@ enum PickRequest {
     SingleCandidate {
         targets: Vec<String>,
         candidate_id: String,
+        /// При неудаче кандидата автоматически запустить полный подбор
+        /// (авто-старт службы: устаревшая «лучшая» стратегия не должна оставлять
+        /// систему без обхода до ручного вмешательства).
+        fallback_full: bool,
     },
 }
 
@@ -1093,6 +1097,7 @@ where
         match self.launch_pick_job(PickRequest::SingleCandidate {
             targets: Vec::new(),
             candidate_id: candidate_id.clone(),
+            fallback_full: false,
         }) {
             Ok(result) => tracing::info!(
                 "DPI: запущено фоновое применение стратегии «{candidate_id}» после {reason} (job {})",
@@ -1142,8 +1147,10 @@ where
     /// [`Orchestrator::startup_best_candidate`]): для целевых сервисов в истории
     /// текущей сети есть валидный `best_strategy` из seed, не помеченный плохим.
     /// Запускает фоновый подбор только этого кандидата через тот же механизм
-    /// `pick_job`/прогресса/отмены, что и `op_pick_strategy`; полный перебор не
-    /// запускается. Возвращает `None`, если кандидата нет или задача уже идёт.
+    /// `pick_job`/прогресса/отмены, что и `op_pick_strategy`; если кандидат не
+    /// прошёл проверку, автоматически запускается полный подбор (см.
+    /// [`PickRequest::SingleCandidate`]). Возвращает `None`, если кандидата нет
+    /// или задача уже идёт.
     pub fn auto_apply_startup_best(self: &Arc<Self>) -> Option<PickStrategyResult> {
         let candidate = {
             let core = lock_unpoisoned(&self.core);
@@ -1153,11 +1160,44 @@ where
         match self.launch_pick_job(PickRequest::SingleCandidate {
             targets: Vec::new(),
             candidate_id: candidate,
+            fallback_full: true,
         }) {
             Ok(result) => Some(result),
             Err(error) => {
                 tracing::warn!(
                     "авто-применение стратегии при старте не запущено: {}",
+                    redact_text(&error.message)
+                );
+                None
+            }
+        }
+    }
+
+    /// Авто-старт при запуске службы: применяет `best_strategy` из истории; если
+    /// её нет — запускает полный подбор (режим `auto`, ядро `Active`, есть
+    /// покрывающие профили). Неудачный `best` автоматически переходит к полному
+    /// подбору через [`PickRequest::SingleCandidate`].
+    pub fn auto_start_on_boot(self: &Arc<Self>) -> Option<PickStrategyResult> {
+        if let Some(pick) = self.auto_apply_startup_best() {
+            return Some(pick);
+        }
+        let can_full_pick = {
+            let core = lock_unpoisoned(&self.core);
+            core.orchestrator.mode() == Mode::Auto
+                && matches!(core.orchestrator.core_state(), CoreState::Active)
+                && core.orchestrator.has_covering_candidates(&[])
+        };
+        if !can_full_pick || lock_unpoisoned(&self.pick_job).is_some() {
+            return None;
+        }
+        tracing::info!("авто-старт: лучшей стратегии в истории нет — запускаю полный подбор");
+        match self.launch_pick_job(PickRequest::All {
+            targets: Vec::new(),
+        }) {
+            Ok(result) => Some(result),
+            Err(error) => {
+                tracing::warn!(
+                    "авто-старт: полный подбор не запущен: {}",
                     redact_text(&error.message)
                 );
                 None
@@ -1231,6 +1271,7 @@ where
                             PickRequest::SingleCandidate {
                                 targets,
                                 candidate_id,
+                                ..
                             } => core.orchestrator.apply_candidate_with_progress(
                                 targets,
                                 candidate_id,
@@ -1243,6 +1284,18 @@ where
                     shared.finish_mutation(&mut core, SystemTime::now(), PersistFlags::STATE);
                     outcome
                 }));
+                // Авто-старт: если «лучшая» стратегия из истории не прошла проверку,
+                // после освобождения слота задачи запускаем полный подбор.
+                let fallback_full = matches!(
+                    (&request, &outcome),
+                    (
+                        PickRequest::SingleCandidate {
+                            fallback_full: true,
+                            ..
+                        },
+                        Ok(PickOutcome::Failed { .. })
+                    )
+                );
                 match outcome {
                     Ok(outcome) => {
                         let summary = describe_pick_outcome(&outcome);
@@ -1266,6 +1319,24 @@ where
                 }
                 shared.pick_cancel.store(false, Ordering::SeqCst);
                 *lock_unpoisoned(&shared.pick_job) = None;
+                if fallback_full {
+                    tracing::info!(
+                        "авто-старт: лучшая стратегия из истории не прошла проверку — запускаю полный подбор"
+                    );
+                    match shared.launch_pick_job(PickRequest::All {
+                        targets: Vec::new(),
+                    }) {
+                        Ok(result) => {
+                            tracing::info!("авто-старт: запущен полный подбор ({})", result.job_id);
+                        }
+                        Err(error) => {
+                            tracing::warn!(
+                                "авто-старт: полный подбор не запущен: {}",
+                                redact_text(&error.message)
+                            );
+                        }
+                    }
+                }
             });
         if let Err(error) = spawn_result {
             *lock_unpoisoned(&self.pick_job) = None;
@@ -2351,10 +2422,11 @@ pub fn run_daemon(
     let mut pipe_server = Some(pipe_server);
 
     // Авто-режим: если в истории текущей сети есть рабочий best_strategy, применяем
-    // только его в фоновом потоке (прогресс/отмена как у ручного pick); иначе Direct.
-    if let Some(pick) = shared.auto_apply_startup_best() {
+    // только его в фоновом потоке (при неудаче — автоматический полный подбор);
+    // если best нет — запускаем полный подбор, чтобы обход поднялся без команд.
+    if let Some(pick) = shared.auto_start_on_boot() {
         tracing::info!(
-            "авто-старт: запущен фоновый подбор лучшей стратегии из истории ({})",
+            "авто-старт: запущен фоновый подбор стратегии ({})",
             pick.job_id
         );
     }

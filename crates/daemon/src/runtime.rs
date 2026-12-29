@@ -654,6 +654,7 @@ mod tests {
                 "general-alt3",
                 "general-fake-tls-auto",
                 "general-fake-tls-auto-alt",
+                "general-mixed",
                 "general-simple-fake",
                 "general-simple-fake-alt",
             ]
@@ -675,7 +676,7 @@ mod tests {
         .unwrap();
         fs::write(paths.seed_profiles_dir().join("garbage.json"), b"{oops").unwrap();
         let seed = load_seed(&paths, &Config::default());
-        assert_eq!(seed.profiles.len(), 8);
+        assert_eq!(seed.profiles.len(), 9);
         assert!(seed.profiles.iter().all(|p| p.id != "broken"));
     }
 

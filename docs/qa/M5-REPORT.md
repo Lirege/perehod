@@ -398,3 +398,48 @@ ALL CHECKS PASSED
    при раннем старте службы, `config.telegram.enabled=false`, пауза, «Повторить подключение» вживую не
    нажимались (покрыты unit/integration-тестами). В `export_report` в `daemon.log` остаётся текстовая
    строка пути к `proxy.log` (без секрета).
+
+## 9. M5.1 (0.2.1) — дополнительный прогон 29.12.2026 (устойчивость автоподбора)
+
+**Проблема (28.12, после релиза 0.2.0):** на сети владельца с 14:32 UTC health-проба `youtube` начала
+периодически падать (timeout), а автоматические/ручные подборы — завершаться ошибкой. К 19:16 UTC все 8
+профилей были помечены `bad_strategies` для youtube/discord, после чего подбор отвечал
+`DPI недоступно (youtube, discord, twitch): нет доступных DPI-кандидатов` без попыток. 29.12 после
+перезагрузки служба поднялась без активной стратегии (в истории не было `best_strategy`), YouTube/Discord
+работали напрямую (недоступны).
+
+**Диагностика 29.12 (до исправления):**
+- Сеть и движок исправны: при ручном запуске winws2 с правилами `general-simple-fake` YouTube web/watch/
+  InnerTube player и Discord API отвечали 200.
+- Полный подбор с чистой историей: все 8 профилей не проходили проверку (scores 0.116–0.750).
+  `general-fake-tls-auto` проходил YouTube (web 661 мс, video 35.8 Мбит/с) и Twitch, но падал на
+  `discord cdn` (`cdn.discordapp.com`, timeout 4000 мс); `general-alt3` проходил Discord (gateway/cdn/voice),
+  Twitch и `youtube web`, но падал на `youtube video` (timeout 15000 мс: Range-запрос к `googlevideo.com`
+  не проходил). Ни один штатный профиль не покрывал YouTube и Discord одновременно.
+
+**Исправления 0.2.1 (M5-BUG-10…12, см. `M5-BUGS.md` §3):**
+1. Новый профиль `general-mixed` (правило `list-google.txt` от `general-fake-tls-auto` + общее правило от
+   `general-alt3` + QUIC/Discord Voice/`discord.media`).
+2. Защита истории от «отравления»: пометки «плохая» фиксируются только при успешном подборе, авто-сброс
+   `bad_strategies` при отсутствии кандидатов, health не штрафует стратегию при недоступном Direct.
+3. Авто-старт: при отсутствии `best` в истории или его провале автоматически запускается полный подбор.
+
+**Живая проверка 0.2.1 (установка из `perehod-0.2.1-win64.zip`):**
+- `perehod.exe --version` → `perehod 0.2.1 (by Lirege)`; в логе `seed: сервисов 19, профилей 9`; хеш
+  установленного exe совпал с release; служба Running, автозапуск включён.
+- Полный подбор: `general-mixed` выбран (score 0.927); `ctl probe youtube` — OK (web 606–666 мс, video
+  ~36 Мбит/с), `ctl probe discord` — OK (gateway/cdn/voice), `ctl probe twitch` — OK; `curl` YouTube 200,
+  `discord.com/api/v9/gateway` 200, `cdn.discordapp.com` 403 (TLS прошёл).
+- Симуляция «отравленной» истории (все 9 профилей в `bad_strategies` для youtube/discord/twitch,
+  `best_strategy=null`, перезапуск службы): в логе `авто-старт: лучшей стратегии в истории нет — запускаю
+  полный подбор` → `не осталось доступных кандидатов — bad_strategies целей сброшены` → перебор (7 неудачных
+  кандидатов) → `general-mixed` выбран (score 0.927) за 37.6 с; после этого DPI активен, пробы и `curl` — OK.
+- Повторный старт с `best_strategy=general-mixed`: авто-применение только этого кандидата за ~10 с.
+
+**Гейты:** `scripts\check.ps1` → `ALL CHECKS PASSED`, **597 passed, 0 failed, 0 ignored** (33 набора; +2 теста
+к 0.2.0: `all_candidates_bad_is_self_healed_on_pick`, `auto_start_on_boot_without_history_best_runs_full_pick`,
+обновлены тесты истории/health/auto-start). Артефакт: `dist\perehod-0.2.1-win64.zip` (8 218 935 байт).
+
+**Остаётся:** при смене блокировок на стороне провайдера может понадобиться новый профиль/обновление seed
+(теперь подбор не «застревает» навсегда: история сама сбрасывается, а полный подбор запускается автоматически);
+VPN-фолбэк по подписке INCY (нет ключа) и ручные проверки владельца — по `manual-smoke.md`.

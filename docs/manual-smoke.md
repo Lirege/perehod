@@ -299,3 +299,24 @@ powershell -ExecutionPolicy Bypass -File scripts\install.ps1 -NoElevate
 - Для каждой сети/пункта: дата, ISP, результат (OK/FAIL/«DPI не помог»), выбранная
   стратегия, время реакции на kill/стоп.
 - Никаких ключей, ссылок подписки, `tg://`-ссылок, HWID и токенов.
+
+## 7.1. M5.1 (0.2.1): устойчивость автоподбора YouTube/Discord (29.12.2026)
+
+Проверено на установленной 0.2.1 (`dist\perehod-0.2.1-win64.zip`, Windows 11, сеть владельца с блокировкой
+YouTube/Discord/Telegram):
+
+1. `perehod.exe --version` → `perehod 0.2.1 (by Lirege)`; в `daemon.log` при старте службы —
+   `seed: сервисов 19, профилей 9`.
+2. Полный подбор (`perehod.exe ctl pick` или кнопка «Подобрать и включить»): выбирается `general-mixed`
+   (score ~0.92–0.93); `ctl probe youtube|discord|twitch` → `OK` (включая `youtube video` ~35 Мбит/с,
+   `discord gateway/cdn/voice`), `curl` YouTube — 200, `https://discord.com/api/v9/gateway` — 200,
+   `https://cdn.discordapp.com/` — 403 (TLS прошёл, ожидаемо).
+3. Симуляция «отравленной» истории: остановить службу, в `C:\ProgramData\Perehod\state.json` прописать всем
+   9 профилям `bad_strategies` для youtube/discord/twitch и `best_strategy: null`, запустить службу. Ожидаемо:
+   в логе `авто-старт: лучшей стратегии в истории нет — запускаю полный подбор`, затем
+   `не осталось доступных кандидатов — bad_strategies целей сброшены`, перебор кандидатов и выбор
+   `general-mixed` (~38 с); после этого `ctl status` → `DPI (general-mixed)` у youtube/discord/twitch.
+4. Повторный запуск службы с `best_strategy=general-mixed` в истории: авто-применение только этого кандидата
+   (~10 с), без полного перебора.
+5. Если `best_strategy` перестала проходить (устарела/сменилась сеть) — после провала автоматически
+   запускается полный подбор; при недоступном интернете контрольные пробы прерывают подбор без штрафов истории.

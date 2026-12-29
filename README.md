@@ -3,7 +3,7 @@
 Нативное Windows-приложение (Rust) для обхода DPI и VPN-фолбэка с гарантией **fail-open**: при любом сбое
 обхода обычный интернет продолжает работать напрямую.
 
-**by Lirege** · версия 0.2.0 · Windows 10/11 x64
+**by Lirege** · версия 0.2.1 · Windows 10/11 x64
 
 Один исполняемый файл **`perehod.exe`** (GUI-subsystem, без прав администратора для UI/CLI): без аргументов —
 окно, `--tray` — скрытый старт в трей (автозапуск), `--service` — режим службы Windows для SCM, `daemon …` —
@@ -38,10 +38,15 @@
   (`status|on|off`) и `perehod.exe service` (`status|start|stop|restart`).
 - **M3**: каталог сервисов, QUIC-политика (`fake`/`block_udp443`), автопауза при античитах (vgc/FACEIT/ESEA),
   подписанный Ed25519 feed с A/B-слотами и откатом, установщик/деинсталлятор.
-- **M5 (0.2.0)**: единый `perehod.exe`, автозапуск в трей по умолчанию, темы Dark/Light/System, «Мои сайты и
+- **M5 (0.2.1)**: единый `perehod.exe`, автозапуск в трей по умолчанию, темы Dark/Light/System, «Мои сайты и
   приложения», рабочие QUIC-радио и тумблер автозапуска, Telegram «по-настоящему» (клиентская статистика,
   автозапуск, ретраи), управление службой из UI через UAC, отчёт QA `docs/qa/M5-REPORT.md` и
   `docs/qa/M5-BUGS.md`.
+- **0.2.1 (устойчивость автоподбора)**: добавлен девятый профиль `general-mixed` (правила Google/YouTube от
+  `general-fake-tls-auto` + общий список от `general-alt3` — одновременно проходят YouTube, Discord и Twitch);
+  неудачный подбор больше не «травит» историю (пометки «плохая» фиксируются только когда найден рабочий
+  кандидат, `bad_strategies` сам сбрасывается, если кандидатов не осталось); при старте службы без лучшей
+  стратегии (или при её провале) автоматически запускается полный подбор.
 
 > Подробности: `docs/architecture.md`, `docs/formats.md`, `docs/testing.md`, `docs/THIRD_PARTY.md`,
 > `docs/manual-smoke.md`, `docs/INSTALL.md`. План и память Директора — `.director/`.
@@ -66,7 +71,7 @@ powershell -ExecutionPolicy Bypass -File scripts\check.ps1   # fmt + clippy -D w
 процессы, запись автозапуска и `bin\perehod.exe`; данные — по `-RemoveData`). Подробнее — `docs/INSTALL.md`.
 Из PowerShell: `powershell -ExecutionPolicy Bypass -File scripts\install.ps1`.
 
-Архив релиза — `dist\perehod-0.2.0-win64.zip` (в `bin\` только `perehod.exe`). Движки скачиваются по pinned URL
+Архив релиза — `dist\perehod-0.2.1-win64.zip` (в `bin\` только `perehod.exe`). Движки скачиваются по pinned URL
 с проверкой SHA-256 из `assets/seed/engines.json`: `zapret 2.0.0`, `sing-box 1.14.11`, `wintun 0.14.1`,
 `tg-ws-proxy 1.12.0` (MIT/BSD/GPL — см. `docs/THIRD_PARTY.md`). Бинари в git не коммитятся.
 
@@ -88,14 +93,16 @@ docs             архитектура, форматы, тестировани�
 
 ## Статус
 
-M0–M4 реализованы; **M5 (версия 0.2.0)** — единый `perehod.exe` (UI/`--tray`/`--service`/`daemon`/`ctl`/`service`/
+M0–M4 реализованы; **M5 (версия 0.2.1)** — единый `perehod.exe` (UI/`--tray`/`--service`/`daemon`/`ctl`/`service`/
 `autostart`) и один exe в архиве/установке, автозапуск в трей по умолчанию, темы Тёмная/Светлая/Системная
 (`ui-settings.json`), рабочий тумблер автозапуска, «Мои сайты и приложения» (`custom-sites.json`, sync-блок в
 `list-general-user.txt`, фоновое пере-применение активной стратегии), рабочие QUIC-радио (`set_quic_policy`),
 Telegram-мост по умолчанию включён с `pool_size=0`, автоподбором после входа пользователя, клиентской
 статистикой `client_stats`/`client_seen` в `get_state`, копированием/открытием ссылки через `ShellExecuteW` с
 проверкой обработчика `tg://`, управление службой из UI через UAC, подтверждения опасных действий, тосты с
-автоскрытием, обновлённые установщик/деинсталлятор. Гейты: `scripts\check.ps1` → `ALL CHECKS PASSED`
-(595 тестов, 0 failed). Живые проверки M5 и найденные/исправленные баги — `docs/qa/M5-REPORT.md`,
-`docs/qa/M5-BUGS.md`. Ручные проверки (Telegram Desktop, VPN с ключом INCY, другие сети, перезагрузка) — по
-`docs/manual-smoke.md`.
+автоскрытием, обновлённые установщик/деинсталлятор. В 0.2.1: профиль `general-mixed` для совместной работы
+YouTube/Discord/Twitch, самовосстановление истории стратегий (`bad_strategies` не отравляются серией сбоев сети)
+и автоматический полный подбор при старте службы без истории/с провалившимся `best`. Гейты: `scripts\check.ps1`
+→ `ALL CHECKS PASSED` (597 тестов, 0 failed). Живые проверки M5 и найденные/исправленные баги —
+`docs/qa/M5-REPORT.md`, `docs/qa/M5-BUGS.md` (включая раздел 0.2.1). Ручные проверки (Telegram Desktop, VPN с
+ключом INCY, другие сети, перезагрузка) — по `docs/manual-smoke.md`.

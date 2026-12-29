@@ -19,7 +19,7 @@ fn profiles_dir() -> PathBuf {
 }
 
 #[test]
-fn all_eight_seed_profiles_deserialize_without_loss() {
+fn all_nine_seed_profiles_deserialize_without_loss() {
     let dir = profiles_dir();
     let mut files: Vec<PathBuf> = fs::read_dir(&dir)
         .expect("каталог seed-профилей должен существовать")
@@ -27,7 +27,7 @@ fn all_eight_seed_profiles_deserialize_without_loss() {
         .filter(|path| path.extension().and_then(|ext| ext.to_str()) == Some("json"))
         .collect();
     files.sort();
-    assert_eq!(files.len(), 8, "ожидается 8 seed-профилей: {files:?}");
+    assert_eq!(files.len(), 9, "ожидается 9 seed-профилей: {files:?}");
 
     let expected_ids = [
         "general",
@@ -36,6 +36,7 @@ fn all_eight_seed_profiles_deserialize_without_loss() {
         "general-alt3",
         "general-fake-tls-auto",
         "general-fake-tls-auto-alt",
+        "general-mixed",
         "general-simple-fake",
         "general-simple-fake-alt",
     ];

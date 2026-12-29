@@ -916,7 +916,13 @@ where
             };
         }
         let candidates = match candidate_ids {
-            None => self.eligible_candidates_for(&targets),
+            None => {
+                let mut fresh = self.eligible_candidates_for(&targets);
+                if fresh.is_empty() && self.reset_target_bad_strategies_if_all_blocked(&targets) {
+                    fresh = self.eligible_candidates_for(&targets);
+                }
+                fresh
+            }
             Some(list) => {
                 let mut result = Vec::new();
                 for id in list {
@@ -964,6 +970,47 @@ where
             allow_proxy_fallback,
             progress,
         )
+    }
+
+    /// Сбрасывает `bad_strategies` целевых сервисов, если все покрывающие их профили
+    /// оказались помечены плохими (например, после серии сбоев сети). Возвращает
+    /// `true`, если история была изменена.
+    fn reset_target_bad_strategies_if_all_blocked(&mut self, targets: &[String]) -> bool {
+        let any_covering = self
+            .profiles
+            .iter()
+            .any(|profile| strategy_covers_all(profile, targets));
+        if !any_covering {
+            return false;
+        }
+        let mut cleared = false;
+        for target in targets {
+            if let Some(entry) = self.state.network.history.get_mut(target) {
+                if !entry.bad_strategies.is_empty() {
+                    entry.bad_strategies.clear();
+                    cleared = true;
+                }
+            }
+        }
+        if cleared {
+            self.target_streaks.clear();
+            self.log(
+                LogLevel::Warn,
+                "автоподбор: не осталось доступных кандидатов — bad_strategies целей сброшены",
+            );
+        }
+        cleared
+    }
+
+    /// Есть ли в seed профили, покрывающие целевые сервисы (без учёта истории bad).
+    pub fn has_covering_candidates(&self, target_services: &[String]) -> bool {
+        let targets = self.resolve_targets(target_services);
+        if targets.is_empty() {
+            return false;
+        }
+        self.profiles
+            .iter()
+            .any(|profile| strategy_covers_all(profile, &targets))
     }
 
     /// Помечает стратегию «плохой для этой сети» для сервиса (обновляет историю).
@@ -1635,6 +1682,36 @@ where
         allow_proxy_fallback: bool,
         progress: &mut dyn FnMut(PickProgressUpdate),
     ) -> PickOutcome {
+        let streaks_before = self.target_streaks.clone();
+        let outcome = self.run_pick_inner(
+            targets,
+            candidates,
+            now,
+            action_label,
+            cancel,
+            allow_proxy_fallback,
+            progress,
+        );
+        if !matches!(outcome, PickOutcome::Dpi { .. }) {
+            // Неудачный подбор (сбой сети, контрольная проба, отмена) не должен
+            // отравлять историю: пометки «плохая» применяются только при успешном
+            // выборе стратегии, а серии провалов откатываются.
+            self.target_streaks = streaks_before;
+        }
+        outcome
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn run_pick_inner(
+        &mut self,
+        targets: &[String],
+        candidates: &[String],
+        now: SystemTime,
+        action_label: &str,
+        cancel: &AtomicBool,
+        allow_proxy_fallback: bool,
+        progress: &mut dyn FnMut(PickProgressUpdate),
+    ) -> PickOutcome {
         let runs_total = SCORING_RUNS as u8;
         let candidate_total = candidates.len();
         progress(PickProgressUpdate::running(
@@ -1714,6 +1791,9 @@ where
             .collect();
 
         let mut evaluated: Vec<(String, CandidateVerdict)> = Vec::new();
+        // Кандидаты, набравшие порог провалов в этом подборе. В историю они попадут
+        // только если подбор найдёт рабочую стратегию (см. commit ниже).
+        let mut pending_bad: Vec<(String, String)> = Vec::new();
         for (candidate_offset, candidate_id) in candidates.iter().enumerate() {
             let candidate_index = candidate_offset + 1;
             if cancel.load(Ordering::SeqCst) {
@@ -1889,8 +1969,12 @@ where
                         let streak = self.target_streaks.entry(key).or_insert(0);
                         *streak = streak.saturating_add(1);
                         let streak_value = *streak;
-                        if is_bad_for_network(streak_value) {
-                            self.mark_strategy_bad(service_id, candidate_id);
+                        if is_bad_for_network(streak_value)
+                            && !pending_bad.iter().any(|(service, strategy)| {
+                                service == service_id && strategy == candidate_id
+                            })
+                        {
+                            pending_bad.push((service_id.clone(), candidate_id.clone()));
                         }
                     }
                 }
@@ -2017,6 +2101,11 @@ where
                 continue;
             }
             let committed_id = candidate_id.clone();
+            // Подбор нашёл рабочую стратегию — фиксируем накопленные пометки «плохая»
+            // для остальных кандидатов (при неудачном подборе они отбрасываются).
+            for (service_id, strategy_id) in &pending_bad {
+                self.mark_strategy_bad(service_id, strategy_id);
+            }
             self.active_strategy = Some(committed_id.clone());
             for target in targets {
                 self.set_runtime(
@@ -2651,9 +2740,6 @@ where
                     "health: {CONTROL_FAILURE_THRESHOLD} провала контроля подряд — откат стратегии «{active_id}» и проверка Direct"
                 ),
             );
-            for target in &targets {
-                self.mark_strategy_bad(target, &active_id);
-            }
             if let Err(error) = self.stop_engine_clean() {
                 self.log(
                     LogLevel::Error,
@@ -2671,6 +2757,12 @@ where
             );
             let (direct_ok, direct_class) = self.check_direct_controls();
             if direct_ok {
+                // Напрямую интернет работает — значит проблема в стратегии: помечаем
+                // её плохой для переподбора. Если же недоступен и Direct, это сбой
+                // сети, и стратегию штрафовать нельзя.
+                for target in &targets {
+                    self.mark_strategy_bad(target, &active_id);
+                }
                 self.restore_netguard_if_active();
                 self.health.healthy = false;
                 self.health.last_failure = Some(class);
