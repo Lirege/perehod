@@ -73,9 +73,9 @@
 | T6.0.7 | Очередь reapply + Custom Sites 2.0 (update/import/export, UI после T6.0.1) | — | Todo | |
 | T6.0.8 | Feed v2: Ed25519 ключи, профильные паки (фундамент) | — | Готово | `6de6c3e`: реальный Ed25519-ключ (приватный seed — `%LOCALAPPDATA%\Perehod\keys\feed-ed25519.seed`), `--feed-keygen/--sign-feed/--apply-profile-pack/--rollback-profile-pack`, `FeedPayload` v2 + `ProfilePackStore` A/B, `load_seed` мержит активный пак |
 | T6.0.9 | QA и релиз 0.3.0 | T6.0.1–T6.0.8 | Todo | |
-| S1 | Спайк: IPv6-обход winws2 | — | Todo | после Wave 1 |
+| S1 | Спайк: IPv6-обход winws2 | — | Готово | Go с ограничениями: в сети владельца IPv6 не работает; `--filter-l3=ipv6` ок, `--wf-l3` no-op; `docs/research/m6-spikes-ipv6-applist.md` |
 | S2 | Спайк: Cloudflare WARP (usque/WG) в сети владельца | — | Готово | Go с ограничениями: usque v5.0.0 socks QUIC 53–57 Мбит/с, 100% за 6.5 мин, Instagram/Facebook 200; WG handshake не прошёл; `docs/research/m6-spike-s2-warp.md` |
 | S3/S4/S8 | Спайки: rustls офлайн, speedtest-эндпоинты, curl-тайминги | — | Готово | `docs/research/m6-spikes-short.md`: S3 Go (rustls 0.23.49+webpki-roots офлайн, DoH p50 34–119 мс), S4 Go с ограничениями (Cloudflare 10MB 39–56 Мбит/с + Cachefly fallback), S8 Go с ограничениями (reqwest офлайн нет) |
 | S5 | Спайк: MTU/TCP/QoS эффект (A/B, откат) | — | Todo | |
 | S6 | Спайк: новые профили Flowseal main + `hostlist-auto` | — | Todo | |
-| S7 | Спайк: per-app фильтрация winws2 (`--applist`) | — | Todo | |
+| S7 | Спайк: per-app фильтрация winws2 (`--applist`) | — | Готово | No-Go на 2.0.0 (v1.0.7); работает на Flowseal main v1.0.9 (exclude/only, CPU ~1%, +7–12 мс); `docs/research/m6-spikes-ipv6-applist.md` |
