@@ -463,3 +463,7 @@ M6.2 → 0.5.0, M6.3 → 0.6.0 (условно, после S2 Go), M7.0 → 0.7.
 - Гейты после T6.0.3+T6.0.2: `scripts\check.ps1` → ALL CHECKS PASSED, **645 тестов** (было 597).
 - Запущены: T6.0.4 сетевые профили v2, T6.0.8 feed v2 (ключи + профильные паки), спайк S2 WARP.
 - Решение: для DNS-щита M6.2 одобрены `rustls 0.23.49` + `webpki-roots` (офлайн-кэш, S3 Go); speedtest — Cloudflare 10 МБ + Cachefly fallback.- **S2: Go с ограничениями** — WARP через `usque v5.0.0` работает при активном DPI (YouTube/Discord/Telegram/Instagram/Facebook 200, 53–57 Мбит/с, 100% успешность 6.5 мин); WG-вариант (wgcf+sing-box) handshake не прошёл. Интеграция — T6.3.1 (`engines::warp`, usque, DPAPI, pin+SHA-256); temp-артефакты с ключами — в `%LOCALAPPDATA%\Temp\perehod-diag\m6-spikes\s2-warp\` (не в репо). Отчёт: `docs/research/m6-spike-s2-warp.md`.
+### M6.0 — прогресс (31.12.2026, вечер)
+- T6.0.4 (`8c5dc42`, сетевые профили v2) и T6.0.8 (`6de6c3e`, feed v2/ключи/паки) приняты и закоммичены. `scripts\check.ps1` → ALL CHECKS PASSED, **691 тест**, 35 наборов (было 645/33).
+- Реальный ключ подписи feed: публичный `1d36ed594454439055ec3849c749278a9c1c6ee13667989e3d03a92abaa0a995`, приватный seed хранится вне репо в `%LOCALAPPDATA%\Perehod\keys\feed-ed25519.seed` (не коммитить/не печатать); старые демо-ключи в релиз не входят (тест).
+- Осталось по M6.0: T6.0.5 (Health 2.0), T6.0.6 (NetGuard v2 + preflight + защита опасных IPC), T6.0.7 (очередь reapply + Custom Sites 2.0), спайки S1/S5/S6/S7, T6.0.9 (QA + релиз 0.3.0).
