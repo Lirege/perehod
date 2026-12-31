@@ -11,6 +11,7 @@ pub mod doh;
 pub mod dpi;
 pub mod metrics;
 pub mod netprobe;
+pub mod optimize;
 pub mod orchestrator;
 pub mod ping;
 pub mod policy;
@@ -53,6 +54,14 @@ pub use netprobe::{
     parse_tracert_output, probe_pmtu, run_mtu_probe, run_traceroute, DEFAULT_PMTU_TIMEOUT_MS,
     DEFAULT_TRACERT_HOP_TIMEOUT_MS, DEFAULT_TRACERT_MAX_HOPS, MAX_PROBE_TIMEOUT_MS,
     MAX_TRACERT_HOPS, MIN_PROBE_TIMEOUT_MS,
+};
+pub use optimize::{
+    evaluate_effect, plan_proposals, rollback_delay_secs, OptimizeActionBackend, OptimizeEngine,
+    OptimizeError, PlanContext, StrategyAlternative, CONTROL_DEGRADATION_PCT, CONTROL_TARGETS,
+    MIN_OPTIMIZE_MTU, MTU_LOSS_REDUCTION, MTU_TARGETS, OPTIMIZE_ROLLBACK_LOW_RISK_SECS,
+    OPTIMIZE_ROLLBACK_SECS, PING_IMPROVE_FLOOR_MS, PING_IMPROVE_REL, QUALITY_IMPROVE_FLOOR,
+    QUALITY_IMPROVE_REL, QUIC_SLOW_P50_MS, SPEED_IMPROVE_FLOOR_MBPS, SPEED_IMPROVE_REL,
+    STRATEGY_SCORE_IMPROVE_REL, YOUTUBE_TARGET,
 };
 pub use orchestrator::{
     CoreEvent, DpiEngine, EngineError, HealthTickResult, NetGuardAction, Orchestrator,

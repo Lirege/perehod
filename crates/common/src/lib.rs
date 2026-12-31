@@ -8,7 +8,7 @@
 //! - модели Telegram-моста ([`telegram`]);
 //! - манифест движков и раскладку установки ([`engine`]);
 //! - IPC-конверт, методы и события ([`ipc`]);
-//! - модели метрик и замеров M6.1 ([`metrics`]);
+//! - модели метрик и замеров M6.1 ([`metrics`]) и оптимизатора ([`optimize`]);
 //! - цели/контракт пинг-набора M6.1 ([`ping`]) и сетевых зондов PMTU/
 //!   трассировки/Wi‑Fi ([`netprobe`]);
 //! - эндпоинты скорости и контракт бэкенда ([`speed`]) и DoH-провайдеры/
@@ -27,6 +27,7 @@ pub mod ipc;
 pub mod metrics;
 pub mod netprobe;
 pub mod network_profile;
+pub mod optimize;
 pub mod paths;
 pub mod ping;
 pub mod probe;
@@ -97,6 +98,10 @@ pub use network_profile::{
     default_profile_label, iface_luid_hash, ipv4_subnet, is_ipv6_global, NetworkCapabilities,
     NetworkHistory, NetworkKind, NetworkObservation, NetworkProfile, MAX_PROFILE_LABEL_CHARS,
     NETWORK_PROFILES_SCHEMA_VERSION,
+};
+pub use optimize::{
+    EffectVerdict, OptimizeAction, OptimizeOutcome, OptimizeProposal, OptimizeProposalKind,
+    OptimizeRecord, OptimizeState, RiskLevel,
 };
 pub use paths::{
     DaemonPaths, ARGV_MAX_LEN, CONFIG_VERSION, DEFAULT_TELEGRAM_HOST, DEFAULT_TELEGRAM_PORT,

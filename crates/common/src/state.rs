@@ -48,6 +48,16 @@ pub enum QuicPolicy {
     BlockUdp443,
 }
 
+impl QuicPolicy {
+    /// Строковое имя политики (совпадает с JSON).
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Fake => "fake",
+            Self::BlockUdp443 => "block_udp443",
+        }
+    }
+}
+
 /// Маршрут сервиса в конфигурации (`config.services.<id>.route`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
