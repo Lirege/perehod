@@ -561,4 +561,7 @@ Toolhelp32) и ищет `vgc.exe`, `vgtray.exe`, `faceitclient.exe`, `faceit.exe
   офлайн-разбор подписки, C ABI для будущих Android/iOS-приложений), daemon `op_mobile_export_profile` (DPAPI-
   серверы подписки + seed-сервисы + свои сайты → mobile-core → JSON), IPC `mobile.export_profile` (sensitive),
   CLI `ctl mobile export [--out] [--force] [--json]`. Готовый `perehod-mobile.json` импортируется в официальные
-  `sing-box`-клиенты; libbox/Android/iOS-приложения — следующие этапы M8.
+  `sing-box`-клиенты; libbox/Android/iOS-приложения — следующие этапы M8.- **T6.1.10a (`scenarios`):** `common::scenario` (модели/валидация/preview/apply/protected-инвариант), seed
+  `scenarios.json` (+ fallback), `daemon::scenarios` (загрузка/применение, Telegram вне lock, reapply/pick/Off),
+  `Config.scenario/previous_scenario`, IPC `scenarios.list/preview/apply`, `get_state.scenario/previous_scenario`,
+  CLI `ctl scenario`.

@@ -1507,3 +1507,28 @@ state, outcome?, applied_at, rollback_at?, finished_at?, error?, effect_confirme
 - Ограничения M6.1: монитор 60 с пишет ping-прогоны в историю и меняет `latest` на ping-only (подпись в UI есть);
   timeline скорости не хранится (только итоговые полосы/шкала); «Сравнить кандидатов» показывает данные
   `PickProgress`, а не полный список кандидатов (отдельного IPC нет).
+### 11.11 Сценарии (пресеты) — backend (M6.1, T6.1.10a)
+
+- **Seed `assets/seed/scenarios.json`** (`schema_version: 1`, встроенный fallback `common::scenario::seed_scenarios()`,
+  загрузка из `seed_dir()/scenarios.json`): `auto` (Авто: auto, youtube/discord, telegram вкл), `games` (Игры:
+  discord, telegram выкл), `streaming` (Стриминг: youtube/twitch/spotify), `telegram` (telegram + мост), `work`
+  (Работа: openai/anthropic/linkedin), `direct` (Напрямую: off, сервисы пусты, telegram выкл, `is_direct`). Поля
+  сценария: `id, name, description, mode, enabled_services, telegram_enabled, quic_policy, is_direct, notes?,
+  recommendations?`; валидация: id `[a-z0-9-]+`, сервисы существуют в seed и не protected; direct ⇒ mode off; при
+  отсутствии/битом файле — warning + встроенный набор.
+- **`config.json`:** аддитивно `scenario` (default `"auto"`) и `previous_scenario` (опционально, для «Вернуть …»
+  после «Напрямую»); старые конфиги валидны, `config_version` не менялся.
+- **Применение:** `common::scenario::{build_scenario_preview, apply_scenario_to_config,
+  scenario_changes_effective_config}` — protected-сервисы никогда не выключаются и их записи не меняются; все
+  не-protected сервисы получают `enabled` по пресету, включённые — `route=auto`; `mode`, `telegram.enabled`,
+  `quic_policy`, `scenario`/`previous_scenario`. «Напрямую» запоминает текущий сценарий в `previous_scenario`
+  (повторный direct сохраняет прежний), любой non-direct очищает `previous`. «Свои сайты», подписка, история сети,
+  Telegram secret/порт не меняются. Ручные изменения сервисов живут до следующей смены сценария.
+- **IPC:** `scenarios.list {}` → `{scenarios:[ScenarioView], current, previous?}`; `scenarios.preview {id}` →
+  `{preview: ScenarioPreview}` (`services_enable/disable`, `mode_change?`, `telegram_enabled_change?`,
+  `quic_policy_change?`, `scenario_change?`, `preserved_note`, `notes`, `recommendations`); `scenarios.apply {id}` →
+  `{current, previous?, changed, preview}` (`NotFound`/`BadRequest`; не sensitive). `get_state` аддитивно: `scenario`
+  (default `"auto"`) и `previous_scenario?`. После apply: persist `config.json`, state/toast; Telegram
+  connect/disconnect вне мьютекса ядра (ошибки — warn); при `auto` с активным DPI — reapply/авто-подбор; при
+  `direct` — `pick_cancel`, mode off, остановка движка/NetGuard; повторный apply без изменений — `changed=false`.
+- **CLI:** `ctl scenario list|preview <id>|apply <id> [--json]`.
