@@ -549,4 +549,7 @@ Toolhelp32) и ищет `vgc.exe`, `vgtray.exe`, `faceitclient.exe`, `faceit.exe
   `score_v2` в `PickProgress`/`PickOutcome`.- **T6.1.8a (`52f91dc`):** `daemon::metrics_runtime` (`MetricsBackend`/`SystemMetricsBackend`, поток
   `perehod-metrics`, один job, этапы/бюджеты quick 24 с soft / full 60 с soft, `SpeedtestState` cooldown,
   A/B baseline), события `metrics.progress/result/error` и тема `SubscribeTopic::Metrics`, `metrics_job` в
-  `get_state`, CLI `measure`/`ping`/`dns bench`/`optimize measure`, `last_measurements.json` в отчёте.
+  `get_state`, CLI `measure`/`ping`/`dns bench`/`optimize measure`, `last_measurements.json` в отчёте.- **T6.1.7a (`c8c5ec6`):** `common::optimize` (типы `OptimizeProposal/Action/Record/State/Outcome/EffectVerdict`),
+  `core::optimize` (`PlanContext`, `plan_proposals`, `evaluate_effect` с порогами §5.3 `max(10%, 3 мс)` (AND),
+  `OptimizeEngine` с `OptimizeActionBackend` и таймерами 60/120 с). Daemon-интеграция/персистентность/IPC/CLI —
+  T6.1.7b.

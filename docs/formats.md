@@ -1352,3 +1352,57 @@ multicast/`240/4`) при публичных A хотя бы у одного DoH
   `CtlTransport` получил аддитивные `wait_event`/`clear_pending_events` (очередь ранних событий).
 - `export_report`: в zip добавляется `last_measurements.json` (`MeasurementSnapshot`, ≤ 256 КиБ, только если
   latest существует).
+### 11.9 Оптимизатор: типы, план, оценка эффекта, state machine (M6.1, T6.1.7a)
+
+`common::optimize` (реэкспорт из `perehod_common`): `OptimizeProposalKind` (`quic_policy | strategy | mtu |
+tcp_defaults | dns_guard | prefer_ipv4 | server | game_exclude | qos_game`; в M6.1 поддерживаются первые 4),
+`RiskLevel` (`low|medium|high`), `OptimizeAction` (serde tag `type`, snake_case: `set_quic_policy{policy}`,
+`reapply_strategy{strategy_id?, recompose}`, `set_interface_mtu{interface_luid_hash, mtu}`, `reset_tcp_parameter
+{name, value}`, `enable_dns_guard{upstreams, prefer_ipv4_domains}`, `set_prefer_ipv4{domains, enabled}`,
+`select_server{tag}`, `set_game_exclusions{processes, enabled}`, `set_game_qos{process, dscp, enabled}`),
+`OptimizeProposal { id, kind, title, reason, expected_effect, risk, reversible, requires_confirm, before, action }`,
+`OptimizeState` (`applying|pending_keep|kept|rolled_back|rollback_failed`), `OptimizeOutcome` (`kept |
+rolled_back_no_effect | rolled_back_error | rollback_failed` + аддитивные `rolled_back_timeout` (таймер/рестарт)
+и `rolled_back_by_user`), `OptimizeRecord { id ("opt-<unix_ms>-<n>"), proposal, before_run_id, after_run_id?,
+state, outcome?, applied_at, rollback_at?, finished_at?, error?, effect_confirmed?, effect_summary? }`,
+`EffectVerdict { confirmed, summary, metrics }`.
+
+`core::optimize`: константы `QUIC_SLOW_P50_MS=500.0`, `PING_IMPROVE_REL=0.10`, `PING_IMPROVE_FLOOR_MS=3.0`,
+`CONTROL_DEGRADATION_PCT=0.05`, `SPEED_IMPROVE_REL=0.10`, `SPEED_IMPROVE_FLOOR_MBPS=1.0`, `QUALITY_IMPROVE_REL=0.10`,
+`QUALITY_IMPROVE_FLOOR=0.3`, `STRATEGY_SCORE_IMPROVE_REL=0.10`, `MTU_LOSS_REDUCTION=0.5`, `MIN_OPTIMIZE_MTU=1280`,
+`OPTIMIZE_ROLLBACK_SECS=120`, `OPTIMIZE_ROLLBACK_LOW_RISK_SECS=60`, `YOUTUBE_TARGET="youtube"`,
+`CONTROL_TARGETS=["gateway","dns"]`, `MTU_TARGETS=["youtube","dns"]`.
+
+**Планировщик** `plan_proposals(&PlanContext)` (порядок `QuicPolicy → Mtu → TcpDefaults → Strategy`, id
+`prop-<run_id|now_ms>-<n>`):
+- `QuicPolicy`: `quic_policy=fake` и серия `youtube` с `p50 > 500 мс` → `SetQuicPolicy{block_udp443}` (Low,
+  confirm=false, `before {"quic_policy":"fake"}`).
+- `Mtu`: `run.mtu.recommended = Some(m)`, `m ≥ 1280`, `iface_mtu > m` → `SetInterfaceMtu{iface_luid_hash или
+  "active", m}` (Medium, confirm=true, `before {"interface_mtu": mt, "iface_luid_hash": …}`).
+- `TcpDefaults`: `tcp_autotuninglevel` непустой и ≠ `normal` → `ResetTcpParameter{autotuninglevel, normal}`
+  (Medium, confirm=true, `before {"autotuninglevel": v}`); `timestamps`/`rss`/`ecn`/`qos`/`restricted`/`disabled`
+  не предлагаются (S5).
+- `Strategy`: активная стратегия и `active_score_v2` известны, есть альтернатива с `score_v2 ≥ active·1.10`
+  (лучшая, tie-break по id) → `ReapplyStrategy{Some(id), recompose=false}` (Low, confirm=false,
+  `before {"strategy_id": active}`). Зарезервированные действия не предлагаются.
+
+**Оценка эффекта** `evaluate_effect(proposal, before, after) -> EffectVerdict` (анти-плацебо §5.3):
+- пинг: улучшение = `after ≤ before·0.90` **И** `after ≤ before − 3.0` мс (т.е. ≥ max(10%, 3 мс); допуск 1e-9);
+- скорость: `after ≥ before·1.10` И `after ≥ before + 1.0` Мбит/с; качество: `after ≥ before·1.10` И `before + 0.3`;
+- контроль (`gateway`/`dns`): взвешенный по `recv` p50 не хуже +5% (пропажа ответов — ухудшение; нет серий — не
+  учитывается); нет данных → `confirmed=false` с причиной.
+- `SetQuicPolicy` — p50 `youtube` (+контроль); `ReapplyStrategy` — оценка качества (сохранённая/вычисленная);
+  `SetInterfaceMtu` — `after.mtu` обязателен: `recommended Some→None` ИЛИ снижение потерь `youtube`/`dns` ≥ 50%
+  (при `before>0`), контроль не хуже 5%; `ResetTcpParameter` — агрегированный или `youtube` p50, либо down
+  (контроль `gateway`/`dns`, при отсутствии — оценка качества); прочие действия — `confirmed=false`
+  («не поддерживается в M6.1»). Summary по-русски с цифрами, `metrics` — ключи `youtube_p50_*`, `control_*`,
+  `quality_*`, `mtu_recommended_*`, `target_loss_*`, `ping_p50_*`, `down_*`.
+- **State machine** `OptimizeEngine`: `apply(proposal, before_run_id, confirm, backend, now)` —
+  `confirm=false` → `ConfirmationRequired`; pending уже есть → `Conflict`; `backend.apply` ошибка → запись
+  `RolledBack/RolledBackError` (или `RollbackFailed`) возвращается как Ok(record) (результат отката не
+  ErrorCode); успех → `PendingKeep`, `rollback_at = now + 60 с` (QuicPolicy/Strategy) или `120 с` (Mtu/Tcp).
+  `validate(record_id, before, after, backend, now)` → confirmed → остаётся `PendingKeep`; иначе
+  `backend.rollback` → `RolledBack/RolledBackNoEffect` или `RollbackFailed`. `keep` → `Kept`; `rollback` (вручную)
+  → `RolledBack/RolledBackByUser`; `tick(now, backend)` → по дедлайну авто-откат `RolledBack/RolledBackTimeout`;
+  `recover_pending`/`recover` → откат `Applying`/`PendingKeep` после рестарта (`RolledBackTimeout`/
+  `RollbackFailed`); `restore` — восстановление записи без side effects. `OptimizeActionBackend { apply, rollback }`.
