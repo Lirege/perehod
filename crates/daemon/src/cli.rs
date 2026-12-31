@@ -103,6 +103,34 @@ pub enum CliCommand {
         /// Dev-override базового каталога `%ProgramData%`.
         data_dir: Option<PathBuf>,
     },
+    /// `--feed-keygen <private-key-file> [--force]`: сгенерировать Ed25519-пару feed.
+    FeedKeygen {
+        /// Путь к файлу приватного ключа (hex seed, 64 символа).
+        path: PathBuf,
+        /// Перезаписать существующий файл ключа.
+        force: bool,
+    },
+    /// `--sign-feed <payload.json> <private-key-file> [--out <envelope.json>]`.
+    SignFeed {
+        /// JSON-payload (`FeedPayload`) для подписи.
+        payload: PathBuf,
+        /// Файл приватного ключа (Ed25519 seed, hex).
+        private_key: PathBuf,
+        /// Куда записать конверт (если не задано — в stdout).
+        out: Option<PathBuf>,
+    },
+    /// `--apply-profile-pack <pack.json> [--data-dir <path>]` (dev, без сети).
+    ApplyProfilePack {
+        /// Путь к JSON профильного пака.
+        path: PathBuf,
+        /// Dev-override базового каталога `%ProgramData%`.
+        data_dir: Option<PathBuf>,
+    },
+    /// `--rollback-profile-pack [--data-dir <path>]`.
+    RollbackProfilePack {
+        /// Dev-override базового каталога `%ProgramData%`.
+        data_dir: Option<PathBuf>,
+    },
     /// `--version` / `-V`: вывести версию и выйти.
     Version,
     /// `--help` / `-h`: вывести справку и выйти.
@@ -120,6 +148,10 @@ perehod-daemon — служба обхода DPI Perehod
   perehod-daemon --apply-feed <feed.json> [--data-dir <path>]
   perehod-daemon --rollback-feed [--data-dir <path>]
   perehod-daemon --install-feed-engines [--data-dir <path>]
+  perehod-daemon --feed-keygen <private-key-file> [--force]
+  perehod-daemon --sign-feed <payload.json> <private-key-file> [--out <envelope.json>]
+  perehod-daemon --apply-profile-pack <pack.json> [--data-dir <path>]
+  perehod-daemon --rollback-profile-pack [--data-dir <path>]
   perehod-daemon --version
   perehod-daemon --help
 
@@ -132,6 +164,16 @@ perehod-daemon — служба обхода DPI Perehod
   --apply-feed <path>    проверить Ed25519-подпись feed и активировать его в неактивном A/B-слоте
   --rollback-feed        откатить активный feed на предыдущий слот (с проверкой подписи)
   --install-feed-engines установить движки из активного feed (SHA-256; нужен интернет)
+  --feed-keygen <file>   сгенерировать Ed25519-пару feed: приватный seed (hex) в <file>,
+                         в stdout — только публичный ключ (без --force не перезаписывает)
+  --force                разрешить перезапись файла ключа для --feed-keygen
+  --sign-feed <payload> <key>
+                         подписать JSON-payload (FeedPayload v1/v2) приватным ключом
+  --out <envelope.json>  записать подписанный конверт в файл (иначе — в stdout)
+  --apply-profile-pack <pack.json>
+                         проверить и активировать профильный пак в A/B-слоте (dev, без сети)
+  --rollback-profile-pack
+                         откатить активный профильный пак на предыдущий слот
   --data-dir <path>      dev: базовый каталог вместо %ProgramData% (данные в <path>\\Perehod)
   --local-data-dir <p>   dev: базовый каталог вместо %LocalAppData% (данные в <p>\\Perehod)
   --pipe-name <name>     dev: имя named pipe (по умолчанию \\\\.\\pipe\\perehod-daemon-v1)
@@ -148,6 +190,12 @@ where
     let mut apply_feed_path: Option<PathBuf> = None;
     let mut rollback_feed = false;
     let mut install_feed_engines = false;
+    let mut feed_keygen_path: Option<PathBuf> = None;
+    let mut force = false;
+    let mut sign_feed: Option<(PathBuf, PathBuf)> = None;
+    let mut sign_feed_out: Option<PathBuf> = None;
+    let mut apply_profile_pack_path: Option<PathBuf> = None;
+    let mut rollback_profile_pack = false;
     let mut seed_dir: Option<PathBuf> = None;
     let mut only: Vec<String> = Vec::new();
     let mut version = false;
@@ -190,7 +238,50 @@ where
                 }
                 install_feed_engines = true;
             }
-            "--apply-feed" | "--seed-dir" | "--only" => {
+            "--rollback-profile-pack" => {
+                if inline_value.is_some() {
+                    return Err(CliError::UnknownArgument(text));
+                }
+                rollback_profile_pack = true;
+            }
+            "--force" => {
+                if inline_value.is_some() {
+                    return Err(CliError::UnknownArgument(text));
+                }
+                force = true;
+            }
+            "--sign-feed" => {
+                if sign_feed.is_some() {
+                    return Err(CliError::UnknownArgument(text));
+                }
+                let payload = match inline_value {
+                    Some(value) => value,
+                    None => iter
+                        .next()
+                        .ok_or_else(|| CliError::MissingValue("--sign-feed".to_owned()))?
+                        .into_string()
+                        .map_err(|_| CliError::InvalidUtf8("--sign-feed".to_owned()))?,
+                };
+                let private_key = iter
+                    .next()
+                    .ok_or_else(|| CliError::MissingValue("--sign-feed".to_owned()))?
+                    .into_string()
+                    .map_err(|_| CliError::InvalidUtf8("--sign-feed".to_owned()))?;
+                if payload.trim().is_empty()
+                    || private_key.trim().is_empty()
+                    || payload.starts_with("--")
+                    || private_key.starts_with("--")
+                {
+                    return Err(CliError::MissingValue("--sign-feed".to_owned()));
+                }
+                sign_feed = Some((PathBuf::from(payload), PathBuf::from(private_key)));
+            }
+            "--apply-feed"
+            | "--seed-dir"
+            | "--only"
+            | "--out"
+            | "--feed-keygen"
+            | "--apply-profile-pack" => {
                 let value = match inline_value {
                     Some(value) => value,
                     None => iter
@@ -217,6 +308,9 @@ where
                             return Err(CliError::MissingValue("--only".to_owned()));
                         }
                     }
+                    "--out" => sign_feed_out = Some(PathBuf::from(value)),
+                    "--feed-keygen" => feed_keygen_path = Some(PathBuf::from(value)),
+                    "--apply-profile-pack" => apply_profile_pack_path = Some(PathBuf::from(value)),
                     _ => {}
                 }
             }
@@ -248,6 +342,30 @@ where
     }
     if help {
         return Ok(CliCommand::Help);
+    }
+    if sign_feed_out.is_some() && sign_feed.is_none() {
+        return Err(CliError::UnknownArgument("--out".to_owned()));
+    }
+    if let Some((payload, private_key)) = sign_feed {
+        return Ok(CliCommand::SignFeed {
+            payload,
+            private_key,
+            out: sign_feed_out,
+        });
+    }
+    if let Some(path) = feed_keygen_path {
+        return Ok(CliCommand::FeedKeygen { path, force });
+    }
+    if let Some(path) = apply_profile_pack_path {
+        return Ok(CliCommand::ApplyProfilePack {
+            path,
+            data_dir: options.data_dir,
+        });
+    }
+    if rollback_profile_pack {
+        return Ok(CliCommand::RollbackProfilePack {
+            data_dir: options.data_dir,
+        });
     }
     if let Some(path) = apply_feed_path {
         return Ok(CliCommand::ApplyFeed {
@@ -382,6 +500,71 @@ mod tests {
             CliCommand::InstallFeedEngines { data_dir: None }
         );
         assert!(parse(&["--apply-feed"]).is_err());
+    }
+
+    #[test]
+    fn feed_v2_and_profile_pack_flags() {
+        assert_eq!(
+            parse(&["--feed-keygen", r"C:\keys\feed.seed"]).unwrap(),
+            CliCommand::FeedKeygen {
+                path: PathBuf::from(r"C:\keys\feed.seed"),
+                force: false,
+            }
+        );
+        assert_eq!(
+            parse(&["--feed-keygen", r"C:\keys\feed.seed", "--force"]).unwrap(),
+            CliCommand::FeedKeygen {
+                path: PathBuf::from(r"C:\keys\feed.seed"),
+                force: true,
+            }
+        );
+        assert_eq!(
+            parse(&[
+                "--sign-feed",
+                r"C:\feed\payload.json",
+                r"C:\keys\feed.seed",
+                "--out",
+                r"C:\feed\envelope.json",
+            ])
+            .unwrap(),
+            CliCommand::SignFeed {
+                payload: PathBuf::from(r"C:\feed\payload.json"),
+                private_key: PathBuf::from(r"C:\keys\feed.seed"),
+                out: Some(PathBuf::from(r"C:\feed\envelope.json")),
+            }
+        );
+        assert_eq!(
+            parse(&["--sign-feed", "payload.json", "key.seed"]).unwrap(),
+            CliCommand::SignFeed {
+                payload: PathBuf::from("payload.json"),
+                private_key: PathBuf::from("key.seed"),
+                out: None,
+            }
+        );
+        assert_eq!(
+            parse(&[
+                "--apply-profile-pack",
+                r"C:\packs\pack.json",
+                "--data-dir",
+                r"C:\Temp\pd",
+            ])
+            .unwrap(),
+            CliCommand::ApplyProfilePack {
+                path: PathBuf::from(r"C:\packs\pack.json"),
+                data_dir: Some(PathBuf::from(r"C:\Temp\pd")),
+            }
+        );
+        assert_eq!(
+            parse(&["--rollback-profile-pack"]).unwrap(),
+            CliCommand::RollbackProfilePack { data_dir: None }
+        );
+        assert!(parse(&["--feed-keygen"]).is_err());
+        assert!(parse(&["--sign-feed"]).is_err());
+        assert!(parse(&["--sign-feed", "payload.json"]).is_err());
+        assert!(parse(&["--sign-feed", "--out", "env.json"]).is_err());
+        assert!(parse(&["--out", "env.json"]).is_err());
+        assert!(parse(&["--apply-profile-pack"]).is_err());
+        assert!(parse(&["--force=1"]).is_err());
     }
 
     #[test]

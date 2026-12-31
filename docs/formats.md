@@ -21,9 +21,12 @@
 | Логи UI | `%LocalAppData%\Perehod\logs\` | UI-процесс |
 | Свои сайты и приложения | `%ProgramData%\Perehod\custom-sites.json` | ACL SYSTEM+Administrators; пишет только daemon (temp + rename) |
 | Настройки UI | `%LocalAppData%\Perehod\ui-settings.json` | Пользовательский файл (тема), без секретов |
+| Приватный ключ подписи feed (владелец, вне репо) | `%LocalAppData%\Perehod\keys\feed-ed25519.seed` | Ed25519 seed (32 байта) в hex (64 символа), ACL только текущий пользователь; не коммитить/не логировать/не печатать |
+| Профильные паки | `%ProgramData%\Perehod\profile-packs\slots\{a,b}\{pack.json,meta.json}`, `active.json` | A/B-слоты, SHA-256+размер, откат (M6.0) |
 | Канал IPC | `\\.\pipe\perehod-daemon-v1` | named pipe, JSON-lines |
 
-Версии схем: `config_version = 1`, `state_version = 1`, `schema_version = 1` (seed/feed), `envelope v = 1`.
+Версии схем: `config_version = 1`, `state_version = 1`, `schema_version = 1` (seed/feed/пак),
+`feed_version = 1 | 2` (payload feed; по умолчанию/актуальная — 2), `envelope v = 1`.
 `engines.json` — `schema_version: 1`.
 
 ## 2. `ServiceDef` (seed `services.json`)
@@ -500,9 +503,9 @@ temp в том же каталоге + `sync_all` + rename):
 в M2 — скопировать `wintun.dll` из `engines\wintun\0.14.1\wintun\bin\amd64\wintun.dll` рядом с `sing-box.exe`.
 Идемпотентно: если файл уже есть и совпал SHA-256 — не скачивать.
 
-### 6.1 Подписанный feed и A/B-слоты (M3)
+### 6.1 Подписанный feed, ключи и A/B-слоты (M3; feed v2 — M6.0)
 
-`engines::feed` — обновления движков/отзывов через подписанный Ed25519 конверт:
+`engines::feed` — обновления движков/отзывов/профильных паков через подписанный Ed25519 конверт:
 
 ```json
 {
@@ -512,28 +515,116 @@ temp в том же каталоге + `sync_all` + rename):
 }
 ```
 
-`FeedPayload`: `{ "feed_version": 1, "generated_at"?, "min_app_version"?, "engines": [EngineEntry...],
-"revoked_engines": [{ "id", "version", "reason"? }] }`. `engines[]` — тот же формат, что в `engines.json`;
-отозванные `(id, version)` не устанавливаются. Подпись проверяется `ring` (`ED25519`, `UnparsedPublicKey`),
-затем разбирается payload; `feed_version != 1`, невалидный `sha256` движка, отсутствие/несовпадение подписи →
-ошибка (`FeedError`), указатель и активный слот не меняются.
+`FeedPayload`: `{ "feed_version": 1|2, "generated_at"?, "min_app_version"?, "engines": [EngineEntry...],
+"revoked_engines": [{ "id", "version", "reason"? }], "profile_packs"?: [ProfilePackRef...] }`.
+`engines[]` — тот же формат, что в `engines.json`; отозванные `(id, version)` не устанавливаются.
 
-A/B-хранилище: `%ProgramData%\Perehod\feed\slots\{a,b}\feed.json`, указатель `feed\active.json`
+**Версии payload (обратная совместимость):**
+- `feed_version: 1` — старый формат (без `profile_packs`); валиден. `profile_packs` при v1 обязан быть пустым.
+- `feed_version: 2` — актуальный формат: добавлено аддитивное поле `profile_packs[]`
+  (`#[serde(default, skip_serializing_if = "Vec::is_empty")]`; отсутствие поля в JSON = пустой список).
+  Новые payload подписываются с `feed_version: 2`; `--sign-feed` при отсутствии поля выставляет 2, явно
+  заданную в файле `1` сохраняет. Клиент принимает v1 и v2; версии вне `1..=2` → `FeedError::InvalidPayload`.
+
+**`profile_packs[]` (`ProfilePackRef`, v2):**
+`{ "id", "version", "url", "size", "sha256", "min_app_version"?, "notes"? }`.
+Валидация (`FeedPayload` и `ProfilePackRef::validate`): не более 32 ссылок, `id` уникален в payload и
+соответствует `[a-z0-9-]{1,64}`; `version` — `[A-Za-z0-9._+-]{1,64}`; `url` — только `https://`, длина ≤ 2048,
+без пробелов/управляющих символов, `<>"`, без `user@` в authority; `size` — 1..=2 097 152 байт (2 МиБ);
+`sha256` — 64 hex-символа нижнего регистра; `min_app_version` — тот же алфавит версии, `notes` ≤ 4096
+символов. Невалидная ссылка, дубликат `id` или невалидный `sha256` движка → `FeedError::InvalidPayload`.
+
+Подпись проверяется `ring` (`ED25519`, `UnparsedPublicKey`), затем разбирается и валидируется payload;
+отсутствие/несовпадение подписи, неподдерживаемая версия, невалидная полезная нагрузка → ошибка (`FeedError`),
+указатель и активный слот не меняются.
+
+A/B-хранилище feed: `%ProgramData%\Perehod\feed\slots\{a,b}\feed.json`, указатель `feed\active.json`
 (`{"active":"a","previous":"b"}`). Новая версия пишется в неактивный слот (temp + rename) и активируется
 атомарной заменой указателя; `rollback` переключает указатель на предыдущий слот только после проверки его
 подписи. Движки разных версий лежат в разных каталогах `engines/<id>/<version>/`, поэтому откат указателя
 возвращает и предыдущие движки без переустановки.
 
-CLI: `perehod.exe daemon --apply-feed <feed.json> [--data-dir ...]`, `--rollback-feed`,
-`--install-feed-engines` (устанавливает движки из активного слота через `SystemCurlFetcher` + SHA-256).
-Сетевого URL/расписания обновлений в автономной сборке нет — файл feed поставляется владельцем.
+**CLI (feed/ключи/паки):**
+- `perehod.exe daemon --apply-feed <feed.json> [--data-dir <path>]` — проверить подпись и активировать feed в
+  неактивном A/B-слоте.
+- `--rollback-feed [--data-dir <path>]` — откат активного feed на предыдущий слот.
+- `--install-feed-engines [--data-dir <path>]` — установить движки из активного слота (`SystemCurlFetcher` +
+  SHA-256).
+- `--feed-keygen <private-key-file> [--force]` — сгенерировать новую Ed25519-пару (`ring::rand::SystemRandom`):
+  seed 32 байта пишется в файл как hex (64 символа нижнего регистра + `\n`; каталог создаётся), ACL файла
+  ограничивается текущим пользователем (`icacls /inheritance:r /grant:r <user>:F`); в stdout печатается
+  **только** публичный ключ (hex) и путь к файлу. Без `--force` существующий файл не перезаписывается
+  (ошибка, код выхода 1); с `--force` запись идёт через временный файл + атомарную замену. Приватный seed
+  никогда не печатается.
+- `--sign-feed <payload.json> <private-key-file> [--out <envelope.json>]` — читает приватный seed из файла
+  (hex, 32 байта), канонизирует payload (`FeedPayload` → компактный JSON в фиксированном порядке полей с
+  валидацией v1/v2), подписывает (`sign_envelope`) и самопроверяет (`verify_envelope`) публичным ключом,
+  выведенным из seed. Если этот ключ не совпадает с текущим `FEED_PUBLIC_KEY_HEX` — предупреждение в stderr
+  (публичные ключи hex, без приватного), подпись при этом валидна своему ключу. `--out` пишет конверт
+  атомарно (temp + rename), без `--out` конверт печатается в stdout; в `--out`-режиме в stdout — сводка
+  (путь, публичный ключ, SHA-256 payload). Битый ключ/JSON/невалидный payload → ошибка, код выхода 1.
+- `--apply-profile-pack <pack.json> [--data-dir <path>]` — dev-применение профильного пака без сети:
+  проверка и активация в A/B-слоте `<data_root>/profile-packs`; `--rollback-profile-pack [--data-dir <path>]`
+  — откат на предыдущий слот (предыдущий слот проверяется по целостности/валидации).
+- `--data-dir <path>` — dev-override базы `%ProgramData%`: данные службы лежат в `<path>\Perehod`.
 
-**Ключ feed:** `FEED_PUBLIC_KEY_HEX` в `crates/engines/src/feed.rs` сейчас содержит **демо-ключ**
-(тестовый seed `[7u8;32]` известен в тестах). Перед реальным использованием владелец генерирует пару ключей
-вне репозитория, заменяет публичный ключ и подписывает feed закрытым ключом (утилита подписи — M3+ или
-временный скрипт на `ed25519`; в репозитории закрытый ключ не хранится).
+**Ключ feed (владелец):** `FEED_PUBLIC_KEY_HEX` в `crates/engines/src/feed.rs` содержит **реальный публичный
+ключ владельца** (Ed25519, 32 байта, hex; M6.0, T6.0.8). Соответствующий приватный seed хранится только у
+владельца вне репозитория: `%LocalAppData%\Perehod\keys\feed-ed25519.seed` (hex, 64 символа; файл не в git,
+не логируется/не печатается/не попадает в отчёты). Старый демо-ключ (seed `[7u8; 32]` из тестов) в релиз не
+входит: тест `default_public_key_is_real_and_not_demo_key` проверяет, что константа не совпадает с демо-ключом;
+все тесты подписи используют отдельный фикстурный seed/ключ. Ротация: `--feed-keygen` → заменить
+`FEED_PUBLIC_KEY_HEX` → пересобрать; выпуск: `--sign-feed payload.json <private-key-file> --out feed.json`.
+Сетевого URL/расписания обновлений в автономной сборке нет — файл feed поставляется владельцем (сетевой
+updater/self-update — M7.0).
 
-### 6.2 QUIC-политика
+### 6.2 Профильные паки (`ProfilePack`, M6.0)
+
+Пак — JSON-файл с новыми `StrategyProfile` (базовые seed-профили не переопределяются; фрагментов в M6.0
+ещё нет):
+
+```json
+{
+  "schema_version": 1,
+  "id": "flowseal-2026-12",
+  "version": "1.0.0",
+  "created_at": "2026-12-31T00:00:00Z",
+  "notes": "Новые профили Flowseal",
+  "profiles": [StrategyProfile, ...]
+}
+```
+
+Правила (`engines::profile_pack::ProfilePack`):
+- `schema_version == 1`; `id` — `[a-z0-9-]{1,64}`; `version` — `[A-Za-z0-9._+-]{1,64}`; `created_at`/`notes` —
+  опциональны (`notes` ≤ 4096 символов, без управляющих кроме `\n\r\t`); размер файла ≤ 2 МиБ.
+- `profiles`: 1..=32 профилей; id уникальны внутри пака и **не совпадают** с базовыми seed-профилями
+  (`SEED_PROFILE_IDS`: `general`, `general-alt`, `general-alt2`, `general-alt3`, `general-fake-tls-auto`,
+  `general-fake-tls-auto-alt`, `general-mixed`, `general-simple-fake`, `general-simple-fake-alt`).
+- Каждый профиль валидируется/компилируется семантическим валидатором `perehod_core::dpi::validate`
+  (`docs/formats.md` §3.3): запрещены `raw_args`, `ipset`, protected-домены, неизвестные blob/opts/типы,
+  проверяются capture/ports, whitelisted значения, длина argv и т.п.
+- Интегральная проверка по ссылке: `verify_profile_pack_bytes` / `ProfilePackStore::stage_and_activate_verified`
+  сверяют `size`, `sha256`, `id`/`version` с `ProfilePackRef`, затем валидируют пак.
+
+Хранилище (`ProfilePackStore`, `<data_root>/profile-packs`, по умолчанию
+`%ProgramData%\Perehod\profile-packs`):
+- `slots/{a,b}/pack.json` (точные байты пака), `slots/{a,b}/meta.json` (`{"sha256","size"}` — для контроля
+  целостности), указатель `active.json` (`{"active":"a","previous":"b"}`).
+- Новая версия пишется в неактивный слот (temp + rename) и активируется атомарной заменой указателя; при
+  битом/невалидном паке активный слот и указатель не меняются.
+- `read_active` проверяет метаданные (размер/SHA-256), разбор JSON и структурную валидацию; `rollback`
+  переключает указатель только если предыдущий слот прошёл ту же проверку, иначе ошибка и активный слот не
+  меняется.
+- Загрузка в daemon (`runtime::load_seed`): профили активного пака подмешиваются к базовым seed-профилям
+  после них (порядок базовых сохраняется); при установленном движке валидация идёт с реальным
+  `ValidationContext` (списки/ protected-домены), иначе структурно; дубликат id с фактическими базовыми
+  профилями/ошибка валидации/повреждённый слот → предупреждение в лог и пропуск пака, базовые профили
+  продолжают работать. Без активного пака число базовых профилей не меняется (9). После активации/отката
+  пака изменения подхватываются при следующем `load_seed`/перезапуске демона.
+- Dev CLI: `--apply-profile-pack <pack.json> [--data-dir <path>]` и `--rollback-profile-pack [--data-dir <path>]`
+  работают без сети с `<data_root>/profile-packs`. Сетевая загрузка паков по `profile_packs[]` — M7.0.
+
+### 6.3 QUIC-политика
 
 `config.quic_policy` ∈ `fake` (по умолчанию) | `block_udp443`. При каждом запуске DPI-стратегии daemon применяет
 актуальную политику через `core::dpi::apply_quic_policy`: для `fake` профиль не меняется; для `block_udp443`

@@ -107,6 +107,264 @@ fn daemon_version_and_help() {
 }
 
 #[test]
+fn daemon_feed_keygen_and_sign_feed_via_cli() {
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let n = NEXT.fetch_add(1, Ordering::SeqCst);
+    let dir = std::env::temp_dir().join(format!("perehod-cli-feed-{}-{n}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("temp dir");
+    let key_path = dir.join("keys").join("feed.seed");
+    let key = key_path.to_string_lossy().into_owned();
+
+    let keygen = run(&["daemon", "--feed-keygen", &key]);
+    assert!(keygen.status.success(), "stderr={}", stderr(&keygen));
+    let keygen_out = stdout(&keygen);
+    assert!(keygen_out.contains("Публичный ключ feed"), "{keygen_out}");
+    let key_text = std::fs::read_to_string(&key_path).expect("файл ключа");
+    let seed_hex = key_text.trim().to_owned();
+    assert_eq!(seed_hex.len(), 64);
+    assert!(seed_hex.chars().all(|c| c.is_ascii_hexdigit()));
+    assert!(
+        !keygen_out.contains(&seed_hex),
+        "приватный seed не должен выводиться в CLI"
+    );
+    assert!(stderr(&keygen).is_empty());
+
+    // Без --force повторная генерация запрещена и код выхода 1.
+    let again = run(&["daemon", "--feed-keygen", &key]);
+    assert_eq!(again.status.code(), Some(1), "stderr={}", stderr(&again));
+    assert!(
+        stderr(&again).contains("уже существует"),
+        "{}",
+        stderr(&again)
+    );
+    assert_eq!(std::fs::read_to_string(&key_path).unwrap(), key_text);
+
+    let payload_path = dir.join("payload.json");
+    std::fs::write(
+        &payload_path,
+        r#"{"feed_version":2,"engines":[],"revoked_engines":[],"profile_packs":[]}"#,
+    )
+    .unwrap();
+    let envelope_path = dir.join("envelope.json");
+    let payload = payload_path.to_string_lossy().into_owned();
+    let envelope_arg = envelope_path.to_string_lossy().into_owned();
+    let signed = run(&[
+        "daemon",
+        "--sign-feed",
+        &payload,
+        &key,
+        "--out",
+        &envelope_arg,
+    ]);
+    assert!(signed.status.success(), "stderr={}", stderr(&signed));
+    assert!(
+        stdout(&signed).contains("Envelope подписан"),
+        "{}",
+        stdout(&signed)
+    );
+    // Ключ, сгенерированный в тесте, отличается от боевого ключа — предупреждение.
+    assert!(
+        stderr(&signed).contains("не совпадает"),
+        "{}",
+        stderr(&signed)
+    );
+    assert!(!stdout(&signed).contains(&seed_hex));
+    assert!(!stderr(&signed).contains(&seed_hex));
+    let envelope_text = std::fs::read_to_string(&envelope_path).unwrap();
+    assert!(
+        envelope_text.contains("\"schema_version\": 1"),
+        "{envelope_text}"
+    );
+    assert!(
+        envelope_text.contains("\"signature\": \""),
+        "{envelope_text}"
+    );
+    let signature_start = envelope_text
+        .find("\"signature\": \"")
+        .map(|index| index + "\"signature\": \"".len())
+        .unwrap();
+    let signature_hex: String = envelope_text[signature_start..]
+        .chars()
+        .take_while(|c| c.is_ascii_hexdigit())
+        .collect();
+    assert_eq!(signature_hex.len(), 128);
+    assert!(!envelope_text.contains(&seed_hex));
+
+    // Конверт в stdout без --out.
+    let stdout_mode = run(&["daemon", "--sign-feed", &payload, &key]);
+    assert!(
+        stdout_mode.status.success(),
+        "stderr={}",
+        stderr(&stdout_mode)
+    );
+    let envelope_stdout = stdout(&stdout_mode);
+    assert!(envelope_stdout.trim_start().starts_with('{'));
+    assert!(
+        envelope_stdout.contains("\"schema_version\": 1"),
+        "{envelope_stdout}"
+    );
+    assert!(
+        envelope_stdout.contains("\"payload\": \""),
+        "{envelope_stdout}"
+    );
+    assert!(
+        envelope_stdout.contains("\"signature\": \""),
+        "{envelope_stdout}"
+    );
+    assert!(!envelope_stdout.contains(&seed_hex));
+
+    // Битый ключ и битый payload — код 1 и понятная ошибка.
+    let bad_key = dir.join("bad.seed");
+    std::fs::write(&bad_key, "not-a-key").unwrap();
+    let bad_key_s = bad_key.to_string_lossy().into_owned();
+    let bad_sign = run(&["daemon", "--sign-feed", &payload, &bad_key_s]);
+    assert_eq!(
+        bad_sign.status.code(),
+        Some(1),
+        "stderr={}",
+        stderr(&bad_sign)
+    );
+    assert!(
+        stderr(&bad_sign).contains("приватный ключ"),
+        "{}",
+        stderr(&bad_sign)
+    );
+    assert!(!stderr(&bad_sign).contains("not-a-key"));
+
+    let bad_payload = dir.join("bad.json");
+    std::fs::write(&bad_payload, "{broken").unwrap();
+    let bad_payload_s = bad_payload.to_string_lossy().into_owned();
+    let bad_sign = run(&["daemon", "--sign-feed", &bad_payload_s, &key]);
+    assert_eq!(
+        bad_sign.status.code(),
+        Some(1),
+        "stderr={}",
+        stderr(&bad_sign)
+    );
+    assert!(
+        stderr(&bad_sign).contains("payload"),
+        "{}",
+        stderr(&bad_sign)
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn daemon_apply_and_rollback_profile_pack_via_cli() {
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let n = NEXT.fetch_add(1, Ordering::SeqCst);
+    let dir = std::env::temp_dir().join(format!("perehod-cli-pack-{}-{n}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("temp dir");
+    let data_base = dir.join("ProgramData");
+
+    let make_pack = |pack_id: &str, profile_id: &str| -> std::path::PathBuf {
+        let profile = include_str!("../../../assets/seed/profiles/general-simple-fake.json")
+            .replacen(
+                "\"id\": \"general-simple-fake\"",
+                &format!("\"id\": \"{profile_id}\""),
+                1,
+            );
+        assert!(profile.contains(&format!("\"id\": \"{profile_id}\"")));
+        let pack = format!(
+            "{{\"schema_version\":1,\"id\":\"{pack_id}\",\"version\":\"1.0.0\",\"profiles\":[{profile}]}}"
+        );
+        let path = dir.join(format!("{pack_id}.json"));
+        std::fs::write(&path, pack).unwrap();
+        path
+    };
+    let pack1 = make_pack("pack-one", "pack-a");
+    let pack2 = make_pack("pack-two", "pack-b");
+    let pack1_s = pack1.to_string_lossy().into_owned();
+    let pack2_s = pack2.to_string_lossy().into_owned();
+    let data_s = data_base.to_string_lossy().into_owned();
+
+    let applied = run(&[
+        "daemon",
+        "--apply-profile-pack",
+        &pack1_s,
+        "--data-dir",
+        &data_s,
+    ]);
+    assert!(applied.status.success(), "stderr={}", stderr(&applied));
+    assert!(
+        stdout(&applied).contains("Активный слот: a"),
+        "{}",
+        stdout(&applied)
+    );
+    let pointer = data_base
+        .join("Perehod")
+        .join("profile-packs")
+        .join("active.json");
+    assert!(pointer.is_file());
+
+    let applied = run(&[
+        "daemon",
+        "--apply-profile-pack",
+        &pack2_s,
+        "--data-dir",
+        &data_s,
+    ]);
+    assert!(applied.status.success(), "stderr={}", stderr(&applied));
+    assert!(
+        stdout(&applied).contains("Активный слот: b"),
+        "{}",
+        stdout(&applied)
+    );
+
+    let rolled = run(&["daemon", "--rollback-profile-pack", "--data-dir", &data_s]);
+    assert!(rolled.status.success(), "stderr={}", stderr(&rolled));
+    assert!(stdout(&rolled).contains("pack-one"), "{}", stdout(&rolled));
+    assert!(
+        stdout(&rolled).contains("Активный слот: a"),
+        "{}",
+        stdout(&rolled)
+    );
+
+    // Невалидный пак (raw_args) → код 1, активный слот не меняется.
+    let bad_profile = include_str!("../../../assets/seed/profiles/general-simple-fake.json")
+        .replacen("\"id\": \"general-simple-fake\"", "\"id\": \"pack-bad\"", 1)
+        .replacen(
+            "\"raw_args\": null",
+            "\"raw_args\": [\"--wf-tcp-out=443\"]",
+            1,
+        );
+    assert!(bad_profile.contains("\"raw_args\": ["));
+    let bad = dir.join("bad.json");
+    std::fs::write(
+        &bad,
+        format!(
+            "{{\"schema_version\":1,\"id\":\"pack-bad\",\"version\":\"1.0.0\",\"profiles\":[{bad_profile}]}}"
+        ),
+    )
+    .unwrap();
+    let bad_s = bad.to_string_lossy().into_owned();
+    let rejected = run(&[
+        "daemon",
+        "--apply-profile-pack",
+        &bad_s,
+        "--data-dir",
+        &data_s,
+    ]);
+    assert_eq!(
+        rejected.status.code(),
+        Some(1),
+        "stderr={}",
+        stderr(&rejected)
+    );
+    let pointer_text = std::fs::read_to_string(&pointer).unwrap();
+    assert!(pointer_text.contains("\"active\": \"a\""), "{pointer_text}");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn daemon_bad_args_exit_code_2() {
     let out = run(&["daemon", "--definitely-unknown"]);
     assert_eq!(out.status.code(), Some(2), "stderr={}", stderr(&out));

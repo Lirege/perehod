@@ -17,6 +17,7 @@ use perehod_engines::dpi::{
     validation_context_from_engine, DpiAdapter, EngineError as DpiEngineError, LaunchError,
     LaunchSpec, ProcessLauncher, REQUIRED_DPI_FILES,
 };
+use perehod_engines::profile_pack::{ProfilePackStore, PROFILE_PACKS_DIR};
 use perehod_win::job::{JobSupervisor, ManagedProcess};
 use perehod_win::process::{ProcessSpec, WaitStatus};
 
@@ -90,7 +91,8 @@ pub fn load_seed(paths: &DaemonPaths, config: &Config) -> SeedData {
         .all(|relative| engine_root.join(relative).is_file());
 
     let services = load_services(paths);
-    let profiles = load_profiles(paths, &engine_root, engine_installed);
+    let mut profiles = load_profiles(paths, &engine_root, engine_installed);
+    append_profile_pack_profiles(paths, &engine_root, engine_installed, &mut profiles);
     tracing::info!(
         "seed: сервисов {}, профилей {}, движок {} {}: {}",
         services.len(),
@@ -240,19 +242,7 @@ fn load_profiles(
     // (general, general-alt, general-alt2, ...).
     files.sort_by(|left, right| left.file_stem().cmp(&right.file_stem()));
 
-    let engine_ctx = if engine_installed {
-        match validation_context_from_engine(engine_root) {
-            Ok(ctx) => Some(ctx),
-            Err(error) => {
-                tracing::warn!(
-                    "не удалось прочитать списки движка для валидации профилей ({error}) — только структурная проверка"
-                );
-                None
-            }
-        }
-    } else {
-        None
-    };
+    let engine_ctx = engine_validation_context(engine_root, engine_installed);
 
     let mut profiles = Vec::new();
     for path in files {
@@ -297,6 +287,67 @@ fn load_profiles(
         );
     }
     profiles
+}
+
+/// Контекст валидации из реальных списков движка (если движок установлен).
+fn engine_validation_context(
+    engine_root: &Path,
+    engine_installed: bool,
+) -> Option<ValidationContext<'static>> {
+    if !engine_installed {
+        return None;
+    }
+    match validation_context_from_engine(engine_root) {
+        Ok(ctx) => Some(ctx),
+        Err(error) => {
+            tracing::warn!(
+                "не удалось прочитать списки движка для валидации профилей ({error}) — только структурная проверка"
+            );
+            None
+        }
+    }
+}
+
+/// Подмешивает профили активного профильного пака к базовым seed-профилям.
+///
+/// Пак читается из `<program_data>/profile-packs` (A/B-слот + `active.json`).
+/// При повреждённом/невалидном паке или дубликате id с базовым профилем пак
+/// пропускается с предупреждением в лог — базовые профили продолжают работать.
+fn append_profile_pack_profiles(
+    paths: &DaemonPaths,
+    engine_root: &Path,
+    engine_installed: bool,
+    profiles: &mut Vec<StrategyProfile>,
+) {
+    let store = ProfilePackStore::new(paths.program_data().join(PROFILE_PACKS_DIR));
+    let pack = match store.read_active() {
+        Ok(Some(pack)) => pack,
+        Ok(None) => return,
+        Err(error) => {
+            tracing::warn!(
+                "активный профильный пак не загружен ({error}) — используются базовые профили"
+            );
+            return;
+        }
+    };
+    let base_ids: Vec<&str> = profiles.iter().map(|profile| profile.id.as_str()).collect();
+    let validation = match engine_validation_context(engine_root, engine_installed) {
+        Some(ctx) => pack.validate_with_forbidden(&ctx, &base_ids),
+        None => pack.validate_structural_with_forbidden(&base_ids),
+    };
+    if let Err(error) = validation {
+        tracing::warn!(
+            "профильный пак {} {} отклонён ({error}) — используются базовые профили",
+            pack.id,
+            pack.version
+        );
+        return;
+    }
+    let added = pack.profiles.len();
+    let id = pack.id.clone();
+    let version = pack.version.clone();
+    profiles.extend(pack.profiles);
+    tracing::info!("профильный пак {id} {version}: добавлено профилей {added}");
 }
 
 /// Структурный контекст валидации без проверки реальных файлов движка: все
@@ -678,6 +729,108 @@ mod tests {
         let seed = load_seed(&paths, &Config::default());
         assert_eq!(seed.profiles.len(), 9);
         assert!(seed.profiles.iter().all(|p| p.id != "broken"));
+    }
+
+    fn pack_json_with_profiles(ids: &[&str]) -> String {
+        let mut profiles = Vec::new();
+        for id in ids {
+            let mut profile: StrategyProfile = serde_json::from_str(include_str!(
+                "../../../assets/seed/profiles/general-simple-fake.json"
+            ))
+            .expect("seed profile");
+            profile.id = (*id).to_owned();
+            profiles.push(profile);
+        }
+        let pack = perehod_engines::profile_pack::ProfilePack {
+            schema_version: 1,
+            id: "runtime-pack".to_owned(),
+            version: "1.0.0".to_owned(),
+            created_at: Some("2026-12-31T00:00:00Z".to_owned()),
+            notes: None,
+            profiles,
+        };
+        serde_json::to_string_pretty(&pack).expect("pack json")
+    }
+
+    #[test]
+    fn load_seed_merges_active_profile_pack_and_ignores_broken_pack() {
+        use perehod_engines::profile_pack::PackSlot;
+        use sha2::{Digest, Sha256};
+
+        let dir = TempDir::new("pack");
+        let paths = dir.paths();
+        copy_asset_seed(&paths);
+        let base = load_seed(&paths, &Config::default());
+        assert_eq!(base.profiles.len(), 9);
+
+        let store = ProfilePackStore::new(paths.program_data().join(PROFILE_PACKS_DIR));
+        store
+            .stage_and_activate(&pack_json_with_profiles(&["pack-a", "pack-b"]))
+            .expect("активация пака");
+        let seed = load_seed(&paths, &Config::default());
+        assert_eq!(seed.profiles.len(), 11);
+        let merged_ids: Vec<&str> = seed.profiles.iter().map(|p| p.id.as_str()).collect();
+        assert_eq!(merged_ids[9], "pack-a");
+        assert_eq!(merged_ids[10], "pack-b");
+        assert!(merged_ids.starts_with(&[
+            "general",
+            "general-alt",
+            "general-alt2",
+            "general-alt3",
+            "general-fake-tls-auto",
+            "general-fake-tls-auto-alt",
+            "general-mixed",
+            "general-simple-fake",
+            "general-simple-fake-alt",
+        ]));
+
+        // Пак с id базового профиля отклоняется хранилищем и не меняет активный.
+        assert!(store
+            .stage_and_activate(&pack_json_with_profiles(&["general"]))
+            .is_err());
+        assert_eq!(store.active_slot().unwrap(), Some(PackSlot::A));
+
+        // Битый файл активного слота → пак игнорируется, базовые 9 профилей живы.
+        fs::write(store.slot_path(PackSlot::A), b"{broken").unwrap();
+        let seed = load_seed(&paths, &Config::default());
+        assert_eq!(seed.profiles.len(), 9);
+        assert_eq!(
+            seed.profiles
+                .iter()
+                .map(|profile| profile.id.as_str())
+                .collect::<Vec<_>>(),
+            base.profiles
+                .iter()
+                .map(|profile| profile.id.as_str())
+                .collect::<Vec<_>>()
+        );
+
+        // Валидная по целостности, но невалидная по профилю (raw_args) запись
+        // активного слота тоже игнорируется.
+        let mut value: serde_json::Value =
+            serde_json::from_str(&pack_json_with_profiles(&["pack-c"])).unwrap();
+        value["profiles"][0]["raw_args"] = serde_json::json!(["--wf-tcp-out=443"]);
+        let bytes = serde_json::to_vec(&value).unwrap();
+        let meta = serde_json::json!({
+            "sha256": hex_encode(Sha256::digest(&bytes).as_slice()),
+            "size": bytes.len(),
+        });
+        fs::write(store.slot_path(PackSlot::A), &bytes).unwrap();
+        let meta_path = paths
+            .program_data()
+            .join(PROFILE_PACKS_DIR)
+            .join("slots")
+            .join("a")
+            .join("meta.json");
+        fs::write(meta_path, serde_json::to_string(&meta).unwrap()).unwrap();
+        assert!(store.read_active().is_err());
+        let seed = load_seed(&paths, &Config::default());
+        assert_eq!(seed.profiles.len(), 9);
+        assert!(seed.profiles.iter().all(|profile| profile.id != "pack-c"));
+    }
+
+    fn hex_encode(bytes: &[u8]) -> String {
+        bytes.iter().map(|byte| format!("{byte:02x}")).collect()
     }
 
     #[test]

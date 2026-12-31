@@ -7,8 +7,9 @@
 //! ```
 //! Подпись считается по точным байтам строки `payload` (без канонизации JSON),
 //! поэтому подписывающая сторона подписывает ровно ту строку, которую кладёт в
-//! конверт. `payload` — JSON `FeedPayload` (`feed_version: 1`, `engines[]`,
-//! `revoked_engines[]`).
+//! конверт. `payload` — JSON `FeedPayload` (`feed_version: 1|2`, `engines[]`,
+//! `revoked_engines[]`, с v2 — `profile_packs[]`, см.
+//! [`crate::profile_pack`]).
 //!
 //! A/B-слоты: `<root>/slots/a/feed.json`, `<root>/slots/b/feed.json`,
 //! указатель `<root>/active.json` (`{"active":"a","previous":"b"}`). Новая
@@ -16,29 +17,42 @@
 //! указателя; при плохом обновлении `rollback` возвращает предыдущий слот.
 //! Версии движков лежат в разных каталогах `engines/<id>/<version>`, поэтому
 //! откат указателя возвращает и предыдущие движки без переустановки.
+//!
+//! Приватный ключ feed — Ed25519 seed (32 байта) в hex-файле вне репозитория
+//! (`%LOCALAPPDATA%\Perehod\keys\feed-ed25519.seed`); в коде/тестах хранится
+//! только публичный ключ и отдельный фикстурный ключ тестов.
 
+use std::collections::HashSet;
 use std::fmt;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use perehod_common::{EngineManifest, InstallLayout};
+use ring::rand::{SecureRandom, SystemRandom};
 use ring::signature::{UnparsedPublicKey, ED25519};
 use serde::{Deserialize, Serialize};
 
 use crate::install::{Fetcher, InstallOutcome};
+use crate::profile_pack::{ProfilePackRef, FEED_MAX_PROFILE_PACKS};
 
 /// Версия схемы конверта.
 pub const FEED_ENVELOPE_SCHEMA_VERSION: u32 = 1;
-/// Версия схемы полезной нагрузки.
-pub const FEED_PAYLOAD_VERSION: u32 = 1;
-/// Публичный ключ Ed25519 для проверки feed (hex, 32 байта).
+/// Актуальная версия схемы полезной нагрузки (v2: `profile_packs[]`).
+pub const FEED_PAYLOAD_VERSION: u32 = 2;
+/// Минимальная поддерживаемая версия полезной нагрузки (v1 без паков).
+pub const FEED_PAYLOAD_VERSION_MIN: u32 = 1;
+/// Максимальная поддерживаемая версия полезной нагрузки.
+pub const FEED_PAYLOAD_VERSION_MAX: u32 = FEED_PAYLOAD_VERSION;
+/// Длина Ed25519 seed (приватного ключа) в байтах.
+pub const PRIVATE_SEED_BYTES: usize = 32;
+/// Публичный ключ Ed25519 владельца для проверки feed (hex, 32 байта).
 ///
-/// **ДЕМО-ключ** (соответствует тестовому seed `[7u8; 32]`, который известен
-/// всем — он нужен только для тестов и проверки механики A/B-слотов). Перед
-/// выпуском реального feed владелец заменяет константу своим публичным ключом
-/// (закрытый ключ хранится только у владельца вне репозитория).
+/// Реальный ключ владельца (M6.0, T6.0.8); соответствующий приватный seed
+/// хранится только у владельца вне репозитория в
+/// `%LOCALAPPDATA%\Perehod\keys\feed-ed25519.seed` (hex, 64 символа) и никогда
+/// не коммитится. Тесты используют отдельный фикстурный ключ.
 pub const FEED_PUBLIC_KEY_HEX: &str =
-    "ea4a6c63e29c520abef5507b132ec5f9954776aebebe7b92421eea691446d22c";
+    "1d36ed594454439055ec3849c749278a9c1c6ee13667989e3d03a92abaa0a995";
 
 /// Публичный ключ feed по умолчанию (из [`FEED_PUBLIC_KEY_HEX`]).
 pub fn default_feed_public_key() -> Result<[u8; 32], FeedError> {
@@ -60,6 +74,10 @@ pub enum FeedError {
     BadSignature,
     /// Публичный ключ некорректен.
     InvalidPublicKey,
+    /// Приватный ключ (seed) некорректен.
+    InvalidPrivateKey,
+    /// Ошибка системного генератора случайных чисел.
+    Rng(String),
     /// Неверная полезная нагрузка (feed_version и т.п.).
     InvalidPayload(String),
     /// Нет активного слота.
@@ -79,6 +97,8 @@ impl fmt::Display for FeedError {
             Self::MissingSignature => f.write_str("в feed отсутствует подпись"),
             Self::BadSignature => f.write_str("подпись feed не прошла проверку"),
             Self::InvalidPublicKey => f.write_str("некорректный публичный ключ feed"),
+            Self::InvalidPrivateKey => f.write_str("некорректный приватный ключ feed"),
+            Self::Rng(reason) => write!(f, "ошибка генератора случайных чисел: {reason}"),
             Self::InvalidPayload(reason) => {
                 write!(f, "некорректная полезная нагрузка feed: {reason}")
             }
@@ -106,7 +126,7 @@ pub struct RevokedEngine {
 /// Полезная нагрузка подписанного feed.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct FeedPayload {
-    /// Версия схемы полезной нагрузки (1).
+    /// Версия схемы полезной нагрузки (1 или 2; по умолчанию при отсутствии поля — 2).
     #[serde(default = "default_payload_version")]
     pub feed_version: u32,
     /// Дата формирования (RFC3339/ISO, необязательно).
@@ -121,6 +141,9 @@ pub struct FeedPayload {
     /// Отозванные версии движков.
     #[serde(default)]
     pub revoked_engines: Vec<RevokedEngine>,
+    /// Ссылки на профильные паки (feed v2; для v1 поле должно быть пустым).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub profile_packs: Vec<ProfilePackRef>,
 }
 
 fn default_payload_version() -> u32 {
@@ -157,6 +180,91 @@ pub fn parse_public_key(hex_str: &str) -> Result<[u8; 32], FeedError> {
     Ok(key)
 }
 
+/// Разбирает приватный ключ feed из hex (Ed25519 seed, 32 байта = 64 hex-символа).
+///
+/// Ошибки не содержат значения ключа.
+pub fn parse_private_seed_hex(text: &str) -> Result<[u8; 32], FeedError> {
+    let trimmed = text.trim().trim_start_matches('\u{feff}').trim();
+    let bytes = hex::decode(trimmed).map_err(|_| FeedError::InvalidPrivateKey)?;
+    if bytes.len() != PRIVATE_SEED_BYTES {
+        return Err(FeedError::InvalidPrivateKey);
+    }
+    let mut seed = [0u8; PRIVATE_SEED_BYTES];
+    seed.copy_from_slice(&bytes);
+    Ok(seed)
+}
+
+/// Кодирует приватный seed в hex (64 символа нижнего регистра, без перевода строки).
+pub fn encode_private_seed_hex(seed: &[u8; PRIVATE_SEED_BYTES]) -> String {
+    hex::encode(seed)
+}
+
+/// Генерирует новый случайный Ed25519 seed (32 байта) системным RNG (`ring`).
+pub fn generate_private_seed() -> Result<[u8; PRIVATE_SEED_BYTES], FeedError> {
+    let rng = SystemRandom::new();
+    let mut seed = [0u8; PRIVATE_SEED_BYTES];
+    rng.fill(&mut seed)
+        .map_err(|error| FeedError::Rng(format!("{error:?}")))?;
+    Ok(seed)
+}
+
+/// Проверяет полезную нагрузку feed (v1/v2) и ссылки на профильные паки.
+pub fn validate_feed_payload(payload: &FeedPayload) -> Result<(), FeedError> {
+    if !(FEED_PAYLOAD_VERSION_MIN..=FEED_PAYLOAD_VERSION_MAX).contains(&payload.feed_version) {
+        return Err(FeedError::InvalidPayload(format!(
+            "feed_version={}",
+            payload.feed_version
+        )));
+    }
+    if payload.feed_version == 1 && !payload.profile_packs.is_empty() {
+        return Err(FeedError::InvalidPayload(
+            "profile_packs требуют feed_version 2".to_owned(),
+        ));
+    }
+    for entry in &payload.engines {
+        if !entry.has_valid_sha256() {
+            return Err(FeedError::InvalidPayload(format!(
+                "sha256 движка {}",
+                entry.id
+            )));
+        }
+    }
+    if payload.profile_packs.len() > FEED_MAX_PROFILE_PACKS {
+        return Err(FeedError::InvalidPayload(format!(
+            "profile_packs: {} > лимита {FEED_MAX_PROFILE_PACKS}",
+            payload.profile_packs.len()
+        )));
+    }
+    let mut seen_ids: HashSet<&str> = HashSet::new();
+    for (index, pack) in payload.profile_packs.iter().enumerate() {
+        pack.validate().map_err(|reason| {
+            FeedError::InvalidPayload(format!("profile_packs[{index}]: {reason}"))
+        })?;
+        if !seen_ids.insert(pack.id.as_str()) {
+            return Err(FeedError::InvalidPayload(format!(
+                "profile_packs[{index}]: дубликат id «{}»",
+                pack.id
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Канонизирует JSON payload для подписи: разбирает [`FeedPayload`], проверяет
+/// его и сериализует компактно в фиксированном порядке полей структуры.
+///
+/// Отсутствующее поле `feed_version` трактуется как текущая версия (2);
+/// явно указанная `1` сохраняется (обратная совместимость v1).
+pub fn canonicalize_payload(payload_json: &str) -> Result<String, FeedError> {
+    let payload_text = payload_json
+        .strip_prefix('\u{feff}')
+        .unwrap_or(payload_json);
+    let payload: FeedPayload = serde_json::from_str(payload_text)
+        .map_err(|error| FeedError::InvalidJson(format!("payload: {error}")))?;
+    validate_feed_payload(&payload)?;
+    serde_json::to_string(&payload).map_err(|error| FeedError::InvalidJson(error.to_string()))
+}
+
 /// Проверяет подпись конверта и разбирает payload.
 pub fn verify_envelope(envelope_text: &str, public_key: &[u8]) -> Result<VerifiedFeed, FeedError> {
     let envelope: FeedEnvelope = serde_json::from_str(envelope_text)
@@ -180,18 +288,7 @@ pub fn verify_envelope(envelope_text: &str, public_key: &[u8]) -> Result<Verifie
         .map_err(|_| FeedError::BadSignature)?;
     let payload: FeedPayload = serde_json::from_str(&envelope.payload)
         .map_err(|error| FeedError::InvalidJson(format!("payload: {error}")))?;
-    if payload.feed_version != FEED_PAYLOAD_VERSION {
-        return Err(FeedError::InvalidPayload(format!(
-            "feed_version={}",
-            payload.feed_version
-        )));
-    }
-    for entry in &payload.engines {
-        entry
-            .has_valid_sha256()
-            .then_some(())
-            .ok_or_else(|| FeedError::InvalidPayload(format!("sha256 движка {}", entry.id)))?;
-    }
+    validate_feed_payload(&payload)?;
     let digest = ring::digest::digest(&ring::digest::SHA256, envelope.payload.as_bytes());
     Ok(VerifiedFeed {
         payload,
@@ -438,18 +535,29 @@ impl FeedStore {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::profile_pack::ProfilePackRef;
     use perehod_common::{ArchiveKind, EngineEntry};
     use std::sync::atomic::{AtomicU64, Ordering};
 
-    const TEST_SEED: [u8; 32] = [7u8; 32];
+    /// Фикстурный seed только для тестов (не приватный ключ владельца и не
+    /// старый демо-seed `[7u8; 32]`).
+    const TEST_SEED: [u8; 32] = [0x5au8; 32];
+    /// Старый демо-публичный ключ (соответствовал seed `[7u8; 32]`) — его не
+    /// должно быть в релизной константе.
+    const OLD_DEMO_PUBLIC_KEY_HEX: &str =
+        "ea4a6c63e29c520abef5507b132ec5f9954776aebebe7b92421eea691446d22c";
 
     #[test]
-    fn default_public_key_matches_documented_demo_seed() {
-        assert_eq!(
-            public_key_hex_from_seed(&TEST_SEED).unwrap(),
-            FEED_PUBLIC_KEY_HEX
-        );
-        assert_eq!(default_feed_public_key().unwrap(), test_key());
+    fn default_public_key_is_real_and_not_demo_key() {
+        assert_ne!(FEED_PUBLIC_KEY_HEX, OLD_DEMO_PUBLIC_KEY_HEX);
+        let demo_key = parse_public_key(&public_key_hex_from_seed(&[7u8; 32]).unwrap()).unwrap();
+        let default_key = default_feed_public_key().unwrap();
+        assert_ne!(default_key, demo_key);
+        assert_ne!(default_key, test_key());
+        assert_eq!(FEED_PUBLIC_KEY_HEX.len(), 64);
+        assert!(FEED_PUBLIC_KEY_HEX
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)));
     }
 
     fn test_key() -> [u8; 32] {
@@ -481,11 +589,36 @@ mod tests {
                 version: "1.9.0".to_owned(),
                 reason: Some("тест".to_owned()),
             }],
+            profile_packs: Vec::new(),
         }
+    }
+
+    fn sample_pack_ref(id: &str) -> ProfilePackRef {
+        ProfilePackRef {
+            id: id.to_owned(),
+            version: "1.0.0".to_owned(),
+            url: format!("https://example.invalid/packs/{id}.json"),
+            size: 512,
+            sha256: "b".repeat(64),
+            min_app_version: Some("0.3.0".to_owned()),
+            notes: Some("тестовый пак".to_owned()),
+        }
+    }
+
+    fn sample_payload_v2(version: &str) -> FeedPayload {
+        let mut payload = sample_payload(version);
+        payload.feed_version = 2;
+        payload.profile_packs = vec![sample_pack_ref("flowseal-new")];
+        payload
     }
 
     fn signed(version: &str) -> String {
         let payload = serde_json::to_string(&sample_payload(version)).unwrap();
+        sign_envelope(&payload, &TEST_SEED).unwrap()
+    }
+
+    fn signed_v2(version: &str) -> String {
+        let payload = serde_json::to_string(&sample_payload_v2(version)).unwrap();
         sign_envelope(&payload, &TEST_SEED).unwrap()
     }
 
@@ -561,15 +694,175 @@ mod tests {
             verify_envelope("not json", &key).unwrap_err(),
             FeedError::InvalidJson(_)
         ));
-        // Плохая полезная нагрузка (feed_version=2), но подпись валидна.
+        // Плохая полезная нагрузка (feed_version=3), но подпись валидна.
         let mut payload_value = sample_payload("2.0.0");
-        payload_value.feed_version = 2;
+        payload_value.feed_version = 3;
         let bad_payload = serde_json::to_string(&payload_value).unwrap();
         let bad_envelope = sign_envelope(&bad_payload, &TEST_SEED).unwrap();
         assert!(matches!(
             verify_envelope(&bad_envelope, &key).unwrap_err(),
             FeedError::InvalidPayload(_)
         ));
+    }
+
+    #[test]
+    fn accepts_v1_and_v2_payloads_and_validates_profile_packs() {
+        let key = test_key();
+        // v1 без поля profile_packs (старый формат) валиден.
+        let v1_json = serde_json::to_string(&sample_payload("2.0.0")).unwrap();
+        assert!(!v1_json.contains("profile_packs"));
+        let v1_envelope = sign_envelope(&v1_json, &TEST_SEED).unwrap();
+        let verified = verify_envelope(&v1_envelope, &key).unwrap();
+        assert_eq!(verified.payload.feed_version, 1);
+        assert!(verified.payload.profile_packs.is_empty());
+
+        // v2 с profile_packs валиден.
+        let v2_envelope = signed_v2("2.0.0");
+        let verified = verify_envelope(&v2_envelope, &key).unwrap();
+        assert_eq!(verified.payload.feed_version, 2);
+        assert_eq!(verified.payload.profile_packs.len(), 1);
+        assert_eq!(verified.payload.profile_packs[0].id, "flowseal-new");
+
+        // v1 с непустым profile_packs отклоняется.
+        let mut v1_with_packs = sample_payload("2.0.0");
+        v1_with_packs.profile_packs = vec![sample_pack_ref("flowseal-new")];
+        let envelope =
+            sign_envelope(&serde_json::to_string(&v1_with_packs).unwrap(), &TEST_SEED).unwrap();
+        assert!(matches!(
+            verify_envelope(&envelope, &key).unwrap_err(),
+            FeedError::InvalidPayload(_)
+        ));
+
+        // Невалидные ссылки: http, size=0, плохой sha256, пустой id/version.
+        let mut bad_url = sample_payload_v2("2.0.0");
+        bad_url.profile_packs[0].url = "http://example.invalid/pack.json".to_owned();
+        let envelope =
+            sign_envelope(&serde_json::to_string(&bad_url).unwrap(), &TEST_SEED).unwrap();
+        assert!(matches!(
+            verify_envelope(&envelope, &key).unwrap_err(),
+            FeedError::InvalidPayload(_)
+        ));
+
+        let mut bad_size = sample_payload_v2("2.0.0");
+        bad_size.profile_packs[0].size = 0;
+        let envelope =
+            sign_envelope(&serde_json::to_string(&bad_size).unwrap(), &TEST_SEED).unwrap();
+        assert!(matches!(
+            verify_envelope(&envelope, &key).unwrap_err(),
+            FeedError::InvalidPayload(_)
+        ));
+
+        let mut bad_sha = sample_payload_v2("2.0.0");
+        bad_sha.profile_packs[0].sha256 = "z".repeat(64);
+        let envelope =
+            sign_envelope(&serde_json::to_string(&bad_sha).unwrap(), &TEST_SEED).unwrap();
+        assert!(matches!(
+            verify_envelope(&envelope, &key).unwrap_err(),
+            FeedError::InvalidPayload(_)
+        ));
+
+        let mut empty_id = sample_payload_v2("2.0.0");
+        empty_id.profile_packs[0].id.clear();
+        let envelope =
+            sign_envelope(&serde_json::to_string(&empty_id).unwrap(), &TEST_SEED).unwrap();
+        assert!(matches!(
+            verify_envelope(&envelope, &key).unwrap_err(),
+            FeedError::InvalidPayload(_)
+        ));
+
+        // Дубликат id пака и превышение лимита количества.
+        let mut duplicate = sample_payload_v2("2.0.0");
+        duplicate
+            .profile_packs
+            .push(sample_pack_ref("flowseal-new"));
+        let envelope =
+            sign_envelope(&serde_json::to_string(&duplicate).unwrap(), &TEST_SEED).unwrap();
+        assert!(matches!(
+            verify_envelope(&envelope, &key).unwrap_err(),
+            FeedError::InvalidPayload(_)
+        ));
+
+        let mut too_many = sample_payload_v2("2.0.0");
+        too_many.profile_packs.clear();
+        for index in 0..=FEED_MAX_PROFILE_PACKS {
+            too_many
+                .profile_packs
+                .push(sample_pack_ref(&format!("pack-{index}")));
+        }
+        let envelope =
+            sign_envelope(&serde_json::to_string(&too_many).unwrap(), &TEST_SEED).unwrap();
+        assert!(matches!(
+            verify_envelope(&envelope, &key).unwrap_err(),
+            FeedError::InvalidPayload(_)
+        ));
+    }
+
+    #[test]
+    fn canonicalize_payload_normalizes_and_validates() {
+        let raw = r#"{
+            "generated_at": "2026-12-31T00:00:00Z",
+            "engines": [],
+            "profile_packs": [{
+                "id": "flowseal-new",
+                "version": "1.0.0",
+                "url": "https://example.invalid/packs/flowseal-new.json",
+                "size": 512,
+                "sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+            }]
+        }"#;
+        let canonical = canonicalize_payload(raw).unwrap();
+        let parsed: FeedPayload = serde_json::from_str(&canonical).unwrap();
+        assert_eq!(parsed.feed_version, 2);
+        assert_eq!(parsed.profile_packs.len(), 1);
+        let envelope = sign_envelope(&canonical, &TEST_SEED).unwrap();
+        let verified = verify_envelope(&envelope, &test_key()).unwrap();
+        assert_eq!(
+            verified.payload.generated_at.as_deref(),
+            Some("2026-12-31T00:00:00Z")
+        );
+        // UTF-8 BOM (например, файл сохранён PowerShell/Блокнотом) не мешает.
+        let with_bom = format!("\u{feff}{raw}");
+        assert_eq!(canonicalize_payload(&with_bom).unwrap(), canonical);
+        assert!(matches!(
+            canonicalize_payload("{bad json").unwrap_err(),
+            FeedError::InvalidJson(_)
+        ));
+    }
+
+    #[test]
+    fn private_seed_helpers_roundtrip_and_validate() {
+        let seed = generate_private_seed().unwrap();
+        assert_eq!(seed.len(), PRIVATE_SEED_BYTES);
+        let hex_text = encode_private_seed_hex(&seed);
+        assert_eq!(hex_text.len(), 64);
+        assert_eq!(parse_private_seed_hex(&hex_text).unwrap(), seed);
+        assert_eq!(
+            parse_private_seed_hex(&format!("  {hex_text}\n")).unwrap(),
+            seed
+        );
+        assert_eq!(
+            parse_private_seed_hex(&format!("\u{feff}{hex_text}\n")).unwrap(),
+            seed
+        );
+        let public_hex = public_key_hex_from_seed(&seed).unwrap();
+        assert_eq!(public_hex.len(), 64);
+        assert!(parse_public_key(&public_hex).is_ok());
+        // Два вызова RNG не обязаны различаться детерминированно, но seed валиден.
+        let another = generate_private_seed().unwrap();
+        assert_eq!(another.len(), PRIVATE_SEED_BYTES);
+
+        assert_eq!(
+            parse_private_seed_hex("not-hex").unwrap_err(),
+            FeedError::InvalidPrivateKey
+        );
+        assert_eq!(
+            parse_private_seed_hex(&"00".repeat(31)).unwrap_err(),
+            FeedError::InvalidPrivateKey
+        );
+        assert_eq!(
+            parse_private_seed_hex(&"00".repeat(33)).unwrap_err(),
+            FeedError::InvalidPrivateKey
+        );
     }
 
     #[test]

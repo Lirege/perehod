@@ -7,10 +7,14 @@ use std::process::ExitCode;
 use std::sync::OnceLock;
 
 use perehod_common::paths::perehod_program_data_dir;
+use perehod_engines::feed::default_feed_public_key;
 
 use crate::app::{run_daemon, DaemonHooks, DaemonRunError, ShutdownSignal};
 use crate::cli::{parse_args, CliCommand, InstallEnginesOptions, USAGE};
-use crate::feed_cli::{apply_feed, install_feed_engines, rollback_feed};
+use crate::feed_cli::{
+    apply_feed, apply_profile_pack, install_feed_engines, keygen, rollback_feed,
+    rollback_profile_pack, sign_feed,
+};
 use crate::install_engines::install_engines_from_seed_dir;
 use crate::service;
 
@@ -130,6 +134,60 @@ pub fn run_main<I: IntoIterator<Item = OsString>>(args: I) -> ExitCode {
                 text.push_str(&format!("Движков из feed установлено/проверено: {count}"));
                 text
             });
+            run_feed_op(result)
+        }
+        Ok(CliCommand::FeedKeygen { path, force }) => {
+            let mut buffer = Vec::new();
+            let result = keygen(&path, force, &mut buffer)
+                .map(|()| String::from_utf8_lossy(&buffer).into_owned());
+            run_feed_op(result)
+        }
+        Ok(CliCommand::SignFeed {
+            payload,
+            private_key,
+            out,
+        }) => {
+            let key = match default_feed_public_key() {
+                Ok(key) => key,
+                Err(error) => {
+                    let _ = writeln!(std::io::stderr(), "perehod-daemon: {error}");
+                    return ExitCode::from(1);
+                }
+            };
+            let mut stdout = std::io::stdout();
+            let mut stderr = std::io::stderr();
+            match sign_feed(
+                &payload,
+                &private_key,
+                out.as_deref(),
+                &key,
+                &mut stdout,
+                &mut stderr,
+            ) {
+                Ok(()) => {
+                    let _ = stdout.flush();
+                    let _ = stderr.flush();
+                    ExitCode::SUCCESS
+                }
+                Err(error) => {
+                    let _ = writeln!(stderr, "perehod-daemon: {error}");
+                    let _ = stderr.flush();
+                    ExitCode::from(1)
+                }
+            }
+        }
+        Ok(CliCommand::ApplyProfilePack { path, data_dir }) => {
+            let data_root = resolve_data_root(data_dir.as_ref());
+            let mut buffer = Vec::new();
+            let result = apply_profile_pack(&path, &data_root, &mut buffer)
+                .map(|()| String::from_utf8_lossy(&buffer).into_owned());
+            run_feed_op(result)
+        }
+        Ok(CliCommand::RollbackProfilePack { data_dir }) => {
+            let data_root = resolve_data_root(data_dir.as_ref());
+            let mut buffer = Vec::new();
+            let result = rollback_profile_pack(&data_root, &mut buffer)
+                .map(|()| String::from_utf8_lossy(&buffer).into_owned());
             run_feed_op(result)
         }
         Ok(CliCommand::Version) => {
