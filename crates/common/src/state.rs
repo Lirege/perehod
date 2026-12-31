@@ -229,13 +229,17 @@ pub enum ServiceRuntime {
 }
 
 /// История лучших/плохих стратегий сервиса для текущей сети.
-#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ServiceHistory {
     /// Лучшая стратегия для сети, если есть.
     pub best_strategy: Option<String>,
     /// Стратегии, показавшие себя плохо на этой сети.
     pub bad_strategies: Vec<String>,
+    /// Оценка качества v2 (`score_v2`, 0..1) лучшей стратегии (M6.1, аддитивно;
+    /// в старых JSON отсутствует → `None`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub best_score_v2: Option<f64>,
 }
 
 /// Версия формата истории стратегий в `state.json`.
@@ -245,7 +249,7 @@ pub struct ServiceHistory {
 pub const HISTORY_VERSION: u32 = 2;
 
 /// Сетевая секция `state.json`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct NetworkState {
     /// Отпечаток сети (OUI шлюза + подсеть + DNS + MTU).
     #[serde(default)]
@@ -317,7 +321,7 @@ impl Default for TelegramStateMeta {
 }
 
 /// Содержимое `%ProgramData%\Perehod\state.json` (без секретов).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct State {
     /// Версия схемы (1).
@@ -552,10 +556,22 @@ mod tests {
             state.network.history["youtube"].bad_strategies,
             vec!["general-simple-fake".to_owned()]
         );
+        // Старый JSON без best_score_v2 читается с None; Some сериализуется.
+        assert_eq!(state.network.history["youtube"].best_score_v2, None);
+        state
+            .network
+            .history
+            .get_mut("youtube")
+            .unwrap()
+            .best_score_v2 = Some(0.87);
+        let with_score: State =
+            serde_json::from_str(&serde_json::to_string(&state).unwrap()).unwrap();
         assert_eq!(
-            serde_json::from_str::<State>(&serde_json::to_string(&state).unwrap()).unwrap(),
-            state
+            with_score.network.history["youtube"].best_score_v2,
+            Some(0.87)
         );
+        assert_eq!(with_score, state);
+        assert_eq!(state.network.history_version, 0);
 
         // Миграция очищает bad, сохраняет best и выставляет версию.
         assert!(state.network.migrate_history());

@@ -1318,7 +1318,9 @@ fn orchestrator_with_probe_engine_on_seed_services() {
     let now = UNIX_EPOCH + Duration::from_secs(1_798_365_600);
     let outcome = orchestrator.pick_and_enable_strategy(&[], None, now);
     match outcome {
-        PickOutcome::Dpi { strategy_id, score } => {
+        PickOutcome::Dpi {
+            strategy_id, score, ..
+        } => {
             assert_eq!(strategy_id, "general");
             assert!(score > 0.8 && score <= 1.0, "score={score}");
         }

@@ -432,7 +432,7 @@ pub enum PickProgressState {
 }
 
 /// Прогресс автоподбора стратегии для `get_state`/событий (без секретов).
-#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct PickProgress {
     /// Идентификатор задачи подбора (`PickStrategyResult.job_id`).
@@ -464,6 +464,12 @@ pub struct PickProgress {
     /// Краткий итог/причина (без секретов).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub message: Option<String>,
+    /// Старый score оценённого кандидата (0..1), если уже посчитан (M6.1, аддитивно).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub score: Option<f64>,
+    /// Оценка качества v2 (`score_v2`, 0..1) кандидата/победителя (M6.1, аддитивно).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub score_v2: Option<f64>,
 }
 
 /// Параметры `cancel_pick` (`{}`).
@@ -933,7 +939,7 @@ pub struct NetworkRenameProfileParams {
 }
 
 /// Результат `network_profiles`: список профилей и текущая сеть.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct NetworkProfilesResult {
     /// Все сохранённые профили сетей.
     pub profiles: Vec<NetworkProfile>,
@@ -946,7 +952,7 @@ pub struct NetworkProfilesResult {
 }
 
 /// Результат `network_rename_profile`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct NetworkRenameProfileResult {
     /// Переименованный профиль сети.
     pub profile: NetworkProfile,
@@ -1858,6 +1864,8 @@ mod tests {
             started_at: "2026-12-28T10:00:00Z".to_owned(),
             finished_at: None,
             message: None,
+            score: Some(0.85),
+            score_v2: Some(0.91),
         };
         let value = serde_json::to_value(&progress).unwrap();
         assert_eq!(value["job_id"], json!("job-1"));
@@ -1872,6 +1880,8 @@ mod tests {
         assert_eq!(value["started_at"], json!("2026-12-28T10:00:00Z"));
         assert!(value.get("finished_at").is_none());
         assert!(value.get("message").is_none());
+        assert_eq!(value["score"], json!(0.85));
+        assert_eq!(value["score_v2"], json!(0.91));
         let back: PickProgress = serde_json::from_value(value).unwrap();
         assert_eq!(back, progress);
 
@@ -1895,6 +1905,16 @@ mod tests {
         assert_eq!(minimal.candidate_index, 0);
         assert_eq!(minimal.runs_total, 0);
         assert_eq!(minimal.started_at, "");
+        assert_eq!(minimal.score, None);
+        assert_eq!(minimal.score_v2, None);
+        // None-оценки не сериализуются (аддитивные поля).
+        let running = serde_json::to_value(PickProgress {
+            job_id: "job-3".to_owned(),
+            ..PickProgress::default()
+        })
+        .unwrap();
+        assert!(running.get("score").is_none());
+        assert!(running.get("score_v2").is_none());
 
         // GetStateResult без pick (старый JSON) → pick: None; с pick — roundtrip.
         let mut state_value = json!({

@@ -25,7 +25,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use perehod_common::ipc::events;
 use perehod_common::{
@@ -42,8 +42,8 @@ use crate::policy::{
     CONTROL_FAILURE_THRESHOLD,
 };
 use crate::scoring::{
-    evaluate_candidate, is_bad_for_network, probe_pass, CandidateRun, CandidateVerdict, RunProbe,
-    SCORING_RUNS,
+    evaluate_candidate, is_bad_for_network, probe_pass, ranked_candidates, CandidateRun,
+    CandidateVerdict, RunProbe, SCORING_RUNS,
 };
 
 /// Период health-цикла в секундах (45 с).
@@ -51,6 +51,23 @@ pub const HEALTH_INTERVAL_SECS: u64 = 45;
 
 /// Каждый N-й цикл health включает тяжёлую пробу `youtube_video`.
 pub const HEALTH_VIDEO_EVERY: u32 = 3;
+
+/// Жёсткий бюджет полного автоподбора (M6.1, T6.1.6), мс (20 с).
+pub const PICK_BUDGET_MS: u64 = 20_000;
+/// Жёсткий бюджет полного автоподбора, с (20 с).
+pub const PICK_BUDGET_SECS: u64 = PICK_BUDGET_MS / 1000;
+/// Сколько прошедших pass-гейт кандидатов максимум сравниваем за полный подбор
+/// (первый прошедший + один следующий при достаточном бюджете).
+pub const PICK_MAX_PASSED_CANDIDATES: usize = 2;
+/// Минимальный остаток бюджета для запуска следующего кандидата после первого
+/// прошедшего (консервативно: typical кандидат ~5–8 с, бюджет 20 с).
+pub const PICK_SECOND_CANDIDATE_MIN_REMAINING_MS: u64 = 7_000;
+/// Минимальный остаток бюджета для запуска очередной пробы/прогона, мс.
+pub const PICK_PROBE_MIN_REMAINING_MS: u64 = 500;
+/// Резерв бюджета на остановку/запуск движка и коммит выбранной стратегии, мс.
+pub const PICK_COMMIT_RESERVE_MS: u64 = 500;
+/// Таймаут пробы по умолчанию (если `timeout_ms` не задан) для оценки бюджета, мс.
+pub const PICK_DEFAULT_PROBE_TIMEOUT_MS: u64 = 8_000;
 
 /// Минимальный интервал между автоматическими health-переподборами на одной сети (5 мин).
 pub const HEALTH_REPICK_COOLDOWN_SECS: u64 = 300;
@@ -261,6 +278,21 @@ pub trait DpiEngine {
 pub trait ProbeExecutor {
     /// Выполняет одну пробу сервиса и возвращает результат.
     fn run(&mut self, service_id: &str, probe: &ProbeDef) -> ProbeResult;
+
+    /// Выполняет пробу с ограничением сверху `max_ms` (мс) — для бюджета подбора.
+    ///
+    /// Реализация по умолчанию сужает `probe.timeout_ms` до `max_ms` и вызывает
+    /// [`Self::run`]; реальный исполнитель (`ProbeEngine`) соблюдает суженный
+    /// таймаут во всех видах проб. `max_ms == 0` трактуется как 1 мс.
+    fn run_with_timeout(&mut self, service_id: &str, probe: &ProbeDef, max_ms: u32) -> ProbeResult {
+        let limit = max_ms.max(1);
+        let mut bounded = probe.clone();
+        bounded.timeout_ms = Some(match probe.timeout_ms {
+            Some(existing) if existing > 0 => existing.min(limit),
+            _ => limit,
+        });
+        self.run(service_id, &bounded)
+    }
 }
 
 /// Абстракция proxy-подсистемы (M2: sing-box/VPN-фолбэк).
@@ -361,6 +393,8 @@ pub enum PickOutcome {
         strategy_id: String,
         /// Итоговый score выбранного кандидата.
         score: f64,
+        /// Оценка качества v2 (0..1) выбранного кандидата (M6.1, аддитивно).
+        score_v2: Option<f64>,
     },
     /// DPI-кандидаты кончились, сервисы уведены в proxy-фолбэк.
     ProxyFallback {
@@ -391,7 +425,7 @@ pub enum PickOutcome {
 /// Обновление прогресса автоподбора (передаётся в колбэк
 /// [`Orchestrator::pick_and_enable_strategy_with_progress`]; daemon добавляет
 /// `job_id`/`started_at`/`finished_at` из своей задачи).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct PickProgressUpdate {
     /// Текущее состояние подбора.
     pub state: PickProgressState,
@@ -411,6 +445,10 @@ pub struct PickProgressUpdate {
     pub probe_name: Option<String>,
     /// Краткий итог/причина (без секретов).
     pub message: Option<String>,
+    /// Старый score оценённого кандидата (0..1), если уже посчитан (M6.1).
+    pub score: Option<f64>,
+    /// Оценка качества v2 (`score_v2`, 0..1) кандидата/победителя (M6.1).
+    pub score_v2: Option<f64>,
 }
 
 impl PickProgressUpdate {
@@ -431,6 +469,8 @@ impl PickProgressUpdate {
             service_id: None,
             probe_name: None,
             message: None,
+            score: None,
+            score_v2: None,
         }
     }
 }
@@ -515,6 +555,7 @@ struct StandbyState {
     id: String,
     validated_at: SystemTime,
     score: f64,
+    score_v2: Option<f64>,
 }
 
 /// Последний результат пробы (кольцевой буфер для инцидентов).
@@ -582,6 +623,14 @@ where
     incident_drafts: Vec<IncidentDraft>,
     incident_emit_times: VecDeque<SystemTime>,
     incident_count_override: Option<u32>,
+    /// Монотонный источник времени для бюджета автоподбора (реальный `Instant`,
+    /// в тестах подменяется [`Orchestrator::set_pick_clock`]).
+    pick_clock: Box<dyn Fn() -> Duration + Send + Sync>,
+    /// Бюджет полного автоподбора, мс (по умолчанию [`PICK_BUDGET_MS`]).
+    pick_budget_ms: u64,
+    /// Максимум прошедших кандидатов для сравнения (по умолчанию
+    /// [`PICK_MAX_PASSED_CANDIDATES`]).
+    pick_max_passed_candidates: usize,
 }
 
 impl<D, P, X> Orchestrator<D, P, X>
@@ -663,6 +712,12 @@ where
             incident_drafts: Vec::new(),
             incident_emit_times: VecDeque::new(),
             incident_count_override: None,
+            pick_clock: {
+                let base = Instant::now();
+                Box::new(move || base.elapsed())
+            },
+            pick_budget_ms: PICK_BUDGET_MS,
+            pick_max_passed_candidates: PICK_MAX_PASSED_CANDIDATES,
         };
         let services_snapshot = orchestrator.services.clone();
         for service in &services_snapshot {
@@ -676,6 +731,29 @@ where
         }
         orchestrator.migrate_history_if_needed();
         orchestrator
+    }
+
+    /// Задаёт бюджет полного автоподбора в миллисекундах (по умолчанию
+    /// [`PICK_BUDGET_MS`] = 20 000 мс).
+    pub fn set_pick_budget_ms(&mut self, budget_ms: u64) {
+        self.pick_budget_ms = budget_ms;
+    }
+
+    /// Текущий бюджет полного автоподбора, мс.
+    pub fn pick_budget_ms(&self) -> u64 {
+        self.pick_budget_ms
+    }
+
+    /// Заменяет монотонный источник времени для бюджета подбора (для тестов с
+    /// управляемым временем; в проде — `Instant::elapsed`).
+    pub fn set_pick_clock(&mut self, clock: Box<dyn Fn() -> Duration + Send + Sync>) {
+        self.pick_clock = clock;
+    }
+
+    /// Задаёт максимум прошедших pass-гейт кандидатов, сравниваемых за полный
+    /// подбор (по умолчанию [`PICK_MAX_PASSED_CANDIDATES`] = 2; минимум 1).
+    pub fn set_pick_max_passed_candidates(&mut self, max_passed: usize) {
+        self.pick_max_passed_candidates = max_passed.max(1);
     }
 
     /// Текущая конфигурация (включая изменения `set_mode`/`set_service`).
@@ -1070,9 +1148,21 @@ where
     /// провалов подряд (не более одного за подбор); после 2 подряд помечаются «плохими
     /// для этой сети» в `state.network.history`. Провал из-за `ProbeResult::Unknown`
     /// кандидата не пропускает, но историю не штрафует (счётчик не меняется).
-    /// Первый надёжно прошедший кандидат (`passed && !flaky`) сразу запускается и
-    /// коммитится (маршруты `Dpi`, `best_strategy` в истории), остальные кандидаты
-    /// не проверяются (ранний останов).
+    /// Кандидат, надёжно прошедший pass-гейт (`passed && !flaky`), получает
+    /// `score_v2` (0..1) по RTT/джиттеру/throughput/стабильности его целевых проб
+    /// (см. `scoring::candidate_quality_input`). После первого прошедшего при
+    /// достаточном остатке бюджета проверяется следующий доступный кандидат (не более
+    /// [`PICK_MAX_PASSED_CANDIDATES`] прошедших за подбор: первый + один следующий);
+    /// победитель среди прошедших выбирается по максимальному `score_v2`, затем по
+    /// старому `score`, затем по меньшей средней задержке, затем по порядку seed.
+    /// Бюджет подбора — [`PICK_BUDGET_MS`] (20 с) от старта подбора: перед следующим
+    /// кандидатом после первого прошедшего требуется остаток не меньше
+    /// [`PICK_SECOND_CANDIDATE_MIN_REMAINING_MS`], перед каждым прогоном/пробой —
+    /// минимум [`PICK_PROBE_MIN_REMAINING_MS`] + [`PICK_COMMIT_RESERVE_MS`] (таймаут
+    /// пробы при нехватке времени сужается; таймаут из-за сужения — не провал).
+    /// Если бюджет исчерпан и прошедший уже есть — коммитится лучший из прошедших;
+    /// если прошедших нет — подбор завершается `Failed`/фолбэком без пометки
+    /// кандидатов плохими (история не отравляется).
     ///
     /// Если кандидатов нет или все провалились: при наличии рабочей предыдущей стратегии
     /// (не помеченной плохой и не провалившейся в этом подборе) она восстанавливается;
@@ -1194,9 +1284,15 @@ where
         };
         let mut final_update = last;
         final_update.state = pick_outcome_state(&outcome);
+        if let PickOutcome::Dpi { strategy_id, .. } = &outcome {
+            final_update.candidate_id = Some(strategy_id.clone());
+        }
         final_update.service_id = None;
         final_update.probe_name = None;
         final_update.message = Some(pick_outcome_message(&outcome));
+        let (score, score_v2) = pick_outcome_scores(&outcome);
+        final_update.score = score;
+        final_update.score_v2 = score_v2;
         progress(final_update);
         outcome
     }
@@ -1349,6 +1445,7 @@ where
             }
             if entry.best_strategy.as_deref() == Some(strategy_id) {
                 entry.best_strategy = None;
+                entry.best_score_v2 = None;
             }
             !already
         };
@@ -1759,6 +1856,7 @@ where
             );
         }
         let mut score = 0.0;
+        let mut score_v2: Option<f64> = None;
         let mut passed = true;
         let mut reason = String::new();
         if let Err(error) = self.engine.start(&candidate) {
@@ -1812,6 +1910,7 @@ where
                 let verdict = evaluate_candidate(&[run]);
                 if verdict.passed && !verdict.flaky {
                     score = verdict.score;
+                    score_v2 = verdict.score_v2;
                 } else {
                     passed = false;
                     reason = "пробы кандидата не зелёные".to_owned();
@@ -1828,6 +1927,7 @@ where
                 id: candidate.clone(),
                 validated_at: now,
                 score,
+                score_v2,
             });
             self.standby_failures = 0;
             self.standby_tried.clear();
@@ -1862,6 +1962,7 @@ where
                         .entry(target.clone())
                         .or_default();
                     entry.best_strategy = Some(candidate.clone());
+                    entry.best_score_v2 = score_v2;
                     entry.bad_strategies.retain(|bad| bad != &candidate);
                 }
                 self.note_strategy_committed(now);
@@ -2582,6 +2683,26 @@ where
 
     fn execute_probe(&mut self, service_id: &str, probe: &ProbeDef) -> ProbeResult {
         let result = self.probes.run(service_id, probe);
+        self.finish_probe_result(service_id, probe, result)
+    }
+
+    /// Проба с ограничением времени `max_ms` (для бюджета подбора).
+    fn execute_probe_bounded(
+        &mut self,
+        service_id: &str,
+        probe: &ProbeDef,
+        max_ms: u32,
+    ) -> ProbeResult {
+        let result = self.probes.run_with_timeout(service_id, probe, max_ms);
+        self.finish_probe_result(service_id, probe, result)
+    }
+
+    fn finish_probe_result(
+        &mut self,
+        service_id: &str,
+        probe: &ProbeDef,
+        result: ProbeResult,
+    ) -> ProbeResult {
         self.record_last_probe(service_id, probe, &result);
         self.events.push(CoreEvent::ProbeResult(ProbeResultEvent {
             service_id: service_id.to_owned(),
@@ -2589,6 +2710,49 @@ where
             result: result.clone(),
         }));
         result
+    }
+
+    /// Остаток бюджета подбора, мс (0, если бюджет исчерпан).
+    fn pick_remaining_ms(&self, started: Duration, budget_ms: u64) -> u64 {
+        let elapsed = (self.pick_clock)().saturating_sub(started);
+        let elapsed_ms = elapsed.as_millis().min(u128::from(u64::MAX)) as u64;
+        budget_ms.saturating_sub(elapsed_ms)
+    }
+
+    /// Выполняет пробу в рамках бюджета подбора: не стартует пробу, если остаток
+    /// меньше [`PICK_PROBE_MIN_REMAINING_MS`] + [`PICK_COMMIT_RESERVE_MS`]; при
+    /// нехватке времени сужает таймаут пробы. Возвращает `None`, если проба была
+    /// прервана бюджетом (таймаут из-за суженного лимита — не реальный провал).
+    #[allow(clippy::too_many_arguments)]
+    fn run_budgeted_probe(
+        &mut self,
+        service_id: &str,
+        probe: &ProbeDef,
+        pick_started: Duration,
+        budget_ms: u64,
+    ) -> Option<ProbeResult> {
+        let remaining = self.pick_remaining_ms(pick_started, budget_ms);
+        let max_ms = remaining.saturating_sub(PICK_COMMIT_RESERVE_MS);
+        if max_ms < PICK_PROBE_MIN_REMAINING_MS {
+            return None;
+        }
+        let declared_ms = probe
+            .timeout_ms
+            .filter(|value| *value > 0)
+            .map(u64::from)
+            .unwrap_or(PICK_DEFAULT_PROBE_TIMEOUT_MS);
+        let clamped = declared_ms > max_ms;
+        let result = if clamped {
+            let limit = u32::try_from(max_ms).unwrap_or(u32::MAX);
+            self.execute_probe_bounded(service_id, probe, limit)
+        } else {
+            self.execute_probe(service_id, probe)
+        };
+        if clamped && result.class() == Some(ProbeClass::Timeout) {
+            // Таймаут из-за суженного бюджетом лимита — не провал кандидата.
+            return None;
+        }
+        Some(result)
     }
 
     fn stop_engine_clean(&mut self) -> Result<(), EngineError> {
@@ -2656,6 +2820,9 @@ where
     ) -> PickOutcome {
         let runs_total = SCORING_RUNS as u8;
         let candidate_total = candidates.len();
+        let pick_started = (self.pick_clock)();
+        let budget_ms = self.pick_budget_ms;
+        let max_passed = self.pick_max_passed_candidates;
         progress(PickProgressUpdate::running(
             0,
             candidate_total,
@@ -2733,9 +2900,13 @@ where
             .collect();
 
         let mut evaluated: Vec<(String, CandidateVerdict)> = Vec::new();
+        // Кандидаты, прошедшие pass-гейт (сравниваются по score_v2, не более
+        // pick_max_passed_candidates).
+        let mut passed_candidates: Vec<(String, CandidateVerdict)> = Vec::new();
         // Кандидаты, набравшие порог провалов в этом подборе. В историю они попадут
         // только если подбор найдёт рабочую стратегию (см. commit ниже).
         let mut pending_bad: Vec<(String, String)> = Vec::new();
+        let mut budget_stop_reason: Option<String> = None;
         for (candidate_offset, candidate_id) in candidates.iter().enumerate() {
             let candidate_index = candidate_offset + 1;
             if cancel.load(Ordering::SeqCst) {
@@ -2746,6 +2917,27 @@ where
                     &previous_runtimes,
                     action_label,
                 );
+            }
+            if passed_candidates.len() >= max_passed {
+                break;
+            }
+            let remaining = self.pick_remaining_ms(pick_started, budget_ms);
+            if !passed_candidates.is_empty() && remaining < PICK_SECOND_CANDIDATE_MIN_REMAINING_MS {
+                self.log(
+                    LogLevel::Info,
+                    format!(
+                        "{action_label}: бюджет подбора — осталось {remaining} мс (< {PICK_SECOND_CANDIDATE_MIN_REMAINING_MS} мс), следующий кандидат не проверяется; выбран лучший из прошедших"
+                    ),
+                );
+                break;
+            }
+            if remaining < PICK_COMMIT_RESERVE_MS + PICK_PROBE_MIN_REMAINING_MS {
+                let reason = format!(
+                    "бюджет подбора исчерпан ({budget_ms} мс, осталось {remaining} мс) — прошедших кандидатов нет"
+                );
+                self.log(LogLevel::Warn, format!("{action_label}: {reason}"));
+                budget_stop_reason = Some(reason);
+                break;
             }
             self.log(
                 LogLevel::Info,
@@ -2782,8 +2974,14 @@ where
 
             let mut runs: Vec<CandidateRun> = Vec::with_capacity(SCORING_RUNS);
             let mut control_red: Option<(String, String, ProbeClass, String)> = None;
-            for run_offset in 0..SCORING_RUNS {
+            let mut budget_aborted = false;
+            'runs: for run_offset in 0..SCORING_RUNS {
                 let run_number = (run_offset + 1) as u8;
+                let remaining = self.pick_remaining_ms(pick_started, budget_ms);
+                if remaining < PICK_COMMIT_RESERVE_MS + PICK_PROBE_MIN_REMAINING_MS {
+                    budget_aborted = true;
+                    break 'runs;
+                }
                 let mut run = CandidateRun::default();
                 let mut target_failed = false;
                 let mut control_unknown = false;
@@ -2807,7 +3005,12 @@ where
                             service_id,
                             &probe.name,
                         ));
-                        let result = self.execute_probe(service_id, probe);
+                        let Some(result) =
+                            self.run_budgeted_probe(service_id, probe, pick_started, budget_ms)
+                        else {
+                            budget_aborted = true;
+                            break 'runs;
+                        };
                         let run_probe = RunProbe::from_result(service_id, probe, &result);
                         let passed = run_probe.passed;
                         run.targets.push(run_probe);
@@ -2840,7 +3043,12 @@ where
                             service_id,
                             &probe.name,
                         ));
-                        let result = self.execute_probe(service_id, probe);
+                        let Some(result) =
+                            self.run_budgeted_probe(service_id, probe, pick_started, budget_ms)
+                        else {
+                            budget_aborted = true;
+                            break 'runs;
+                        };
                         let passed = probe_pass(probe, &result);
                         run.controls
                             .push(RunProbe::from_result(service_id, probe, &result));
@@ -2870,7 +3078,7 @@ where
                         break;
                     }
                 }
-                if control_red.is_some() {
+                if control_red.is_some() || budget_aborted {
                     break;
                 }
                 if !control_unknown {
@@ -2934,6 +3142,27 @@ where
                 }
             }
 
+            if budget_aborted {
+                if let Err(error) = self.stop_engine_clean() {
+                    self.log(
+                        LogLevel::Error,
+                        format!(
+                            "{action_label}: ошибка остановки движка после «{candidate_id}»: {error}"
+                        ),
+                    );
+                }
+                let reason = format!(
+                    "бюджет подбора ({budget_ms} мс) исчерпан во время проверки «{candidate_id}» — кандидат не оценён"
+                );
+                self.log(LogLevel::Info, format!("{action_label}: {reason}"));
+                if passed_candidates.is_empty() {
+                    budget_stop_reason = Some(format!(
+                        "бюджет подбора исчерпан ({budget_ms} мс) — прошедших кандидатов нет"
+                    ));
+                }
+                break;
+            }
+
             if let Some((service_id, probe_name, class, failed_candidate)) = control_red {
                 self.log(
                     LogLevel::Error,
@@ -2979,8 +3208,9 @@ where
                 self.log(
                     LogLevel::Info,
                     format!(
-                        "{action_label}: стратегия «{candidate_id}» прошла все прогоны (score {:.3})",
-                        verdict.score
+                        "{action_label}: стратегия «{candidate_id}» прошла все прогоны (score {:.3}, score_v2 {:.3})",
+                        verdict.score,
+                        verdict.score_v2.unwrap_or(0.0)
                     ),
                 );
             } else if verdict.flaky {
@@ -3000,12 +3230,21 @@ where
                     ),
                 );
             }
+            let mut eval_update = PickProgressUpdate::running(
+                candidate_index,
+                candidate_total,
+                runs_total,
+                runs_total,
+            );
+            eval_update.candidate_id = Some(candidate_id.clone());
+            eval_update.score = Some(verdict.score);
+            eval_update.score_v2 = verdict.score_v2;
+            progress(eval_update);
             evaluated.push((candidate_id.clone(), verdict.clone()));
             if !candidate_passed {
                 continue;
             }
-            // Ранний останов: первый надёжно прошедший кандидат сразу запускается и
-            // коммитится, остальные кандидаты не перебираются.
+            passed_candidates.push((candidate_id.clone(), verdict));
             if cancel.load(Ordering::SeqCst) {
                 return self.finish_cancelled(
                     targets,
@@ -3015,83 +3254,15 @@ where
                     action_label,
                 );
             }
-            if let Err(error) = self.stop_engine_clean() {
+            if passed_candidates.len() >= max_passed {
                 self.log(
-                    LogLevel::Error,
+                    LogLevel::Info,
                     format!(
-                        "{action_label}: не удалось подготовить движок к запуску «{candidate_id}»: {error}"
+                        "{action_label}: достигнут лимит прошедших кандидатов ({max_passed}) — сравнение завершено"
                     ),
                 );
                 break;
             }
-            if let Err(error) = self.engine.start(candidate_id) {
-                self.log(
-                    LogLevel::Warn,
-                    format!(
-                        "{action_label}: не удалось запустить выбранную стратегию «{candidate_id}»: {error}"
-                    ),
-                );
-                let _ = self.stop_engine_clean();
-                continue;
-            }
-            if self.engine.running_strategy() != Some(candidate_id.as_str()) {
-                self.log(
-                    LogLevel::Error,
-                    format!("{action_label}: движок не подтвердил запуск «{candidate_id}»"),
-                );
-                let _ = self.stop_engine_clean();
-                continue;
-            }
-            let committed_id = candidate_id.clone();
-            // Подбор нашёл рабочую стратегию — фиксируем накопленные пометки «плохая»
-            // для остальных кандидатов (при неудачном подборе они отбрасываются).
-            for (service_id, strategy_id) in &pending_bad {
-                self.mark_strategy_bad(service_id, strategy_id);
-            }
-            self.active_strategy = Some(committed_id.clone());
-            for target in targets {
-                self.set_runtime(
-                    target,
-                    ServiceRuntime::Dpi {
-                        strategy_id: committed_id.clone(),
-                    },
-                );
-                let entry = self
-                    .state
-                    .network
-                    .history
-                    .entry(target.clone())
-                    .or_default();
-                entry.best_strategy = Some(committed_id.clone());
-                entry.bad_strategies.retain(|bad| bad != &committed_id);
-            }
-            self.health_cycle = 0;
-            self.control_streak = 0;
-            self.last_health_at = Some(now);
-            self.health_unknown_logged.clear();
-            self.last_toast = None;
-            for target in targets {
-                self.target_streaks
-                    .remove(&(target.clone(), committed_id.clone()));
-            }
-            self.note_strategy_committed(now);
-            self.health = HealthSummary {
-                healthy: true,
-                last_check_at: Some(format_rfc3339(now)),
-                last_failure: None,
-                ..HealthSummary::default()
-            };
-            self.log(
-                LogLevel::Info,
-                format!(
-                    "{action_label}: стратегия «{committed_id}» выбрана и включена (score {:.3})",
-                    verdict.score
-                ),
-            );
-            return PickOutcome::Dpi {
-                strategy_id: committed_id,
-                score: verdict.score,
-            };
         }
 
         if cancel.load(Ordering::SeqCst) {
@@ -3104,41 +3275,150 @@ where
             );
         }
 
-        let any_passed = evaluated
-            .iter()
-            .any(|(_, verdict)| verdict.passed && !verdict.flaky);
-        if !any_passed {
-            self.log(
-                LogLevel::Warn,
-                format!("{action_label}: ни один кандидат не прошёл все прогоны"),
-            );
-            let previous_failed = previous_strategy
-                .as_ref()
-                .map(|prev| {
-                    evaluated
-                        .iter()
-                        .any(|(id, verdict)| id == prev && !verdict.passed)
-                })
-                .unwrap_or(false);
+        if !passed_candidates.is_empty() {
+            // Выбор победителя среди прошедших: score_v2 → старый score → меньшая
+            // средняя задержка → порядок seed (см. scoring::ranked_candidates).
+            let verdicts: Vec<CandidateVerdict> = passed_candidates
+                .iter()
+                .map(|(_, verdict)| verdict.clone())
+                .collect();
+            let order = ranked_candidates(&verdicts);
+            let mut committed: Option<(String, CandidateVerdict)> = None;
+            for index in order {
+                let (candidate_id, verdict) = &passed_candidates[index];
+                if cancel.load(Ordering::SeqCst) {
+                    return self.finish_cancelled(
+                        targets,
+                        &previous_strategy,
+                        previous_working,
+                        &previous_runtimes,
+                        action_label,
+                    );
+                }
+                if let Err(error) = self.stop_engine_clean() {
+                    self.log(
+                        LogLevel::Error,
+                        format!(
+                            "{action_label}: не удалось подготовить движок к запуску «{candidate_id}»: {error}"
+                        ),
+                    );
+                    continue;
+                }
+                if let Err(error) = self.engine.start(candidate_id) {
+                    self.log(
+                        LogLevel::Warn,
+                        format!(
+                            "{action_label}: не удалось запустить выбранную стратегию «{candidate_id}»: {error}"
+                        ),
+                    );
+                    let _ = self.stop_engine_clean();
+                    continue;
+                }
+                if self.engine.running_strategy() != Some(candidate_id.as_str()) {
+                    self.log(
+                        LogLevel::Error,
+                        format!("{action_label}: движок не подтвердил запуск «{candidate_id}»"),
+                    );
+                    let _ = self.stop_engine_clean();
+                    continue;
+                }
+                committed = Some((candidate_id.clone(), verdict.clone()));
+                break;
+            }
+            if let Some((committed_id, verdict)) = committed {
+                // Подбор нашёл рабочую стратегию — фиксируем накопленные пометки «плохая»
+                // для остальных кандидатов (при неудачном подборе они отбрасываются).
+                for (service_id, strategy_id) in &pending_bad {
+                    self.mark_strategy_bad(service_id, strategy_id);
+                }
+                self.active_strategy = Some(committed_id.clone());
+                for target in targets {
+                    self.set_runtime(
+                        target,
+                        ServiceRuntime::Dpi {
+                            strategy_id: committed_id.clone(),
+                        },
+                    );
+                    let entry = self
+                        .state
+                        .network
+                        .history
+                        .entry(target.clone())
+                        .or_default();
+                    entry.best_strategy = Some(committed_id.clone());
+                    entry.best_score_v2 = verdict.score_v2;
+                    entry.bad_strategies.retain(|bad| bad != &committed_id);
+                }
+                self.health_cycle = 0;
+                self.control_streak = 0;
+                self.last_health_at = Some(now);
+                self.health_unknown_logged.clear();
+                self.last_toast = None;
+                for target in targets {
+                    self.target_streaks
+                        .remove(&(target.clone(), committed_id.clone()));
+                }
+                self.note_strategy_committed(now);
+                self.health = HealthSummary {
+                    healthy: true,
+                    last_check_at: Some(format_rfc3339(now)),
+                    last_failure: None,
+                    ..HealthSummary::default()
+                };
+                let score_text = match verdict.score_v2 {
+                    Some(score_v2) => {
+                        format!("score {:.3}, score_v2 {score_v2:.3}", verdict.score)
+                    }
+                    None => format!("score {:.3}", verdict.score),
+                };
+                self.log(
+                    LogLevel::Info,
+                    format!(
+                        "{action_label}: стратегия «{committed_id}» выбрана и включена ({score_text})"
+                    ),
+                );
+                return PickOutcome::Dpi {
+                    strategy_id: committed_id,
+                    score: verdict.score,
+                    score_v2: verdict.score_v2,
+                };
+            }
             return self.finish_without_candidate(
                 targets,
                 &previous_strategy,
                 previous_working,
                 &previous_runtimes,
-                previous_failed,
+                false,
                 allow_proxy_fallback,
-                "ни один DPI-кандидат не прошёл проверку".to_owned(),
+                "не удалось запустить выбранную стратегию".to_owned(),
             );
         }
 
+        let had_budget_reason = budget_stop_reason.is_some();
+        let reason = budget_stop_reason
+            .unwrap_or_else(|| "ни один DPI-кандидат не прошёл проверку".to_owned());
+        if !had_budget_reason {
+            self.log(
+                LogLevel::Warn,
+                format!("{action_label}: ни один кандидат не прошёл все прогоны"),
+            );
+        }
+        let previous_failed = previous_strategy
+            .as_ref()
+            .map(|prev| {
+                evaluated
+                    .iter()
+                    .any(|(id, verdict)| id == prev && !verdict.passed)
+            })
+            .unwrap_or(false);
         self.finish_without_candidate(
             targets,
             &previous_strategy,
             previous_working,
             &previous_runtimes,
-            false,
+            previous_failed,
             allow_proxy_fallback,
-            "не удалось запустить выбранную стратегию".to_owned(),
+            reason,
         )
     }
 
@@ -4071,6 +4351,7 @@ where
         }
         let id = standby.id.clone();
         let score = standby.score;
+        let score_v2 = standby.score_v2;
         self.active_strategy = Some(id.clone());
         for target in targets {
             self.set_runtime(
@@ -4086,6 +4367,7 @@ where
                 .entry(target.clone())
                 .or_default();
             entry.best_strategy = Some(id.clone());
+            entry.best_score_v2 = score_v2;
             entry.bad_strategies.retain(|bad| bad != &id);
         }
         self.note_strategy_committed(now);
@@ -4151,7 +4433,15 @@ where
         if self.health_repick_allowed(now) {
             let outcome = self.pick_for_health(targets, now);
             match &outcome {
-                PickOutcome::Dpi { strategy_id, score } => {
+                PickOutcome::Dpi {
+                    strategy_id,
+                    score,
+                    score_v2,
+                } => {
+                    let score_text = match score_v2 {
+                        Some(value) => format!("score {score:.3}, score_v2 {value:.3}"),
+                        None => format!("score {score:.3}"),
+                    };
                     self.push_incident(
                         now,
                         action,
@@ -4159,7 +4449,7 @@ where
                         Some(active_id.to_owned()),
                         Some(strategy_id.clone()),
                         Some(format!(
-                            "полный подбор выбрал «{strategy_id}» (score {score:.3})"
+                            "полный подбор выбрал «{strategy_id}» ({score_text})"
                         )),
                     );
                     FailoverEstimate::Picked(strategy_id.clone())
@@ -4798,6 +5088,17 @@ fn pick_probe_update(
         service_id: Some(service_id.to_owned()),
         probe_name: Some(probe_name.to_owned()),
         message: None,
+        score: None,
+        score_v2: None,
+    }
+}
+
+fn pick_outcome_scores(outcome: &PickOutcome) -> (Option<f64>, Option<f64>) {
+    match outcome {
+        PickOutcome::Dpi {
+            score, score_v2, ..
+        } => (Some(*score), *score_v2),
+        _ => (None, None),
     }
 }
 
@@ -4813,9 +5114,16 @@ fn pick_outcome_state(outcome: &PickOutcome) -> PickProgressState {
 
 fn pick_outcome_message(outcome: &PickOutcome) -> String {
     match outcome {
-        PickOutcome::Dpi { strategy_id, score } => {
-            format!("выбрана стратегия «{strategy_id}» (score {score:.3})")
-        }
+        PickOutcome::Dpi {
+            strategy_id,
+            score,
+            score_v2,
+        } => match score_v2 {
+            Some(value) => {
+                format!("выбрана стратегия «{strategy_id}» (score {score:.3}, score_v2 {value:.3})")
+            }
+            None => format!("выбрана стратегия «{strategy_id}» (score {score:.3})"),
+        },
         PickOutcome::ProxyFallback { services } => {
             format!("proxy-фолбэк: {}", services.join(", "))
         }

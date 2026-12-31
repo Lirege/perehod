@@ -1432,6 +1432,7 @@ fn pick_progress_flows_through_get_state_and_completes_once() {
         started_at: "2026-12-28T10:00:00Z".to_owned(),
         finished_at: None,
         message: None,
+        ..PickProgress::default()
     };
     *state.pick.lock().unwrap() = Some(running.clone());
     client

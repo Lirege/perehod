@@ -482,6 +482,7 @@ fn startup_creates_wifi_profile_and_migrates_legacy_history() {
         ServiceHistory {
             best_strategy: Some("general".to_owned()),
             bad_strategies: vec!["bad-1".to_owned()],
+            best_score_v2: None,
         },
     );
     history.insert(
@@ -489,6 +490,7 @@ fn startup_creates_wifi_profile_and_migrates_legacy_history() {
         ServiceHistory {
             best_strategy: Some("general-alt".to_owned()),
             bad_strategies: vec!["bad-2".to_owned()],
+            best_score_v2: None,
         },
     );
     state.network.history = history.clone();
@@ -618,6 +620,7 @@ fn network_change_detected_within_five_seconds_and_histories_stay_separate() {
         ServiceHistory {
             best_strategy: Some("general".to_owned()),
             bad_strategies: vec!["bad-a".to_owned()],
+            best_score_v2: None,
         },
     );
     state.network.history = history_a.clone();
@@ -809,6 +812,7 @@ fn auto_mode_applies_best_strategy_of_new_profile_after_network_change() {
             ServiceHistory {
                 best_strategy: Some("general-alt".to_owned()),
                 bad_strategies: vec!["bad-x".to_owned()],
+                best_score_v2: None,
             },
         );
         assert!(store.sync_history(&id_b, &history_b).unwrap());
@@ -942,6 +946,7 @@ fn network_change_during_pick_in_auto_mode_cancels_and_applies_best_of_new_profi
             ServiceHistory {
                 best_strategy: Some("general-alt".to_owned()),
                 bad_strategies: Vec::new(),
+                best_score_v2: None,
             },
         );
         assert!(store.sync_history(&id_b, &history_b).unwrap());
@@ -1081,6 +1086,7 @@ fn network_change_takes_priority_over_reapply_queue() {
             ServiceHistory {
                 best_strategy: Some("general-alt".to_owned()),
                 bad_strategies: Vec::new(),
+                best_score_v2: None,
             },
         );
         assert!(store.sync_history(&id_b, &history_b).unwrap());

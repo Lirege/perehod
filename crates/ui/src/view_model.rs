@@ -2162,6 +2162,7 @@ mod tests {
             started_at: "2026-12-28T10:00:00Z".to_owned(),
             finished_at: None,
             message: None,
+            ..PickProgress::default()
         }
     }
 

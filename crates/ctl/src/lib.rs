@@ -1043,6 +1043,14 @@ fn pick_progress_ru(pick: &PickProgress) -> String {
             if let Some(id) = &pick.candidate_id {
                 parts.push(format!("стратегия {id}"));
             }
+            if let Some(score) = pick.score {
+                match pick.score_v2 {
+                    Some(score_v2) => {
+                        parts.push(format!("score {score:.3}, score_v2 {score_v2:.3}"));
+                    }
+                    None => parts.push(format!("score {score:.3}")),
+                }
+            }
             if parts.is_empty() {
                 "Подбор: выполняется".to_owned()
             } else {
@@ -2035,6 +2043,7 @@ mod tests {
             started_at: "2026-12-28T10:00:00Z".into(),
             finished_at: None,
             message: None,
+            ..PickProgress::default()
         });
         let mut transport = MockTransport {
             responses: vec![Ok(serde_json::to_value(state).unwrap())],

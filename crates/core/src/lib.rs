@@ -57,7 +57,9 @@ pub use netprobe::{
 pub use orchestrator::{
     CoreEvent, DpiEngine, EngineError, HealthTickResult, NetGuardAction, Orchestrator,
     OrchestratorError, PickOutcome, ProbeExecutor, ProxyStub, HEALTH_INTERVAL_SECS,
-    HEALTH_VIDEO_EVERY, LOG_TARGET,
+    HEALTH_VIDEO_EVERY, LOG_TARGET, PICK_BUDGET_MS, PICK_BUDGET_SECS, PICK_COMMIT_RESERVE_MS,
+    PICK_DEFAULT_PROBE_TIMEOUT_MS, PICK_MAX_PASSED_CANDIDATES, PICK_PROBE_MIN_REMAINING_MS,
+    PICK_SECOND_CANDIDATE_MIN_REMAINING_MS,
 };
 pub use ping::{
     run_ping_targets, run_ping_targets_detailed, PingTargetOutcome, ICMP_FALLBACK_PROBES,
@@ -73,8 +75,9 @@ pub use probes::{
     ProbeTransport, SystemTransport, TransportError,
 };
 pub use scoring::{
-    evaluate_candidate, is_bad_for_network, probe_pass, rank_candidates, ranked_candidates, score,
-    CandidateFailure, CandidateRun, CandidateVerdict, RunProbe, BAD_AFTER_FAILURES, SCORING_RUNS,
+    candidate_quality_input, candidate_score_v2, evaluate_candidate, is_bad_for_network,
+    probe_pass, rank_candidates, ranked_candidates, score, CandidateFailure, CandidateRun,
+    CandidateVerdict, RunProbe, BAD_AFTER_FAILURES, SCORING_RUNS,
 };
 pub use speed::{
     apply_down_bytes, median_ms, run_speedtest, run_speedtest_at, speed_mbps, SpeedOptions,

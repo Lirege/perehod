@@ -1890,6 +1890,8 @@ where
             started_at,
             finished_at: None,
             message: None,
+            score: None,
+            score_v2: None,
         });
         self.pick_cancel.store(false, Ordering::SeqCst);
         let shared = Arc::clone(self);
@@ -2078,6 +2080,8 @@ where
         progress.service_id = update.service_id;
         progress.probe_name = update.probe_name;
         progress.message = update.message;
+        progress.score = update.score;
+        progress.score_v2 = update.score_v2;
         if update.state != PickProgressState::Running && progress.finished_at.is_none() {
             progress.finished_at = Some(format_rfc3339(SystemTime::now()));
         }
@@ -3322,9 +3326,16 @@ fn pick_outcome_state(outcome: &PickOutcome) -> PickProgressState {
 
 fn describe_pick_outcome(outcome: &PickOutcome) -> String {
     match outcome {
-        PickOutcome::Dpi { strategy_id, score } => {
-            format!("выбрана стратегия «{strategy_id}» (score {score:.3})")
-        }
+        PickOutcome::Dpi {
+            strategy_id,
+            score,
+            score_v2,
+        } => match score_v2 {
+            Some(value) => {
+                format!("выбрана стратегия «{strategy_id}» (score {score:.3}, score_v2 {value:.3})")
+            }
+            None => format!("выбрана стратегия «{strategy_id}» (score {score:.3})"),
+        },
         PickOutcome::ProxyFallback { services } => {
             format!("proxy-фолбэк для сервисов: {}", services.join(", "))
         }

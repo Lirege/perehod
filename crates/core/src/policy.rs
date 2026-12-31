@@ -527,6 +527,7 @@ mod tests {
             ServiceHistory {
                 best_strategy: Some("general".to_owned()),
                 bad_strategies: vec!["bad-one".to_owned()],
+                best_score_v2: None,
             },
         );
         assert!(strategy_is_bad(

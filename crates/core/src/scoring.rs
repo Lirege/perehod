@@ -9,7 +9,24 @@
 //! Итоговый score — среднее арифметическое score всех прогонов (включая провальные
 //! прогоны, которые дают меньший `pass_rate`/`mbps`), поэтому нестабильный кандидат
 //! получает заниженную оценку и дополнительно отсекается флагом `flaky`.
+//!
+//! Для прошедшего pass-гейт кандидата дополнительно считается `score_v2` (0..1)
+//! через [`crate::metrics::score_v2`] (M6.1, T6.1.6):
+//! - `p50_ms` — медиана R-7 задержек успешных **целевых** проб обоих прогонов
+//!   (контрольные пробы исключены, как и в оценке качества сервисов);
+//! - `jitter_ms` — среднее абсолютное отклонение от медианы
+//!   `mean(|latency_i − p50_ms|)` по тем же пробам (0, если успешных проб < 2);
+//! - `max_mbps` — максимум `mbps` среди успешных целевых проб (0, если замеров нет);
+//! - `stability` — доля полностью зелёных прогонов (`green_runs / runs`), у
+//!   прошедшего pass-гейт кандидата всегда `1.0`.
+//!
+//! `score_v2` заполняется только для `passed && !flaky`; ранжирование прошедших
+//! кандидатов — по убыванию `score_v2`, при равенстве/отсутствии — по старому
+//! `score`, затем по меньшей средней задержке, затем по порядку seed.
 
+use std::cmp::Ordering;
+
+use crate::metrics::{score_v2, ScoreV2, ScoreV2Input};
 use perehod_common::{ProbeClass, ProbeDef, ProbeResult};
 
 /// Число прогонов кандидата в штатном автоподборе (1-й зелёный → 2-й подтверждающий).
@@ -212,6 +229,91 @@ pub struct CandidateVerdict {
     pub green_runs: usize,
     /// Причины провалов (пусто у прошедшего кандидата).
     pub failures: Vec<CandidateFailure>,
+    /// Оценка качества v2 (0..1) для прошедшего pass-гейт кандидата (`None` для
+    /// провалившегося/нестабильного — ранжируются только прошедшие).
+    pub score_v2: Option<f64>,
+    /// Составляющие `score_v2` (latency/jitter/throughput/stability) для прошедшего.
+    pub score_v2_components: Option<ScoreV2>,
+}
+
+/// Медиана R-7 по отсортированному массиву (та же линейная интерполяция, что в
+/// [`crate::metrics::ping_stats`]): позиция `p·(n−1)`, интерполяция соседних рангов.
+fn percentile_sorted_r7(sorted: &[f64], fraction: f64) -> f64 {
+    if sorted.is_empty() {
+        return 0.0;
+    }
+    if sorted.len() == 1 {
+        return sorted[0];
+    }
+    let position = fraction.clamp(0.0, 1.0) * (sorted.len() - 1) as f64;
+    let lower = position.floor() as usize;
+    let upper = position.ceil() as usize;
+    if lower == upper {
+        sorted[lower]
+    } else {
+        let weight = position - lower as f64;
+        sorted[lower] + (sorted[upper] - sorted[lower]) * weight
+    }
+}
+
+/// Вход `score_v2` по прогонам кандидата (см. формулы в модуле).
+///
+/// Учитываются только успешные (`passed`) целевые пробы обоих прогонов; контрольные
+/// пробы исключены. `p50_ms` — медиана R-7 задержек (0, если данных нет);
+/// `jitter_ms` — `mean(|latency_i − p50_ms|)` (0 при менее чем двух значениях);
+/// `max_mbps` — максимум конечных неотрицательных `mbps` (0, если замеров нет);
+/// `stability` — доля полностью зелёных прогонов (`green_runs / runs`, 0 без прогонов).
+pub fn candidate_quality_input(runs: &[CandidateRun]) -> ScoreV2Input {
+    let mut latencies: Vec<f64> = Vec::new();
+    let mut max_mbps = 0.0_f64;
+    let mut green_runs = 0usize;
+    for run in runs {
+        if run.all_green() {
+            green_runs += 1;
+        }
+        for probe in &run.targets {
+            if !probe.passed {
+                continue;
+            }
+            if let Some(latency) = probe.latency_ms {
+                latencies.push(f64::from(latency));
+            }
+            if let Some(mbps) = probe.mbps {
+                let value = f64::from(mbps);
+                if value.is_finite() && value >= 0.0 && value > max_mbps {
+                    max_mbps = value;
+                }
+            }
+        }
+    }
+    let mut sorted = latencies.clone();
+    sorted.sort_by(|left, right| left.partial_cmp(right).unwrap_or(Ordering::Equal));
+    let p50_ms = percentile_sorted_r7(&sorted, 0.5);
+    let jitter_ms = if latencies.len() >= 2 {
+        latencies
+            .iter()
+            .map(|value| (value - p50_ms).abs())
+            .sum::<f64>()
+            / latencies.len() as f64
+    } else {
+        0.0
+    };
+    let stability = if runs.is_empty() {
+        0.0
+    } else {
+        green_runs as f64 / runs.len() as f64
+    };
+    ScoreV2Input {
+        p50_ms,
+        jitter_ms,
+        max_mbps,
+        stability,
+    }
+}
+
+/// Считает `score_v2` кандидата по его прогонам (через [`crate::metrics::score_v2`]).
+pub fn candidate_score_v2(runs: &[CandidateRun]) -> ScoreV2 {
+    score_v2(&candidate_quality_input(runs))
 }
 
 /// Оценивает кандидата по прогонам (любое `N >= 1`; штатно — [`SCORING_RUNS`]).
@@ -244,6 +346,8 @@ pub fn evaluate_candidate(runs: &[CandidateRun]) -> CandidateVerdict {
                 class: None,
                 reason: "нет прогонов".to_owned(),
             }],
+            score_v2: None,
+            score_v2_components: None,
         };
     }
 
@@ -325,6 +429,11 @@ pub fn evaluate_candidate(runs: &[CandidateRun]) -> CandidateVerdict {
     let divisor = runs_count as f64;
     let passed = green_runs == runs_count;
     let flaky = !passed && green_runs > 0;
+    let quality = if passed {
+        Some(candidate_score_v2(runs))
+    } else {
+        None
+    };
 
     CandidateVerdict {
         passed,
@@ -336,6 +445,8 @@ pub fn evaluate_candidate(runs: &[CandidateRun]) -> CandidateVerdict {
         runs: runs_count,
         green_runs,
         failures,
+        score_v2: quality.map(|value| value.total),
+        score_v2_components: quality,
     }
 }
 
@@ -354,10 +465,46 @@ fn failure_from_probe(run: usize, probe: &RunProbe, is_control: bool) -> Candida
     }
 }
 
-/// Индексы кандидатов, допущенных к сравнению (`passed && !flaky`), по убыванию score.
+/// Сравнение качества двух вердиктов: выше `score_v2` (при наличии), затем выше
+/// старый `score`, затем меньше средняя задержка; при полном равенстве — `Equal`
+/// (порядок seed добавляет вызывающая сторона).
+fn compare_candidate_quality(left: &CandidateVerdict, right: &CandidateVerdict) -> Ordering {
+    let left_v2 = left.score_v2.filter(|value| value.is_finite());
+    let right_v2 = right.score_v2.filter(|value| value.is_finite());
+    let by_v2 = match (left_v2, right_v2) {
+        (Some(a), Some(b)) => b.partial_cmp(&a).unwrap_or(Ordering::Equal),
+        (Some(_), None) => Ordering::Less,
+        (None, Some(_)) => Ordering::Greater,
+        (None, None) => Ordering::Equal,
+    };
+    if by_v2 != Ordering::Equal {
+        return by_v2;
+    }
+    let by_score = right
+        .score
+        .partial_cmp(&left.score)
+        .unwrap_or(Ordering::Equal);
+    if by_score != Ordering::Equal {
+        return by_score;
+    }
+    match (
+        left.avg_latency_ms.is_finite(),
+        right.avg_latency_ms.is_finite(),
+    ) {
+        (true, true) => left
+            .avg_latency_ms
+            .partial_cmp(&right.avg_latency_ms)
+            .unwrap_or(Ordering::Equal),
+        (true, false) => Ordering::Less,
+        (false, true) => Ordering::Greater,
+        (false, false) => Ordering::Equal,
+    }
+}
+
+/// Индексы кандидатов, допущенных к сравнению (`passed && !flaky`), по убыванию
+/// качества: `score_v2` → старый `score` → меньшая средняя задержка → порядок seed.
 ///
-/// При равном score сохраняется исходный порядок (порядок seed). Нестабильные и
-/// провалившиеся кандидаты в список не попадают.
+/// Нестабильные и провалившиеся кандидаты в список не попадают.
 pub fn ranked_candidates(verdicts: &[CandidateVerdict]) -> Vec<usize> {
     let mut eligible: Vec<usize> = verdicts
         .iter()
@@ -366,29 +513,15 @@ pub fn ranked_candidates(verdicts: &[CandidateVerdict]) -> Vec<usize> {
         .map(|(index, _)| index)
         .collect();
     eligible.sort_by(|&a, &b| {
-        verdicts[b]
-            .score
-            .partial_cmp(&verdicts[a].score)
-            .unwrap_or(std::cmp::Ordering::Equal)
-            .then_with(|| a.cmp(&b))
+        compare_candidate_quality(&verdicts[a], &verdicts[b]).then_with(|| a.cmp(&b))
     });
     eligible
 }
 
-/// Выбирает лучшего кандидата: максимум score среди `passed && !flaky`,
-/// при равенстве — порядок seed (наименьший индекс).
+/// Выбирает лучшего кандидата среди `passed && !flaky`: максимум `score_v2`,
+/// затем старый `score`, затем меньшая средняя задержка, затем порядок seed.
 pub fn rank_candidates(verdicts: &[CandidateVerdict]) -> Option<usize> {
-    let mut best: Option<(usize, f64)> = None;
-    for (index, verdict) in verdicts.iter().enumerate() {
-        if !(verdict.passed && !verdict.flaky) || !verdict.score.is_finite() {
-            continue;
-        }
-        match best {
-            Some((_, best_score)) if verdict.score <= best_score => {}
-            _ => best = Some((index, verdict.score)),
-        }
-    }
-    best.map(|(index, _)| index)
+    ranked_candidates(verdicts).first().copied()
 }
 
 /// Набралось ли достаточно провалов подряд на цели, чтобы пометить стратегию
@@ -695,6 +828,22 @@ mod tests {
             runs: 3,
             green_runs: 3,
             failures: vec![],
+            score_v2: None,
+            score_v2_components: None,
+        }
+    }
+
+    fn fake_verdict_v2(
+        passed: bool,
+        flaky: bool,
+        score: f64,
+        score_v2: Option<f64>,
+        avg_latency_ms: f64,
+    ) -> CandidateVerdict {
+        CandidateVerdict {
+            avg_latency_ms,
+            score_v2,
+            ..fake_verdict(passed, flaky, score)
         }
     }
 
@@ -745,5 +894,120 @@ mod tests {
         assert!(!is_bad_for_network(1));
         assert!(is_bad_for_network(2));
         assert!(is_bad_for_network(3));
+    }
+
+    #[test]
+    fn candidate_quality_input_fixed_vectors() {
+        // Два прогона: цели 100/300 мс (прогон 1) и 200 мс + 20 Мбит/с (прогон 2);
+        // контрольная проба 9999 мс и проваленная цель 4000 мс игнорируются.
+        let run1 = CandidateRun {
+            targets: vec![
+                RunProbe::ok("youtube", "web", 100, Some(10.0)),
+                RunProbe::ok("youtube", "video", 300, None),
+            ],
+            controls: vec![RunProbe::ok("github", "web", 9999, None)],
+        };
+        let run2 = CandidateRun {
+            targets: vec![
+                RunProbe::ok("youtube", "web", 200, Some(20.0)),
+                RunProbe::fail("discord", "web", ProbeClass::Timeout, 4000),
+            ],
+            controls: vec![RunProbe::ok("github", "web", 9999, Some(50.0))],
+        };
+        let input = candidate_quality_input(&[run1.clone(), run2.clone()]);
+        // Медиана R-7 [100, 200, 300] = 200; MAD = (100+0+100)/3 = 66.6667.
+        approx(input.p50_ms, 200.0);
+        approx(input.jitter_ms, 200.0 / 3.0);
+        approx(input.max_mbps, 20.0);
+        // Прогоны не полностью зелёные (run2 с провалом) → green 1/2.
+        approx(input.stability, 0.5);
+        let quality = candidate_score_v2(&[run1, run2]);
+        // latency 1-200/500=0.6 (0.24), jitter 1-66.6667/100=0.333333 (0.083333),
+        // throughput 20/50=0.4 (0.08), stability 0.5 (0.075) → 0.478333 → 0.4783.
+        approx(quality.total, 0.4783);
+        assert_eq!(quality.latency, 0.6);
+        assert_eq!(quality.jitter, 0.3333);
+        assert_eq!(quality.throughput, 0.4);
+        assert_eq!(quality.stability, 0.5);
+
+        // Менее двух значений: джиттер 0; нет mbps — 0.
+        let single = CandidateRun {
+            targets: vec![RunProbe::ok("youtube", "web", 120, None)],
+            controls: vec![],
+        };
+        let input = candidate_quality_input(&[single.clone(), single]);
+        approx(input.p50_ms, 120.0);
+        approx(input.jitter_ms, 0.0);
+        approx(input.max_mbps, 0.0);
+        approx(input.stability, 1.0);
+
+        // Пустые прогоны — нули, кроме stability=0; evaluate_candidate не даёт score_v2.
+        let empty_input = candidate_quality_input(&[]);
+        assert_eq!(empty_input, ScoreV2Input::default());
+        assert!(evaluate_candidate(&[]).score_v2.is_none());
+    }
+
+    #[test]
+    fn evaluate_candidate_sets_score_v2_only_for_passed() {
+        let run = CandidateRun {
+            targets: vec![RunProbe::ok("youtube", "web", 50, Some(25.0))],
+            controls: vec![RunProbe::ok("github", "web", 20, None)],
+        };
+        let verdict = evaluate_candidate(&[run.clone(), run.clone()]);
+        assert!(verdict.passed);
+        let components = verdict.score_v2_components.expect("компоненты score_v2");
+        // p50=50, jitter=0, max_mbps=25, stability=1.
+        // 0.40*0.9 + 0.25*1.0 + 0.20*0.5 + 0.15*1.0 = 0.86.
+        approx(verdict.score_v2.unwrap(), 0.86);
+        approx(components.total, 0.86);
+        approx(components.latency, 0.9);
+        approx(components.jitter, 1.0);
+        approx(components.throughput, 0.5);
+        approx(components.stability, 1.0);
+
+        let failed = CandidateRun {
+            targets: vec![RunProbe::fail("youtube", "web", ProbeClass::Timeout, 4000)],
+            controls: vec![],
+        };
+        let flaky = evaluate_candidate(&[run, failed]);
+        assert!(!flaky.passed);
+        assert!(flaky.flaky);
+        assert!(flaky.score_v2.is_none());
+        assert!(flaky.score_v2_components.is_none());
+    }
+
+    #[test]
+    fn ranking_prefers_score_v2_then_old_score_then_latency_then_seed() {
+        let verdicts = vec![
+            fake_verdict_v2(true, false, 0.95, Some(0.70), 100.0),
+            fake_verdict_v2(true, false, 0.60, Some(0.90), 500.0),
+            fake_verdict_v2(true, false, 0.80, None, 1.0),
+            fake_verdict_v2(true, false, 0.80, Some(0.90), 400.0),
+        ];
+        // score_v2 0.90 выше у индексов 1 и 3; у 3 старая score выше (0.80 > 0.60).
+        // Далее идёт индекс 0 (score_v2 0.70), затем индекс 2 (score_v2 None, старая 0.80).
+        assert_eq!(ranked_candidates(&verdicts), vec![3, 1, 0, 2]);
+        assert_eq!(rank_candidates(&verdicts), Some(3));
+
+        // Равные score_v2 и старый score — меньшая средняя задержка.
+        let latency_tie = vec![
+            fake_verdict_v2(true, false, 0.8, Some(0.85), 300.0),
+            fake_verdict_v2(true, false, 0.8, Some(0.85), 100.0),
+        ];
+        assert_eq!(ranked_candidates(&latency_tie), vec![1, 0]);
+
+        // Полное равенство — порядок seed.
+        let seed_tie = vec![
+            fake_verdict_v2(true, false, 0.8, Some(0.85), 100.0),
+            fake_verdict_v2(true, false, 0.8, Some(0.85), 100.0),
+        ];
+        assert_eq!(ranked_candidates(&seed_tie), vec![0, 1]);
+
+        // Провалившиеся/нестабильные не участвуют даже с высоким score_v2.
+        let ineligible = vec![
+            fake_verdict_v2(false, false, 0.99, Some(1.0), 1.0),
+            fake_verdict_v2(true, true, 0.99, Some(1.0), 1.0),
+        ];
+        assert_eq!(rank_candidates(&ineligible), None);
     }
 }

@@ -253,6 +253,7 @@ fn state_with_best(service: &str, best: &str, bad: &[&str]) -> State {
         ServiceHistory {
             best_strategy: Some(best.to_owned()),
             bad_strategies: bad.iter().map(|id| (*id).to_owned()).collect(),
+            best_score_v2: None,
         },
     );
     state.network.history = history;

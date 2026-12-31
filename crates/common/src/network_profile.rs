@@ -61,7 +61,7 @@ pub struct NetworkCapabilities {
 }
 
 /// История стратегий для сети (синхронизируется с `state.network.history`).
-#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct NetworkHistory {
     /// Лучшая стратегия для сети (сводка по сервисам, для отображения).
@@ -129,6 +129,7 @@ impl NetworkHistory {
                 ServiceHistory {
                     best_strategy: self.best_strategy.clone(),
                     bad_strategies: self.bad_strategies.clone(),
+                    best_score_v2: None,
                 },
             );
         }
@@ -137,7 +138,7 @@ impl NetworkHistory {
 }
 
 /// Профиль сети (элемент `network-profiles.json`).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct NetworkProfile {
     /// Стабильный идентификатор `np-<sha256(ssid|bssid|gateway_oui|subnet|dns)[..8]>`.
@@ -889,6 +890,7 @@ mod tests {
             ServiceHistory {
                 best_strategy: Some("general".to_owned()),
                 bad_strategies: vec!["bad-1".to_owned()],
+                best_score_v2: None,
             },
         );
         history.insert(
@@ -896,6 +898,7 @@ mod tests {
             ServiceHistory {
                 best_strategy: Some("general-alt".to_owned()),
                 bad_strategies: vec!["bad-2".to_owned(), "bad-1".to_owned()],
+                best_score_v2: None,
             },
         );
         let profile_history = NetworkHistory::from_service_history(&history);

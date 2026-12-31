@@ -94,7 +94,7 @@ struct StoredNetworkProfiles {
 }
 
 /// Результат применения наблюдения сети к хранилищу.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct ObservationApply {
     /// Итоговый профиль сети (созданный или обновлённый).
     pub profile: NetworkProfile,
@@ -790,6 +790,7 @@ mod tests {
             ServiceHistory {
                 best_strategy: Some("general".to_owned()),
                 bad_strategies: vec!["bad-a".to_owned()],
+                best_score_v2: None,
             },
         );
         history.insert(
@@ -797,6 +798,7 @@ mod tests {
             ServiceHistory {
                 best_strategy: Some("general-alt".to_owned()),
                 bad_strategies: vec!["bad-b".to_owned()],
+                best_score_v2: None,
             },
         );
 
@@ -856,6 +858,7 @@ mod tests {
             ServiceHistory {
                 best_strategy: Some("general".to_owned()),
                 bad_strategies: Vec::new(),
+                best_score_v2: None,
             },
         );
         let applied = store
@@ -876,6 +879,7 @@ mod tests {
             ServiceHistory {
                 best_strategy: Some("general".to_owned()),
                 bad_strategies: Vec::new(),
+                best_score_v2: None,
             },
         );
         let legacy = wifi.legacy_fingerprint();
@@ -952,6 +956,7 @@ mod tests {
             ServiceHistory {
                 best_strategy: Some("general".to_owned()),
                 bad_strategies: vec!["bad-1".to_owned()],
+                best_score_v2: None,
             },
         );
         assert!(store.sync_history(&id, &history).unwrap());
@@ -981,6 +986,7 @@ mod tests {
             ServiceHistory {
                 best_strategy: Some("general".to_owned()),
                 bad_strategies: Vec::new(),
+                best_score_v2: None,
             },
         );
         store.sync_history(&id, &history).unwrap();
