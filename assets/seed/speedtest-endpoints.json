@@ -1,0 +1,50 @@
+{
+  "schema_version": 1,
+  "endpoints": [
+    {
+      "id": "cloudflare-download",
+      "name": "Cloudflare (скачивание)",
+      "kind": "download",
+      "provider": "cloudflare",
+      "url": "https://speed.cloudflare.com/__down?bytes=10000000",
+      "fallback_url": "https://cachefly.cachefly.net/10mb.test",
+      "size_bytes": 10000000,
+      "timeout_ms": 15000,
+      "range": false,
+      "priority": 1
+    },
+    {
+      "id": "cachefly-download",
+      "name": "Cachefly (резерв)",
+      "kind": "download",
+      "provider": "cachefly",
+      "url": "https://cachefly.cachefly.net/10mb.test",
+      "size_bytes": 10485760,
+      "timeout_ms": 15000,
+      "range": false,
+      "priority": 2
+    },
+    {
+      "id": "cloudflare-upload",
+      "name": "Cloudflare (отдача)",
+      "kind": "upload",
+      "provider": "cloudflare",
+      "url": "https://speed.cloudflare.com/__up",
+      "size_bytes": 2500000,
+      "timeout_ms": 15000,
+      "range": false,
+      "priority": 1
+    },
+    {
+      "id": "cloudflare-latency",
+      "name": "Cloudflare 1.1.1.1",
+      "kind": "latency",
+      "provider": "cloudflare",
+      "url": "1.1.1.1",
+      "size_bytes": 0,
+      "timeout_ms": 1500,
+      "range": false,
+      "priority": 1
+    }
+  ]
+}

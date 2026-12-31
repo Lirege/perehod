@@ -1,0 +1,30 @@
+{
+  "schema_version": 1,
+  "providers": [
+    {
+      "id": "google",
+      "name": "Google Public DNS",
+      "kind": "doh",
+      "url": "https://dns.google/dns-query",
+      "host": "dns.google",
+      "bootstrap_ips": ["8.8.8.8", "8.8.4.4"]
+    },
+    {
+      "id": "cloudflare",
+      "name": "Cloudflare 1.1.1.1",
+      "kind": "doh",
+      "url": "https://cloudflare-dns.com/dns-query",
+      "host": "cloudflare-dns.com",
+      "bootstrap_ips": ["1.1.1.1", "1.0.0.1"]
+    },
+    {
+      "id": "quad9",
+      "name": "Quad9",
+      "kind": "doh",
+      "url": "https://dns.quad9.net/dns-query",
+      "host": "dns.quad9.net",
+      "bootstrap_ips": ["9.9.9.9", "149.112.112.112"]
+    }
+  ],
+  "test_domains": ["youtube.com", "discord.com", "google.com", "cloudflare.com", "ya.ru"]
+}

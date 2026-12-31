@@ -5,6 +5,9 @@
 #![warn(missing_docs)]
 
 pub mod diagnose;
+pub mod dns_bench;
+pub mod dns_wire;
+pub mod doh;
 pub mod dpi;
 pub mod metrics;
 pub mod netprobe;
@@ -13,12 +16,29 @@ pub mod ping;
 pub mod policy;
 pub mod probes;
 pub mod scoring;
+pub mod speed;
 pub mod subscription;
 
 pub use diagnose::{
     classify_steps, resolve_reference_doh, run_diagnosis, DiagnoseError, DiagnoseLimits,
     DiagnoseTarget, DiagnoseTransport, HttpProbeOutcome, NetDiagProvider, SystemDiagnoseTransport,
     UdpProbeOutcome, CONTROL_URL, DIAG_HTTP_MAX_BYTES, DOH_JSON_ENDPOINTS,
+};
+pub use dns_bench::{
+    is_bogus_ipv4, run_dns_benchmark, DnsBenchBackend, DnsBenchOptions, LiveDnsBenchBackend,
+    DEFAULT_DNS_BENCH_BUDGET_MS, DEFAULT_DNS_BENCH_TIMEOUT_MS, DEFAULT_DNS_MIN_SUCCESS_RATIO,
+    MAX_DNS_BENCH_BUDGET_MS, MAX_DNS_BENCH_TIMEOUT_MS, MAX_DNS_ERROR_CHARS,
+    MIN_DNS_BENCH_BUDGET_MS, MIN_DNS_BENCH_TIMEOUT_MS,
+};
+pub use dns_wire::{
+    encode_query, encode_query_with_id, parse_response, rcode_name, DnsAnswer, DnsRdata,
+    DnsResponse, DnsWireError, DNS_CLASS_IN, DNS_FLAG_QR, DNS_FLAG_RD, DNS_FLAG_TC, DNS_HEADER_LEN,
+    DNS_TYPE_A, DNS_TYPE_AAAA, DNS_TYPE_CNAME, MAX_DNS_NAME_LEN, MAX_DNS_POINTER_JUMPS,
+    MAX_DNS_RECORDS,
+};
+pub use doh::{
+    DohClient, DOH_DEFAULT_TIMEOUT_MS, DOH_MAX_HEADER_BYTES, DOH_MAX_RESPONSE_BYTES,
+    DOH_MAX_TIMEOUT_MS, DOH_MIN_TIMEOUT_MS,
 };
 pub use metrics::{
     bufferbloat_delta_ms, bufferbloat_grade, build_ping_series, clamp01, compare_runs,
@@ -55,4 +75,13 @@ pub use probes::{
 pub use scoring::{
     evaluate_candidate, is_bad_for_network, probe_pass, rank_candidates, ranked_candidates, score,
     CandidateFailure, CandidateRun, CandidateVerdict, RunProbe, BAD_AFTER_FAILURES, SCORING_RUNS,
+};
+pub use speed::{
+    apply_down_bytes, median_ms, run_speedtest, run_speedtest_at, speed_mbps, SpeedOptions,
+    SpeedtestOutcome, SpeedtestState, ALLOWED_CLOUDFLARE_DOWN_BYTES, DEFAULT_429_COOLDOWN_SECS,
+    MAX_IDLE_SAMPLES, MAX_LATENCY_INTERVAL_MS, MAX_LATENCY_SAMPLES, MAX_SPEED_OPTION_TIMEOUT_MS,
+    MIN_IDLE_SAMPLES, MIN_LATENCY_INTERVAL_MS, MIN_LATENCY_SAMPLES, MIN_SPEED_OPTION_BYTES,
+    MIN_SPEED_OPTION_TIMEOUT_MS, QUICK_IDLE_SAMPLES, QUICK_LATENCY_INTERVAL_MS,
+    QUICK_MAX_LATENCY_SAMPLES, QUICK_SPEED_DOWN_BYTES, QUICK_SPEED_TIMEOUT_MS,
+    QUICK_SPEED_UP_BYTES,
 };

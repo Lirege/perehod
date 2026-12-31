@@ -22,6 +22,7 @@
 
 mod handle;
 
+pub mod dnsbench;
 pub mod dpapi;
 pub mod job;
 pub mod mutex;
@@ -32,7 +33,12 @@ pub mod preflight;
 pub mod process;
 pub mod secrets;
 pub mod session;
+pub mod speedtest;
 
+pub use dnsbench::{
+    resolve_system, system_dns_servers, SystemDnsBackend, DEFAULT_DNS_RESOLVE_TIMEOUT_MS,
+    MAX_DNS_RESOLVE_TIMEOUT_MS, MIN_DNS_RESOLVE_TIMEOUT_MS,
+};
 pub use dpapi::{protect_machine, unprotect_machine, DpapiError};
 pub use job::{JobError, JobSupervisor, ManagedProcess, KILL_TREE_TIMEOUT};
 pub use mutex::{AcquireError, SingleInstance};
@@ -70,4 +76,9 @@ pub use secrets::{LoadedSecrets, SecretStore, SecretsError};
 pub use session::{
     active_console_session_id, active_user_local_app_data_dir, active_user_profile_dir,
     current_session_id, launch_in_active_user_session, SessionError, SessionProcess,
+};
+pub use speedtest::{
+    download_with_runner, latency_during_download_system, latency_sample_system,
+    parse_retry_after_headers, upload_with_runner, SystemSpeedtestBackend, CURL_SPEED_FORMAT,
+    CURL_SPEED_MARKER, MAX_UPLOAD_BYTES, RANGE_DOWNLOAD_BYTES,
 };

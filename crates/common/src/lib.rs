@@ -11,12 +11,15 @@
 //! - модели метрик и замеров M6.1 ([`metrics`]);
 //! - цели/контракт пинг-набора M6.1 ([`ping`]) и сетевых зондов PMTU/
 //!   трассировки/Wi‑Fi ([`netprobe`]);
+//! - эндпоинты скорости и контракт бэкенда ([`speed`]) и DoH-провайдеры/
+//!   контракт системного резолвера ([`dns`]);
 //! - типизированные ошибки ([`error`]) и редакцию секретов ([`redact`]).
 
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
 
 pub mod diagnose;
+pub mod dns;
 pub mod engine;
 pub mod error;
 pub mod incidents;
@@ -30,6 +33,7 @@ pub mod probe;
 pub mod profile;
 pub mod redact;
 pub mod service;
+pub mod speed;
 pub mod state;
 pub mod subscription;
 pub mod telegram;
@@ -37,6 +41,11 @@ pub mod telegram;
 pub use diagnose::{
     format_rfc3339_utc, BlockerClass, DiagnosisReport, DiagnosisStep, Evidence, InterfaceKind,
     NetInterface, RouteSnapshot, StepStatus, SuggestedAction, SystemNetworkInfo,
+};
+pub use dns::{
+    load_dns_providers, seed_dns_providers, DnsProvider, DnsProviderKind, DnsProvidersError,
+    DnsProvidersFile, DnsQueryType, SystemResolver, DNS_PROVIDERS_FILE_NAME,
+    DNS_PROVIDERS_SCHEMA_VERSION, MAX_BOOTSTRAP_IPS, MAX_DNS_PROVIDERS, MAX_TEST_DOMAINS,
 };
 pub use engine::{ArchiveKind, EngineEntry, EngineManifest, InstallLayout};
 pub use error::{
@@ -112,6 +121,13 @@ pub use redact::{mask_crypt1, mask_link, mask_url, redact_text, SecretString, MA
 pub use service::{
     is_valid_service_id, seed_services, validate_services, ProbeDef, ProbeFamily, ServiceDef,
     ServicePolicy, ServicePrefer, ServicesManifest,
+};
+pub use speed::{
+    load_speedtest_endpoints, seed_speedtest_endpoints, DownloadOutcome, LoadOutcome,
+    SpeedEndpoint, SpeedEndpointError, SpeedEndpointKind, SpeedtestBackend, SpeedtestEndpointsFile,
+    UploadOutcome, DEFAULT_IDLE_SAMPLES, DEFAULT_LATENCY_INTERVAL_MS, DEFAULT_MAX_LATENCY_SAMPLES,
+    DEFAULT_SPEED_DOWN_BYTES, DEFAULT_SPEED_TIMEOUT_MS, DEFAULT_SPEED_UP_BYTES,
+    MAX_SPEEDTEST_ENDPOINTS, SPEEDTEST_ENDPOINTS_FILE_NAME, SPEEDTEST_ENDPOINTS_SCHEMA_VERSION,
 };
 pub use state::{
     Config, CoreState, DevConfig, HealthSummary, Mode, NetworkState, QuicPolicy, ServiceConfig,
