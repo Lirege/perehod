@@ -7,7 +7,9 @@
 pub mod diagnose;
 pub mod dpi;
 pub mod metrics;
+pub mod netprobe;
 pub mod orchestrator;
+pub mod ping;
 pub mod policy;
 pub mod probes;
 pub mod scoring;
@@ -27,10 +29,19 @@ pub use metrics::{
     QUALITY_WEIGHT_SPEED, QUALITY_WEIGHT_STABILITY, SCORE_V2_WEIGHT_JITTER,
     SCORE_V2_WEIGHT_LATENCY, SCORE_V2_WEIGHT_STABILITY, SCORE_V2_WEIGHT_THROUGHPUT,
 };
+pub use netprobe::{
+    parse_tracert_output, probe_pmtu, run_mtu_probe, run_traceroute, DEFAULT_PMTU_TIMEOUT_MS,
+    DEFAULT_TRACERT_HOP_TIMEOUT_MS, DEFAULT_TRACERT_MAX_HOPS, MAX_PROBE_TIMEOUT_MS,
+    MAX_TRACERT_HOPS, MIN_PROBE_TIMEOUT_MS,
+};
 pub use orchestrator::{
     CoreEvent, DpiEngine, EngineError, HealthTickResult, NetGuardAction, Orchestrator,
     OrchestratorError, PickOutcome, ProbeExecutor, ProxyStub, HEALTH_INTERVAL_SECS,
     HEALTH_VIDEO_EVERY, LOG_TARGET,
+};
+pub use ping::{
+    run_ping_targets, run_ping_targets_detailed, PingTargetOutcome, ICMP_FALLBACK_PROBES,
+    MAX_SAMPLE_ERROR_CHARS,
 };
 pub use policy::{
     decide_route, should_mark_bad, should_trip_control_failure, strategy_covers_all,

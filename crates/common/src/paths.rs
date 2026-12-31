@@ -248,6 +248,11 @@ impl DaemonPaths {
         self.seed_dir().join(SERVICES_FILE)
     }
 
+    /// Путь к seed-целям задержки (`seed\latency-targets.json`).
+    pub fn seed_latency_targets_file(&self) -> PathBuf {
+        self.seed_dir().join(crate::ping::LATENCY_TARGETS_FILE_NAME)
+    }
+
     /// Каталог seed-профилей (`seed\profiles`).
     pub fn seed_profiles_dir(&self) -> PathBuf {
         self.seed_dir().join(PROFILES_DIR_NAME)
@@ -343,6 +348,10 @@ mod tests {
         assert_eq!(
             paths.seed_services_file(),
             Path::new(r"C:\PD\Perehod\seed\services.json")
+        );
+        assert_eq!(
+            paths.seed_latency_targets_file(),
+            Path::new(r"C:\PD\Perehod\seed\latency-targets.json")
         );
         assert_eq!(
             paths.seed_profiles_dir(),

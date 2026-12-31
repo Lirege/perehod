@@ -9,6 +9,8 @@
 //! - манифест движков и раскладку установки ([`engine`]);
 //! - IPC-конверт, методы и события ([`ipc`]);
 //! - модели метрик и замеров M6.1 ([`metrics`]);
+//! - цели/контракт пинг-набора M6.1 ([`ping`]) и сетевых зондов PMTU/
+//!   трассировки/Wi‑Fi ([`netprobe`]);
 //! - типизированные ошибки ([`error`]) и редакцию секретов ([`redact`]).
 
 #![forbid(unsafe_code)]
@@ -20,8 +22,10 @@ pub mod error;
 pub mod incidents;
 pub mod ipc;
 pub mod metrics;
+pub mod netprobe;
 pub mod network_profile;
 pub mod paths;
+pub mod ping;
 pub mod probe;
 pub mod profile;
 pub mod redact;
@@ -74,6 +78,10 @@ pub use metrics::{
     MAX_TEXT_CHARS, MAX_TRACE_HOPS, METRICS_SCHEMA_VERSION, PING_BUCKET_COUNT,
     PING_BUCKET_UPPER_MS,
 };
+pub use netprobe::{
+    wifi_band_channel_from_khz, wifi_link_speed_mbps, PmtuBackend, TracerouteBackend, WifiInfo,
+    IPV4_PMTU_OVERHEAD, MAX_PMTU_BYTES, MIN_PMTU_BYTES,
+};
 pub use network_profile::{
     default_profile_label, iface_luid_hash, ipv4_subnet, is_ipv6_global, NetworkCapabilities,
     NetworkHistory, NetworkKind, NetworkObservation, NetworkProfile, MAX_PROFILE_LABEL_CHARS,
@@ -86,6 +94,14 @@ pub use paths::{
     METRICS_LATEST_FILE, METRICS_RUNS_FILE, NETWORK_PROFILES_FILE_NAME, PIPE_NAME,
     PROFILE_MAX_FILTERS, SCHEMA_VERSION, STATE_VERSION, SUBSCRIPTION_MAX_BYTES,
     SUBSCRIPTION_MAX_SERVERS,
+};
+pub use ping::{
+    load_latency_targets, parse_custom_target, seed_latency_targets, validate_target,
+    LatencyTargetError, LatencyTargetsFile, PingBackend, PingCategory, PingMethod, PingOptions,
+    PingSample, PingTarget, DEFAULT_PING_INTERVAL_MS, DEFAULT_PING_SAMPLES,
+    DEFAULT_PING_TIMEOUT_MS, DEFAULT_TCP_PORT, GATEWAY_HOST, LATENCY_TARGETS_FILE_NAME,
+    LATENCY_TARGETS_SCHEMA_VERSION, MAX_CUSTOM_LATENCY_TARGETS, MAX_LATENCY_TARGETS,
+    MAX_PING_SAMPLES, QUICK_PING_BUDGET_MS, QUICK_PING_SAMPLES,
 };
 pub use probe::{HttpTimings, ProbeClass, ProbeKind, ProbeResult};
 pub use profile::{

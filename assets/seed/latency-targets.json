@@ -1,0 +1,92 @@
+{
+  "schema_version": 1,
+  "targets": [
+    {
+      "id": "gateway",
+      "name": "Шлюз",
+      "host": "gateway",
+      "method": "icmp",
+      "family": "any",
+      "category": "gateway",
+      "enabled": true,
+      "description": "Шлюз по умолчанию (определяется автоматически)"
+    },
+    {
+      "id": "dns",
+      "name": "DNS (1.1.1.1)",
+      "host": "1.1.1.1",
+      "port": 443,
+      "method": "icmp",
+      "family": "v4",
+      "category": "dns",
+      "enabled": true,
+      "description": "Cloudflare DNS; при недоступности ICMP измеряется TCP 443"
+    },
+    {
+      "id": "youtube",
+      "name": "YouTube",
+      "host": "www.youtube.com",
+      "port": 443,
+      "method": "tcp",
+      "family": "any",
+      "category": "service",
+      "enabled": true,
+      "description": "TCP-подключение к 443 (HTTPS)"
+    },
+    {
+      "id": "discord",
+      "name": "Discord",
+      "host": "discord.com",
+      "port": 443,
+      "method": "tcp",
+      "family": "any",
+      "category": "service",
+      "enabled": true,
+      "description": "TCP-подключение к 443 (HTTPS)"
+    },
+    {
+      "id": "twitch",
+      "name": "Twitch",
+      "host": "www.twitch.tv",
+      "port": 443,
+      "method": "tcp",
+      "family": "any",
+      "category": "service",
+      "enabled": true,
+      "description": "TCP-подключение к 443 (HTTPS)"
+    },
+    {
+      "id": "steam",
+      "name": "Steam",
+      "host": "store.steampowered.com",
+      "port": 443,
+      "method": "tcp",
+      "family": "any",
+      "category": "service",
+      "enabled": true,
+      "description": "TCP-подключение к 443 (HTTPS)"
+    },
+    {
+      "id": "google",
+      "name": "Google",
+      "host": "www.google.com",
+      "port": 443,
+      "method": "tcp",
+      "family": "any",
+      "category": "service",
+      "enabled": false,
+      "description": "Дополнительная цель из каталога"
+    },
+    {
+      "id": "cloudflare",
+      "name": "Cloudflare",
+      "host": "1.1.1.1",
+      "port": 443,
+      "method": "tcp",
+      "family": "v4",
+      "category": "service",
+      "enabled": false,
+      "description": "Дополнительная цель из каталога"
+    }
+  ]
+}

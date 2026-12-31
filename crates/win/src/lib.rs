@@ -37,10 +37,13 @@ pub use dpapi::{protect_machine, unprotect_machine, DpapiError};
 pub use job::{JobError, JobSupervisor, ManagedProcess, KILL_TREE_TIMEOUT};
 pub use mutex::{AcquireError, SingleInstance};
 pub use netdiag::{
-    bssid_hash_from_mac, default_gateways, icmp_ping, parse_ping_reply, ping_ip, ssid_to_string,
-    system_network_info, traceroute, traceroute_with_runner, wifi_current_connection,
-    NetDiagBackend, PingReply, SystemNetDiag, TracerouteHop, WifiConnection,
+    bssid_hash_from_mac, default_gateways, http_probe_rtt, icmp_ping, icmp_ping_rtt,
+    parse_ping_reply, ping_df_payload, ping_ip, resolve_host_family, ssid_to_string,
+    system_network_info, tcp_connect_rtt, traceroute, traceroute_with_runner, tracert_raw,
+    wifi_current_connection, wifi_info, NetDiagBackend, PingReply, SystemNetDiag,
+    SystemPingBackend, SystemPmtuBackend, SystemTracerouteBackend, TracerouteHop, WifiConnection,
     DEFAULT_TRACEROUTE_HOP_TIMEOUT, DEFAULT_TRACEROUTE_MAX_HOPS, DEFAULT_TRACEROUTE_TOTAL_TIMEOUT,
+    DEFAULT_TRACERT_HOP_TIMEOUT_MS, DEFAULT_TRACERT_MAX_HOPS, DEFAULT_TRACERT_TOTAL_TIMEOUT,
 };
 pub use netguard::{
     capture_snapshot, cleanup_our_windivert, diff_summary, parse_sc_state, parse_tcp_timestamps,
