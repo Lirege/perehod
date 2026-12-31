@@ -81,6 +81,44 @@ fn ctl_help_and_version_use_ctl_cli() {
 }
 
 #[test]
+fn ctl_help_lists_measure_ping_dns_commands() {
+    let help = run(&["ctl", "--help"]);
+    assert!(help.status.success(), "stderr={}", stderr(&help));
+    let text = stdout(&help);
+    for needle in [
+        "measure <quick|full|ping|speed|dns|route|ab>",
+        "optimize measure --quick|--full",
+        "ping <host> [--port <p>] [--count <n>]",
+        "dns bench",
+    ] {
+        assert!(text.contains(needle), "в справке ctl нет {needle}: {text}");
+    }
+}
+
+#[test]
+fn ctl_measure_ping_dns_bad_args_exit_code_2() {
+    for args in [
+        &["ctl", "measure"][..],
+        &["ctl", "measure", "bogus"][..],
+        &["ctl", "ping"][..],
+        &["ctl", "ping", "example.com", "--port", "0"][..],
+        &["ctl", "ping", "example.com", "--count", "21"][..],
+        &["ctl", "optimize", "measure"][..],
+        &["ctl", "optimize", "measure", "--quick", "--full"][..],
+        &["ctl", "dns", "bogus"][..],
+    ] {
+        let out = run(args);
+        assert_eq!(
+            out.status.code(),
+            Some(2),
+            "args={args:?}; stderr={}",
+            stderr(&out)
+        );
+        assert!(!stderr(&out).trim().is_empty(), "args={args:?}");
+    }
+}
+
+#[test]
 fn ctl_without_args_prints_help_and_bad_command_is_code_2() {
     let help = run(&["ctl"]);
     assert!(help.status.success(), "stderr={}", stderr(&help));

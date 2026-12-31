@@ -13,7 +13,8 @@ use std::time::SystemTime;
 
 use perehod_common::redact::redact_text;
 use perehod_common::{
-    Config, DiagnosticsResult, EngineManifest, EngineStatus, InstallLayout, ProbeRecord, State,
+    Config, DiagnosticsResult, EngineManifest, EngineStatus, InstallLayout, MeasurementSnapshot,
+    ProbeRecord, State,
 };
 use serde::Serialize;
 use thiserror::Error;
@@ -85,6 +86,9 @@ pub struct ReportData {
     pub engines: Vec<EngineReportEntry>,
     /// Последние инциденты «чёрного ящика» (без секретов/хвоста лога).
     pub incidents: Vec<IncidentSummary>,
+    /// Последний снимок замеров `metrics/latest.json` (если сохранён);
+    /// включается в архив как `last_measurements.json` только при `Some`.
+    pub last_measurements: Option<MeasurementSnapshot>,
 }
 
 #[derive(Serialize)]
@@ -182,12 +186,21 @@ pub fn write_report(
     let diagnostics_json = serde_json::to_string_pretty(&diagnostics)
         .map_err(|error| ReportError::Json(error.to_string()))?;
 
-    let entries: [(&str, String); 4] = [
+    let mut entries: Vec<(&str, String)> = vec![
         ("state.json", format!("{state_json}\n")),
         ("config.json", format!("{config_json}\n")),
         ("diagnostics.json", format!("{diagnostics_json}\n")),
         ("daemon.log", log_tail.to_owned()),
     ];
+    if let Some(snapshot) = &data.last_measurements {
+        let snapshot_json = serde_json::to_string_pretty(snapshot)
+            .map_err(|error| ReportError::Json(error.to_string()))?;
+        // Снимок ограничен MAX_LATEST_SNAPSHOT_BYTES (256 КиБ) при записи в store;
+        // повторно проверяем размер, чтобы не раздувать архив.
+        if snapshot_json.len() <= perehod_common::MAX_LATEST_SNAPSHOT_BYTES {
+            entries.push(("last_measurements.json", format!("{snapshot_json}\n")));
+        }
+    }
 
     let result = (|| -> Result<(), ReportError> {
         let file = File::create(&path).map_err(|error| ReportError::Io {
@@ -299,6 +312,7 @@ mod tests {
                 installed: false,
             }],
             incidents: Vec::new(),
+            last_measurements: None,
         }
     }
 
@@ -389,6 +403,44 @@ mod tests {
         assert_eq!(diagnostics["last_probes"][0]["service_id"], "youtube");
         assert_eq!(diagnostics["engine_status"]["dpi"]["running"], false);
         assert!(diagnostics["config"] == serde_json::Value::Null);
+    }
+
+    #[test]
+    fn report_includes_last_measurements_only_when_present() {
+        let dir = TempDir::new("measurements");
+        let now = SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_798_365_600);
+        let mut data = sample_data();
+        let mut run = perehod_common::MeasurementRunSummary::new(
+            perehod_common::MeasurementKind::Quick,
+            "2026-12-31T10:00:00Z",
+            "np-12345678",
+        );
+        run.id = "run-1".to_owned();
+        run.notes = vec!["секретов нет".to_owned()];
+        data.last_measurements = Some(perehod_common::MeasurementSnapshot::new(
+            "2026-12-31T10:00:01Z",
+            run,
+        ));
+        let path = write_report(&dir.path, &data, "", now).expect("report");
+        let entries = read_zip(&path);
+        let names: Vec<&str> = entries.iter().map(|(name, _)| name.as_str()).collect();
+        assert!(names.contains(&"last_measurements.json"), "{names:?}");
+        let text = entries
+            .iter()
+            .find(|(name, _)| name == "last_measurements.json")
+            .map(|(_, text)| text.as_str())
+            .unwrap();
+        let snapshot: perehod_common::MeasurementSnapshot =
+            serde_json::from_str(text).expect("snapshot json");
+        assert_eq!(snapshot.schema_version, 1);
+        assert_eq!(snapshot.latest.id, "run-1");
+        assert_eq!(snapshot.latest.kind, perehod_common::MeasurementKind::Quick);
+
+        // Без снимка файл не добавляется.
+        let data = sample_data();
+        let path = write_report(&dir.path, &data, "", now).expect("report without");
+        let names: Vec<String> = read_zip(&path).into_iter().map(|(name, _)| name).collect();
+        assert!(!names.iter().any(|name| name == "last_measurements.json"));
     }
 
     #[test]

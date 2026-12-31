@@ -379,6 +379,7 @@ mod tests {
             subscription: SubscriptionStatusView::default(),
             quic_policy: QuicPolicy::default(),
             pick: None,
+            metrics_job: None,
         });
         model.telegram_link = Some(format!(
             "tg://proxy?server=127.0.0.1&port=1443&secret={}",

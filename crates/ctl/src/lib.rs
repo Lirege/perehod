@@ -4,22 +4,26 @@
 //! транспорта ([`CtlTransport`]), чтобы тестировать команды без реальной
 //! службы (mock-транспорт) и с реальным named pipe.
 
+use std::collections::VecDeque;
 use std::ffi::OsString;
 use std::io::Write;
 use std::path::PathBuf;
 use std::time::Duration;
 
-use perehod_common::ipc::methods;
+use perehod_common::ipc::{events, methods};
 use perehod_common::redact::redact_text;
 use perehod_common::{
     ClientKind, CompareResult, CoreState, DiagnoseParams, DiagnosisReport, DiagnosticsResult,
     EmptyParams, Envelope, EnvelopeKind, ErrorBody, ExportReportResult, GetStateResult,
-    HelloParams, HelloResult, MeasurementKind, MetricsCompareParams, MetricsGetStateResult,
-    MetricsHistoryParams, MetricsHistoryResult, Mode, OkResult, PauseParams, PickCancelParams,
-    PickCancelResult, PickProgress, PickProgressState, PickStrategyParams, PickStrategyResult,
-    ProbeResult, ProbeServiceParams, ProbeServiceResult, ServiceRoute, ServiceRuntime,
-    ServiceStateView, SetModeParams, SetServiceParams, SetServiceResult, StateResult,
-    StopDaemonParams, SubscriptionInput, TelegramGetLinkParams, TelegramGetLinkResult, PIPE_NAME,
+    HelloParams, HelloResult, MeasurementKind, MeasurementRunSummary, MetricsCompareParams,
+    MetricsErrorEvent, MetricsGetStateResult, MetricsHistoryParams, MetricsHistoryResult,
+    MetricsProgressEvent, MetricsResultEvent, MetricsRunParams, MetricsRunResult, MetricsSuite,
+    Mode, OkResult, PauseParams, PickCancelParams, PickCancelResult, PickProgress,
+    PickProgressState, PickStrategyParams, PickStrategyResult, PingSeries, ProbeResult,
+    ProbeServiceParams, ProbeServiceResult, ServiceRoute, ServiceRuntime, ServiceStateView,
+    SetModeParams, SetServiceParams, SetServiceResult, StateResult, StopDaemonParams,
+    SubscribeParams, SubscribeTopic, SubscriptionInput, TelegramGetLinkParams,
+    TelegramGetLinkResult, PIPE_NAME,
 };
 use perehod_win::pipe::PipeClient;
 use serde::de::DeserializeOwned;
@@ -37,7 +41,8 @@ perehod-ctl — управление службой Perehod (perehod-daemon)
 Общие опции:
   --pipe-name <name>   имя named pipe (по умолчанию \\\\.\\pipe\\perehod-daemon-v1)
   --json               печатать результат в JSON (машиночитаемо)
-  --timeout <sec>      таймаут ожидания ответа (по умолчанию 15 с; probe — 90 с; diagnose — 20 с)
+  --timeout <sec>      таймаут ожидания ответа (по умолчанию 15 с; probe — 90 с; diagnose — 20 с;
+                       measure — 35/80/30/30/25/30/40 с по набору; ping — 30 с; dns bench — 25 с)
 
 Команды:
   hello                         проверить связь со службой
@@ -51,6 +56,13 @@ perehod-ctl — управление службой Perehod (perehod-daemon)
   diagnose <service|url>        пошаговая диагностика «Почему не работает» (L0–L8)
   metrics [state|history [N]|compare <a> <b>]  (или --history [N] / --compare <a> <b>)
                                 замеры: последний, история, сравнение «до/после»
+  measure <quick|full|ping|speed|dns|route|ab>
+                                запустить замер (metrics.run), дождаться результата и напечатать итог
+  optimize measure --quick|--full
+                                быстрый/полный замер (алиас measure quick|full)
+  ping <host> [--port <p>] [--count <n>]
+                                пинг цели (host, host:port или http(s)://…), первая серия PingSeries
+  dns bench                     DNS-бенчмарк (системный резолвер и DoH-провайдеры)
   pause <minutes>               пауза (0 — снять паузу)
   diag                          диагностика (движки, последние пробы)
   report                        собрать отчёт (zip) и показать путь
@@ -190,6 +202,22 @@ pub enum Command {
         /// Второй запуск (id или `latest`).
         b: String,
     },
+    /// `measure <suite>` / `optimize measure --quick|--full`.
+    Measure {
+        /// Набор замера.
+        suite: MetricsSuite,
+    },
+    /// `ping <host> [--port <p>] [--count <n>]`.
+    Ping {
+        /// Хост/IP/URL цели (или `host:port`).
+        host: String,
+        /// TCP-порт (для `--port`).
+        port: Option<u16>,
+        /// Число замеров 1..=20.
+        count: Option<u32>,
+    },
+    /// `dns bench`.
+    DnsBench,
     /// `pause <minutes>`.
     Pause(u32),
     /// `diag`.
@@ -296,6 +324,10 @@ where
     let mut import_literal: Option<String> = None;
     let mut metrics_history_flag = false;
     let mut metrics_compare_flag = false;
+    let mut ping_port: Option<u16> = None;
+    let mut ping_count: Option<u32> = None;
+    let mut optimize_quick = false;
+    let mut optimize_full = false;
 
     while let Some(arg) = iter.next() {
         let (flag, inline) = match arg.split_once('=') {
@@ -399,6 +431,52 @@ where
                     ));
                 }
                 metrics_compare_flag = true;
+            }
+            "--port" => {
+                let value = match inline {
+                    Some(value) => value,
+                    None => require_value(&mut iter, "--port")?,
+                };
+                let port: u16 = value.parse().map_err(|_| {
+                    CtlError::Cli(format!(
+                        "--port: ожидается целое число 1..=65535, получено «{value}»"
+                    ))
+                })?;
+                if port == 0 {
+                    return Err(CtlError::Cli(
+                        "--port должен быть в диапазоне 1..=65535".to_owned(),
+                    ));
+                }
+                ping_port = Some(port);
+            }
+            "--count" => {
+                let value = match inline {
+                    Some(value) => value,
+                    None => require_value(&mut iter, "--count")?,
+                };
+                let count: u32 = value.parse().map_err(|_| {
+                    CtlError::Cli(format!(
+                        "--count: ожидается целое число 1..=20, получено «{value}»"
+                    ))
+                })?;
+                if !(1..=20).contains(&count) {
+                    return Err(CtlError::Cli(
+                        "--count должен быть в диапазоне 1..=20".to_owned(),
+                    ));
+                }
+                ping_count = Some(count);
+            }
+            "--quick" => {
+                if inline.is_some() {
+                    return Err(CtlError::Cli("--quick не принимает значения".to_owned()));
+                }
+                optimize_quick = true;
+            }
+            "--full" => {
+                if inline.is_some() {
+                    return Err(CtlError::Cli("--full не принимает значения".to_owned()));
+                }
+                optimize_full = true;
             }
             "--version" | "-V" => {
                 options.command = Command::Version;
@@ -547,6 +625,95 @@ where
                 }
             }
         }
+        "measure" => {
+            let Some(raw) = rest.first() else {
+                return Err(CtlError::Cli(
+                    "использование: measure <quick|full|ping|speed|dns|route|ab>".to_owned(),
+                ));
+            };
+            ensure_max_args(&rest[1..], 0, "measure")?;
+            let suite = MetricsSuite::parse(raw).ok_or_else(|| {
+                CtlError::Cli(format!(
+                    "measure: неизвестный набор «{raw}» (quick, full, ping, speed, dns, route, ab)"
+                ))
+            })?;
+            Command::Measure { suite }
+        }
+        "optimize" => {
+            let Some(sub) = rest.first() else {
+                return Err(CtlError::Cli(
+                    "использование: optimize measure --quick|--full".to_owned(),
+                ));
+            };
+            if sub != "measure" {
+                return Err(CtlError::Cli(format!(
+                    "optimize: неизвестная подкоманда «{sub}» (measure)"
+                )));
+            }
+            ensure_max_args(&rest[1..], 0, "optimize measure")?;
+            let suite = match (optimize_quick, optimize_full) {
+                (true, true) => {
+                    return Err(CtlError::Cli(
+                        "optimize measure: укажите что-то одно — --quick или --full".to_owned(),
+                    ));
+                }
+                (true, false) => MetricsSuite::Quick,
+                (false, true) => MetricsSuite::Full,
+                (false, false) => {
+                    return Err(CtlError::Cli(
+                        "optimize measure: укажите --quick или --full".to_owned(),
+                    ));
+                }
+            };
+            Command::Measure { suite }
+        }
+        "ping" => {
+            let Some(host) = rest.first() else {
+                return Err(CtlError::Cli(
+                    "использование: ping <host> [--port <p>] [--count <n>]".to_owned(),
+                ));
+            };
+            ensure_max_args(&rest[1..], 0, "ping")?;
+            let host = host.trim();
+            if host.is_empty()
+                || host.chars().count() > 255
+                || host.chars().any(|ch| ch.is_whitespace() || ch.is_control())
+            {
+                return Err(CtlError::Cli(format!(
+                    "ping: некорректный хост «{host}» (ожидается host, host:port или http(s)://…)"
+                )));
+            }
+            if ping_port.is_some() {
+                if host.starts_with("http://") || host.starts_with("https://") {
+                    return Err(CtlError::Cli(
+                        "ping: --port несовместим с URL (указывайте порт в URL)".to_owned(),
+                    ));
+                }
+                if host.contains(':') && host.parse::<std::net::Ipv6Addr>().is_err() {
+                    return Err(CtlError::Cli(
+                        "ping: хост уже содержит порт или некорректный IPv6-адрес (используйте [ipv6]:port)"
+                            .to_owned(),
+                    ));
+                }
+            }
+            Command::Ping {
+                host: host.to_owned(),
+                port: ping_port,
+                count: ping_count,
+            }
+        }
+        "dns" => {
+            let Some(sub) = rest.first() else {
+                return Err(CtlError::Cli("использование: dns bench".to_owned()));
+            };
+            ensure_max_args(&rest[1..], 0, "dns")?;
+            if sub != "bench" {
+                return Err(CtlError::Cli(format!(
+                    "dns: неизвестная подкоманда «{sub}» (bench)"
+                )));
+            }
+            Command::DnsBench
+        }
         "pause" => {
             let Some(value) = rest.first() else {
                 return Err(CtlError::Cli("использование: pause <minutes>".to_owned()));
@@ -667,6 +834,16 @@ where
             )))
         }
     };
+    if (ping_port.is_some() || ping_count.is_some()) && head != "ping" {
+        return Err(CtlError::Cli(
+            "опции --port и --count допустимы только для команды ping".to_owned(),
+        ));
+    }
+    if (optimize_quick || optimize_full) && head != "optimize" {
+        return Err(CtlError::Cli(
+            "опции --quick и --full допустимы только для optimize measure".to_owned(),
+        ));
+    }
     options.command = command;
     Ok(options)
 }
@@ -784,6 +961,18 @@ pub trait CtlTransport {
         params: Value,
         timeout: Duration,
     ) -> Result<Value, CtlError>;
+
+    /// Ожидает следующее событие (любое) в течение `timeout`; возвращает
+    /// `(method, params)`. Используется потоковыми командами (`metrics.run`).
+    fn wait_event(&mut self, timeout: Duration) -> Result<(String, Value), CtlError> {
+        let _ = timeout;
+        Err(CtlError::Protocol(
+            "транспорт не поддерживает ожидание событий".to_owned(),
+        ))
+    }
+
+    /// Сбрасывает накопленные события перед новым потоковым запросом.
+    fn clear_pending_events(&mut self) {}
 }
 
 /// Реализация транспорта поверх named pipe (`perehod-win`).
@@ -791,6 +980,7 @@ pub struct PipeCtlClient {
     pipe_name: String,
     client: Option<PipeClient>,
     next_id: u64,
+    pending_events: VecDeque<(String, Value)>,
 }
 
 impl PipeCtlClient {
@@ -800,6 +990,7 @@ impl PipeCtlClient {
             pipe_name: pipe_name.into(),
             client: None,
             next_id: 0,
+            pending_events: VecDeque::new(),
         }
     }
 
@@ -830,8 +1021,7 @@ impl CtlTransport for PipeCtlClient {
             .map_err(|error| CtlError::Protocol(error.to_string()))?;
         let line = serde_json::to_string(&envelope)
             .map_err(|error| CtlError::Protocol(error.to_string()))?;
-        let client = self.ensure_connected()?;
-        client
+        self.ensure_connected()?
             .send_line(&line)
             .map_err(|error| CtlError::Io(error.to_string()))?;
         let deadline = std::time::Instant::now() + timeout;
@@ -840,7 +1030,8 @@ impl CtlTransport for PipeCtlClient {
             if remaining.is_zero() {
                 return Err(CtlError::Io("таймаут ожидания ответа службы".to_owned()));
             }
-            let line = client
+            let line = self
+                .ensure_connected()?
                 .recv_line(remaining)
                 .map_err(|error| CtlError::Io(error.to_string()))?;
             let Some(line) = line else {
@@ -856,6 +1047,10 @@ impl CtlTransport for PipeCtlClient {
                 }
             };
             if incoming.kind == EnvelopeKind::Evt {
+                // События копим, чтобы потоковые команды не теряли их, если
+                // они пришли раньше ответа на запрос (`metrics.result` и т.п.).
+                self.pending_events
+                    .push_back((incoming.method, incoming.params));
                 continue;
             }
             if incoming.kind != EnvelopeKind::Resp || incoming.id != id {
@@ -863,6 +1058,44 @@ impl CtlTransport for PipeCtlClient {
             }
             return parse_response_params(incoming.params);
         }
+    }
+
+    fn wait_event(&mut self, timeout: Duration) -> Result<(String, Value), CtlError> {
+        if let Some(event) = self.pending_events.pop_front() {
+            return Ok(event);
+        }
+        let deadline = std::time::Instant::now() + timeout;
+        loop {
+            let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+            if remaining.is_zero() {
+                return Err(CtlError::Io("таймаут ожидания события службы".to_owned()));
+            }
+            let line = {
+                let client = self.ensure_connected()?;
+                client
+                    .recv_line(remaining)
+                    .map_err(|error| CtlError::Io(error.to_string()))?
+            };
+            let Some(line) = line else {
+                return Err(CtlError::Io("таймаут ожидания события службы".to_owned()));
+            };
+            let incoming: Envelope = match serde_json::from_str(&line) {
+                Ok(envelope) => envelope,
+                Err(error) => {
+                    return Err(CtlError::Protocol(format!(
+                        "некорректный ответ службы: {}",
+                        redact_text(&error.to_string())
+                    )))
+                }
+            };
+            if incoming.kind == EnvelopeKind::Evt {
+                return Ok((incoming.method, incoming.params));
+            }
+        }
+    }
+
+    fn clear_pending_events(&mut self) {
+        self.pending_events.clear();
     }
 }
 
@@ -1249,6 +1482,10 @@ fn print_metrics_state(state: &MetricsGetStateResult, out: &mut dyn Write) -> st
             writeln!(out, "  Составляющие: {}", parts.join(", "))?;
         }
     }
+    print_run_body(run, out)
+}
+
+fn print_run_body(run: &MeasurementRunSummary, out: &mut dyn Write) -> std::io::Result<()> {
     if !run.ping.is_empty() {
         writeln!(out, "Пинг ({}):", run.ping.len())?;
         for series in &run.ping {
@@ -1295,36 +1532,7 @@ fn print_metrics_state(state: &MetricsGetStateResult, out: &mut dyn Write) -> st
     }
     if !run.dns.is_empty() {
         writeln!(out, "DNS ({}):", run.dns.len())?;
-        for entry in &run.dns {
-            let p50 = entry
-                .p50_ms
-                .map(|value| format!("{value:.1} мс"))
-                .unwrap_or_else(|| "—".to_owned());
-            let status = if entry.ok { "OK" } else { "FAIL" };
-            let mut flags: Vec<&str> = Vec::new();
-            if entry.mismatch {
-                flags.push("не совпадает");
-            }
-            if entry.spoof_suspect {
-                flags.push("подмена?");
-            }
-            if let Some(error) = entry.error.as_deref() {
-                flags.push(error);
-            }
-            let flags = if flags.is_empty() {
-                String::new()
-            } else {
-                format!(" [{}]", flags.join("; "))
-            };
-            writeln!(
-                out,
-                "  {:<24} {:<6} {:<4} p50 {}{flags}",
-                entry.resolver,
-                entry.kind.as_str(),
-                status,
-                p50
-            )?;
-        }
+        print_dns_entries(&run.dns, out)?;
     }
     if let Some(mtu) = &run.mtu {
         let iface = mtu
@@ -1361,6 +1569,262 @@ fn print_metrics_state(state: &MetricsGetStateResult, out: &mut dyn Write) -> st
     }
     for note in &run.notes {
         writeln!(out, "  ! {note}")?;
+    }
+    Ok(())
+}
+
+fn print_dns_entries(
+    entries: &[perehod_common::DnsBenchEntry],
+    out: &mut dyn Write,
+) -> std::io::Result<()> {
+    for entry in entries {
+        let p50 = entry
+            .p50_ms
+            .map(|value| format!("{value:.1} мс"))
+            .unwrap_or_else(|| "—".to_owned());
+        let status = if entry.ok { "OK" } else { "FAIL" };
+        let mut flags: Vec<&str> = Vec::new();
+        if entry.mismatch {
+            flags.push("не совпадает");
+        }
+        if entry.spoof_suspect {
+            flags.push("подмена?");
+        }
+        if let Some(error) = entry.error.as_deref() {
+            flags.push(error);
+        }
+        let flags = if flags.is_empty() {
+            String::new()
+        } else {
+            format!(" [{}]", flags.join("; "))
+        };
+        writeln!(
+            out,
+            "  {:<24} {:<6} {:<4} p50 {}{flags}",
+            entry.resolver,
+            entry.kind.as_str(),
+            status,
+            p50
+        )?;
+    }
+    Ok(())
+}
+
+fn print_measured_run(run: &MeasurementRunSummary, out: &mut dyn Write) -> std::io::Result<()> {
+    writeln!(
+        out,
+        "Замер {} завершён: {} ({})",
+        run.id,
+        measurement_kind_ru(run.kind),
+        run.at
+    )?;
+    print_run_body(run, out)
+}
+
+fn print_ping_series(host: &str, series: &PingSeries, out: &mut dyn Write) -> std::io::Result<()> {
+    let transport = series.kind.as_deref().unwrap_or("—");
+    writeln!(
+        out,
+        "Пинг {host} ({transport}, {}): min {:.1} мс, avg {:.1} мс, p50 {:.1} мс, p95 {:.1} мс, джиттер {:.1} мс, потери {:.1}% ({}/{})",
+        series.family.as_str(),
+        series.rtt_ms.min,
+        series.rtt_ms.avg,
+        series.rtt_ms.p50,
+        series.rtt_ms.p95,
+        series.jitter_ms,
+        series.loss_pct,
+        series.recv,
+        series.sent
+    )
+}
+
+fn measurement_stage_ru(stage: &str) -> &str {
+    match stage {
+        "ping" => "пинг",
+        "speed" => "скорость",
+        "dns" => "DNS",
+        "mtu" => "MTU",
+        "route" => "маршрут",
+        "quality" => "качество",
+        "done" => "готово",
+        "error" => "ошибка",
+        other => other,
+    }
+}
+
+fn print_json_result<T: serde::Serialize>(result: &T, out: &mut dyn Write) {
+    let text = serde_json::to_string_pretty(&json!({"ok": true, "result": result}))
+        .unwrap_or_else(|_| "{\"ok\":true}".to_owned());
+    writeln!(out, "{text}").ok();
+}
+
+fn metrics_event_timeout(options: &Options) -> Duration {
+    command_timeout(options)
+}
+
+fn run_and_wait_metrics<C: CtlTransport>(
+    client: &mut C,
+    params: MetricsRunParams,
+    timeout: Duration,
+    json_output: bool,
+    out: &mut dyn Write,
+) -> Result<MeasurementRunSummary, CtlError> {
+    client.clear_pending_events();
+    client.request(
+        methods::SUBSCRIBE,
+        json!(SubscribeParams {
+            topics: vec![SubscribeTopic::Metrics],
+        }),
+        timeout,
+    )?;
+    let result = client.request(methods::METRICS_RUN, json!(params), timeout)?;
+    let started: MetricsRunResult = from_value(result, "metrics.run")?;
+    let job_id = started.job_id;
+    let deadline = std::time::Instant::now() + timeout;
+    loop {
+        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+        if remaining.is_zero() {
+            return Err(CtlError::Io(
+                "таймаут ожидания результата замера".to_owned(),
+            ));
+        }
+        let (method, payload) = client.wait_event(remaining)?;
+        match method.as_str() {
+            events::METRICS_PROGRESS => {
+                if let Ok(progress) = serde_json::from_value::<MetricsProgressEvent>(payload) {
+                    if progress.job_id == job_id && !json_output {
+                        let _ = writeln!(
+                            out,
+                            "  {} — {}%",
+                            measurement_stage_ru(&progress.stage),
+                            progress.percent
+                        );
+                    }
+                }
+            }
+            events::METRICS_RESULT => {
+                let event: MetricsResultEvent = from_value(payload, "metrics.result")?;
+                return Ok(event.run);
+            }
+            events::METRICS_ERROR => {
+                let event: MetricsErrorEvent = from_value(payload, "metrics.error")?;
+                if event.job_id == job_id || event.job_id.is_empty() {
+                    return Err(CtlError::Daemon {
+                        code: "metrics_failed".to_owned(),
+                        message: event.message,
+                        detail_code: None,
+                    });
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn run_measure<C: CtlTransport>(
+    client: &mut C,
+    suite: MetricsSuite,
+    options: &Options,
+    out: &mut dyn Write,
+) -> Result<(), CtlError> {
+    let timeout = metrics_event_timeout(options);
+    let run = run_and_wait_metrics(
+        client,
+        MetricsRunParams {
+            suite,
+            targets: None,
+            samples: None,
+        },
+        timeout,
+        options.json,
+        out,
+    )?;
+    if options.json {
+        print_json_result(&run, out);
+    } else {
+        print_measured_run(&run, out).ok();
+    }
+    Ok(())
+}
+
+fn ping_target_string(host: &str, port: Option<u16>) -> String {
+    match port {
+        None => host.to_owned(),
+        Some(port) => {
+            if host.parse::<std::net::Ipv6Addr>().is_ok() {
+                format!("[{host}]:{port}")
+            } else {
+                format!("{host}:{port}")
+            }
+        }
+    }
+}
+
+fn run_ping<C: CtlTransport>(
+    client: &mut C,
+    host: &str,
+    port: Option<u16>,
+    count: Option<u32>,
+    options: &Options,
+    out: &mut dyn Write,
+) -> Result<(), CtlError> {
+    let timeout = metrics_event_timeout(options);
+    let target = ping_target_string(host, port);
+    let run = run_and_wait_metrics(
+        client,
+        MetricsRunParams {
+            suite: MetricsSuite::Ping,
+            targets: Some(vec![target]),
+            samples: count,
+        },
+        timeout,
+        options.json,
+        out,
+    )?;
+    let series = run
+        .ping
+        .iter()
+        .find(|series| series.target == "custom-1")
+        .or_else(|| run.ping.first())
+        .cloned()
+        .ok_or_else(|| CtlError::Daemon {
+            code: "no_data".to_owned(),
+            message: "замер пинга не вернул ни одной серии".to_owned(),
+            detail_code: None,
+        })?;
+    if options.json {
+        print_json_result(&series, out);
+    } else {
+        print_ping_series(host, &series, out).ok();
+    }
+    Ok(())
+}
+
+fn run_dns_bench<C: CtlTransport>(
+    client: &mut C,
+    options: &Options,
+    out: &mut dyn Write,
+) -> Result<(), CtlError> {
+    let timeout = metrics_event_timeout(options);
+    let run = run_and_wait_metrics(
+        client,
+        MetricsRunParams {
+            suite: MetricsSuite::Dns,
+            targets: None,
+            samples: None,
+        },
+        timeout,
+        options.json,
+        out,
+    )?;
+    if options.json {
+        print_json_result(&run, out);
+    } else {
+        writeln!(out, "DNS-бенчмарк завершён ({} записей):", run.dns.len()).ok();
+        print_dns_entries(&run.dns, out).ok();
+        for note in &run.notes {
+            writeln!(out, "  ! {note}").ok();
+        }
     }
     Ok(())
 }
@@ -1438,10 +1902,21 @@ fn command_timeout(options: &Options) -> Duration {
     if let Some(timeout) = options.timeout {
         return timeout;
     }
-    match options.command {
+    match &options.command {
         Command::Probe { .. } => Duration::from_secs(90),
         Command::Diagnose { .. } => Duration::from_secs(20),
         Command::Report => Duration::from_secs(30),
+        Command::Measure { suite } => Duration::from_secs(match suite {
+            MetricsSuite::Quick => 35,
+            MetricsSuite::Full => 80,
+            MetricsSuite::Ping => 30,
+            MetricsSuite::Speed => 30,
+            MetricsSuite::Dns => 25,
+            MetricsSuite::Route => 30,
+            MetricsSuite::Ab => 40,
+        }),
+        Command::Ping { .. } => Duration::from_secs(30),
+        Command::DnsBench => Duration::from_secs(25),
         _ => Duration::from_secs(15),
     }
 }
@@ -1462,9 +1937,20 @@ pub fn run_with<C: CtlTransport>(
         write!(out, "{USAGE}").ok();
         return Ok(());
     }
+    match &options.command {
+        Command::Measure { suite } => return run_measure(client, *suite, options, out),
+        Command::Ping { host, port, count } => {
+            return run_ping(client, host, *port, *count, options, out);
+        }
+        Command::DnsBench => return run_dns_bench(client, options, out),
+        _ => {}
+    }
     let timeout = command_timeout(options);
     let (method, params): (&str, Value) = match &options.command {
         Command::Version | Command::Help => unreachable!("обработаны выше"),
+        Command::Measure { .. } | Command::Ping { .. } | Command::DnsBench => {
+            unreachable!("обработаны выше")
+        }
         Command::Hello => (
             methods::HELLO,
             json!(HelloParams {
@@ -1713,6 +2199,7 @@ pub fn run_with<C: CtlTransport>(
             writeln!(out, "Демон остановлен: {}", ok.ok).ok();
         }
         Command::Version | Command::Help => {}
+        Command::Measure { .. } | Command::Ping { .. } | Command::DnsBench => {}
     }
     Ok(())
 }
@@ -1948,6 +2435,7 @@ mod tests {
             },
             quic_policy: Default::default(),
             pick: None,
+            metrics_job: None,
         }
     }
 
@@ -2501,6 +2989,434 @@ mod tests {
         assert!(text.contains("пинг p50 -8.0 мс"), "{text}");
         assert_eq!(transport.calls[0].0, methods::METRICS_COMPARE);
         assert_eq!(transport.calls[0].1, json!({"a": "run-1", "b": "latest"}));
+    }
+
+    #[test]
+    fn parse_measure_ping_dns_and_optimize_commands() {
+        for (name, suite) in [
+            ("quick", MetricsSuite::Quick),
+            ("full", MetricsSuite::Full),
+            ("ping", MetricsSuite::Ping),
+            ("speed", MetricsSuite::Speed),
+            ("dns", MetricsSuite::Dns),
+            ("route", MetricsSuite::Route),
+            ("ab", MetricsSuite::Ab),
+        ] {
+            assert_eq!(
+                parse(&["measure", name]).unwrap().command,
+                Command::Measure { suite }
+            );
+        }
+        assert_eq!(
+            parse(&["optimize", "measure", "--quick"]).unwrap().command,
+            Command::Measure {
+                suite: MetricsSuite::Quick
+            }
+        );
+        assert_eq!(
+            parse(&["optimize", "measure", "--full"]).unwrap().command,
+            Command::Measure {
+                suite: MetricsSuite::Full
+            }
+        );
+        assert!(parse(&["measure"]).is_err());
+        assert!(parse(&["measure", "bad"]).is_err());
+        assert!(parse(&["measure", "quick", "extra"]).is_err());
+        assert!(parse(&["measure", "quick", "--quick"]).is_err());
+        assert!(parse(&["measure", "quick", "--full"]).is_err());
+        assert!(parse(&["optimize"]).is_err());
+        assert!(parse(&["optimize", "bad"]).is_err());
+        assert!(parse(&["optimize", "measure"]).is_err());
+        assert!(parse(&["optimize", "measure", "--quick", "--full"]).is_err());
+        assert!(parse(&["optimize", "measure", "--quick", "extra"]).is_err());
+
+        assert_eq!(
+            parse(&["ping", "example.com"]).unwrap().command,
+            Command::Ping {
+                host: "example.com".into(),
+                port: None,
+                count: None,
+            }
+        );
+        assert_eq!(
+            parse(&["ping", "example.com", "--port", "8443", "--count", "5"])
+                .unwrap()
+                .command,
+            Command::Ping {
+                host: "example.com".into(),
+                port: Some(8443),
+                count: Some(5),
+            }
+        );
+        assert_eq!(
+            parse(&["ping", "2001:db8::1", "--port=443"])
+                .unwrap()
+                .command,
+            Command::Ping {
+                host: "2001:db8::1".into(),
+                port: Some(443),
+                count: None,
+            }
+        );
+        assert!(parse(&["ping"]).is_err());
+        assert!(parse(&["ping", "example.com", "extra"]).is_err());
+        assert!(parse(&["ping", "example.com", "--port", "0"]).is_err());
+        assert!(parse(&["ping", "example.com", "--port", "abc"]).is_err());
+        assert!(parse(&["ping", "example.com", "--count", "0"]).is_err());
+        assert!(parse(&["ping", "example.com", "--count", "21"]).is_err());
+        assert!(parse(&["ping", "example.com", "--count", "x"]).is_err());
+        assert!(parse(&["ping", "https://example.com/", "--port", "443"]).is_err());
+        assert!(parse(&["ping", "example.com:443", "--port", "443"]).is_err());
+        assert!(parse(&["ping", "bad host"]).is_err());
+        assert!(parse(&["status", "--port", "443"]).is_err());
+        assert!(parse(&["status", "--quick"]).is_err());
+
+        assert_eq!(parse(&["dns", "bench"]).unwrap().command, Command::DnsBench);
+        assert!(parse(&["dns"]).is_err());
+        assert!(parse(&["dns", "bad"]).is_err());
+        assert!(parse(&["dns", "bench", "extra"]).is_err());
+        assert!(parse(&["dns", "bench", "--count", "3"]).is_err());
+
+        assert!(USAGE.contains("measure <quick|full|ping|speed|dns|route|ab>"));
+        assert!(USAGE.contains("optimize measure --quick|--full"));
+        assert!(USAGE.contains("ping <host> [--port <p>] [--count <n>]"));
+        assert!(USAGE.contains("dns bench"));
+    }
+
+    struct EventMockTransport {
+        responses: Vec<Result<Value, CtlError>>,
+        events: VecDeque<(String, Value)>,
+        calls: Vec<(String, Value, Duration)>,
+        event_waits: usize,
+    }
+
+    impl EventMockTransport {
+        fn new(responses: Vec<Result<Value, CtlError>>, events: Vec<(&str, Value)>) -> Self {
+            Self {
+                responses,
+                events: events
+                    .into_iter()
+                    .map(|(method, params)| (method.to_owned(), params))
+                    .collect(),
+                calls: Vec::new(),
+                event_waits: 0,
+            }
+        }
+    }
+
+    impl CtlTransport for EventMockTransport {
+        fn request(
+            &mut self,
+            method: &str,
+            params: Value,
+            timeout: Duration,
+        ) -> Result<Value, CtlError> {
+            self.calls.push((method.to_owned(), params, timeout));
+            if self.responses.is_empty() {
+                return Err(CtlError::Io("нет заготовленного ответа".into()));
+            }
+            self.responses.remove(0)
+        }
+
+        fn wait_event(&mut self, _timeout: Duration) -> Result<(String, Value), CtlError> {
+            self.event_waits += 1;
+            self.events
+                .pop_front()
+                .ok_or_else(|| CtlError::Io("нет заготовленного события".into()))
+        }
+    }
+
+    fn scripted_measure_transport(
+        job_id: &str,
+        _run: &MeasurementRunSummary,
+        events: Vec<(&str, Value)>,
+    ) -> EventMockTransport {
+        EventMockTransport::new(
+            vec![
+                Ok(serde_json::to_value(OkResult::ok()).unwrap()),
+                Ok(serde_json::to_value(MetricsRunResult {
+                    job_id: job_id.to_owned(),
+                })
+                .unwrap()),
+            ],
+            events,
+        )
+    }
+
+    #[test]
+    fn run_measure_waits_for_events_and_prints_human_or_json() {
+        let run = sample_metrics_run();
+        let job_id = "metrics-1-1";
+        let events = vec![
+            (
+                events::METRICS_PROGRESS,
+                serde_json::to_value(MetricsProgressEvent {
+                    job_id: job_id.into(),
+                    stage: "ping".into(),
+                    percent: 5,
+                })
+                .unwrap(),
+            ),
+            (
+                events::METRICS_PROGRESS,
+                serde_json::to_value(MetricsProgressEvent {
+                    job_id: "other-job".into(),
+                    stage: "dns".into(),
+                    percent: 50,
+                })
+                .unwrap(),
+            ),
+            (
+                events::METRICS_RESULT,
+                serde_json::to_value(MetricsResultEvent { run: run.clone() }).unwrap(),
+            ),
+        ];
+
+        // Человекочитаемый вывод + прогресс + таймаут quick = 35 с.
+        let mut transport = scripted_measure_transport(job_id, &run, events.clone());
+        let options = parse(&["measure", "quick"]).unwrap();
+        let mut out = Vec::new();
+        run_with(&mut transport, &options, &mut out).unwrap();
+        let text = String::from_utf8(out).unwrap();
+        assert!(text.contains("пинг — 5%"), "{text}");
+        assert!(!text.contains("other-job"), "{text}");
+        assert!(text.contains("Замер run-1 завершён"), "{text}");
+        assert!(text.contains("Пинг (1):"), "{text}");
+        assert!(text.contains("Скорость: ↓ 62.5 Мбит/с"), "{text}");
+        assert_eq!(transport.calls[0].0, methods::SUBSCRIBE);
+        assert_eq!(transport.calls[0].1, json!({"topics": ["metrics"]}));
+        assert_eq!(transport.calls[0].2, Duration::from_secs(35));
+        assert_eq!(transport.calls[1].0, methods::METRICS_RUN);
+        assert_eq!(transport.calls[1].1, json!({"suite": "quick"}));
+        assert_eq!(transport.calls[1].2, Duration::from_secs(35));
+        assert_eq!(transport.event_waits, 3);
+
+        // --json: только JSON-результат (без строк прогресса).
+        let mut transport = scripted_measure_transport(job_id, &run, events);
+        let options = parse(&["--json", "measure", "quick"]).unwrap();
+        let mut out = Vec::new();
+        run_with(&mut transport, &options, &mut out).unwrap();
+        let text = String::from_utf8(out).unwrap();
+        let parsed: Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(parsed["ok"], true);
+        assert_eq!(parsed["result"]["id"], "run-1");
+        assert_eq!(parsed["result"]["kind"], "full");
+        assert_eq!(parsed["result"]["ping"][0]["target"], "youtube.com");
+        assert!(!text.contains("пинг — 5%"), "{text}");
+
+        // Алиас optimize measure --full → таймаут 80 с и params suite=full.
+        let mut transport = scripted_measure_transport(
+            job_id,
+            &run,
+            vec![(
+                events::METRICS_RESULT,
+                serde_json::to_value(MetricsResultEvent { run: run.clone() }).unwrap(),
+            )],
+        );
+        let options = parse(&["optimize", "measure", "--full"]).unwrap();
+        let mut out = Vec::new();
+        run_with(&mut transport, &options, &mut out).unwrap();
+        assert_eq!(transport.calls[0].2, Duration::from_secs(80));
+        assert_eq!(transport.calls[1].1, json!({"suite": "full"}));
+    }
+
+    #[test]
+    fn run_measure_reports_metrics_error_event() {
+        let run = sample_metrics_run();
+        let mut transport = scripted_measure_transport(
+            "metrics-2-1",
+            &run,
+            vec![(
+                events::METRICS_ERROR,
+                serde_json::to_value(MetricsErrorEvent {
+                    job_id: "metrics-2-1".into(),
+                    message: "mock: сбой этапа dns".into(),
+                })
+                .unwrap(),
+            )],
+        );
+        let options = parse(&["measure", "quick"]).unwrap();
+        let mut out = Vec::new();
+        let error = run_with(&mut transport, &options, &mut out).unwrap_err();
+        match &error {
+            CtlError::Daemon { code, message, .. } => {
+                assert_eq!(code, "metrics_failed");
+                assert!(message.contains("сбой этапа dns"), "{message}");
+            }
+            other => panic!("ожидалась ошибка службы, получено {other}"),
+        }
+        assert_eq!(error.exit_code(), 1);
+    }
+
+    fn sample_ping_run(p50: f64) -> MeasurementRunSummary {
+        let mut run =
+            MeasurementRunSummary::new(MeasurementKind::PingOnly, "2026-12-31T10:00:00Z", "np-1");
+        run.id = "run-ping-1".into();
+        run.ping.push(PingSeries {
+            target: "custom-1".into(),
+            kind: Some("tcp".into()),
+            family: perehod_common::ProbeFamily::V4,
+            sent: 5,
+            recv: 5,
+            loss_pct: 0.0,
+            rtt_ms: perehod_common::PingRtt {
+                min: 20.0,
+                avg: 27.0,
+                p50,
+                p95: 35.0,
+                max: 40.0,
+            },
+            jitter_ms: 2.5,
+            buckets_ms: Vec::new(),
+        });
+        run.ping.push(PingSeries {
+            target: "gateway".into(),
+            ..PingSeries::default()
+        });
+        run
+    }
+
+    #[test]
+    fn run_ping_prints_first_custom_series_and_json() {
+        let run = sample_ping_run(26.0);
+        let result_event = || {
+            vec![(
+                events::METRICS_RESULT,
+                serde_json::to_value(MetricsResultEvent { run: run.clone() }).unwrap(),
+            )]
+        };
+        let mut transport = scripted_measure_transport("metrics-3-1", &run, result_event());
+        let options = parse(&["ping", "example.com", "--port", "8443", "--count", "5"]).unwrap();
+        let mut out = Vec::new();
+        run_with(&mut transport, &options, &mut out).unwrap();
+        let text = String::from_utf8(out).unwrap();
+        assert!(text.contains("Пинг example.com (tcp, v4)"), "{text}");
+        assert!(text.contains("min 20.0 мс"), "{text}");
+        assert!(text.contains("avg 27.0 мс"), "{text}");
+        assert!(text.contains("p50 26.0 мс"), "{text}");
+        assert!(text.contains("p95 35.0 мс"), "{text}");
+        assert!(text.contains("джиттер 2.5 мс"), "{text}");
+        assert!(text.contains("потери 0.0% (5/5)"), "{text}");
+        assert_eq!(
+            transport.calls[1].1,
+            json!({"suite": "ping", "targets": ["example.com:8443"], "samples": 5})
+        );
+        assert_eq!(transport.calls[0].2, Duration::from_secs(30));
+
+        // JSON: первая серия PingSeries.
+        let mut transport = scripted_measure_transport("metrics-3-2", &run, result_event());
+        let options = parse(&["--json", "ping", "example.com"]).unwrap();
+        let mut out = Vec::new();
+        run_with(&mut transport, &options, &mut out).unwrap();
+        let parsed: Value = serde_json::from_str(&String::from_utf8(out).unwrap()).unwrap();
+        assert_eq!(parsed["ok"], true);
+        assert_eq!(parsed["result"]["target"], "custom-1");
+        assert_eq!(parsed["result"]["rtt_ms"]["p50"], 26.0);
+        assert_eq!(parsed["result"]["jitter_ms"], 2.5);
+        assert_eq!(parsed["result"]["loss_pct"], 0.0);
+        assert_eq!(
+            transport.calls[1].1,
+            json!({"suite": "ping", "targets": ["example.com"]})
+        );
+
+        // IPv6 + --port → [ipv6]:port.
+        let mut transport = scripted_measure_transport("metrics-3-3", &run, result_event());
+        let options = parse(&["ping", "2001:db8::1", "--port", "443", "--count", "1"]).unwrap();
+        let mut out = Vec::new();
+        run_with(&mut transport, &options, &mut out).unwrap();
+        assert_eq!(
+            transport.calls[1].1,
+            json!({"suite": "ping", "targets": ["[2001:db8::1]:443"], "samples": 1})
+        );
+        assert_eq!(transport.calls[0].2, Duration::from_secs(30));
+    }
+
+    fn sample_dns_run() -> MeasurementRunSummary {
+        let mut run =
+            MeasurementRunSummary::new(MeasurementKind::DnsOnly, "2026-12-31T10:00:00Z", "np-1");
+        run.id = "run-dns-1".into();
+        run.dns = vec![
+            perehod_common::DnsBenchEntry {
+                resolver: "system".into(),
+                kind: perehod_common::DnsResolverKind::System,
+                p50_ms: Some(15.0),
+                p95_ms: Some(20.0),
+                ok: true,
+                mismatch: false,
+                spoof_suspect: false,
+                error: None,
+            },
+            perehod_common::DnsBenchEntry {
+                resolver: "dns.google".into(),
+                kind: perehod_common::DnsResolverKind::Doh,
+                p50_ms: Some(22.0),
+                p95_ms: Some(28.0),
+                ok: true,
+                mismatch: false,
+                spoof_suspect: false,
+                error: None,
+            },
+            perehod_common::DnsBenchEntry {
+                resolver: "cloudflare-dns.com".into(),
+                kind: perehod_common::DnsResolverKind::Doh,
+                ok: false,
+                mismatch: false,
+                spoof_suspect: false,
+                error: Some("таймаут".into()),
+                ..perehod_common::DnsBenchEntry::default()
+            },
+            perehod_common::DnsBenchEntry {
+                resolver: "dns.quad9.net".into(),
+                kind: perehod_common::DnsResolverKind::Doh,
+                p50_ms: Some(30.0),
+                p95_ms: Some(35.0),
+                ok: true,
+                mismatch: true,
+                spoof_suspect: false,
+                error: None,
+            },
+        ];
+        run.notes = vec!["DNS cloudflare-dns.com: таймаут".into()];
+        run
+    }
+
+    #[test]
+    fn run_dns_bench_prints_table_and_full_run_json() {
+        let run = sample_dns_run();
+        let events = || {
+            vec![(
+                events::METRICS_RESULT,
+                serde_json::to_value(MetricsResultEvent { run: run.clone() }).unwrap(),
+            )]
+        };
+        let mut transport = scripted_measure_transport("metrics-4-1", &run, events());
+        let options = parse(&["dns", "bench"]).unwrap();
+        let mut out = Vec::new();
+        run_with(&mut transport, &options, &mut out).unwrap();
+        let text = String::from_utf8(out).unwrap();
+        assert!(
+            text.contains("DNS-бенчмарк завершён (4 записей):"),
+            "{text}"
+        );
+        assert!(text.contains("system"), "{text}");
+        assert!(text.contains("dns.google"), "{text}");
+        assert!(text.contains("cloudflare-dns.com"), "{text}");
+        assert!(text.contains("таймаут"), "{text}");
+        assert!(text.contains("dns.quad9.net"), "{text}");
+        assert!(text.contains("не совпадает"), "{text}");
+        assert!(text.contains("! DNS cloudflare-dns.com: таймаут"), "{text}");
+        assert_eq!(transport.calls[1].1, json!({"suite": "dns"}));
+        assert_eq!(transport.calls[0].2, Duration::from_secs(25));
+
+        let mut transport = scripted_measure_transport("metrics-4-2", &run, events());
+        let options = parse(&["--json", "dns", "bench"]).unwrap();
+        let mut out = Vec::new();
+        run_with(&mut transport, &options, &mut out).unwrap();
+        let parsed: Value = serde_json::from_str(&String::from_utf8(out).unwrap()).unwrap();
+        assert_eq!(parsed["ok"], true);
+        assert_eq!(parsed["result"]["id"], "run-dns-1");
+        assert_eq!(parsed["result"]["dns"].as_array().unwrap().len(), 4);
+        assert_eq!(parsed["result"]["dns"][1]["resolver"], "dns.google");
     }
 
     #[test]

@@ -496,6 +496,7 @@ impl UiModel {
                     subscription: Default::default(),
                     quic_policy: Default::default(),
                     pick,
+                    metrics_job: None,
                 });
             }
         }
@@ -876,6 +877,7 @@ mod tests {
             subscription: Default::default(),
             quic_policy: Default::default(),
             pick: None,
+            metrics_job: None,
         }
     }
 

@@ -28,13 +28,16 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, TryLockError};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime};
 
+use perehod_common::ipc::events;
 use perehod_common::redact::redact_text;
 use perehod_common::{
-    CompareResult, Config, CoreState, CustomSiteExportResult, CustomSiteImportResult,
+    BackupKind, CompareResult, Config, CoreState, CustomSiteExportResult, CustomSiteImportResult,
     CustomSiteKind, CustomSitePresetsResult, CustomSiteResult, CustomSitesListResult, DaemonPaths,
     DiagnosisReport, DiagnosticsResult, EngineManifest, EngineProcessStatus, EngineStatus,
     Envelope, ErrorBody, ErrorCode, ExportReportResult, GetStateResult, LogEvent, LogLevel,
-    MeasurementKind, MeasurementRunSummary, MetricsGetStateResult, MetricsHistoryResult, Mode,
+    MeasurementKind, MeasurementRunSummary, MeasurementSnapshot, MetricsErrorEvent,
+    MetricsGetStateResult, MetricsHistoryResult, MetricsJobState, MetricsJobView,
+    MetricsProgressEvent, MetricsResultEvent, MetricsRunParams, MetricsRunResult, Mode,
     NetworkObservation, NetworkProfilesResult, NetworkRenameProfileResult, PickCancelResult,
     PickProgress, PickProgressState, PickStrategyResult, ProbeDef, ProbeKind, ProbeRecord,
     ProbeResult, ProbeResultEvent, ProbeServiceResult, ProxySubscriptionResult, QuicPolicy,
@@ -58,6 +61,7 @@ use perehod_win::netguard::{
 use perehod_win::pipe::{ClientId, ClientIdentity, PipeServerHandle};
 use perehod_win::preflight::{detect_conflicts_system, PreflightReport};
 use perehod_win::process::SystemCommandRunner;
+use serde::Serialize;
 use serde_json::{Map, Value};
 use thiserror::Error;
 use tracing_subscriber::filter::LevelFilter;
@@ -68,6 +72,10 @@ use crate::custom_sites::{custom_site_presets_result, CustomSitesStore, UserList
 use crate::diagnose_runtime::{DiagnoseRunner, SystemDiagnoseRunner};
 use crate::incidents::{count_incidents_24h, recent_incident_summaries, write_incident};
 use crate::logging::{init_logging, parse_log_level, read_log_tail, LOG_LEVEL_ENV};
+use crate::metrics_runtime::{
+    execute_metrics_job, plan_from_params, MetricsBackend, MetricsRunPlan, SystemMetricsBackend,
+    METRICS_JOB_THREAD_NAME, STAGE_DONE, STAGE_ERROR,
+};
 use crate::metrics_store::MetricsStore;
 use crate::network_profiles::{
     NetworkProfilesStore, NetworkSource, NetworkWatch, SystemNetworkSource, WatchOutcome,
@@ -588,6 +596,8 @@ pub struct DaemonInit {
     pub preflight_provider: Option<Arc<dyn PreflightProvider>>,
     /// Провайдер идентичности IPC-клиентов (`None` — `PipeServerHandle::client_identity`).
     pub client_identity_provider: Option<ClientIdentityProvider>,
+    /// Бэкенд замеров метрик `metrics.run` (`None` — системный [`SystemMetricsBackend`]).
+    pub metrics_backend: Option<Arc<dyn MetricsBackend>>,
 }
 
 impl fmt::Debug for DaemonInit {
@@ -607,6 +617,7 @@ impl fmt::Debug for DaemonInit {
                 "client_identity_provider",
                 &self.client_identity_provider.is_some(),
             )
+            .field("metrics_backend", &self.metrics_backend.is_some())
             .finish_non_exhaustive()
     }
 }
@@ -630,6 +641,7 @@ impl DaemonInit {
             network_source: None,
             preflight_provider: None,
             client_identity_provider: None,
+            metrics_backend: None,
         }
     }
 
@@ -743,6 +755,8 @@ where
     quic_policy_handle: Arc<Mutex<QuicPolicy>>,
     diagnose_runner: Arc<dyn DiagnoseRunner>,
     metrics_store: Mutex<MetricsStore>,
+    metrics_backend: Arc<dyn MetricsBackend>,
+    metrics_job: Mutex<Option<MetricsJobView>>,
     network_profiles: Mutex<NetworkProfilesStore>,
     network_source: Arc<dyn NetworkSource>,
     network_watch: Mutex<NetworkWatch>,
@@ -934,6 +948,10 @@ where
                 .diagnose_runner
                 .unwrap_or_else(|| Arc::new(SystemDiagnoseRunner::new())),
             metrics_store: Mutex::new(metrics_store),
+            metrics_backend: init
+                .metrics_backend
+                .unwrap_or_else(|| Arc::new(SystemMetricsBackend::new())),
+            metrics_job: Mutex::new(None),
             network_profiles: Mutex::new(network_profiles),
             network_source: init
                 .network_source
@@ -1573,6 +1591,242 @@ where
         Ok(perehod_core::metrics::compare_runs(&run_a, &run_b))
     }
 
+    /// Текущий идентификатор сетевого профиля для замеров (`np-…`).
+    pub(crate) fn current_metrics_profile_id(&self) -> String {
+        let id = {
+            let store = lock_unpoisoned(&self.network_profiles);
+            store.current_id().map(str::to_owned)
+        };
+        if let Some(id) = id.filter(|value| !value.is_empty()) {
+            return id;
+        }
+        let fallback = match self.core.try_lock() {
+            Ok(core) => Some(core.orchestrator.state().network.fingerprint.clone()),
+            Err(TryLockError::Poisoned(poisoned)) => Some(
+                poisoned
+                    .into_inner()
+                    .orchestrator
+                    .state()
+                    .network
+                    .fingerprint
+                    .clone(),
+            ),
+            Err(TryLockError::WouldBlock) => None,
+        };
+        if let Some(fingerprint) = fallback {
+            if fingerprint.starts_with("np-")
+                && fingerprint
+                    .chars()
+                    .all(|ch| ch.is_ascii_alphanumeric() || ch == '-' || ch == '_')
+            {
+                return fingerprint;
+            }
+        }
+        "unknown".to_owned()
+    }
+
+    /// Снимок маршрута/обхода на момент старта замера (без секретов).
+    pub(crate) fn capture_metrics_route_snapshot(&self) -> perehod_common::MetricsRouteSnapshot {
+        let proxy_running = self
+            .proxy_admin
+            .as_ref()
+            .is_some_and(|admin| admin.proxy_engine_status().running);
+        let core = lock_unpoisoned(&self.core);
+        let strategy_id = core.orchestrator.active_strategy().map(str::to_owned);
+        let dpi =
+            matches!(core.orchestrator.core_state(), CoreState::Active) && strategy_id.is_some();
+        let quic_policy = core.orchestrator.config().quic_policy;
+        perehod_common::MetricsRouteSnapshot {
+            strategy_id,
+            recipe_id: None,
+            dpi,
+            backup: if proxy_running {
+                Some(BackupKind::Vpn)
+            } else {
+                None
+            },
+            quic_policy,
+            dns_guard: false,
+            ipv6_mode: "system".to_owned(),
+        }
+    }
+
+    /// Бэкенд замеров (системный или инъектированный в тестах).
+    pub(crate) fn metrics_backend(&self) -> Arc<dyn MetricsBackend> {
+        Arc::clone(&self.metrics_backend)
+    }
+
+    /// Читает эталон A/B для профиля сети из хранилища метрик.
+    pub fn metrics_baseline(&self, profile_id: &str) -> Option<MeasurementSnapshot> {
+        lock_unpoisoned(&self.metrics_store).baseline(profile_id)
+    }
+
+    /// Сохраняет эталон A/B для профиля сети (после записи замера).
+    pub fn save_metrics_baseline(
+        &self,
+        profile_id: &str,
+        snapshot: &MeasurementSnapshot,
+    ) -> Result<(), ErrorBody> {
+        lock_unpoisoned(&self.metrics_store)
+            .save_baseline(profile_id, snapshot)
+            .map_err(|error| error.to_error_body())
+    }
+
+    /// Снимок текущей/последней задачи замеров для `get_state.metrics_job`.
+    fn metrics_job_snapshot(&self) -> Option<MetricsJobView> {
+        lock_unpoisoned(&self.metrics_job).clone()
+    }
+
+    /// Обновляет представление `get_state.metrics_job` без публикации события.
+    pub(crate) fn update_metrics_job_progress(&self, job_id: &str, stage: &str, percent: u8) {
+        let mut slot = lock_unpoisoned(&self.metrics_job);
+        let Some(job) = slot.as_mut() else {
+            return;
+        };
+        if job.job_id != job_id || job.state != MetricsJobState::Running {
+            return;
+        }
+        job.stage = Some(stage.to_owned());
+        job.percent = percent.min(100);
+    }
+
+    fn publish_metrics_event<T: Serialize>(&self, method: &str, payload: &T) {
+        let value = match serde_json::to_value(payload) {
+            Ok(value) => value,
+            Err(error) => {
+                tracing::error!("IPC: ошибка сериализации события {method}: {error}");
+                return;
+            }
+        };
+        let envelope = Envelope::event(self.bus.next_event_id(), method, value);
+        self.bus.publish(SubscribeTopic::Metrics, &envelope);
+    }
+
+    /// Публикует событие `metrics.progress` подписчикам темы `Metrics`.
+    pub(crate) fn publish_metrics_progress(&self, event: &MetricsProgressEvent) {
+        self.publish_metrics_event(events::METRICS_PROGRESS, event);
+    }
+
+    /// Завершает задачу замера успешно: `metrics_job = done`, события
+    /// `metrics.progress (done, 100)` и `metrics.result {run}`.
+    pub(crate) fn complete_metrics_job_ok(&self, job_id: &str, run: MeasurementRunSummary) {
+        {
+            let mut slot = lock_unpoisoned(&self.metrics_job);
+            if let Some(job) = slot.as_mut() {
+                if job.job_id == job_id {
+                    job.state = MetricsJobState::Done;
+                    job.stage = Some(STAGE_DONE.to_owned());
+                    job.percent = 100;
+                    job.finished_at = Some(format_rfc3339(SystemTime::now()));
+                    job.message = Some(format!("замер сохранён: {}", run.id));
+                }
+            }
+        }
+        self.publish_metrics_progress(&MetricsProgressEvent {
+            job_id: job_id.to_owned(),
+            stage: STAGE_DONE.to_owned(),
+            percent: 100,
+        });
+        self.publish_metrics_event(events::METRICS_RESULT, &MetricsResultEvent { run });
+    }
+
+    /// Завершает задачу замера ошибкой: `metrics_job = failed`, событие
+    /// `metrics.error {job_id, message}` (без секретов).
+    pub(crate) fn complete_metrics_job_err(&self, job_id: &str, message: &str) {
+        let safe: String = redact_text(message).chars().take(200).collect();
+        {
+            let mut slot = lock_unpoisoned(&self.metrics_job);
+            if let Some(job) = slot.as_mut() {
+                if job.job_id == job_id {
+                    job.state = MetricsJobState::Failed;
+                    job.stage = Some(STAGE_ERROR.to_owned());
+                    job.finished_at = Some(format_rfc3339(SystemTime::now()));
+                    job.message = Some(safe.clone());
+                }
+            }
+        }
+        self.publish_metrics_event(
+            events::METRICS_ERROR,
+            &MetricsErrorEvent {
+                job_id: job_id.to_owned(),
+                message: safe,
+            },
+        );
+    }
+
+    /// `metrics.run`: проверяет параметры, занимает единственный слот задачи и
+    /// запускает замер в отдельном потоке `perehod-metrics` (не блокирует IPC
+    /// и `get_state`). Повторный запуск во время активного замера → `Conflict`.
+    pub fn op_metrics_run(
+        self: &Arc<Self>,
+        params: MetricsRunParams,
+    ) -> Result<MetricsRunResult, ErrorBody> {
+        let plan: MetricsRunPlan = plan_from_params(&params)?;
+        let suite = params.suite;
+        let started_at = format_rfc3339(SystemTime::now());
+        let job_id = {
+            let mut slot = lock_unpoisoned(&self.metrics_job);
+            if let Some(existing) = slot
+                .as_ref()
+                .filter(|job| job.state == MetricsJobState::Running)
+            {
+                return Err(ErrorBody::new(
+                    ErrorCode::Conflict,
+                    format!("замер уже выполняется ({})", existing.job_id),
+                ));
+            }
+            let counter = self.job_counter.fetch_add(1, Ordering::Relaxed) + 1;
+            let job_id = format!("metrics-{}-{counter}", std::process::id());
+            *slot = Some(MetricsJobView {
+                job_id: job_id.clone(),
+                state: MetricsJobState::Running,
+                suite,
+                percent: 0,
+                started_at,
+                finished_at: None,
+                message: None,
+                stage: None,
+            });
+            job_id
+        };
+        let shared = Arc::clone(self);
+        let reporter_shared = Arc::clone(&shared);
+        let thread_job_id = job_id.clone();
+        let report_job_id = job_id.clone();
+        let spawn_result = thread::Builder::new()
+            .name(METRICS_JOB_THREAD_NAME.to_owned())
+            .spawn(move || {
+                let started = Instant::now();
+                let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+                    execute_metrics_job(&shared, &thread_job_id, suite, plan, started)
+                }));
+                match outcome {
+                    Ok(Ok(saved)) => reporter_shared.complete_metrics_job_ok(&report_job_id, saved),
+                    Ok(Err(message)) => {
+                        tracing::warn!(
+                            "metrics.run {report_job_id}: замер не выполнен: {}",
+                            redact_text(&message)
+                        );
+                        reporter_shared.complete_metrics_job_err(&report_job_id, &message);
+                    }
+                    Err(_) => {
+                        let message = "внутренняя ошибка замера (panic)";
+                        tracing::error!("metrics.run {report_job_id}: {message}");
+                        reporter_shared.complete_metrics_job_err(&report_job_id, message);
+                    }
+                }
+            });
+        if let Err(error) = spawn_result {
+            self.complete_metrics_job_err(&job_id, "не удалось запустить задачу замера");
+            tracing::error!("не удалось запустить поток замера: {error}");
+            return Err(ErrorBody::new(
+                ErrorCode::Internal,
+                "не удалось запустить задачу замера",
+            ));
+        }
+        Ok(MetricsRunResult { job_id })
+    }
+
     /// Отправляет клиенту предупреждения о пересоздании `network-profiles.json`
     /// (однократно, при подписке на тосты).
     pub fn send_startup_toasts_to(&self, client: ClientId) {
@@ -2107,6 +2361,7 @@ where
     /// `export_report`: собирает zip-отчёт в `reports/` (без секретов).
     pub fn op_export_report(&self) -> Result<ExportReportResult, ErrorBody> {
         let now = SystemTime::now();
+        let last_measurements = lock_unpoisoned(&self.metrics_store).latest();
         let data = {
             let core = lock_unpoisoned(&self.core);
             let proxy_status = self
@@ -2141,6 +2396,7 @@ where
                 diagnostics,
                 engines,
                 incidents: recent_incident_summaries(&self.paths.incidents_dir(), 20),
+                last_measurements,
             }
         };
         let log_tail = read_log_tail(&self.paths.daemon_log_file(), REPORT_LOG_TAIL_BYTES);
@@ -2775,8 +3031,9 @@ where
             }
             Err(TryLockError::WouldBlock) => {
                 if let Some(mut cached) = lock_unpoisoned(&self.cached).clone() {
-                    // Прогресс подбора берём из отдельного мьютекса, даже если ядро занято.
+                    // Прогресс подбора/замера берём из отдельных мьютексов, даже если ядро занято.
                     cached.state.pick = self.pick_progress_snapshot();
+                    cached.state.metrics_job = self.metrics_job_snapshot();
                     return cached;
                 }
                 let core = lock_unpoisoned(&self.core);
@@ -2785,6 +3042,7 @@ where
             }
         };
         view.state.pick = self.pick_progress_snapshot();
+        view.state.metrics_job = self.metrics_job_snapshot();
         *lock_unpoisoned(&self.cached) = Some(view.clone());
         view
     }
@@ -2833,6 +3091,7 @@ where
             .map(|admin| admin.engine_status());
         let mut view = build_cached_view(core, proxy_status, telegram_view, telegram_engine);
         view.state.pick = self.pick_progress_snapshot();
+        view.state.metrics_job = self.metrics_job_snapshot();
         *lock_unpoisoned(&self.cached) = Some(view);
     }
 
@@ -3263,6 +3522,7 @@ where
         },
         quic_policy: config.quic_policy,
         pick: None,
+        metrics_job: None,
     }
 }
 
@@ -3521,6 +3781,7 @@ pub fn run_daemon(
         network_source: None,
         preflight_provider: None,
         client_identity_provider: None,
+        metrics_backend: None,
     };
     let shared = DaemonShared::new(
         init,

@@ -6,11 +6,13 @@ use std::ffi::OsString;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
+use perehod_common::ipc::events;
 use perehod_common::ipc::methods;
 use perehod_common::{
-    CoreState, ErrorBody, ErrorCode, GetStateResult, HealthSummary, HelloResult, Mode,
-    ResponseError, ServiceRoute, ServiceRuntime, ServiceStateView, StateResult,
-    SubscriptionStatusView, TelegramBridgeState, TelegramStatusView,
+    CoreState, ErrorBody, ErrorCode, GetStateResult, HealthSummary, HelloResult, MeasurementKind,
+    MeasurementRunSummary, MetricsResultEvent, MetricsRunResult, Mode, ResponseError, ServiceRoute,
+    ServiceRuntime, ServiceStateView, StateResult, SubscriptionStatusView, TelegramBridgeState,
+    TelegramStatusView,
 };
 use perehod_ctl::{run_with, Options, PipeCtlClient};
 use perehod_win::pipe::{PipeEvent, PipeServer};
@@ -54,6 +56,7 @@ fn sample_state() -> GetStateResult {
         },
         quic_policy: Default::default(),
         pick: None,
+        metrics_job: None,
     }
 }
 
@@ -183,6 +186,87 @@ fn ctl_roundtrip_over_real_pipe() {
             methods::TELEGRAM_GET_LINK
         ]
     );
+    drop(client);
+    drop(server);
+}
+
+#[test]
+fn ctl_measure_over_real_pipe_keeps_early_events() {
+    let name = unique_pipe_name("measure");
+    let seen_methods: Arc<std::sync::Mutex<Vec<(String, Value)>>> =
+        Arc::new(std::sync::Mutex::new(Vec::new()));
+    let seen_clone = Arc::clone(&seen_methods);
+    let server = PipeServer::start(&name, move |event, handle| {
+        let PipeEvent::Message { client, line } = event else {
+            return;
+        };
+        let envelope: perehod_common::Envelope = match serde_json::from_str(&line) {
+            Ok(value) => value,
+            Err(_) => return,
+        };
+        seen_clone
+            .lock()
+            .unwrap()
+            .push((envelope.method.clone(), envelope.params.clone()));
+        match envelope.method.as_str() {
+            methods::SUBSCRIBE => {
+                let response = ok_response(&envelope.id, &envelope.method, &json!({"ok": true}));
+                let _ = handle.send_to(client, &response);
+            }
+            methods::METRICS_RUN => {
+                let run = MeasurementRunSummary::new(
+                    MeasurementKind::Quick,
+                    "2026-12-31T10:00:00Z",
+                    "np-1",
+                );
+                let mut run = run;
+                run.id = "run-1".into();
+                // События приходят раньше ответа на metrics.run — клиент обязан
+                // сохранить их в очереди и не потерять metrics.result.
+                let progress = perehod_common::Envelope::event(
+                    "evt-p1",
+                    events::METRICS_PROGRESS,
+                    json!({"job_id": "metrics-1-1", "stage": "ping", "percent": 5}),
+                );
+                let _ = handle.send_to(client, &serde_json::to_string(&progress).unwrap());
+                let result = perehod_common::Envelope::event(
+                    "evt-r1",
+                    events::METRICS_RESULT,
+                    serde_json::to_value(MetricsResultEvent { run }).unwrap(),
+                );
+                let _ = handle.send_to(client, &serde_json::to_string(&result).unwrap());
+                let response = ok_response(
+                    &envelope.id,
+                    &envelope.method,
+                    &MetricsRunResult {
+                        job_id: "metrics-1-1".into(),
+                    },
+                );
+                let _ = handle.send_to(client, &response);
+            }
+            _ => {}
+        }
+    })
+    .expect("сервер pipe");
+
+    let mut client = PipeCtlClient::new(&name);
+    let options = perehod_ctl::parse_args(
+        ["--pipe-name", &name, "--json", "measure", "quick"].map(OsString::from),
+    )
+    .unwrap();
+    let mut out = Vec::new();
+    run_with(&mut client, &options, &mut out).unwrap();
+    let text = String::from_utf8(out).unwrap();
+    let parsed: Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(parsed["ok"], true);
+    assert_eq!(parsed["result"]["id"], "run-1");
+    assert_eq!(parsed["result"]["kind"], "quick");
+    let seen = seen_methods.lock().unwrap().clone();
+    assert_eq!(seen.len(), 2);
+    assert_eq!(seen[0].0, methods::SUBSCRIBE);
+    assert_eq!(seen[0].1, json!({"topics": ["metrics"]}));
+    assert_eq!(seen[1].0, methods::METRICS_RUN);
+    assert_eq!(seen[1].1, json!({"suite": "quick"}));
     drop(client);
     drop(server);
 }

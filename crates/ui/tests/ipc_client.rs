@@ -116,6 +116,7 @@ fn sample_state() -> GetStateResult {
         subscription: Default::default(),
         quic_policy: Default::default(),
         pick: None,
+        metrics_job: None,
     }
 }
 

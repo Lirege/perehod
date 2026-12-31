@@ -504,6 +504,11 @@ where
         methods::METRICS_COMPARE => with_params::<MetricsCompareParams, _, _>(params, |parsed| {
             shared.op_metrics_compare(&parsed.a, &parsed.b)
         }),
+        methods::METRICS_RUN => {
+            with_params::<perehod_common::MetricsRunParams, _, _>(params, |parsed| {
+                shared.op_metrics_run(parsed)
+            })
+        }
         methods::PAUSE => {
             with_params::<PauseParams, _, _>(params, |parsed| Ok(shared.op_pause(parsed.minutes)))
         }

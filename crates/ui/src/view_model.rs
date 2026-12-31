@@ -1408,6 +1408,7 @@ mod tests {
             subscription: SubscriptionStatusView::default(),
             quic_policy: Default::default(),
             pick: None,
+            metrics_job: None,
         }
     }
 

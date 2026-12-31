@@ -4,7 +4,7 @@
 
 use std::fmt;
 
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
 
 use crate::error::{InstallError, IpcValidationError, SubscriptionError, TelegramError};
@@ -328,6 +328,8 @@ pub enum SubscribeTopic {
     Log,
     /// События `toast`.
     Toast,
+    /// События `metrics.progress`/`metrics.result`/`metrics.error` (M6.1).
+    Metrics,
 }
 
 /// Параметры `subscribe`.
@@ -863,6 +865,9 @@ pub struct GetStateResult {
     /// Прогресс текущего/последнего автоподбора (если был).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pick: Option<PickProgress>,
+    /// Задача замеров `metrics.run` (текущая или последняя; M6.1, аддитивно).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub metrics_job: Option<MetricsJobView>,
 }
 
 /// Параметры `set_quic_policy`.
@@ -1004,6 +1009,170 @@ pub struct MetricsCompareParams {
 
 /// Результат `metrics.compare` (`{delta, verdict, summary}`).
 pub type MetricsCompareResult = CompareResult;
+
+/// Максимальное число пользовательских целей в `metrics.run` (`targets`).
+pub const MAX_METRICS_TARGETS: usize = 10;
+
+/// Набор замера `metrics.run` (`suite`).
+///
+/// Имена в JSON — `snake_case` (`quick`, `full`, `ping`, `speed`, `dns`,
+/// `route`, `ab`); неизвестный набор отклоняется с понятной русской ошибкой.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MetricsSuite {
+    /// Быстрая проверка: пинг (сокращённый) + DNS + маршрут (без скорости).
+    #[default]
+    Quick,
+    /// Полный замер: пинг + скорость + DNS + маршрут.
+    Full,
+    /// Только пинг-серии.
+    Ping,
+    /// Только скорость и bufferbloat.
+    Speed,
+    /// Только DNS-бенчмарк.
+    Dns,
+    /// Только маршрут/PMTU/Wi‑Fi.
+    Route,
+    /// Сравнение с эталоном сети (быстрый набор без скорости).
+    Ab,
+}
+
+impl MetricsSuite {
+    /// Строковое имя набора (совпадает с JSON).
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Quick => "quick",
+            Self::Full => "full",
+            Self::Ping => "ping",
+            Self::Speed => "speed",
+            Self::Dns => "dns",
+            Self::Route => "route",
+            Self::Ab => "ab",
+        }
+    }
+
+    /// Разбирает имя набора (`quick`/`full`/`ping`/`speed`/`dns`/`route`/`ab`).
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "quick" => Some(Self::Quick),
+            "full" => Some(Self::Full),
+            "ping" => Some(Self::Ping),
+            "speed" => Some(Self::Speed),
+            "dns" => Some(Self::Dns),
+            "route" => Some(Self::Route),
+            "ab" => Some(Self::Ab),
+            _ => None,
+        }
+    }
+}
+
+impl fmt::Display for MetricsSuite {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl<'de> Deserialize<'de> for MetricsSuite {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let raw = String::deserialize(deserializer)?;
+        Self::parse(&raw).ok_or_else(|| {
+            serde::de::Error::custom(format!(
+                "неизвестный набор замеров «{raw}» (ожидается quick, full, ping, speed, dns, route или ab)"
+            ))
+        })
+    }
+}
+
+/// Параметры `metrics.run`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MetricsRunParams {
+    /// Набор замера.
+    pub suite: MetricsSuite,
+    /// Пользовательские цели: для `ping` — до [`MAX_METRICS_TARGETS`] строк
+    /// (`host`, `host:port` или `http(s)://host/path`), для `route` — одна
+    /// цель-хост; для остальных наборов непустой список отклоняется.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub targets: Option<Vec<String>>,
+    /// Число замеров пинга на цель (1..=20; только для `ping`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub samples: Option<u32>,
+}
+
+/// Результат `metrics.run` (`{job_id}`); итог приходит событием `metrics.result`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MetricsRunResult {
+    /// Идентификатор фоновой задачи замера.
+    pub job_id: String,
+}
+
+/// Состояние задачи замера (`MetricsJobView.state`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MetricsJobState {
+    /// Замер выполняется.
+    #[default]
+    Running,
+    /// Замер завершён, результат сохранён в хранилище.
+    Done,
+    /// Замер не удался (фатальная ошибка бэкенда/сохранения/потока).
+    Failed,
+}
+
+/// Прогресс/итог задачи `metrics.run` для `get_state` (без секретов).
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct MetricsJobView {
+    /// Идентификатор задачи (`MetricsRunResult.job_id`).
+    pub job_id: String,
+    /// Текущее состояние задачи.
+    pub state: MetricsJobState,
+    /// Набор замера.
+    pub suite: MetricsSuite,
+    /// Текущий/последний этап (`ping`, `speed`, `dns`, `mtu`, `route`,
+    /// `quality`, `done`, `error`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub stage: Option<String>,
+    /// Прогресс 0..=100.
+    pub percent: u8,
+    /// Время старта задачи (RFC3339 UTC).
+    pub started_at: String,
+    /// Время завершения задачи (RFC3339 UTC), если завершена.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub finished_at: Option<String>,
+    /// Безопасный краткий итог/причина (без секретов).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
+}
+
+/// Событие `metrics.progress`: прогресс задачи замера (не чаще ~4 Гц).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MetricsProgressEvent {
+    /// Идентификатор задачи.
+    pub job_id: String,
+    /// Этап (`ping`, `speed`, `dns`, `mtu`, `route`, `quality`, `done`).
+    pub stage: String,
+    /// Прогресс 0..=100.
+    pub percent: u8,
+}
+
+/// Событие `metrics.result`: завершённый и сохранённый замер.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct MetricsResultEvent {
+    /// Сохранённый замер (с присвоенным `id`).
+    pub run: MeasurementRunSummary,
+}
+
+/// Событие `metrics.error`: фатальная ошибка задачи замера (без секретов).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MetricsErrorEvent {
+    /// Идентификатор задачи.
+    pub job_id: String,
+    /// Безопасное сообщение об ошибке по-русски.
+    pub message: String,
+}
 
 /// Параметры `get_state` (`{}`).
 pub type GetStateParams = EmptyParams;
@@ -1176,6 +1345,8 @@ pub mod methods {
     pub const METRICS_HISTORY: &str = "metrics.history";
     /// `metrics.compare` — сравнение двух замеров «до/после».
     pub const METRICS_COMPARE: &str = "metrics.compare";
+    /// `metrics.run` — запуск замера в фоне (`{job_id}` + события `metrics.*`).
+    pub const METRICS_RUN: &str = "metrics.run";
 }
 
 /// Имена событий IPC.
@@ -1190,6 +1361,12 @@ pub mod events {
     pub const LOG: &str = "log";
     /// `toast`.
     pub const TOAST: &str = "toast";
+    /// `metrics.progress` — прогресс задачи замера.
+    pub const METRICS_PROGRESS: &str = "metrics.progress";
+    /// `metrics.result` — завершённый замер (`{run}`).
+    pub const METRICS_RESULT: &str = "metrics.result";
+    /// `metrics.error` — фатальная ошибка задачи замера (`{job_id, message}`).
+    pub const METRICS_ERROR: &str = "metrics.error";
 }
 
 #[cfg(test)]
@@ -1647,10 +1824,15 @@ mod tests {
             },
             quic_policy: QuicPolicy::BlockUdp443,
             pick: None,
+            metrics_job: None,
         };
 
         let value = serde_json::to_value(&result).unwrap();
         assert!(value.get("pick").is_none(), "pick=None не сериализуется");
+        assert!(
+            value.get("metrics_job").is_none(),
+            "metrics_job=None не сериализуется"
+        );
         assert_eq!(value["quic_policy"], json!("block_udp443"));
         assert_eq!(value["telegram"]["client_seen"], json!(true));
         assert_eq!(value["telegram"]["client_stats"]["total"], json!(260));
@@ -2285,5 +2467,179 @@ mod tests {
         let value = serde_json::to_value(&result).unwrap();
         assert_eq!(value["verdict"], "same");
         assert_eq!(value["delta"], json!({}));
+
+        assert_eq!(methods::METRICS_RUN, "metrics.run");
+        assert_eq!(events::METRICS_PROGRESS, "metrics.progress");
+        assert_eq!(events::METRICS_RESULT, "metrics.result");
+        assert_eq!(events::METRICS_ERROR, "metrics.error");
+        assert_eq!(
+            serde_json::to_value(SubscribeTopic::Metrics).unwrap(),
+            json!("metrics")
+        );
+        let subscribe: SubscribeParams =
+            serde_json::from_value(json!({"topics": ["metrics"]})).unwrap();
+        assert_eq!(subscribe.topics, vec![SubscribeTopic::Metrics]);
+    }
+
+    #[test]
+    fn metrics_run_types_and_events_serde() {
+        let suites = [
+            (MetricsSuite::Quick, "quick"),
+            (MetricsSuite::Full, "full"),
+            (MetricsSuite::Ping, "ping"),
+            (MetricsSuite::Speed, "speed"),
+            (MetricsSuite::Dns, "dns"),
+            (MetricsSuite::Route, "route"),
+            (MetricsSuite::Ab, "ab"),
+        ];
+        for (suite, name) in suites {
+            assert_eq!(suite.as_str(), name);
+            assert_eq!(suite.to_string(), name);
+            assert_eq!(serde_json::to_value(suite).unwrap(), json!(name));
+            let back: MetricsSuite = serde_json::from_value(json!(name)).unwrap();
+            assert_eq!(back, suite);
+            assert_eq!(MetricsSuite::parse(name), Some(suite));
+        }
+        assert_eq!(MetricsSuite::default(), MetricsSuite::Quick);
+        assert_eq!(MetricsSuite::parse("bad"), None);
+        let err = serde_json::from_value::<MetricsSuite>(json!("bad")).unwrap_err();
+        assert!(
+            err.to_string().contains("неизвестный набор замеров"),
+            "{err}"
+        );
+
+        let params = MetricsRunParams {
+            suite: MetricsSuite::Ping,
+            targets: Some(vec![
+                "example.com:443".into(),
+                "https://example.com/".into(),
+            ]),
+            samples: Some(5),
+        };
+        let value = serde_json::to_value(&params).unwrap();
+        assert_eq!(
+            value,
+            json!({
+                "suite": "ping",
+                "targets": ["example.com:443", "https://example.com/"],
+                "samples": 5
+            })
+        );
+        assert_eq!(
+            serde_json::from_value::<MetricsRunParams>(value).unwrap(),
+            params
+        );
+        let minimal: MetricsRunParams = serde_json::from_value(json!({"suite": "quick"})).unwrap();
+        assert_eq!(minimal.suite, MetricsSuite::Quick);
+        assert!(minimal.targets.is_none());
+        assert!(minimal.samples.is_none());
+        assert!(serde_json::from_value::<MetricsRunParams>(json!({})).is_err());
+        let bad_suite =
+            serde_json::from_value::<MetricsRunParams>(json!({"suite": "warp"})).unwrap_err();
+        assert!(bad_suite.to_string().contains("неизвестный набор замеров"));
+
+        let result = MetricsRunResult {
+            job_id: "metrics-1-1".into(),
+        };
+        assert_eq!(
+            serde_json::to_value(&result).unwrap(),
+            json!({"job_id": "metrics-1-1"})
+        );
+
+        let mut job = MetricsJobView {
+            job_id: "metrics-1-1".into(),
+            state: MetricsJobState::Running,
+            suite: MetricsSuite::Full,
+            stage: Some("ping".into()),
+            percent: 25,
+            started_at: "2026-12-31T10:00:00Z".into(),
+            finished_at: None,
+            message: None,
+        };
+        let value = serde_json::to_value(&job).unwrap();
+        assert_eq!(value["state"], "running");
+        assert_eq!(value["suite"], "full");
+        assert_eq!(value["stage"], "ping");
+        assert_eq!(value["percent"], 25);
+        assert!(value.get("finished_at").is_none());
+        assert!(value.get("message").is_none());
+        assert_eq!(
+            serde_json::from_value::<MetricsJobView>(value).unwrap(),
+            job
+        );
+        job.state = MetricsJobState::Done;
+        job.stage = Some("done".into());
+        job.percent = 100;
+        job.finished_at = Some("2026-12-31T10:00:10Z".into());
+        job.message = Some("замер сохранён: run-1".into());
+        let value = serde_json::to_value(&job).unwrap();
+        assert_eq!(value["state"], "done");
+        assert_eq!(value["finished_at"], "2026-12-31T10:00:10Z");
+        assert_eq!(
+            serde_json::from_value::<MetricsJobView>(value).unwrap(),
+            job
+        );
+        let failed: MetricsJobState = serde_json::from_value(json!("failed")).unwrap();
+        assert_eq!(failed, MetricsJobState::Failed);
+        let minimal_job: MetricsJobView =
+            serde_json::from_value(json!({"job_id": "j", "state": "failed", "percent": 5}))
+                .unwrap();
+        assert_eq!(minimal_job.suite, MetricsSuite::Quick);
+        assert!(minimal_job.stage.is_none());
+
+        // Старый JSON get_state без metrics_job читается; с metrics_job — roundtrip.
+        let mut state_value = json!({
+            "core_state": {"state": "off"},
+            "mode": "auto",
+            "services": [],
+            "health": {"healthy": true, "last_check_at": null, "last_failure": null},
+            "telegram": {
+                "state": {"status": "stopped"},
+                "port": 1443,
+                "secret_configured": false
+            },
+            "subscription": {
+                "configured": false,
+                "display_name": null,
+                "masked_source": null,
+                "updated_at": null,
+                "servers_count": 0
+            }
+        });
+        let old: GetStateResult = serde_json::from_value(state_value.clone()).unwrap();
+        assert!(old.metrics_job.is_none());
+        state_value["metrics_job"] = serde_json::to_value(&job).unwrap();
+        let with_job: GetStateResult = serde_json::from_value(state_value).unwrap();
+        assert_eq!(with_job.metrics_job, Some(job));
+
+        let progress = MetricsProgressEvent {
+            job_id: "metrics-1-1".into(),
+            stage: "dns".into(),
+            percent: 40,
+        };
+        assert_eq!(
+            serde_json::to_value(&progress).unwrap(),
+            json!({"job_id": "metrics-1-1", "stage": "dns", "percent": 40})
+        );
+        let run =
+            MeasurementRunSummary::new(MeasurementKind::Quick, "2026-12-31T10:00:10Z", "np-1");
+        let result_event = MetricsResultEvent { run: run.clone() };
+        let value = serde_json::to_value(&result_event).unwrap();
+        assert_eq!(value["run"]["kind"], "quick");
+        assert_eq!(
+            serde_json::from_value::<MetricsResultEvent>(value)
+                .unwrap()
+                .run,
+            run
+        );
+        let error_event = MetricsErrorEvent {
+            job_id: "metrics-1-1".into(),
+            message: "сбой бэкенда".into(),
+        };
+        assert_eq!(
+            serde_json::to_value(&error_event).unwrap(),
+            json!({"job_id": "metrics-1-1", "message": "сбой бэкенда"})
+        );
+        assert_eq!(MAX_METRICS_TARGETS, 10);
     }
 }
