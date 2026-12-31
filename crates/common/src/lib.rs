@@ -17,6 +17,7 @@ pub mod diagnose;
 pub mod engine;
 pub mod error;
 pub mod ipc;
+pub mod network_profile;
 pub mod paths;
 pub mod probe;
 pub mod profile;
@@ -41,22 +42,29 @@ pub use ipc::{
     CustomSitesParams, DiagnoseParams, DiagnoseResult, DiagnosticsResult, EmptyParams,
     EngineProcessStatus, EngineStatus, Envelope, EnvelopeKind, ErrorBody, ErrorCode,
     ExportReportResult, GetDiagnosticsParams, GetStateParams, GetStateResult, HelloParams,
-    HelloResult, LogEvent, LogLevel, OkResult, PauseParams, PickCancelParams, PickCancelResult,
-    PickProgress, PickProgressState, PickStrategyParams, PickStrategyResult, ProbeRecord,
-    ProbeResultEvent, ProbeServiceParams, ProbeServiceResult, ProxyImportSubscriptionParams,
-    ProxyRefreshSubscriptionParams, ProxyRemoveSubscriptionParams, ProxySubscriptionResult,
-    ResponseError, ResponseOk, ServiceStateView, ServiceStatusEvent, SetModeParams,
-    SetQuicPolicyParams, SetQuicPolicyResult, SetServiceParams, SetServiceResult, StateEvent,
-    StateResult, StopDaemonParams, SubscribeParams, SubscribeTopic, SubscriptionStatusView,
-    TelegramClientStats, TelegramConnectParams, TelegramDisconnectParams, TelegramGetLinkParams,
-    TelegramGetLinkResult, TelegramStateResult, TelegramStatusParams, TelegramStatusView,
-    ToastEvent, ToastLevel, UpdatesApplyParams, UpdatesCheckParams, UpdatesCheckResult,
+    HelloResult, LogEvent, LogLevel, NetworkProfilesParams, NetworkProfilesResult,
+    NetworkRenameProfileParams, NetworkRenameProfileResult, OkResult, PauseParams,
+    PickCancelParams, PickCancelResult, PickProgress, PickProgressState, PickStrategyParams,
+    PickStrategyResult, ProbeRecord, ProbeResultEvent, ProbeServiceParams, ProbeServiceResult,
+    ProxyImportSubscriptionParams, ProxyRefreshSubscriptionParams, ProxyRemoveSubscriptionParams,
+    ProxySubscriptionResult, ResponseError, ResponseOk, ServiceStateView, ServiceStatusEvent,
+    SetModeParams, SetQuicPolicyParams, SetQuicPolicyResult, SetServiceParams, SetServiceResult,
+    StateEvent, StateResult, StopDaemonParams, SubscribeParams, SubscribeTopic,
+    SubscriptionStatusView, TelegramClientStats, TelegramConnectParams, TelegramDisconnectParams,
+    TelegramGetLinkParams, TelegramGetLinkResult, TelegramStateResult, TelegramStatusParams,
+    TelegramStatusView, ToastEvent, ToastLevel, UpdatesApplyParams, UpdatesCheckParams,
+    UpdatesCheckResult,
+};
+pub use network_profile::{
+    default_profile_label, iface_luid_hash, ipv4_subnet, is_ipv6_global, NetworkCapabilities,
+    NetworkHistory, NetworkKind, NetworkObservation, NetworkProfile, MAX_PROFILE_LABEL_CHARS,
+    NETWORK_PROFILES_SCHEMA_VERSION,
 };
 pub use paths::{
     DaemonPaths, ARGV_MAX_LEN, CONFIG_VERSION, DEFAULT_TELEGRAM_HOST, DEFAULT_TELEGRAM_PORT,
     ENVELOPE_VERSION, IPC_MAX_MESSAGE_BYTES, IPC_PROTOCOL_VERSION, LOG_MAX_FILES,
-    LOG_MAX_FILE_BYTES, PIPE_NAME, PROFILE_MAX_FILTERS, SCHEMA_VERSION, STATE_VERSION,
-    SUBSCRIPTION_MAX_BYTES, SUBSCRIPTION_MAX_SERVERS,
+    LOG_MAX_FILE_BYTES, NETWORK_PROFILES_FILE_NAME, PIPE_NAME, PROFILE_MAX_FILTERS, SCHEMA_VERSION,
+    STATE_VERSION, SUBSCRIPTION_MAX_BYTES, SUBSCRIPTION_MAX_SERVERS,
 };
 pub use probe::{HttpTimings, ProbeClass, ProbeKind, ProbeResult};
 pub use profile::{

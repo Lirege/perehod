@@ -2987,8 +2987,10 @@ dependencies = [
 name = "perehod-common"
 version = "0.2.1"
 dependencies = [
+ "hex",
  "serde",
  "serde_json",
+ "sha2",
  "thiserror 2.0.24",
 ]
 

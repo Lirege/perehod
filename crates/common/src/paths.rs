@@ -51,6 +51,8 @@ pub const LOCAL_APP_DATA_ENV: &str = "LOCALAPPDATA";
 pub const CONFIG_FILE_NAME: &str = "config.json";
 /// Имя файла персистентного состояния.
 pub const STATE_FILE_NAME: &str = "state.json";
+/// Имя файла сетевых профилей (`network-profiles.json`).
+pub const NETWORK_PROFILES_FILE_NAME: &str = "network-profiles.json";
 /// Имя каталога секретов.
 pub const SECRETS_DIR_NAME: &str = "secrets";
 /// Имя файла DPAPI-хранилища подписок.
@@ -132,6 +134,11 @@ impl DaemonPaths {
     /// Путь к `state.json`.
     pub fn state_file(&self) -> PathBuf {
         self.program_data.join(STATE_FILE_NAME)
+    }
+
+    /// Путь к `network-profiles.json`.
+    pub fn network_profiles_file(&self) -> PathBuf {
+        self.program_data.join(NETWORK_PROFILES_FILE_NAME)
     }
 
     /// Каталог секретов (`secrets`).
@@ -252,6 +259,10 @@ mod tests {
         assert_eq!(paths.local_app_data(), Path::new(r"C:\LAD\Perehod"));
         assert_eq!(paths.config_file(), Path::new(r"C:\PD\Perehod\config.json"));
         assert_eq!(paths.state_file(), Path::new(r"C:\PD\Perehod\state.json"));
+        assert_eq!(
+            paths.network_profiles_file(),
+            Path::new(r"C:\PD\Perehod\network-profiles.json")
+        );
         assert_eq!(
             paths.subscriptions_secret_file(),
             Path::new(r"C:\PD\Perehod\secrets\subscriptions.bin")

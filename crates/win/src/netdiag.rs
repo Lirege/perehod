@@ -19,10 +19,10 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use windows::Win32::Foundation::{ERROR_BUFFER_OVERFLOW, HANDLE};
 use windows::Win32::NetworkManagement::IpHelper::{
-    FreeMibTable, GetAdaptersAddresses, GetIpForwardTable2, Icmp6CreateFile, Icmp6SendEcho2,
-    IcmpCloseHandle, IcmpCreateFile, IcmpSendEcho2, GAA_FLAG_SKIP_ANYCAST, GAA_FLAG_SKIP_MULTICAST,
-    ICMPV6_ECHO_REPLY_LH, ICMP_ECHO_REPLY, IP_ADAPTER_ADDRESSES_LH, IP_SUCCESS, MIB_IPFORWARD_ROW2,
-    MIB_IPFORWARD_TABLE2,
+    FreeMibTable, GetAdaptersAddresses, GetIpForwardTable2, GetIpNetTable2, Icmp6CreateFile,
+    Icmp6SendEcho2, IcmpCloseHandle, IcmpCreateFile, IcmpSendEcho2, GAA_FLAG_SKIP_ANYCAST,
+    GAA_FLAG_SKIP_MULTICAST, ICMPV6_ECHO_REPLY_LH, ICMP_ECHO_REPLY, IP_ADAPTER_ADDRESSES_LH,
+    IP_SUCCESS, MIB_IPFORWARD_ROW2, MIB_IPFORWARD_TABLE2, MIB_IPNET_ROW2, MIB_IPNET_TABLE2,
 };
 use windows::Win32::NetworkManagement::Ndis::IfOperStatusUp;
 use windows::Win32::NetworkManagement::WiFi::{
@@ -398,11 +398,17 @@ fn wide_trimmed(units: &[u16]) -> String {
 }
 
 fn collect_system_network_info() -> SystemNetworkInfo {
+    let route_v4 = default_route_v4();
     let mut info = SystemNetworkInfo {
         default_gateways_v4: default_gateways(AF_INET),
         default_gateways_v6: default_gateways(AF_INET6),
+        default_route_luid_v4: route_v4.0,
+        gateway_oui_v4: info_gateway_oui(route_v4.1.as_deref()),
         ..SystemNetworkInfo::default()
     };
+    if info.gateway_oui_v4.is_none() {
+        info.gateway_oui_v4 = info_gateway_oui(info.primary_gateway_v4());
+    }
     let wifi = wifi_current_connection();
     let mut wifi_attached = false;
 
@@ -418,6 +424,14 @@ fn collect_system_network_info() -> SystemNetworkInfo {
         let friendly_name = pwstr_to_string(adapter.FriendlyName);
         let description = pwstr_to_string(adapter.Description);
         let up = adapter.OperStatus == IfOperStatusUp;
+        // SAFETY: NET_LUID_LH — union; чтение поля Value безопасно для любого
+        // битового представления (LUID — непрозрачный u64).
+        let luid_value = unsafe { adapter.Luid.Value };
+        let luid = if luid_value != 0 {
+            Some(luid_value)
+        } else {
+            None
+        };
         let kind = match if_type {
             IF_TYPE_ETHERNET_CSMACD => InterfaceKind::Ethernet,
             IF_TYPE_IEEE80211 => InterfaceKind::Wifi,
@@ -438,6 +452,7 @@ fn collect_system_network_info() -> SystemNetworkInfo {
                 } else {
                     None
                 },
+                luid,
                 ..NetInterface::default()
             };
             // SAFETY: указатели списков принадлежат валидному буферу адаптеров.
@@ -447,7 +462,10 @@ fn collect_system_network_info() -> SystemNetworkInfo {
                     let entry = &*unicast;
                     if let Some(ip) = socket_address_to_ip(&entry.Address) {
                         match ip {
-                            IpAddr::V4(v4) => interface.ipv4.push(v4.to_string()),
+                            IpAddr::V4(v4) => {
+                                interface.ipv4.push(v4.to_string());
+                                interface.ipv4_prefix_lengths.push(entry.OnLinkPrefixLength);
+                            }
                             IpAddr::V6(v6) => interface.ipv6.push(v6.to_string()),
                         }
                     }
@@ -632,6 +650,91 @@ pub fn default_gateways(
     }
     routes.sort_by_key(|(metric, _)| *metric);
     routes.into_iter().map(|(_, ip)| ip).collect()
+}
+
+/// Основной маршрут IPv4 по умолчанию: `(LUID интерфейса, IP следующего узла)`.
+fn default_route_v4() -> (Option<u64>, Option<String>) {
+    let mut table: *mut MIB_IPFORWARD_TABLE2 = std::ptr::null_mut();
+    // SAFETY: GetIpForwardTable2 выделяет таблицу; при успехе освобождается
+    // FreeMibTable.
+    let result = unsafe { GetIpForwardTable2(AF_INET, &mut table) };
+    if result.0 != 0 || table.is_null() {
+        return (None, None);
+    }
+    let mut best: Option<(u32, Option<u64>, String)> = None;
+    // SAFETY: table валиден и содержит NumEntries строк MIB_IPFORWARD_ROW2.
+    unsafe {
+        let count = (*table).NumEntries as usize;
+        let rows = std::ptr::addr_of!((*table).Table) as *const MIB_IPFORWARD_ROW2;
+        for index in 0..count {
+            let row = &*rows.add(index);
+            if row.DestinationPrefix.PrefixLength != 0 {
+                continue;
+            }
+            let Some(ip) = sockaddr_inet_to_ip(&row.NextHop) else {
+                continue;
+            };
+            if ip.is_unspecified() || !ip.is_ipv4() {
+                continue;
+            }
+            let luid = row.InterfaceLuid.Value;
+            let luid = if luid != 0 { Some(luid) } else { None };
+            let entry = (row.Metric, luid, ip.to_string());
+            if best.as_ref().is_none_or(|(metric, _, _)| entry.0 < *metric) {
+                best = Some(entry);
+            }
+        }
+        FreeMibTable(table as *const c_void);
+    }
+    match best {
+        Some((_, luid, ip)) => (luid, Some(ip)),
+        None => (None, None),
+    }
+}
+
+/// Преобразует первые 3 байта MAC-адреса в OUI `aa-bb-cc` (нижний регистр).
+pub fn oui_from_mac_bytes(prefix: &[u8; 3]) -> String {
+    format!("{:02x}-{:02x}-{:02x}", prefix[0], prefix[1], prefix[2])
+}
+
+/// Ищет OUI MAC-адреса шлюза в ARP/neighbor-таблице (read-only `GetIpNetTable2`).
+fn info_gateway_oui(gateway_ip: Option<&str>) -> Option<String> {
+    let gateway: IpAddr = gateway_ip?.trim().parse().ok()?;
+    if !gateway.is_ipv4() {
+        return None;
+    }
+    let mut table: *mut MIB_IPNET_TABLE2 = std::ptr::null_mut();
+    // SAFETY: GetIpNetTable2 выделяет таблицу; при успехе освобождается FreeMibTable.
+    let result = unsafe { GetIpNetTable2(AF_INET, &mut table) };
+    if result.0 != 0 || table.is_null() {
+        return None;
+    }
+    let mut oui: Option<String> = None;
+    // SAFETY: table валиден и содержит NumEntries строк MIB_IPNET_ROW2.
+    unsafe {
+        let count = (*table).NumEntries as usize;
+        let rows = std::ptr::addr_of!((*table).Table) as *const MIB_IPNET_ROW2;
+        for index in 0..count {
+            let row = &*rows.add(index);
+            if sockaddr_inet_to_ip(&row.Address) != Some(gateway) {
+                continue;
+            }
+            if row.PhysicalAddressLength >= 3 {
+                let prefix = [
+                    row.PhysicalAddress[0],
+                    row.PhysicalAddress[1],
+                    row.PhysicalAddress[2],
+                ];
+                // Нулевой MAC — незаполненная запись ARP; пропускаем.
+                if prefix != [0, 0, 0] && prefix != [0xff, 0xff, 0xff] {
+                    oui = Some(oui_from_mac_bytes(&prefix));
+                    break;
+                }
+            }
+        }
+        FreeMibTable(table as *const c_void);
+    }
+    oui
 }
 
 /// Разбирает ответ `ping.exe` (английский или русский вывод).
@@ -976,6 +1079,29 @@ mod tests {
         // Первый прыжок занял больше бюджета; второй не запускается.
         assert_eq!(hops.len(), 1);
         assert_eq!(*runner.calls.lock().unwrap_or_else(|e| e.into_inner()), 1);
+    }
+
+    #[test]
+    fn oui_from_mac_bytes_formats_lowercase_hex() {
+        assert_eq!(oui_from_mac_bytes(&[0xAA, 0xBB, 0xCC]), "aa-bb-cc");
+        assert_eq!(oui_from_mac_bytes(&[0x00, 0x0F, 0x42]), "00-0f-42");
+    }
+
+    #[test]
+    fn system_network_info_is_cheap_for_watcher_polling() {
+        // Прогрев (первый вызов может подгружать wlanapi/iphlpapi).
+        let _ = system_network_info();
+        let started = Instant::now();
+        for _ in 0..10 {
+            let info = system_network_info();
+            let _ = info.has_up_interface();
+        }
+        let elapsed = started.elapsed();
+        eprintln!(
+            "system_network_info: 10 вызовов за {elapsed:?} (в среднем {:?})",
+            elapsed / 10
+        );
+        assert!(elapsed < Duration::from_secs(5));
     }
 
     #[test]

@@ -29,6 +29,8 @@ pub mod feed_cli;
 pub mod install_engines;
 pub mod ipc_handler;
 pub mod logging;
+/// Сетевые профили v2 (`network-profiles.json`), watcher и источник сети.
+pub mod network_profiles;
 pub mod proxy_runtime;
 pub mod report;
 pub mod runtime;

@@ -5,10 +5,12 @@
 //! - главный поток (служба/консоль) ждёт завершения фонового цикла по
 //!   [`ShutdownSignal`], затем выполняет graceful shutdown;
 //! - фоновый цикл `perehod-daemon-loop` каждые 500 мс вызывает
-//!   `health_tick` (оркестратор сам гейтит 45 с и в Off/Paused/SafeMode ничего
-//!   не делает), раз в 15 с пересчитывает лёгкий отпечаток сети
-//!   (`default_route` + `dns_servers`, только read-only WinAPI) и при смене
-//!   вызывает `on_network_change_with_history`;
+//!   `network_tick` (watcher сети: лёгкий read-only опрос источника раз в 3 с,
+//!   debounce 1 с, профиль сети из `network-profiles.json`, отмена активного
+//!   подбора и автоподбор по профилю новой сети) и `tick_once` (health —
+//!   оркестратор сам гейтит 45 с и в Off/Paused/SafeMode ничего не делает);
+//!   при скачке системного времени > 90 с (сон/пробуждение) сеть проверяется
+//!   немедленно;
 //! - потоки IPC-клиентов (`perehod-win::pipe`) диспетчеризуют команды;
 //! - поток задачи `pick_strategy` (возвращает `job_id` сразу).
 //!
@@ -17,7 +19,7 @@
 //! мьютексе они отдают последний кэш [`CachedView`], обновляемый после каждой
 //! мутации и каждого значимого тика.
 
-use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -31,12 +33,13 @@ use perehod_common::{
     Config, CoreState, CustomSiteKind, CustomSiteResult, CustomSitesListResult, DaemonPaths,
     DiagnosisReport, DiagnosticsResult, EngineManifest, EngineProcessStatus, EngineStatus,
     Envelope, ErrorBody, ErrorCode, ExportReportResult, GetStateResult, LogEvent, LogLevel, Mode,
-    PickCancelResult, PickProgress, PickProgressState, PickStrategyResult, ProbeDef, ProbeKind,
-    ProbeRecord, ProbeResult, ProbeResultEvent, ProbeServiceResult, ProxySubscriptionResult,
-    QuicPolicy, RouteSnapshot, ServiceDef, ServiceRoute, SetQuicPolicyResult, SetServiceResult,
-    State, StateEvent, StateResult, StrategyProfile, SubscribeTopic, SubscriptionInput,
+    NetworkObservation, NetworkProfilesResult, NetworkRenameProfileResult, PickCancelResult,
+    PickProgress, PickProgressState, PickStrategyResult, ProbeDef, ProbeKind, ProbeRecord,
+    ProbeResult, ProbeResultEvent, ProbeServiceResult, ProxySubscriptionResult, QuicPolicy,
+    RouteSnapshot, ServiceDef, ServiceRoute, SetQuicPolicyResult, SetServiceResult, State,
+    StateEvent, StateResult, StrategyProfile, SubscribeTopic, SubscriptionInput,
     SubscriptionStatusView, TelegramBridgeState, TelegramGetLinkResult, TelegramStateResult,
-    TelegramStatusView, ToastEvent,
+    TelegramStatusView, ToastEvent, ToastLevel,
 };
 use perehod_core::orchestrator::{
     CoreEvent, DpiEngine, HealthTickResult, NetGuardAction, Orchestrator, OrchestratorError,
@@ -61,6 +64,9 @@ use crate::config::{resolve_paths, ConfigStore};
 use crate::custom_sites::{CustomSitesStore, UserListSyncOutcome};
 use crate::diagnose_runtime::{DiagnoseRunner, SystemDiagnoseRunner};
 use crate::logging::{init_logging, parse_log_level, read_log_tail, LOG_LEVEL_ENV};
+use crate::network_profiles::{
+    NetworkProfilesStore, NetworkSource, NetworkWatch, SystemNetworkSource, WatchOutcome,
+};
 use crate::proxy_runtime::{ProxyAdmin, ProxyAdminError, RuntimeProxy};
 use crate::report::{engine_report_entries, write_report, ReportData, REPORT_LOG_TAIL_BYTES};
 use crate::runtime::{load_seed, CoreDpiEngine, DpiEngineDiagnostics};
@@ -98,8 +104,8 @@ pub fn detect_anticheat(process_names: &[String]) -> Option<String> {
     }
     None
 }
-/// Период лёгкой проверки смены сети (отпечаток: маршрут по умолчанию + DNS).
-pub const NETWORK_CHECK_INTERVAL: Duration = Duration::from_secs(15);
+/// Скачок системного времени между тиками, считающийся пробуждением после сна.
+pub const WAKE_TIME_JUMP_THRESHOLD: Duration = Duration::from_secs(90);
 /// Пауза перед остановкой IPC-сервера, чтобы клиентские потоки дописали очередь
 /// ответов (в частности `stop_daemon`).
 pub const SHUTDOWN_RESPONSE_GRACE: Duration = Duration::from_millis(100);
@@ -514,6 +520,8 @@ pub struct DaemonInit {
     pub quic_policy_handle: Option<Arc<Mutex<QuicPolicy>>>,
     /// Исполнитель диагностики `diagnose` (`None` — системный `SystemDiagnoseRunner`).
     pub diagnose_runner: Option<Arc<dyn DiagnoseRunner>>,
+    /// Источник наблюдений сети (`None` — системный read-only WinAPI).
+    pub network_source: Option<Arc<dyn NetworkSource>>,
 }
 
 impl fmt::Debug for DaemonInit {
@@ -527,6 +535,7 @@ impl fmt::Debug for DaemonInit {
             .field("telegram_admin", &self.telegram_admin.is_some())
             .field("quic_policy_handle", &self.quic_policy_handle.is_some())
             .field("diagnose_runner", &self.diagnose_runner.is_some())
+            .field("network_source", &self.network_source.is_some())
             .finish_non_exhaustive()
     }
 }
@@ -547,6 +556,7 @@ impl DaemonInit {
             proxy_runtime: None,
             quic_policy_handle: None,
             diagnose_runner: None,
+            network_source: None,
         }
     }
 
@@ -580,6 +590,21 @@ where
     pub netguard_snapshot: Option<NetSnapshot>,
     /// Хранилище config/state.
     pub store: ConfigStore,
+}
+
+/// Итог применения сетевого профиля watcher'ом/стартом службы.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NetworkChangeOutcome {
+    /// Идентификатор профиля сети.
+    pub profile_id: String,
+    /// Название профиля (человеческое).
+    pub label: String,
+    /// Профиль создан впервые.
+    pub is_new: bool,
+    /// История стратегий мигрирована из legacy `state.json`.
+    pub history_migrated: bool,
+    /// Произошла смена сети (активный обход сброшен).
+    pub switched: bool,
 }
 
 /// Снимок представления для неблокирующих `get_state`/`get_diagnostics`.
@@ -644,6 +669,11 @@ where
     custom_sites: Mutex<CustomSitesStore>,
     quic_policy_handle: Arc<Mutex<QuicPolicy>>,
     diagnose_runner: Arc<dyn DiagnoseRunner>,
+    network_profiles: Mutex<NetworkProfilesStore>,
+    network_source: Arc<dyn NetworkSource>,
+    network_watch: Mutex<NetworkWatch>,
+    pending_network_pick: AtomicBool,
+    startup_notices: Mutex<Vec<String>>,
 }
 
 #[derive(Default)]
@@ -725,6 +755,11 @@ where
         for notice in custom_sites.notices() {
             tracing::warn!("{notice}");
         }
+        let network_profiles = NetworkProfilesStore::open(&init.paths);
+        let mut startup_notices: Vec<String> = Vec::new();
+        for notice in network_profiles.notices() {
+            startup_notices.push(notice.clone());
+        }
         // После перезапуска/обновления hostlist должен соответствовать сохранённым
         // записям; если каталога списков ещё нет — синхронизация пропускается.
         match custom_sites.sync_user_list() {
@@ -790,6 +825,13 @@ where
             diagnose_runner: init
                 .diagnose_runner
                 .unwrap_or_else(|| Arc::new(SystemDiagnoseRunner::new())),
+            network_profiles: Mutex::new(network_profiles),
+            network_source: init
+                .network_source
+                .unwrap_or_else(|| Arc::new(SystemNetworkSource::new())),
+            network_watch: Mutex::new(NetworkWatch::default()),
+            pending_network_pick: AtomicBool::new(false),
+            startup_notices: Mutex::new(startup_notices),
         })
     }
 
@@ -1164,6 +1206,50 @@ where
         Ok(result)
     }
 
+    /// `network_profiles`: список профилей сетей и текущая сеть.
+    pub fn op_network_profiles(&self) -> NetworkProfilesResult {
+        lock_unpoisoned(&self.network_profiles).list_result()
+    }
+
+    /// `network_rename_profile`: переименовывает профиль сети и сохраняет файл.
+    pub fn op_network_rename_profile(
+        &self,
+        id: &str,
+        label: &str,
+    ) -> Result<NetworkRenameProfileResult, ErrorBody> {
+        let profile = {
+            let mut store = lock_unpoisoned(&self.network_profiles);
+            store
+                .rename(id, label)
+                .map_err(|error| error.to_error_body())?
+        };
+        tracing::info!(
+            "сеть: профиль {} переименован в «{}»",
+            profile.id,
+            profile.label
+        );
+        self.bus.publish_core_event(&CoreEvent::Toast(ToastEvent {
+            level: ToastLevel::Info,
+            text: redact_text(&format!("Сеть переименована: {}", profile.label)),
+        }));
+        Ok(NetworkRenameProfileResult { profile })
+    }
+
+    /// Отправляет клиенту предупреждения о пересоздании `network-profiles.json`
+    /// (однократно, при подписке на тосты).
+    pub fn send_startup_toasts_to(&self, client: ClientId) {
+        let notices: Vec<String> = std::mem::take(&mut *lock_unpoisoned(&self.startup_notices));
+        for notice in notices {
+            let event = CoreEvent::Toast(ToastEvent {
+                level: ToastLevel::Warn,
+                text: redact_text(&notice),
+            });
+            if let Ok(envelope) = event.to_envelope(self.bus.next_event_id()) {
+                self.bus.send_to(client, &envelope);
+            }
+        }
+    }
+
     /// `custom_sites.probe`: HTTP GET `https://<первый_домен>/` активным исполнителем
     /// проб (учитывает текущий обход DPI).
     pub fn op_custom_sites_probe(&self, id: &str) -> Result<ProbeServiceResult, ErrorBody> {
@@ -1453,7 +1539,16 @@ where
                 }
                 shared.pick_cancel.store(false, Ordering::SeqCst);
                 *lock_unpoisoned(&shared.pick_job) = None;
-                if fallback_full {
+                let pending_network = shared.pending_network_pick.swap(false, Ordering::SeqCst);
+                if pending_network {
+                    match shared.auto_start_on_boot() {
+                        Some(pick) => tracing::info!(
+                            "сеть: запущен отложенный автоподбор после смены сети ({})",
+                            pick.job_id
+                        ),
+                        None => tracing::debug!("сеть: отложенный автоподбор не требуется"),
+                    }
+                } else if fallback_full {
                     tracing::info!(
                         "авто-старт: лучшая стратегия из истории не прошла проверку — запускаю полный подбор"
                     );
@@ -1780,9 +1875,10 @@ where
         }
     }
 
-    /// Начальная инициализация после создания: отпечаток сети, сброс событий в
-    /// лог, сохранение state и заполнение кэша представления.
-    pub fn initialize_startup(&self, fingerprint: Option<&str>) {
+    /// Начальная инициализация после создания: метаданные подписки/Telegram,
+    /// применение сетевого профиля (если передан `legacy_fingerprint` — обычный
+    /// запуск службы), сброс событий в лог, сохранение state и заполнение кэша.
+    pub fn initialize_startup(&self, legacy_fingerprint: Option<&str>) {
         let now = SystemTime::now();
         let mut core = lock_unpoisoned(&self.core);
         if let Some(admin) = &self.proxy_admin {
@@ -1800,16 +1896,26 @@ where
             core.orchestrator
                 .update_telegram_meta(None, status.port, status.secret_configured);
         }
-        if let Some(fingerprint) = fingerprint {
-            let current = core.orchestrator.state().network.fingerprint.clone();
-            if current != fingerprint {
-                let history = if current.is_empty() {
-                    core.orchestrator.state().network.history.clone()
-                } else {
-                    BTreeMap::new()
-                };
-                core.orchestrator
-                    .on_network_change_with_history(fingerprint, history);
+        if let Some(legacy_lightweight) = legacy_fingerprint {
+            let observation = self.network_source.observation();
+            let extra = self
+                .network_source
+                .legacy_fingerprint()
+                .or_else(|| Some(legacy_lightweight.to_owned()));
+            match self.apply_observation_locked(&mut core, &observation, now, extra.as_deref()) {
+                Ok(outcome) => {
+                    let key = observation.fingerprint_key();
+                    lock_unpoisoned(&self.network_watch).mark_applied(&key);
+                    tracing::debug!(
+                        "сеть при старте: профиль {} (новый: {}, миграция истории: {})",
+                        outcome.profile_id,
+                        outcome.is_new,
+                        outcome.history_migrated
+                    );
+                }
+                Err(error) => {
+                    tracing::warn!("сеть: не удалось применить профиль при старте: {error}");
+                }
             }
         }
         self.process_netguard_actions(&mut core);
@@ -1818,9 +1924,167 @@ where
         self.refresh_cached_state(&core);
     }
 
-    /// Один тик фонового цикла: health, смена сети, NetGuard-очередь, события,
-    /// persist. `network_fingerprint = Some(fp)` — свежий отпечаток сети.
-    pub fn tick_once(&self, now: SystemTime, network_fingerprint: Option<&str>) {
+    /// Применяет наблюдение сети к профилям и оркестратору (вызывается с
+    /// захваченным мьютексом ядра). Синхронизирует `state.network.fingerprint`
+    /// (id профиля) и `state.network.history` из профиля.
+    fn apply_observation_locked(
+        &self,
+        core: &mut DaemonCore<D, P, X>,
+        observation: &NetworkObservation,
+        now: SystemTime,
+        extra_legacy: Option<&str>,
+    ) -> Result<NetworkChangeOutcome, crate::network_profiles::NetworkProfilesError> {
+        let previous_fingerprint = core.orchestrator.state().network.fingerprint.clone();
+        let legacy_history = core.orchestrator.state().network.history.clone();
+        let legacy_fingerprint = if previous_fingerprint.is_empty() {
+            None
+        } else {
+            Some(previous_fingerprint.as_str())
+        };
+        let (profile_id, label, is_new, history_migrated, profile_history) = {
+            let mut store = lock_unpoisoned(&self.network_profiles);
+            let applied = store.apply_observation(
+                observation,
+                now,
+                legacy_fingerprint,
+                &legacy_history,
+                extra_legacy,
+            )?;
+            let history = applied.profile.service_history();
+            (
+                applied.profile.id,
+                applied.profile.label,
+                applied.is_new,
+                applied.history_migrated,
+                history,
+            )
+        };
+        let switched = previous_fingerprint != profile_id;
+        if switched || core.orchestrator.state().network.history != profile_history {
+            core.orchestrator
+                .on_network_change_with_history(&profile_id, profile_history);
+        }
+        tracing::info!(
+            "сеть: профиль «{}» ({}){} — {}",
+            label,
+            profile_id,
+            if is_new { " создан" } else { "" },
+            if switched {
+                "активный обход сброшен"
+            } else {
+                "текущая сеть подтверждена"
+            }
+        );
+        Ok(NetworkChangeOutcome {
+            profile_id,
+            label,
+            is_new,
+            history_migrated,
+            switched,
+        })
+    }
+
+    /// Сбрасывает таймер watcher'а сети (пробуждение после сна/скачок времени):
+    /// следующий [`DaemonShared::network_tick`] опросит сеть немедленно.
+    pub fn force_network_poll(&self) {
+        lock_unpoisoned(&self.network_watch).force_poll();
+    }
+
+    /// Один шаг watcher'а сети: при наступлении срока опрашивает источник,
+    /// выдерживает debounce и применяет профиль сети. Возвращает итог, если
+    /// профиль был применён (создан/найден/обновлён).
+    pub fn network_tick(
+        self: &Arc<Self>,
+        instant: Instant,
+        now: SystemTime,
+    ) -> Option<NetworkChangeOutcome> {
+        {
+            let watch = lock_unpoisoned(&self.network_watch);
+            if !watch.poll_due(instant) {
+                return None;
+            }
+        }
+        let fingerprint = self.network_source.fingerprint();
+        let outcome = lock_unpoisoned(&self.network_watch).observe(instant, &fingerprint);
+        match outcome {
+            WatchOutcome::Unchanged | WatchOutcome::Pending => return None,
+            WatchOutcome::Stable => {}
+        }
+        // Смена подтверждена: активный подбор относится к старой сети —
+        // запрашиваем его отмену до захвата мьютекса ядра.
+        if self.is_pick_running() {
+            self.pick_cancel.store(true, Ordering::SeqCst);
+            tracing::info!("сеть: обнаружена смена сети — активный подбор отменяется");
+        }
+        let observation = self.network_source.observation();
+        let extra_legacy = self.network_source.legacy_fingerprint();
+        let applied = {
+            let mut core = lock_unpoisoned(&self.core);
+            match self.apply_observation_locked(
+                &mut core,
+                &observation,
+                now,
+                extra_legacy.as_deref(),
+            ) {
+                Ok(outcome) => {
+                    self.process_netguard_actions(&mut core);
+                    self.flush_events(&mut core, now);
+                    self.persist_state(&core);
+                    self.refresh_cached_state(&core);
+                    Ok(outcome)
+                }
+                Err(error) => Err(error),
+            }
+        };
+        match applied {
+            Ok(outcome) => {
+                lock_unpoisoned(&self.network_watch).mark_applied(&fingerprint);
+                if outcome.switched {
+                    self.trigger_network_auto_pick();
+                }
+                Some(outcome)
+            }
+            Err(error) => {
+                tracing::warn!("сеть: не удалось сохранить профиль сети: {error}");
+                None
+            }
+        }
+    }
+
+    /// После смены сети в режиме `auto` при активном ядре запускает
+    /// авто-применение `best_strategy` из профиля (single candidate) или полный
+    /// подбор через существующий [`DaemonShared::auto_start_on_boot`]. Если
+    /// отменённый подбор ещё освобождает слот, задача откладывается до его конца.
+    fn trigger_network_auto_pick(self: &Arc<Self>) {
+        if self.is_pick_running() {
+            self.pending_network_pick.store(true, Ordering::SeqCst);
+            if self.is_pick_running() {
+                tracing::info!("сеть: автоподбор отложен до завершения отменённого подбора");
+                return;
+            }
+        }
+        match self.auto_start_on_boot() {
+            Some(pick) => {
+                self.pending_network_pick.store(false, Ordering::SeqCst);
+                tracing::info!(
+                    "сеть: запущен автоподбор по профилю новой сети ({})",
+                    pick.job_id
+                );
+            }
+            None => {
+                if self.is_pick_running() {
+                    self.pending_network_pick.store(true, Ordering::SeqCst);
+                } else {
+                    self.pending_network_pick.store(false, Ordering::SeqCst);
+                }
+            }
+        }
+    }
+
+    /// Один тик фонового цикла: health, Telegram watchdog, proxy health,
+    /// античит, NetGuard-очередь, события, persist. Смена сети обрабатывается
+    /// отдельно через [`DaemonShared::network_tick`].
+    pub fn tick_once(&self, now: SystemTime) {
         let mut core = lock_unpoisoned(&self.core);
         let tick_result = core.orchestrator.health_tick(now);
         let mut changed = !matches!(tick_result, HealthTickResult::Skipped(_));
@@ -1859,19 +2123,6 @@ where
         }
         if self.anticheat_tick(&mut core) {
             changed = true;
-        }
-        if let Some(fingerprint) = network_fingerprint {
-            let current = core.orchestrator.state().network.fingerprint.clone();
-            if current != fingerprint {
-                let history = if current.is_empty() {
-                    core.orchestrator.state().network.history.clone()
-                } else {
-                    BTreeMap::new()
-                };
-                core.orchestrator
-                    .on_network_change_with_history(fingerprint, history);
-                changed = true;
-            }
         }
         self.process_netguard_actions(&mut core);
         let events = self.flush_events(&mut core, now);
@@ -2152,6 +2403,23 @@ where
     fn persist_state(&self, core: &DaemonCore<D, P, X>) {
         if let Err(error) = core.store.save_state(core.orchestrator.state()) {
             tracing::warn!("не удалось сохранить state.json: {error}");
+        }
+        // История стратегий текущей сети хранится и в её профиле.
+        let state = core.orchestrator.state();
+        let current_id = state.network.fingerprint.as_str();
+        if !current_id.is_empty() {
+            let mut store = lock_unpoisoned(&self.network_profiles);
+            match store.sync_history(current_id, &state.network.history) {
+                Ok(true) => {
+                    tracing::debug!("сеть: история профиля {current_id} синхронизирована");
+                }
+                Ok(false) => {}
+                Err(error) => {
+                    tracing::warn!(
+                        "сеть: не удалось сохранить историю профиля {current_id}: {error}"
+                    );
+                }
+            }
         }
     }
 
@@ -2527,6 +2795,7 @@ pub fn run_daemon(
         proxy_runtime: Some(proxy_runtime.clone()),
         quic_policy_handle: Some(quic_policy_handle),
         diagnose_runner: None,
+        network_source: None,
     };
     let shared = DaemonShared::new(
         init,
@@ -2572,17 +2841,22 @@ pub fn run_daemon(
         .name("perehod-daemon-loop".to_owned())
         .spawn(move || {
             tracing::debug!("фоновый цикл запущен");
-            let mut last_network_check: Option<Instant> = None;
+            let mut last_system_now = SystemTime::now();
             while !loop_shutdown.is_requested() {
-                let now_instant = Instant::now();
-                let fingerprint = match last_network_check {
-                    Some(last) if now_instant.duration_since(last) < NETWORK_CHECK_INTERVAL => None,
-                    _ => {
-                        last_network_check = Some(now_instant);
-                        Some(system_network_fingerprint())
-                    }
-                };
-                loop_shared.tick_once(SystemTime::now(), fingerprint.as_deref());
+                let now_system = SystemTime::now();
+                if now_system
+                    .duration_since(last_system_now)
+                    .is_ok_and(|elapsed| elapsed > WAKE_TIME_JUMP_THRESHOLD)
+                {
+                    tracing::info!(
+                        "обнаружен скачок времени (> {} с): немедленная проверка сети",
+                        WAKE_TIME_JUMP_THRESHOLD.as_secs()
+                    );
+                    loop_shared.force_network_poll();
+                }
+                last_system_now = now_system;
+                loop_shared.network_tick(Instant::now(), now_system);
+                loop_shared.tick_once(now_system);
                 if loop_shutdown.wait_timeout(TICK_INTERVAL) {
                     break;
                 }

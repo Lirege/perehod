@@ -8,6 +8,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::error::{InstallError, IpcValidationError, SubscriptionError, TelegramError};
+use crate::network_profile::NetworkProfile;
 use crate::paths::{ENVELOPE_VERSION, IPC_MAX_MESSAGE_BYTES, IPC_PROTOCOL_VERSION};
 use crate::probe::ProbeResult;
 use crate::state::{CoreState, HealthSummary, Mode, QuicPolicy, ServiceRoute, ServiceRuntime};
@@ -825,6 +826,38 @@ pub struct StopDaemonParams {
     pub confirm: bool,
 }
 
+/// Параметры `network_profiles` (`{}`).
+pub type NetworkProfilesParams = EmptyParams;
+
+/// Параметры `network_rename_profile`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NetworkRenameProfileParams {
+    /// Идентификатор профиля сети (`np-<8 hex>`).
+    pub id: String,
+    /// Новое название профиля (1..=64 символа).
+    pub label: String,
+}
+
+/// Результат `network_profiles`: список профилей и текущая сеть.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NetworkProfilesResult {
+    /// Все сохранённые профили сетей.
+    pub profiles: Vec<NetworkProfile>,
+    /// Идентификатор текущего профиля сети (если определён).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub current_id: Option<String>,
+    /// Название текущего профиля сети (если определён).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub current_label: Option<String>,
+}
+
+/// Результат `network_rename_profile`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NetworkRenameProfileResult {
+    /// Переименованный профиль сети.
+    pub profile: NetworkProfile,
+}
+
 /// Параметры `get_state` (`{}`).
 pub type GetStateParams = EmptyParams;
 /// Параметры `get_diagnostics` (`{}`).
@@ -978,6 +1011,10 @@ pub mod methods {
     pub const CUSTOM_SITES_PROBE: &str = "custom_sites.probe";
     /// `stop_daemon`.
     pub const STOP_DAEMON: &str = "stop_daemon";
+    /// `network_profiles` — список сетевых профилей и текущая сеть.
+    pub const NETWORK_PROFILES: &str = "network_profiles";
+    /// `network_rename_profile` — переименование сетевого профиля.
+    pub const NETWORK_RENAME_PROFILE: &str = "network_rename_profile";
 }
 
 /// Имена событий IPC.

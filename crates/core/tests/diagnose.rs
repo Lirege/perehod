@@ -33,11 +33,15 @@ fn sample_net() -> SystemNetworkInfo {
             mtu: Some(1500),
             ssid: Some("HomeNet".to_owned()),
             bssid_hash: Some("sha256:test".to_owned()),
+            luid: None,
+            ipv4_prefix_lengths: Vec::new(),
         }],
         default_gateways_v4: vec!["192.168.1.1".to_owned()],
         default_gateways_v6: Vec::new(),
         dns_servers_v4: vec!["192.168.1.1".to_owned()],
         dns_servers_v6: Vec::new(),
+        gateway_oui_v4: None,
+        default_route_luid_v4: None,
     }
 }
 

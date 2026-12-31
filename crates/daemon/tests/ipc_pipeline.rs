@@ -13,17 +13,20 @@ use perehod_common::{
     seed_services, BlockerClass, ClientKind, Config, CoreState, CustomSiteKind, CustomSiteResult,
     CustomSitesListResult, DaemonPaths, DiagnosisReport, DiagnosisStep, DiagnosticsResult,
     EngineProcessStatus, Envelope, EnvelopeKind, ExportReportResult, GetStateResult, HelloParams,
-    HelloResult, HttpTimings, Mode, PauseParams, PickCancelResult, PickProgressState,
-    PickStrategyParams, PickStrategyResult, ProbeDef, ProbeKind, ProbeResult, ProbeResultEvent,
-    ProbeServiceParams, ProbeServiceResult, QuicPolicy, RouteSnapshot, ServiceRoute,
-    ServiceRuntime, SetModeParams, SetQuicPolicyResult, SetServiceParams, SetServiceResult, State,
-    StateResult, StepStatus, StopDaemonParams, StrategyProfile, SubscribeParams, SubscribeTopic,
+    HelloResult, HttpTimings, Mode, NetworkCapabilities, NetworkKind, NetworkObservation,
+    NetworkProfilesResult, NetworkRenameProfileResult, PauseParams, PickCancelResult,
+    PickProgressState, PickStrategyParams, PickStrategyResult, ProbeDef, ProbeKind, ProbeResult,
+    ProbeResultEvent, ProbeServiceParams, ProbeServiceResult, QuicPolicy, RouteSnapshot,
+    ServiceRoute, ServiceRuntime, SetModeParams, SetQuicPolicyResult, SetServiceParams,
+    SetServiceResult, State, StateResult, StepStatus, StopDaemonParams, StrategyProfile,
+    SubscribeParams, SubscribeTopic,
 };
 use perehod_core::diagnose::DiagnoseTarget;
 use perehod_core::orchestrator::{DpiEngine, EngineError, ProbeExecutor};
 use perehod_daemon::app::{DaemonInit, DaemonShared, NetGuardBackend};
 use perehod_daemon::diagnose_runtime::DiagnoseRunner;
 use perehod_daemon::ipc_handler::start_ipc_server;
+use perehod_daemon::network_profiles::{NetworkProfilesStore, NetworkSource};
 use perehod_daemon::runtime::{DpiEngineDiagnostics, NoProxy};
 use perehod_win::netguard::{NetSnapshot, ScState, ServiceSnapshot};
 use perehod_win::pipe::{PipeClient, PipeError, PipeServer};
@@ -299,6 +302,60 @@ impl NetGuardBackend for MockNetGuard {
     }
 }
 
+/// Mock-источник наблюдений сети для IPC/watcher-тестов.
+struct MockNetworkSource {
+    observation: Mutex<NetworkObservation>,
+}
+
+impl MockNetworkSource {
+    fn new(observation: NetworkObservation) -> Arc<Self> {
+        Arc::new(Self {
+            observation: Mutex::new(observation),
+        })
+    }
+
+    fn set(&self, observation: NetworkObservation) {
+        *self.observation.lock().unwrap_or_else(|p| p.into_inner()) = observation;
+    }
+}
+
+impl NetworkSource for MockNetworkSource {
+    fn fingerprint(&self) -> String {
+        self.observation
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .fingerprint_key()
+    }
+
+    fn observation(&self) -> NetworkObservation {
+        self.observation
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone()
+    }
+}
+
+fn ipc_wifi_observation(ssid: &str, dns: &str) -> NetworkObservation {
+    NetworkObservation {
+        kind: NetworkKind::Wifi,
+        ssid: Some(ssid.to_owned()),
+        bssid_hash: Some("sha256:0011223344556677".to_owned()),
+        gateway_oui: Some("aa-bb-cc".to_owned()),
+        gateway_ip: Some("192.168.1.1".to_owned()),
+        subnet: Some("192.168.1.0/24".to_owned()),
+        dns_v4: vec![dns.to_owned()],
+        dns_v6: Vec::new(),
+        mtu: Some(1500),
+        iface_alias: Some("Wi-Fi".to_owned()),
+        iface_luid_hash: Some("sha256:luid".to_owned()),
+        capabilities: NetworkCapabilities {
+            ipv4: true,
+            ipv6_global: false,
+            ipv6_working: None,
+        },
+    }
+}
+
 struct TestEnv {
     shared: Arc<DaemonShared<MockEngine, MockProbes, NoProxy>>,
     server: Option<PipeServer>,
@@ -318,6 +375,18 @@ impl TestEnv {
         probes: MockProbes,
         is_service: bool,
     ) -> Self {
+        Self::start_with_network(tag, mode, profiles, probes, is_service, None, None)
+    }
+
+    fn start_with_network(
+        tag: &str,
+        mode: Mode,
+        profiles: Vec<StrategyProfile>,
+        probes: MockProbes,
+        is_service: bool,
+        network_source: Option<Arc<dyn NetworkSource>>,
+        legacy_fingerprint: Option<&str>,
+    ) -> Self {
         let dir = TempDir::new(tag);
         let paths = dir.paths();
         let pipe = unique_pipe(tag);
@@ -329,7 +398,8 @@ impl TestEnv {
             mode,
             ..Config::default()
         };
-        let init = DaemonInit::new(paths, pipe.clone(), is_service);
+        let mut init = DaemonInit::new(paths, pipe.clone(), is_service);
+        init.network_source = network_source;
         let shared = DaemonShared::new(
             init,
             config,
@@ -344,7 +414,7 @@ impl TestEnv {
                 Arc::clone(&timeline),
             )),
         );
-        shared.initialize_startup(None);
+        shared.initialize_startup(legacy_fingerprint);
         let server = start_ipc_server(&pipe, Arc::clone(&shared)).expect("IPC сервер");
         Self {
             shared,
@@ -1549,7 +1619,12 @@ fn probe_service_aggregates_failure_and_records() {
 
 #[test]
 fn tick_detects_network_change_and_does_not_probe_in_off() {
-    let env = TestEnv::start(
+    let obs_a = ipc_wifi_observation("HomeNet", "192.168.1.1");
+    let obs_b = ipc_wifi_observation("OtherNet", "8.8.8.8");
+    let id_a = obs_a.profile_id();
+    let id_b = obs_b.profile_id();
+    let source = MockNetworkSource::new(obs_a);
+    let env = TestEnv::start_with_network(
         "tick",
         Mode::Off,
         Vec::new(),
@@ -1559,32 +1634,36 @@ fn tick_detects_network_change_and_does_not_probe_in_off() {
             timings: None,
         }),
         false,
+        Some(source.clone()),
+        Some("route:0.0.0.0/0 via 10.0.0.1|dns:1.1.1.1"),
     );
     let now = std::time::SystemTime::now();
-    env.shared
-        .tick_once(now, Some("route:0.0.0.0/0 via 10.0.0.1|dns:1.1.1.1"));
+    // Старт создал профиль текущей сети A; legacy-поле хранит id профиля.
     let state_text = fs::read_to_string(env.shared.paths().state_file()).expect("state.json");
     let state: State = serde_json::from_str(&state_text).unwrap();
+    assert_eq!(state.network.fingerprint, id_a);
+    assert_eq!(state.last_mode, Mode::Off);
+    assert_eq!(env.shared.op_network_profiles().profiles.len(), 1);
     assert_eq!(
-        state.network.fingerprint,
-        "route:0.0.0.0/0 via 10.0.0.1|dns:1.1.1.1"
+        env.shared.op_network_profiles().current_id.as_deref(),
+        Some(id_a.as_str())
     );
+
     // В Off health-тик не запускает пробы.
+    env.shared.tick_once(now);
     assert!(env.probe_calls.lock().unwrap().is_empty());
     assert_eq!(env.netguard_log.lock().unwrap().captures, 0);
     assert_eq!(env.netguard_log.lock().unwrap().restores, 0);
 
     // Тот же отпечаток — без изменений.
-    env.shared
-        .tick_once(now, Some("route:0.0.0.0/0 via 10.0.0.1|dns:1.1.1.1"));
+    let base = std::time::Instant::now();
+    assert!(env.shared.network_tick(base, now).is_none());
     let state_text = fs::read_to_string(env.shared.paths().state_file()).expect("state.json");
     let state: State = serde_json::from_str(&state_text).unwrap();
-    assert_eq!(
-        state.network.fingerprint,
-        "route:0.0.0.0/0 via 10.0.0.1|dns:1.1.1.1"
-    );
+    assert_eq!(state.network.fingerprint, id_a);
 
-    // Новый отпечаток — история для новой сети пуста, fingerprint обновлён.
+    // Новая сеть: до истечения debounce ничего не меняется, затем профиль B
+    // создаётся, fingerprint обновлён, история новой сети пуста, есть toast.
     let mut client = env.client();
     assert_eq!(
         ok_result(
@@ -1599,8 +1678,22 @@ fn tick_detects_network_change_and_does_not_probe_in_off() {
         ),
         json!({"ok": true})
     );
-    env.shared
-        .tick_once(now, Some("route:0.0.0.0/0 via 10.0.0.2|dns:8.8.8.8"));
+    source.set(obs_b);
+    assert!(env
+        .shared
+        .network_tick(base + Duration::from_secs(3), now + Duration::from_secs(3))
+        .is_none());
+    assert_eq!(
+        env.shared.op_network_profiles().profiles.len(),
+        1,
+        "до стабилизации (debounce) новый профиль ещё не создан"
+    );
+    let outcome = env
+        .shared
+        .network_tick(base + Duration::from_secs(4), now + Duration::from_secs(4))
+        .expect("после debounce смена сети применяется");
+    assert_eq!(outcome.profile_id, id_b);
+    assert!(outcome.switched);
     let toast = client
         .wait_event("toast", WAIT)
         .expect("toast о смене сети");
@@ -1610,12 +1703,180 @@ fn tick_detects_network_change_and_does_not_probe_in_off() {
         .contains("Сеть изменилась"));
     let state_text = fs::read_to_string(env.shared.paths().state_file()).expect("state.json");
     let state: State = serde_json::from_str(&state_text).unwrap();
-    assert_eq!(
-        state.network.fingerprint,
-        "route:0.0.0.0/0 via 10.0.0.2|dns:8.8.8.8"
-    );
+    assert_eq!(state.network.fingerprint, id_b);
     assert!(state.network.history.is_empty());
     assert_eq!(state.last_mode, Mode::Off);
+    let profiles = env.shared.op_network_profiles();
+    assert_eq!(profiles.profiles.len(), 2);
+    assert_eq!(profiles.current_id.as_deref(), Some(id_b.as_str()));
+    assert_eq!(profiles.current_label.as_deref(), Some("Wi-Fi OtherNet"));
+    assert!(env.probe_calls.lock().unwrap().is_empty());
+    assert_eq!(env.netguard_log.lock().unwrap().captures, 0);
+    assert_eq!(env.netguard_log.lock().unwrap().restores, 0);
+
+    // Повторное событие без изменений не плодит тосты и профили.
+    assert!(env
+        .shared
+        .network_tick(base + Duration::from_secs(8), now + Duration::from_secs(8))
+        .is_none());
+    assert!(client
+        .wait_event("toast", Duration::from_millis(150))
+        .is_none());
+    assert_eq!(env.shared.op_network_profiles().profiles.len(), 2);
+}
+
+#[test]
+fn network_profiles_ipc_lists_renames_validates_and_surfaces_corrupt_file_notice() {
+    let obs = ipc_wifi_observation("HomeNet", "192.168.1.1");
+    let id = obs.profile_id();
+    let dir = TempDir::new("network-ipc");
+    let paths = dir.paths();
+    fs::create_dir_all(paths.program_data()).expect("program data");
+    fs::write(paths.network_profiles_file(), b"{broken").expect("битый файл");
+    let pipe = unique_pipe("network-ipc");
+    let engine_observed = Arc::new(Mutex::new(EngineObserved::default()));
+    let netguard_log = Arc::new(Mutex::new(NetGuardLog::default()));
+    let timeline = Arc::new(Mutex::new(Vec::new()));
+    let probes = MockProbes::new(ProbeResult::Ok {
+        latency_ms: 10,
+        mbps: None,
+        timings: None,
+    });
+    let probe_calls = probes.calls_handle();
+    let mut init = DaemonInit::new(paths.clone(), pipe.clone(), false);
+    init.network_source = Some(MockNetworkSource::new(obs.clone()));
+    let shared = DaemonShared::new(
+        init,
+        Config {
+            mode: Mode::Off,
+            ..Config::default()
+        },
+        State::default(),
+        seed_services(),
+        Vec::new(),
+        MockEngine::new(Arc::clone(&engine_observed), Arc::clone(&timeline)),
+        probes,
+        NoProxy,
+        Box::new(MockNetGuard::new(
+            Arc::clone(&netguard_log),
+            Arc::clone(&timeline),
+        )),
+    );
+    shared.initialize_startup(Some("legacy-ipc"));
+    let server = start_ipc_server(&pipe, Arc::clone(&shared)).expect("IPC сервер");
+    let env = TestEnv {
+        shared,
+        server: Some(server),
+        pipe,
+        _dir: dir,
+        engine_observed,
+        probe_calls,
+        netguard_log,
+        timeline,
+    };
+
+    // При подписке на тосты один раз приходит notice о пересоздании файла.
+    let mut client = env.client();
+    assert_eq!(
+        ok_result(
+            &client.request(
+                "sub",
+                methods::SUBSCRIBE,
+                serde_json::to_value(SubscribeParams {
+                    topics: vec![SubscribeTopic::Toast],
+                })
+                .unwrap()
+            )
+        ),
+        json!({"ok": true})
+    );
+    let notice = client
+        .wait_event("toast", WAIT)
+        .expect("toast о пересоздании network-profiles.json");
+    assert!(notice.params["text"]
+        .as_str()
+        .unwrap()
+        .contains("network-profiles.json"));
+    // Повторная подписка другого клиента notice уже не получает.
+    let mut second = env.client();
+    assert_eq!(
+        ok_result(
+            &second.request(
+                "sub2",
+                methods::SUBSCRIBE,
+                serde_json::to_value(SubscribeParams {
+                    topics: vec![SubscribeTopic::Toast],
+                })
+                .unwrap()
+            )
+        ),
+        json!({"ok": true})
+    );
+    assert!(second
+        .wait_event("toast", Duration::from_millis(150))
+        .is_none());
+
+    // Битый файл пересоздан и содержит созданный при старте профиль.
+    let listed: NetworkProfilesResult = serde_json::from_value(ok_result(&client.request(
+        "np1",
+        methods::NETWORK_PROFILES,
+        json!({}),
+    )))
+    .unwrap();
+    assert_eq!(listed.profiles.len(), 1);
+    assert_eq!(listed.current_id.as_deref(), Some(id.as_str()));
+    assert_eq!(listed.current_label.as_deref(), Some("Wi-Fi HomeNet"));
+    assert_eq!(listed.profiles[0].label, "Wi-Fi HomeNet");
+    let raw = fs::read_to_string(paths.network_profiles_file()).expect("валидный файл");
+    let value: Value = serde_json::from_str(&raw).unwrap();
+    assert_eq!(value["schema_version"], 2);
+    assert_eq!(value["profiles"][0]["id"], id);
+
+    // Переименование: persist + результат + отражение в списке/файле.
+    let renamed: NetworkRenameProfileResult = serde_json::from_value(ok_result(&client.request(
+        "rn1",
+        methods::NETWORK_RENAME_PROFILE,
+        json!({"id": id, "label": "  Домашний Wi-Fi  "}),
+    )))
+    .unwrap();
+    assert_eq!(renamed.profile.label, "Домашний Wi-Fi");
+    assert_eq!(renamed.profile.id, id);
+    let listed: NetworkProfilesResult = serde_json::from_value(ok_result(&client.request(
+        "np2",
+        methods::NETWORK_PROFILES,
+        json!({}),
+    )))
+    .unwrap();
+    assert_eq!(listed.current_label.as_deref(), Some("Домашний Wi-Fi"));
+    assert_eq!(listed.profiles[0].label, "Домашний Wi-Fi");
+    let reopened = NetworkProfilesStore::open_at(paths.network_profiles_file());
+    assert_eq!(reopened.get(&id).unwrap().label, "Домашний Wi-Fi");
+
+    // Валидация: пустое/длинное/управляющие символы → BadRequest, неизвестный id → NotFound.
+    for (request_id, params) in [
+        ("bad-empty", json!({"id": id, "label": "   "})),
+        ("bad-long", json!({"id": id, "label": "x".repeat(65)})),
+        ("bad-ctrl", json!({"id": id, "label": "a\nb"})),
+        ("bad-missing", json!({"id": id})),
+    ] {
+        let response = client.request(request_id, methods::NETWORK_RENAME_PROFILE, params);
+        assert_eq!(
+            err_code(&response),
+            "bad_request",
+            "ожидался bad_request: {response:?}"
+        );
+    }
+    let missing = client.request(
+        "not-found",
+        methods::NETWORK_RENAME_PROFILE,
+        json!({"id": "np-missing", "label": "Сеть"}),
+    );
+    assert_eq!(err_code(&missing), "not_found");
+    assert_eq!(
+        reopened.get(&id).unwrap().label,
+        "Домашний Wi-Fi",
+        "ошибки не меняют сохранённое название"
+    );
 }
 
 #[test]

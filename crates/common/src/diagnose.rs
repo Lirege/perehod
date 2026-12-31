@@ -446,6 +446,12 @@ pub struct NetInterface {
     /// SHA-256 BSSID текущей Wi-Fi-сети (`sha256:<hex>`), только для Wi-Fi.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub bssid_hash: Option<String>,
+    /// LUID интерфейса Windows (для привязки к маршруту/профилю сети).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub luid: Option<u64>,
+    /// Длины префиксов IPv4-адресов (параллельно полю `ipv4`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ipv4_prefix_lengths: Vec<u8>,
 }
 
 /// Сводная сетевая информация хоста (read-only, без изменения системы).
@@ -462,6 +468,12 @@ pub struct SystemNetworkInfo {
     pub dns_servers_v4: Vec<String>,
     /// DNS-серверы IPv6 активных адаптеров.
     pub dns_servers_v6: Vec<String>,
+    /// OUI (`aa-bb-cc`) MAC-адреса шлюза IPv4 по ARP-таблице, если известен.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gateway_oui_v4: Option<String>,
+    /// LUID интерфейса основного маршрута IPv4 по умолчанию.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_route_luid_v4: Option<u64>,
 }
 
 impl SystemNetworkInfo {

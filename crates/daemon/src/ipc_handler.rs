@@ -291,6 +291,9 @@ where
                     "IPC: клиент {client} подписан на {} тем",
                     subscribe.topics.len()
                 );
+                if subscribe.topics.contains(&SubscribeTopic::Toast) {
+                    shared.send_startup_toasts_to(client);
+                }
                 let post = if subscribe.topics.contains(&SubscribeTopic::State) {
                     PostAction::SendStateEvent
                 } else {
@@ -338,6 +341,16 @@ where
         methods::CUSTOM_SITES_PROBE => with_params::<CustomSiteParams, _, _>(params, |parsed| {
             shared.op_custom_sites_probe(&parsed.id)
         }),
+        methods::NETWORK_PROFILES => {
+            with_params::<perehod_common::NetworkProfilesParams, _, _>(params, |_parsed| {
+                Ok(shared.op_network_profiles())
+            })
+        }
+        methods::NETWORK_RENAME_PROFILE => {
+            with_params::<perehod_common::NetworkRenameProfileParams, _, _>(params, |parsed| {
+                shared.op_network_rename_profile(&parsed.id, &parsed.label)
+            })
+        }
         methods::PAUSE => {
             with_params::<PauseParams, _, _>(params, |parsed| Ok(shared.op_pause(parsed.minutes)))
         }
