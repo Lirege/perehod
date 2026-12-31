@@ -1003,6 +1003,9 @@ DPAPI: `CryptProtectData` с `CRYPTPROTECT_LOCAL_MACHINE | CRYPTPROTECT_UI_FORBI
 | `diagnose` | `{service?:"youtube"}` **или** `{url?:"https://…"}` (ровно одно поле) | `DiagnosisReport` (шаги L0–L8, `verdict`, `verdict_text_ru`, `actions`, `evidence`, `timings?`, `checked_at`); ошибки: `BadRequest` (пусто/оба поля/некорректный URL), `NotFound` (неизвестный сервис) | M6.0 |
 | `network_profiles` | `{}` | `{profiles:[NetworkProfile...], current_id?, current_label?}` (см. §5.3) | M6.0 |
 | `network_rename_profile` | `{id, label}` (trim 1..=64, без control-символов) | `{profile:NetworkProfile}` (persist + toast; `NotFound`/`BadRequest`) | M6.0 |
+| `metrics.get_state` | `{}` | `{latest: MeasurementRunSummary?, quality: QualityScore?}` (последний замер из `metrics/latest.json`; оценка сохранённая или `quality_score_v2`) | M6.1 |
+| `metrics.history` | `{kind?: MeasurementKind, limit?: u32}` (`limit` 1..=500, default 50, `0` → `BadRequest`) | `{runs:[MeasurementRunSummary...]}` (свежие первыми; `kind`: `quick\|full\|ping_only\|speed_only\|dns_only\|route_only\|ab_compare`) | M6.1 |
+| `metrics.compare` | `{a, b}` (id запусков или `"latest"`) | `CompareResult {delta: CompareDelta, verdict: "better"\|"worse"\|"same", summary}` (`BadRequest` пустой id, `NotFound` неизвестный) | M6.1 |
 | `pause` | `{minutes: 0\|30\|60\|...}` | `{state}` | ★ |
 | `get_diagnostics` | `{}` | `{last_probes:[...], engine_status, netguard_snapshot_summary, preflight_warnings?:[...]}` (поле `preflight_warnings` — M6.0, `#[serde(default)]`) | ★ |
 | `export_report` | `{}` | `{path}` (zip в reports, без секретов) | ★ |
@@ -1156,3 +1159,65 @@ rename; ≤ 64 КиБ на файл с обрезкой хвоста/сообщ�
   сырые `proxy.log`/секреты не читаются. `export_report` включает в `diagnostics.json` поле `incidents` —
   сводки последних инцидентов `{id, at, action, outcome, active_strategy, candidate, network_id}` (без
   хвоста лога и секретов).
+
+## 11. Метрики и замеры (M6.1, T6.1.1)
+
+Каталог `%ProgramData%\Perehod\metrics\` (ACL SYSTEM+Administrators; пишет только daemon; `DaemonPaths::metrics_dir()`):
+
+- `runs.jsonl` — по строке `MeasurementRunSummary` (≤ 4096 байт; при превышении обрезается `fit_run_summary`:
+  заметки → хвост трассы → DNS → серии пинга → цели PMTU → строки → speed/quality). Ротация при > 2 МиБ:
+  `runs.jsonl.1`, `runs.jsonl.2` (старые `.2` удаляются); хранится ≤ 500 последних запусков; запуски старше 90 дней
+  удаляются; при открытии/компактации битые строки, чужие id/просроченные пропускаются/схлопываются (с `warn`),
+  компактация атомарна (temp + `sync_all` + rename). Append + `sync_all` при ротации/flush/Drop.
+- `latest.json` — `MeasurementSnapshot { schema_version: 1, saved_at, latest: MeasurementRunSummary }` (≤ 256 КиБ),
+  атомарная запись temp + `sync_all` + rename; битый/отсутствует/чужая версия → `None` без падения.
+- `baselines\<network_profile_id>.json` — эталон «до» для A/B (≤ 128 КиБ), атомарно; id профиля
+  `[A-Za-z0-9_-]{1,64}` (path traversal отклоняется); битый → `None`.
+
+### 11.1 Типы (`common::metrics`)
+
+- `MeasurementKind`: `quick | full | ping_only | speed_only | dns_only | route_only | ab_compare`.
+- `RouteSnapshot { strategy_id?, recipe_id?, dpi: bool, backup?: "vpn"|"warp", quic_policy: "fake"|"block_udp443",
+  dns_guard: bool, ipv6_mode: "system" }` (в корне `common` реэкспортируется как `MetricsRouteSnapshot` из-за
+  коллизии с `diagnose::RouteSnapshot`).
+- `PingSeries { target, kind?, family: "any"|"v4"|"v6", sent, recv, loss_pct, rtt_ms: {min, avg, p50, p95, max},
+  jitter_ms, buckets_ms: [u16; 24]|[] }`. `kind` — фактический транспорт (`icmp`/`tcp`/`http`).
+- `SpeedResult { down_mbps, up_mbps?, idle_rtt_ms?, loaded_rtt_ms?, bufferbloat_delta_ms?, grade?,
+  endpoint, bytes, duration_ms }`; `BufferbloatGrade`: `A ≤ 30 мс`, `B ≤ 60`, `C ≤ 100`, `D ≤ 200`, `E ≤ 400`,
+  `F > 400` (отрицательная прибавка → `A`, `NaN` → `F`; шкала S4/§5.3).
+- `DnsBenchEntry { resolver, kind: "system"|"doh"|"dot", p50_ms?, p95_ms?, ok, mismatch, spoof_suspect, error? }`.
+- `MtuResult { iface_mtu?, pmtu_by_target: {target: u32}, recommended? }`.
+- `RouteResult { target, hops: [TraceHop { ttl, addr?, rtt_ms?, loss_pct? }], note? }`.
+- `QualityScore { total: 0..10, components: {ping, jitter, speed, stability} (0..1) }`.
+- `MeasurementRunSummary { id, kind, at, network_profile_id, route_snapshot, ping[], speed?, dns[], mtu?,
+  trace?, quality?, notes[] }`. Лимиты: `MAX_PING_SERIES=16`, `MAX_DNS_ENTRIES=16`, `MAX_TRACE_HOPS=32`,
+  `MAX_MTU_TARGETS=16`, `MAX_NOTES=8`, `MAX_NOTE_CHARS=200`, `MAX_TEXT_CHARS=128`, `MAX_RUN_SUMMARY_BYTES=4096`.
+  `id` — `run-<unix_ms>-<n>` (или заданный `[A-Za-z0-9._-]{1,64}`, уникальный); `at` — RFC3339 UTC (пустой →
+  `now`; старше 90 дней → `BadRequest`/`ExpiredTimestamp`).
+
+### 11.2 Формулы (`core::metrics`)
+
+- **Перцентили p50/p95** — R-7: `idx = p·(n−1)`, `x[lo] + (x[hi]−x[lo])·(idx−lo)`.
+- **Джиттер** — `mean(|rtt_i − rtt_{i−1}|)` по успешным замерам в исходном порядке (0 при < 2).
+- **24 бакета RTT**: `<1, 1–2, 2–5, 5–10, 10–15, 15–20, 20–30, 30–40, 40–50, 50–60, 60–80, 80–100, 100–120,
+  120–150, 150–200, 200–250, 250–300, 300–400, 400–500, 500–600, 600–800, 800–1000, 1000–1500, ≥1500` мс.
+  `build_ping_series`/`ping_stats`/`loss_pct` — для пинг-набора.
+- **Оценка качества соединения** `quality_score_v2(run)` (0..10): `10·Σ(w·score)/Σw`, веса `ping 0.35`,
+  `jitter 0.20`, `speed 0.25`, `stability 0.20`; `ping=(100−p50)/100`, `jitter=(30−jitter)/30`,
+  `speed=down/100`, `stability=1−loss/100` (clamp 0..1); отсутствующие метрики исключаются из нормировки;
+  `None` если метрик нет. Агрегат по сериям: потери `Σ(sent−recv)/Σsent`, p50/p95/джиттер — взвешенное по `recv`
+  среднее.
+- **Score стратегии v2** (0..1, `score_v2(ScoreV2Input)`): `0.40·latency + 0.25·jitter + 0.20·throughput +
+  0.15·stability`, `latency=1−min(1,p50/500)`, `jitter=1−min(1,jitter/100)`, `throughput=min(1,max_mbps/50)`,
+  `stability` — доля зелёных (подключение в pick — T6.1.6).
+- **Сравнение** `compare_runs(a, b)` (дельты `b − a`): значимость `|Δ| ≥ max(floor, rel·|a|)`: пинг p50/p95
+  `max(2 мс, 5%)`, джиттер `max(1 мс, 5%)`, потери `max(1 п.п., 5%)`, скорость `max(1 Мбит/с, 10%)`,
+  bufferbloat `max(2 мс, 10%)`; голоса: p50×3, p95×1, джиттер×2, потери×2, down×3, up×2, bufferbloat×2;
+  `better` при сумме ≥ 2, `worse` при ≤ −2; иначе tie-break по разнице оценки качества (порог ±0.3), иначе
+  `same`. `summary` — по-русски («Стало лучше/хуже: …», «Без существенных изменений…»).
+
+### 11.3 CLI
+
+`perehod.exe ctl metrics [state]` — последний замер (оценка/компоненты, пинги, скорость/bufferbloat, DNS, MTU,
+маршрут, заметки); `ctl metrics history [N]` / `--history [N]`; `ctl metrics compare <a> <b>` (id или `latest`) /
+`--compare <a> <b>`; глобальный `--json`.

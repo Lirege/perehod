@@ -83,10 +83,10 @@
 
 | ID | Задача | Зависит | Статус | Примечание |
 |---|---|---|---|---|
-| T6.1.1 | `core::metrics` + хранилище (JSONL/latest/baselines) + IPC `metrics.get_state/history/compare` | — | В работе | субагент backend |
-| T6.1.2 | Пинг-набор (ICMP/TCP/HTTP, 8–12 замеров, v4/v6, gateway, свои цели, job/прогресс) | T6.0.2, T6.1.1 | Todo | |
+| T6.1.1 | `core::metrics` + хранилище (JSONL/latest/baselines) + IPC `metrics.get_state/history/compare` | — | Готово | `be8e65d`: типы `common::metrics`, формулы (R-7, джиттер, 24 бакета, grade A–F, quality 0..10, score_v2, compare), `MetricsStore` (2 МиБ×.1/.2, ≤500, 90 дн, компактация), IPC+`ctl metrics`; 807 тестов |
+| T6.1.2 | Пинг-набор (ICMP/TCP/HTTP, 8–12 замеров, v4/v6, gateway, свои цели, job/прогресс) | T6.0.2, T6.1.1 | В работе | субагент backend (вместе с T6.1.4) |
 | T6.1.3 | Скорость и bufferbloat (curl -w, Cloudflare 10MB + Cachefly fallback, 429/Retry-After, idle/loaded) | T6.1.1, S4 | Todo | |
-| T6.1.4 | Маршрут, PMTU, Wi‑Fi (traceroute, PMTU binary search, MTU, signal/band/channel, read-only) | T6.0.2 | Todo | |
+| T6.1.4 | Маршрут, PMTU, Wi‑Fi (traceroute, PMTU binary search, MTU, signal/band/channel, read-only) | T6.0.2 | В работе | субагент backend (вместе с T6.1.2) |
 | T6.1.5 | DNS-бенчмарк (системный vs DoH на rustls+webpki-roots; p50, успех, подмена; без изменений системы) | T6.1.1, S3 | Todo | |
 | T6.1.6 | Качество стратегии v2 (pass + RTT/джиттер/throughput, 2-й кандидат в бюджете, score_v2, pick ≤ 20 с) | T6.1.2, T6.1.3 | Todo | |
 | T6.1.7 | Движок оптимизации (proposal/plan/apply/keep/rollback, 120 с авто-откат; S5: только диагностика/сброс, MTU при PMTU<MTU, QUIC/стратегия) | T6.0.6, T6.1.4, T6.1.6 | Todo | |

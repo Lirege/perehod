@@ -525,3 +525,12 @@ Toolhelp32) и ищет `vgc.exe`, `vgtray.exe`, `faceitclient.exe`, `faceit.exe
   Instagram/Facebook с warning, Spotify, Patreon); UI — inline-редактирование, импорт/экспорт
   (копирование в буфер), кнопки-пресеты, авто-проба после add/update/import и follow-up `diagnose {url}` при
   провале с подсказкой про IP-блок/SNI (backend `custom_sites.probe` не менялся).
+## M6.1 (0.4.0) — оптимизация: метрики и замеры
+
+- **T6.1.1 (`be8e65d`):** `common::metrics` (типы замеров), `core::metrics` (R-7 перцентили, джиттер, 24 бакета,
+  `bufferbloat_grade` A–F, `quality_score_v2` 0..10, `score_v2` 0..1, `compare_runs`, `fit_run_summary`),
+  `daemon::metrics_store::MetricsStore` (`metrics/runs.jsonl` + ротация `.1/.2` 2 МиБ, ≤ 500 запусков, 90 дней,
+  компактация, `latest.json` ≤ 256 КиБ атомарно, `baselines\<profile>.json` ≤ 128 КиБ), `DaemonShared.metrics_store`
+  (отдельный мьютекс, не под мьютексом ядра; `record_metrics_run`; flush при shutdown), IPC `metrics.get_state`,
+  `metrics.history`, `metrics.compare` и CLI `ctl metrics …`. `get_state`/health/pick не менялись; события
+  `metrics.progress/result`, `metrics.run` и рантайм замеров — следующие задачи (T6.1.2–T6.1.8).
