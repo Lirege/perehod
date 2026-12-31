@@ -99,8 +99,8 @@
 
 | ID | Задача | Зависит | Статус | Примечание |
 |---|---|---|---|---|
-| S9 | Спайк: mobile-core/libbox/сборка/FFI | — | Todo | исследование + temp-прототип, отчёт `docs/research/mobile-spike.md` |
-| S10 | Спайк/исследование: iOS, сторы, GPL/лицензии | — | Todo | чек-лист владельцу (Mac/Xcode/Apple Dev 99$/год) |
+| S9 | Спайк: mobile-core/libbox/сборка/FFI | — | Готово | Go с ограничениями: libbox только из тега (Go 1.26.12, gomobile fork, NDK r28, JDK 17); Phase 0 Go (шаблон JSON проверен sing-box 1.14.11); mobile-core C ABI прототип ок; Android — CI ubuntu / локально тулчейн; `docs/research/mobile-spike.md` |
+| S10 | Спайк/исследование: iOS, сторы, GPL/лицензии | — | Готово | Mac+Xcode, Apple Dev как организация (5.4 VPN, 99 $/год), entitlement packet-tunnel-provider, App Groups; каналы TestFlight/Ad Hoc/самосборка; GPLv3/App Store — юр. оценка; чек-лист в `docs/research/mobile-spike.md` |
 | T8.0.1 | `crates/mobile-core` + C ABI (INCY/crypt1 → sing-box JSON) | S9 | Todo | чистый Rust без Windows-зависимостей, golden-тесты |
 | T8.0.2 | Экспорт для телефона (Windows): `ctl mobile export` / IPC / UI | T8.0.1 | Todo | Phase 0 для iOS и Android сразу (файл с секретами — предупреждение) |
 | T8.0.3 | Android-приложение: каркас/UI/хранение секрета | S9, T8.0.1 | Todo | Kotlin/Compose, Keystore, APK; тулчейн Android (JDK/SDK/NDK) или CI |
