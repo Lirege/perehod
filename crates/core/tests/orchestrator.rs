@@ -3312,11 +3312,20 @@ fn canary_engine_loss_recovers_immediately_and_restart_is_limited_per_minute() {
     );
     assert_eq!(orch.active_strategy(), Some("alpha"));
     assert_eq!(running(&orch).as_deref(), Some("alpha"));
-    let recovery_ms = orch
-        .health_summary()
+    let health_after_restart = orch.health_summary();
+    let recovery_ms = health_after_restart
         .recovery_time_ms
         .expect("recovery_time_ms");
     assert!(recovery_ms <= 10_000);
+    // Здоровье подтверждается ближайшим тиком канарейки (≤ 0.5 с в daemon),
+    // а не ожиданием 15-секундного интервала.
+    assert!(matches!(
+        orch.canary_tick(after(2)),
+        CanaryTickResult::Healthy { .. }
+    ));
+    let health_after_canary = orch.health_summary();
+    assert!(health_after_canary.healthy);
+    assert_eq!(health_after_canary.last_failure, None);
     let incidents = orch.drain_incidents();
     assert!(incidents.iter().any(|incident| {
         incident.action == IncidentAction::EngineLost

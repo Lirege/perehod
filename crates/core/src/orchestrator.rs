@@ -3885,7 +3885,9 @@ where
                 self.canary_retry_at = None;
                 self.canary_retry_control_index = None;
                 self.canary_stable_cycles = 0;
-                self.last_canary_at = Some(now);
+                // Следующий тик канарейки (≤ 0.5 с) сразу перепроверит здоровье
+                // и вернёт «в норме», не дожидаясь 15-секундного интервала.
+                self.last_canary_at = None;
                 self.last_health_at = Some(now);
                 self.update_recovery_metric(now);
                 self.set_health_unhealthy(now, ProbeClass::Engine);
