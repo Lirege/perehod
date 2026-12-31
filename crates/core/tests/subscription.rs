@@ -9,10 +9,11 @@ use perehod_common::{
     Transport,
 };
 use perehod_core::subscription::{
-    build_config, crypt1_key_fingerprint_hex, decode_crypt1, decode_incy_link, import_subscription,
-    map_utls_fingerprint, normalize_pin, parse_share_link, parse_singbox_json,
-    parse_subscription_body, parse_subscription_text, parse_wireguard_conf, percent_decode,
-    server_tag, singbox::SingboxOptions, IncyLink, SubscriptionFetcher, SubscriptionHttpResponse,
+    build_config, crypt1_key_fingerprint_hex, decode_crypt1, decode_incy_link, import_links,
+    import_singbox_json, import_subscription, map_utls_fingerprint, normalize_pin,
+    parse_share_link, parse_singbox_json, parse_subscription_body, parse_subscription_response,
+    parse_subscription_text, parse_wireguard_conf, percent_decode, server_tag,
+    singbox::SingboxOptions, IncyLink, SubscriptionFetcher, SubscriptionHttpResponse,
     TELEGRAM_CIDRS,
 };
 
@@ -795,4 +796,115 @@ fn secret_wrapper_is_used_for_servers() {
         v.uuid,
         SecretString::new("99999999-9999-9999-9999-999999999999")
     );
+}
+
+#[test]
+fn parse_subscription_response_handles_base64_headers_and_crypt1() {
+    let link = "vless://aaaaaaaa-1111-2222-3333-444444444444@node.example:443?security=tls#Node";
+    let body = {
+        // base64 без внешних крейтов: кодируем вручную через тестовый помощник.
+        fn b64(input: &[u8]) -> String {
+            const ALPHABET: &[u8; 64] =
+                b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+            let mut out = String::new();
+            for chunk in input.chunks(3) {
+                let b0 = chunk[0] as u32;
+                let b1 = chunk.get(1).copied().unwrap_or(0) as u32;
+                let b2 = chunk.get(2).copied().unwrap_or(0) as u32;
+                let triple = (b0 << 16) | (b1 << 8) | b2;
+                out.push(ALPHABET[((triple >> 18) & 0x3f) as usize] as char);
+                out.push(ALPHABET[((triple >> 12) & 0x3f) as usize] as char);
+                if chunk.len() > 1 {
+                    out.push(ALPHABET[((triple >> 6) & 0x3f) as usize] as char);
+                } else {
+                    out.push('=');
+                }
+                if chunk.len() > 2 {
+                    out.push(ALPHABET[(triple & 0x3f) as usize] as char);
+                } else {
+                    out.push('=');
+                }
+            }
+            out
+        }
+        b64(link.as_bytes())
+    };
+    let mut headers = BTreeMap::new();
+    headers.insert("Profile-Title".to_owned(), "My Provider".to_owned());
+    headers.insert(
+        "Subscription-Userinfo".to_owned(),
+        "upload=1; download=2; total=3; expire=1800000000".to_owned(),
+    );
+    let result = parse_subscription_response(
+        "https://sub.example.com/token?x=1",
+        200,
+        &headers,
+        body.as_bytes(),
+        Some("2026-12-31T00:00:00Z"),
+    )
+    .unwrap();
+    assert_eq!(result.source_kind, SourceKind::SubscriptionUrl);
+    assert!(!result.imported_via_crypt1);
+    assert_eq!(result.view.display_name, "My Provider");
+    assert_eq!(result.view.servers_count, 1);
+    assert_eq!(result.view.servers[0].name, "Node");
+    assert_eq!(result.view.masked_source, "https://sub.example.com/••••");
+    let userinfo = result.view.userinfo.as_ref().expect("userinfo");
+    assert_eq!(userinfo.total, 3);
+    assert_eq!(
+        result.source_url.as_deref(),
+        Some("https://sub.example.com/token?x=1")
+    );
+    assert_eq!(result.servers.len(), 1);
+    assert!(!format!("{:?}", result).contains("aaaaaaaa-1111"));
+
+    // crypt1-контекст: URL — сама ссылка incy://crypt1/..., имя провайдера и маска.
+    let crypt_result =
+        parse_subscription_response(CRYPT1_VECTOR, 200, &BTreeMap::new(), body.as_bytes(), None)
+            .unwrap();
+    assert_eq!(crypt_result.source_kind, SourceKind::Crypt1);
+    assert!(crypt_result.imported_via_crypt1);
+    assert_eq!(crypt_result.view.masked_source, "incy://crypt1/••••");
+    assert_eq!(crypt_result.view.display_name, "Подписка");
+    assert_eq!(crypt_result.servers.len(), 1);
+
+    // Ошибки статуса/тела и декодирования.
+    assert!(matches!(
+        parse_subscription_response("https://x.example/", 404, &BTreeMap::new(), b"", None),
+        Err(SubscriptionError::SubscriptionGone)
+    ));
+    assert!(matches!(
+        parse_subscription_response("https://x.example/", 401, &BTreeMap::new(), b"", None),
+        Err(SubscriptionError::HwidRequired)
+    ));
+    assert!(matches!(
+        parse_subscription_response("https://x.example/", 500, &BTreeMap::new(), b"", None),
+        Err(SubscriptionError::HttpStatus { status: 500 })
+    ));
+    assert!(matches!(
+        parse_subscription_response("https://x.example/", 200, &BTreeMap::new(), b"", None),
+        Err(SubscriptionError::NoSupportedServers)
+    ));
+    assert!(matches!(
+        parse_subscription_response("http://x.example/", 200, &BTreeMap::new(), b"", None),
+        Err(SubscriptionError::InsecureScheme)
+    ));
+    assert!(matches!(
+        parse_subscription_response("incy://crypt1/AAAA", 200, &BTreeMap::new(), b"", None),
+        Err(SubscriptionError::Crypt1Malformed { .. })
+    ));
+
+    // Аддитивные pub-функции импорта ссылок/JSON без сети.
+    let linked = import_links(
+        &["vless://bbbbbbbb-1111-2222-3333-444444444444@l.example:443#L".to_owned()],
+        None,
+    )
+    .unwrap();
+    assert_eq!(linked.servers.len(), 1);
+    let sb = import_singbox_json(
+        r#"{"outbounds":[{"type":"trojan","tag":"t","server":"t.example","server_port":443,"password":"pw"}]}"#,
+        None,
+    )
+    .unwrap();
+    assert_eq!(sb.servers.len(), 1);
 }

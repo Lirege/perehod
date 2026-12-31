@@ -6,8 +6,10 @@
 
 use std::collections::VecDeque;
 use std::ffi::OsString;
+use std::fs;
 use std::io::Write;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use perehod_common::ipc::{events, methods};
@@ -18,13 +20,13 @@ use perehod_common::{
     HelloParams, HelloResult, MeasurementKind, MeasurementRunSummary, MetricsCompareParams,
     MetricsErrorEvent, MetricsGetStateResult, MetricsHistoryParams, MetricsHistoryResult,
     MetricsProgressEvent, MetricsResultEvent, MetricsRunParams, MetricsRunResult, MetricsSuite,
-    Mode, OkResult, OptimizeApplyParams, OptimizeApplyResult, OptimizeOutcome, OptimizePlanParams,
-    OptimizePlanResult, OptimizeRecord, OptimizeRecordParams, OptimizeRecordResult, OptimizeState,
-    OptimizeStatusResult, PauseParams, PickCancelParams, PickCancelResult, PickProgress,
-    PickProgressState, PickStrategyParams, PickStrategyResult, PingSeries, ProbeResult,
-    ProbeServiceParams, ProbeServiceResult, ServiceRoute, ServiceRuntime, ServiceStateView,
-    SetModeParams, SetServiceParams, SetServiceResult, StateResult, StopDaemonParams,
-    SubscribeParams, SubscribeTopic, SubscriptionInput, TelegramGetLinkParams,
+    MobileExportResult, Mode, OkResult, OptimizeApplyParams, OptimizeApplyResult, OptimizeOutcome,
+    OptimizePlanParams, OptimizePlanResult, OptimizeRecord, OptimizeRecordParams,
+    OptimizeRecordResult, OptimizeState, OptimizeStatusResult, PauseParams, PickCancelParams,
+    PickCancelResult, PickProgress, PickProgressState, PickStrategyParams, PickStrategyResult,
+    PingSeries, ProbeResult, ProbeServiceParams, ProbeServiceResult, ServiceRoute, ServiceRuntime,
+    ServiceStateView, SetModeParams, SetServiceParams, SetServiceResult, StateResult,
+    StopDaemonParams, SubscribeParams, SubscribeTopic, SubscriptionInput, TelegramGetLinkParams,
     TelegramGetLinkResult, PIPE_NAME,
 };
 use perehod_win::pipe::PipeClient;
@@ -78,6 +80,10 @@ perehod-ctl — управление службой Perehod (perehod-daemon)
   proxy import --file <path>    импортировать подписку (URL/incy://…/JSON/ссылки)
   proxy refresh [id]            обновить подписку
   proxy remove [id]             удалить подписку
+  mobile export [--out <file>] [--force]
+                                экспортировать мобильный профиль sing-box
+                                (perehod-mobile.json; содержит секреты подписки;
+                                без --force существующий файл не перезаписывается)
   updates <check|apply>         проверка/установка обновлений
   stop                          остановить демон (в консольном режиме; служба — sc stop)
 
@@ -85,6 +91,11 @@ perehod-ctl — управление службой Perehod (perehod-daemon)
 3 — конфликт (идёт задача) или нет связи со службой; 4 — откат не удался
 (RollbackFailed) или ошибка протокола.
 ";
+
+/// Предупреждение при экспорте мобильного профиля (файл содержит секреты подписки).
+pub const MOBILE_EXPORT_WARNING: &str = "Файл содержит секреты подписки (UUID/пароли/ключи) — не пересылайте его третьим лицам. Импортируйте его в sing-box (Android/iOS) как локальный профиль.";
+/// Имя файла мобильного профиля по умолчанию (создаётся в текущем каталоге).
+pub const MOBILE_EXPORT_DEFAULT_FILENAME: &str = "perehod-mobile.json";
 
 /// Ошибка CLI/транспорта.
 #[derive(Debug, Error)]
@@ -114,6 +125,9 @@ pub enum CtlError {
     /// Операция выполнена, но итог записи — `RollbackFailed` (код выхода 4).
     #[error("{0}")]
     Unconfirmed(String),
+    /// Ошибка записи файла (экспорт профиля и т.п.).
+    #[error("{0}")]
+    File(String),
 }
 
 impl CtlError {
@@ -130,6 +144,7 @@ impl CtlError {
                 _ => 1,
             },
             Self::Unconfirmed(_) => 4,
+            Self::File(_) => 1,
         }
     }
 
@@ -280,6 +295,13 @@ pub enum Command {
     ProxyRefresh(Option<String>),
     /// `proxy remove [id]`.
     ProxyRemove(Option<String>),
+    /// `mobile export [--out <file>] [--force]`.
+    MobileExport {
+        /// Куда записать профиль (`None` — `perehod-mobile.json` в текущем каталоге).
+        out: Option<PathBuf>,
+        /// Перезаписать существующий файл.
+        force: bool,
+    },
     /// `updates check`.
     UpdatesCheck,
     /// `updates apply`.
@@ -372,6 +394,8 @@ where
     let mut optimize_full = false;
     let mut optimize_yes = false;
     let mut optimize_run: Option<String> = None;
+    let mut mobile_out: Option<PathBuf> = None;
+    let mut mobile_force = false;
 
     while let Some(arg) = iter.next() {
         let (flag, inline) = match arg.split_once('=') {
@@ -538,6 +562,22 @@ where
                     return Err(CtlError::Cli("--run: укажите id замера".to_owned()));
                 }
                 optimize_run = Some(trimmed.to_owned());
+            }
+            "--out" => {
+                let value = match inline {
+                    Some(value) => value,
+                    None => require_value(&mut iter, "--out")?,
+                };
+                if value.trim().is_empty() {
+                    return Err(CtlError::Cli("--out не должен быть пустым".to_owned()));
+                }
+                mobile_out = Some(PathBuf::from(value));
+            }
+            "--force" => {
+                if inline.is_some() {
+                    return Err(CtlError::Cli("--force не принимает значения".to_owned()));
+                }
+                mobile_force = true;
             }
             "--version" | "-V" => {
                 options.command = Command::Version;
@@ -944,6 +984,23 @@ where
                 }
             }
         }
+        "mobile" => {
+            let Some(sub) = rest.first() else {
+                return Err(CtlError::Cli(
+                    "использование: mobile export [--out <file>] [--force]".to_owned(),
+                ));
+            };
+            ensure_max_args(&rest[1..], 0, "mobile")?;
+            if sub != "export" {
+                return Err(CtlError::Cli(format!(
+                    "mobile: неизвестная подкоманда «{sub}» (export)"
+                )));
+            }
+            Command::MobileExport {
+                out: mobile_out.clone(),
+                force: mobile_force,
+            }
+        }
         "updates" => {
             let Some(sub) = rest.first() else {
                 return Err(CtlError::Cli(
@@ -987,6 +1044,11 @@ where
     if optimize_run.is_some() && !matches!(command, Command::OptimizePlan { .. }) {
         return Err(CtlError::Cli(
             "опция --run допустима только для optimize plan".to_owned(),
+        ));
+    }
+    if (mobile_out.is_some() || mobile_force) && !matches!(command, Command::MobileExport { .. }) {
+        return Err(CtlError::Cli(
+            "опции --out и --force допустимы только для mobile export".to_owned(),
         ));
     }
     options.command = command;
@@ -2201,13 +2263,111 @@ fn command_timeout(options: &Options) -> Duration {
     }
 }
 
-/// Выполняет команду через переданный транспорт и печатает результат.
+fn write_secret_file_atomic(path: &Path, content: &str) -> Result<(), CtlError> {
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent).map_err(|error| {
+                CtlError::File(format!(
+                    "не удалось создать каталог {}: {error}",
+                    parent.display()
+                ))
+            })?;
+        }
+    }
+    let file_name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or(MOBILE_EXPORT_DEFAULT_FILENAME);
+    static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
+    let n = NEXT_TEMP.fetch_add(1, Ordering::Relaxed);
+    let temp = path.with_file_name(format!(".{file_name}.tmp-{}-{n}", std::process::id()));
+    let result = (|| -> std::io::Result<()> {
+        let mut file = fs::File::create(&temp)?;
+        file.write_all(content.as_bytes())?;
+        file.sync_all()?;
+        drop(file);
+        fs::rename(&temp, path)
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(&temp);
+    }
+    result
+        .map_err(|error| CtlError::File(format!("не удалось записать {}: {error}", path.display())))
+}
+
+fn run_mobile_export<C: CtlTransport>(
+    client: &mut C,
+    options: &Options,
+    requested_out: Option<&Path>,
+    force: bool,
+    out: &mut dyn Write,
+    err: &mut dyn Write,
+) -> Result<(), CtlError> {
+    let target = requested_out
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| PathBuf::from(MOBILE_EXPORT_DEFAULT_FILENAME));
+    if target.exists() && !force {
+        return Err(CtlError::Cli(format!(
+            "файл {} уже существует — укажите --force для перезаписи",
+            target.display()
+        )));
+    }
+    let timeout = command_timeout(options);
+    let result = client.request(
+        methods::MOBILE_EXPORT_PROFILE,
+        json!(EmptyParams {}),
+        timeout,
+    )?;
+    let export: MobileExportResult = from_value(result, "mobile.export_profile")?;
+    write_secret_file_atomic(&target, &export.config_json)?;
+    let _ = writeln!(err, "{MOBILE_EXPORT_WARNING}");
+    let filename = target
+        .file_name()
+        .and_then(|name| name.to_str())
+        .map(str::to_owned)
+        .unwrap_or_else(|| export.filename.clone());
+    if options.json {
+        // Только метаданные: config_json (секреты) в stdout не печатается.
+        print_json_result(
+            &json!({
+                "path": target.display().to_string(),
+                "filename": filename,
+                "servers_count": export.servers_count,
+                "proxy_domains_count": export.proxy_domains_count,
+            }),
+            out,
+        );
+    } else {
+        let _ = writeln!(out, "Мобильный профиль сохранён: {}", target.display());
+        let _ = writeln!(
+            out,
+            "Серверов: {}, proxy-доменов: {}",
+            export.servers_count, export.proxy_domains_count
+        );
+    }
+    Ok(())
+}
+
+/// Выполняет команду через переданный транспорт и печатает результат
+/// (без отдельного потока stderr; предупреждения уходят в переданный `out`).
 ///
 /// Возвращает `Ok(())` при успехе; при ошибке службы/транспорта — `Err`.
 pub fn run_with<C: CtlTransport>(
     client: &mut C,
     options: &Options,
     out: &mut dyn Write,
+) -> Result<(), CtlError> {
+    let mut sink = std::io::sink();
+    run_with_io(client, options, out, &mut sink)
+}
+
+/// Как [`run_with`], но с отдельным потоком `err` для предупреждений
+/// (например, предупреждение об экспорте профиля с секретами).
+pub fn run_with_io<C: CtlTransport>(
+    client: &mut C,
+    options: &Options,
+    out: &mut dyn Write,
+    err: &mut dyn Write,
 ) -> Result<(), CtlError> {
     if matches!(options.command, Command::Version) {
         writeln!(out, "perehod-ctl {}", env!("CARGO_PKG_VERSION")).ok();
@@ -2223,12 +2383,18 @@ pub fn run_with<C: CtlTransport>(
             return run_ping(client, host, *port, *count, options, out);
         }
         Command::DnsBench => return run_dns_bench(client, options, out),
+        Command::MobileExport { out: target, force } => {
+            return run_mobile_export(client, options, target.as_deref(), *force, out, err);
+        }
         _ => {}
     }
     let timeout = command_timeout(options);
     let (method, params): (&str, Value) = match &options.command {
         Command::Version | Command::Help => unreachable!("обработаны выше"),
-        Command::Measure { .. } | Command::Ping { .. } | Command::DnsBench => {
+        Command::Measure { .. }
+        | Command::Ping { .. }
+        | Command::DnsBench
+        | Command::MobileExport { .. } => {
             unreachable!("обработаны выше")
         }
         Command::Hello => (
@@ -2538,6 +2704,7 @@ pub fn run_with<C: CtlTransport>(
         }
         Command::Version | Command::Help => {}
         Command::Measure { .. } | Command::Ping { .. } | Command::DnsBench => {}
+        Command::MobileExport { .. } => {}
     }
     Ok(())
 }
@@ -2557,7 +2724,7 @@ where
     };
     if matches!(options.command, Command::Version | Command::Help) {
         let mut client = PipeCtlClient::new(options.pipe_name.clone());
-        return match run_with(&mut client, &options, out) {
+        return match run_with_io(&mut client, &options, out, err) {
             Ok(()) => 0,
             Err(error) => {
                 let _ = writeln!(err, "perehod-ctl: {error}");
@@ -2566,7 +2733,7 @@ where
         };
     }
     let mut client = PipeCtlClient::new(options.pipe_name.clone());
-    match run_with(&mut client, &options, out) {
+    match run_with_io(&mut client, &options, out, err) {
         Ok(()) => 0,
         Err(error) => {
             if options.json {
@@ -4074,5 +4241,236 @@ mod tests {
         let parsed: Value = serde_json::from_str(&String::from_utf8(out).unwrap()).unwrap();
         assert_eq!(parsed["ok"], true);
         assert_eq!(parsed["result"]["record"]["state"], "rollback_failed");
+    }
+
+    #[test]
+    fn parse_mobile_export_command_and_errors() {
+        assert_eq!(
+            parse(&["mobile", "export"]).unwrap().command,
+            Command::MobileExport {
+                out: None,
+                force: false,
+            }
+        );
+        assert_eq!(
+            parse(&[
+                "mobile",
+                "export",
+                "--out",
+                "profiles/mobile.json",
+                "--force"
+            ])
+            .unwrap()
+            .command,
+            Command::MobileExport {
+                out: Some(PathBuf::from("profiles/mobile.json")),
+                force: true,
+            }
+        );
+        assert_eq!(
+            parse(&["--json", "mobile", "export", "--out=file.json"])
+                .unwrap()
+                .command,
+            Command::MobileExport {
+                out: Some(PathBuf::from("file.json")),
+                force: false,
+            }
+        );
+        for bad in [
+            &["mobile"][..],
+            &["mobile", "bad"][..],
+            &["mobile", "export", "extra"][..],
+            &["mobile", "export", "--out"][..],
+            &["mobile", "export", "--out="][..],
+            &["mobile", "export", "--out", "  "][..],
+            &["mobile", "export", "--force=1"][..],
+            &["status", "--out", "x"][..],
+            &["status", "--force"][..],
+            &["proxy", "remove", "--force"][..],
+        ] {
+            assert!(parse(bad).is_err(), "ожидалась ошибка CLI для {bad:?}");
+        }
+        assert!(USAGE.contains("mobile export [--out <file>] [--force]"));
+        assert!(USAGE.contains("содержит секреты подписки"));
+    }
+
+    fn mobile_export_fixture() -> MobileExportResult {
+        MobileExportResult {
+            config_json: r#"{"outbounds":[{"type":"vless","tag":"srv-001","uuid":"cccccccc-1111-2222-3333-444444444444"}]}"#.into(),
+            filename: MOBILE_EXPORT_DEFAULT_FILENAME.into(),
+            servers_count: 2,
+            proxy_domains_count: 9,
+        }
+    }
+
+    #[test]
+    fn run_mobile_export_writes_file_prints_warning_and_hides_secrets_in_json() {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let n = NEXT.fetch_add(1, Ordering::SeqCst);
+        let dir =
+            std::env::temp_dir().join(format!("perehod-ctl-mobile-{}-{n}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let secret = "cccccccc-1111-2222-3333-444444444444";
+
+        // Человекочитаемый вывод: файл записан атомарно, предупреждение в stderr.
+        let target = dir.join("perehod-mobile.json");
+        let mut transport = MockTransport {
+            responses: vec![Ok(serde_json::to_value(mobile_export_fixture()).unwrap())],
+            calls: vec![],
+        };
+        let options = parse(&["mobile", "export", "--out", target.to_str().unwrap()]).unwrap();
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        run_with_io(&mut transport, &options, &mut out, &mut err).unwrap();
+        assert_eq!(transport.calls.len(), 1);
+        assert_eq!(transport.calls[0].0, methods::MOBILE_EXPORT_PROFILE);
+        assert_eq!(transport.calls[0].1, json!({}));
+        let stdout = String::from_utf8(out).unwrap();
+        let stderr = String::from_utf8(err).unwrap();
+        assert!(
+            stderr.contains("Файл содержит секреты подписки"),
+            "{stderr}"
+        );
+        assert!(stderr.contains("sing-box (Android/iOS)"), "{stderr}");
+        assert!(stdout.contains("Мобильный профиль сохранён"), "{stdout}");
+        assert!(stdout.contains("Серверов: 2, proxy-доменов: 9"), "{stdout}");
+        assert!(!stdout.contains(secret), "{stdout}");
+        let written = fs::read_to_string(&target).unwrap();
+        assert_eq!(written, mobile_export_fixture().config_json);
+        // Временные файлы не остались.
+        let leftovers: Vec<_> = fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|entry| entry.file_name().to_string_lossy().contains(".tmp-"))
+            .collect();
+        assert!(leftovers.is_empty(), "{leftovers:?}");
+
+        // --json: в stdout только метаданные (без config_json/секретов), предупреждение в stderr.
+        let json_target = dir.join("meta.json");
+        let mut transport = MockTransport {
+            responses: vec![Ok(serde_json::to_value(mobile_export_fixture()).unwrap())],
+            calls: vec![],
+        };
+        let options = parse(&[
+            "--json",
+            "mobile",
+            "export",
+            "--out",
+            json_target.to_str().unwrap(),
+        ])
+        .unwrap();
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        run_with_io(&mut transport, &options, &mut out, &mut err).unwrap();
+        let stdout = String::from_utf8(out).unwrap();
+        let stderr = String::from_utf8(err).unwrap();
+        assert!(
+            stderr.contains("Файл содержит секреты подписки"),
+            "{stderr}"
+        );
+        assert!(!stdout.contains(secret), "секрет в stdout: {stdout}");
+        assert!(!stdout.contains("config_json"), "{stdout}");
+        assert!(!stdout.contains("outbounds"), "{stdout}");
+        let parsed: Value = serde_json::from_str(&stdout).unwrap();
+        assert_eq!(parsed["ok"], true);
+        assert_eq!(parsed["result"]["path"], json_target.to_str().unwrap());
+        assert_eq!(parsed["result"]["filename"], "meta.json");
+        assert_eq!(parsed["result"]["servers_count"], 2);
+        assert_eq!(parsed["result"]["proxy_domains_count"], 9);
+        assert_eq!(
+            fs::read_to_string(&json_target).unwrap(),
+            mobile_export_fixture().config_json
+        );
+        assert!(stderr.contains("Файл содержит секреты"));
+
+        // Существующий файл без --force не перезаписывается (код 2, запрос не отправляется).
+        let existing = dir.join("existing.json");
+        fs::write(&existing, "old-content").unwrap();
+        let mut transport = MockTransport {
+            responses: vec![],
+            calls: vec![],
+        };
+        let options = parse(&["mobile", "export", "--out", existing.to_str().unwrap()]).unwrap();
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let error = run_with_io(&mut transport, &options, &mut out, &mut err).unwrap_err();
+        assert!(matches!(error, CtlError::Cli(_)), "{error:?}");
+        assert_eq!(error.exit_code(), 2);
+        assert!(error.to_string().contains("--force"), "{error}");
+        assert!(transport.calls.is_empty());
+        assert_eq!(fs::read_to_string(&existing).unwrap(), "old-content");
+
+        // С --force перезаписывает.
+        let mut transport = MockTransport {
+            responses: vec![Ok(serde_json::to_value(mobile_export_fixture()).unwrap())],
+            calls: vec![],
+        };
+        let options = parse(&[
+            "mobile",
+            "export",
+            "--out",
+            existing.to_str().unwrap(),
+            "--force",
+        ])
+        .unwrap();
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        run_with_io(&mut transport, &options, &mut out, &mut err).unwrap();
+        assert_eq!(
+            fs::read_to_string(&existing).unwrap(),
+            mobile_export_fixture().config_json
+        );
+        assert_eq!(transport.calls.len(), 1);
+
+        // Ошибка службы (нет подписки) → файл не создаётся, ошибка пробрасывается.
+        let missing_target = dir.join("missing.json");
+        let mut transport = MockTransport {
+            responses: vec![Err(CtlError::Daemon {
+                code: "bad_request".into(),
+                message: "подписка не настроена — импортируйте подписку в Настройках".into(),
+                detail_code: None,
+            })],
+            calls: vec![],
+        };
+        let options = parse(&[
+            "mobile",
+            "export",
+            "--out",
+            missing_target.to_str().unwrap(),
+        ])
+        .unwrap();
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let error = run_with_io(&mut transport, &options, &mut out, &mut err).unwrap_err();
+        assert_eq!(error.exit_code(), 2);
+        assert!(error.to_string().contains("подписка не настроена"));
+        assert!(!missing_target.exists());
+
+        // Ошибка записи файла → CtlError::File (код выхода 1).
+        let mut transport = MockTransport {
+            responses: vec![Ok(serde_json::to_value(mobile_export_fixture()).unwrap())],
+            calls: vec![],
+        };
+        let dir_target = dir.join("is-dir");
+        fs::create_dir_all(&dir_target).unwrap();
+        let options = parse(&[
+            "mobile",
+            "export",
+            "--out",
+            dir_target.to_str().unwrap(),
+            "--force",
+        ])
+        .unwrap();
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let error = run_with_io(&mut transport, &options, &mut out, &mut err).unwrap_err();
+        assert!(matches!(error, CtlError::File(_)), "{error:?}");
+        assert_eq!(error.exit_code(), 1);
+        assert!(error.to_string().contains("не удалось"), "{error}");
+        // Целевой каталог не пострадал.
+        assert!(dir_target.is_dir());
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -1,0 +1,37 @@
+{
+  "log": {"level": "warn"},
+  "dns": {
+    "servers": [
+      {"type": "local", "tag": "local"},
+      {"type": "https", "tag": "doh-proxy", "server": "dns.google", "server_port": 443, "path": "/dns-query", "detour": "proxy"}
+    ],
+    "rules": [
+      {"domain_suffix": ["youtube.com", "googlevideo.com", "ytimg.com", "discord.com", "discordapp.com", "discord.gg", "twitch.tv", "instagram.com", "cdninstagram.com", "fbcdn.net", "telegram.org", "t.me"], "action": "route", "server": "doh-proxy"}
+    ],
+    "final": "local",
+    "reverse_mapping": true
+  },
+  "inbounds": [
+    {"type": "tun", "tag": "tun-in", "address": ["172.19.0.1/30"], "mtu": 1500, "auto_route": true, "dns_mode": "hijack"}
+  ],
+  "outbounds": [
+    {"type": "vless", "tag": "srv-001", "server": "example.com", "server_port": 443,
+     "uuid": "bf000d23-0752-40b4-affe-68f7707a9661", "flow": "xtls-rprx-vision",
+     "tls": {"enabled": true, "server_name": "www.microsoft.com", "utls": {"enabled": true, "fingerprint": "chrome"},
+             "reality": {"enabled": true, "public_key": "jNXHt1yRo0vDuchQlIP6Z0ZvjT3KtzVI-T4E7RoLJS0", "short_id": "0123456789abcdef"}}},
+    {"type": "selector", "tag": "proxy", "outbounds": ["srv-001"], "default": "srv-001"},
+    {"type": "direct", "tag": "direct"}
+  ],
+  "route": {
+    "default_domain_resolver": "local",
+    "rules": [
+      {"action": "sniff"},
+      {"protocol": "dns", "action": "hijack-dns"},
+      {"ip_is_private": true, "action": "route", "outbound": "direct"},
+      {"domain_suffix": ["gosuslugi.ru", "github.com", "opencode.ai", "yandex.ru", "yandex.net", "steamcommunity.com"], "action": "route", "outbound": "direct"},
+      {"domain_suffix": ["youtube.com", "googlevideo.com", "ytimg.com", "discord.com", "discordapp.com", "discord.gg", "twitch.tv", "instagram.com", "cdninstagram.com", "fbcdn.net", "telegram.org", "t.me"], "action": "route", "outbound": "proxy"},
+      {"ip_cidr": ["91.105.192.0/23", "91.108.4.0/22", "91.108.8.0/22", "91.108.12.0/22", "91.108.16.0/22", "91.108.20.0/22", "91.108.56.0/22", "149.154.160.0/20", "185.76.151.0/24", "2001:b28:f23d::/48", "2001:b28:f23f::/48", "2001:67c:4e8::/48", "2001:b28:f23c::/48", "2a0a:f280::/32"], "action": "route", "outbound": "proxy"}
+    ],
+    "final": "direct"
+  }
+}

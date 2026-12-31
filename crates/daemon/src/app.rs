@@ -37,14 +37,15 @@ use perehod_common::{
     Envelope, ErrorBody, ErrorCode, ExportReportResult, GetStateResult, LogEvent, LogLevel,
     MeasurementKind, MeasurementRunSummary, MeasurementSnapshot, MetricsErrorEvent,
     MetricsGetStateResult, MetricsHistoryResult, MetricsJobState, MetricsJobView,
-    MetricsProgressEvent, MetricsResultEvent, MetricsRunParams, MetricsRunResult, Mode,
-    NetworkObservation, NetworkProfilesResult, NetworkRenameProfileResult, PickCancelResult,
-    PickProgress, PickProgressState, PickStrategyResult, ProbeDef, ProbeKind, ProbeRecord,
-    ProbeResult, ProbeResultEvent, ProbeServiceResult, ProxySubscriptionResult, QuicPolicy,
-    RouteSnapshot, ServiceDef, ServiceRoute, SetQuicPolicyResult, SetServiceResult, State,
-    StateEvent, StateResult, StrategyProfile, SubscribeTopic, SubscriptionInput,
-    SubscriptionStatusView, TelegramBridgeState, TelegramGetLinkResult, TelegramStateResult,
-    TelegramStatusView, ToastEvent, ToastLevel,
+    MetricsProgressEvent, MetricsResultEvent, MetricsRunParams, MetricsRunResult,
+    MobileExportResult, Mode, NetworkObservation, NetworkProfilesResult,
+    NetworkRenameProfileResult, PickCancelResult, PickProgress, PickProgressState,
+    PickStrategyResult, ProbeDef, ProbeKind, ProbeRecord, ProbeResult, ProbeResultEvent,
+    ProbeServiceResult, ProxyServer, ProxySubscriptionResult, QuicPolicy, RouteSnapshot,
+    ServiceDef, ServiceRoute, SetQuicPolicyResult, SetServiceResult, State, StateEvent,
+    StateResult, StrategyProfile, SubscribeTopic, SubscriptionInput, SubscriptionStatusView,
+    TelegramBridgeState, TelegramGetLinkResult, TelegramStateResult, TelegramStatusView,
+    ToastEvent, ToastLevel,
 };
 use perehod_core::orchestrator::{
     CanaryTickResult, CoreEvent, DpiEngine, HealthTickResult, NetGuardAction, Orchestrator,
@@ -53,6 +54,7 @@ use perehod_core::orchestrator::{
 use perehod_core::probes::ProbeEngine;
 use perehod_core::scoring::probe_pass;
 use perehod_core::SCORING_RUNS;
+use perehod_mobile_core::{build_mobile_config, normalized_options, MobileOptions};
 use perehod_win::mutex::{AcquireError, SingleInstance};
 use perehod_win::netguard::{
     capture_default_route, capture_dns_servers, capture_system_snapshot, cleanup_our_windivert,
@@ -61,7 +63,7 @@ use perehod_win::netguard::{
 use perehod_win::pipe::{ClientId, ClientIdentity, PipeServerHandle};
 use perehod_win::preflight::{detect_conflicts_system, PreflightReport};
 use perehod_win::process::SystemCommandRunner;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use thiserror::Error;
 use tracing_subscriber::filter::LevelFilter;
@@ -132,6 +134,19 @@ pub const CUSTOM_SITE_PROBE_TIMEOUT_MS: u32 = 5000;
 pub const INCIDENT_LOG_RING_CAPACITY: usize = 20;
 /// Окно дедупликации одинаковых инцидентов (защита от шторма записи на диск), сек.
 pub const INCIDENT_DEDUP_WINDOW_SECS: u64 = 30;
+
+/// Имя файла, предлагаемое для экспортированного мобильного профиля.
+pub const MOBILE_PROFILE_FILENAME: &str = "perehod-mobile.json";
+/// Версия сохранённой подписки в DPAPI-хранилище (`RuntimeProxy`).
+const STORED_SUBSCRIPTION_VERSION: u32 = 1;
+/// Минимальный срез сохранённой подписки для экспорта (только серверы).
+#[derive(Deserialize)]
+struct StoredSubscriptionServers {
+    #[serde(default)]
+    version: u32,
+    #[serde(default)]
+    servers: Vec<ProxyServer>,
+}
 
 /// Имя single-instance мьютекса для штатного режима службы.
 pub const SERVICE_MUTEX_NAME: &str = "Global\\PerehodDaemon";
@@ -750,6 +765,7 @@ where
     probe_log: Mutex<ProbeLog>,
     job_counter: AtomicU64,
     service_ids: Vec<String>,
+    service_defs: Vec<ServiceDef>,
     daemon_version: String,
     proxy_admin: Option<Arc<dyn ProxyAdmin>>,
     telegram_admin: Option<Arc<dyn TelegramAdmin>>,
@@ -920,6 +936,7 @@ where
             SystemTime::now(),
         ));
         let service_ids = services.iter().map(|service| service.id.clone()).collect();
+        let service_defs = services.clone();
         let preflight_provider = init
             .preflight_provider
             .unwrap_or_else(|| Arc::new(SystemPreflightProvider));
@@ -949,6 +966,7 @@ where
             probe_log: Mutex::new(ProbeLog::new(PROBE_LOG_CAPACITY)),
             job_counter: AtomicU64::new(0),
             service_ids,
+            service_defs,
             daemon_version: env!("CARGO_PKG_VERSION").to_owned(),
             proxy_admin: init.proxy_admin,
             telegram_admin: init.telegram_admin,
@@ -2491,6 +2509,119 @@ where
         );
         self.after_subscription_change(&admin);
         Ok(perehod_common::OkResult::ok())
+    }
+
+    /// `mobile.export_profile`: собирает мобильный JSON-профиль sing-box 1.14.11
+    /// из сохранённой подписки (DPAPI, только чтение), protected-сервисов seed,
+    /// включённых сервисов и «Моих сайтов» (Phase 0, T8.0.2).
+    ///
+    /// Ответ содержит секреты подписки (`config_json`): метод опасный (только
+    /// доверенный клиент), в лог пишутся только счётчики.
+    pub fn op_mobile_export_profile(&self) -> Result<MobileExportResult, ErrorBody> {
+        if self.proxy_admin.is_none() {
+            return Err(ErrorBody::new(
+                ErrorCode::NotAvailable,
+                "подписка и VPN-фолбэк недоступны в этом режиме",
+            ));
+        }
+        let servers = self.load_stored_subscription_servers()?;
+        let options = self.mobile_profile_options();
+        let normalized = normalized_options(&options).map_err(|error| {
+            ErrorBody::new(
+                ErrorCode::BadRequest,
+                format!("не удалось собрать мобильный профиль: {error}"),
+            )
+        })?;
+        let config = build_mobile_config(&servers, &options).map_err(|error| {
+            ErrorBody::new(
+                ErrorCode::BadRequest,
+                format!("не удалось собрать мобильный профиль: {error}"),
+            )
+        })?;
+        let config_json = serde_json::to_string_pretty(&config).map_err(|_| {
+            ErrorBody::new(
+                ErrorCode::Internal,
+                "не удалось сериализовать мобильный профиль",
+            )
+        })?;
+        let servers_count = u32::try_from(servers.len()).unwrap_or(u32::MAX);
+        let proxy_domains_count = u32::try_from(normalized.proxy_domains.len()).unwrap_or(u32::MAX);
+        tracing::info!(
+            "mobile.export_profile: серверов {}, proxy-доменов {}",
+            servers_count,
+            proxy_domains_count
+        );
+        Ok(MobileExportResult {
+            config_json,
+            filename: MOBILE_PROFILE_FILENAME.to_owned(),
+            servers_count,
+            proxy_domains_count,
+        })
+    }
+
+    /// Читает серверы сохранённой подписки из DPAPI-хранилища (только чтение).
+    fn load_stored_subscription_servers(&self) -> Result<Vec<ProxyServer>, ErrorBody> {
+        let store = perehod_win::secrets::SecretStore::new(self.paths.subscriptions_secret_file());
+        let bytes = match store.get(crate::proxy_runtime::SUBSCRIPTION_RECORD_ID) {
+            Ok(Some(bytes)) => bytes,
+            Ok(None) => {
+                return Err(ErrorBody::new(
+                    ErrorCode::BadRequest,
+                    "подписка не настроена — импортируйте подписку в Настройках",
+                ))
+            }
+            Err(_) => {
+                return Err(ErrorBody::new(
+                    ErrorCode::Internal,
+                    "не удалось прочитать сохранённую подписку — импортируйте подписку заново в Настройках",
+                ))
+            }
+        };
+        let stored: StoredSubscriptionServers = serde_json::from_slice(&bytes).map_err(|_| {
+            ErrorBody::new(
+                ErrorCode::BadRequest,
+                "сохранённая подписка повреждена — импортируйте подписку заново в Настройках",
+            )
+        })?;
+        if stored.version != STORED_SUBSCRIPTION_VERSION {
+            return Err(ErrorBody::new(
+                ErrorCode::BadRequest,
+                "сохранённая подписка не поддерживается — импортируйте подписку заново в Настройках",
+            ));
+        }
+        if stored.servers.is_empty() {
+            return Err(ErrorBody::new(
+                ErrorCode::BadRequest,
+                "в подписке нет серверов — импортируйте подписку заново в Настройках",
+            ));
+        }
+        Ok(stored.servers)
+    }
+
+    /// Опции мобильного профиля из текущих сервисов/маршрутов/«Моих сайтов».
+    fn mobile_profile_options(&self) -> MobileOptions {
+        let mut options = MobileOptions::default();
+        let services_view = self.cached_view_or_compute().state.services;
+        let mut direct_domains: Vec<String> = Vec::new();
+        let mut proxy_domains: Vec<String> = Vec::new();
+        for service in &self.service_defs {
+            if service.policy.protected {
+                direct_domains.extend(service.domains.iter().cloned());
+                continue;
+            }
+            let state = services_view.iter().find(|view| view.id == service.id);
+            let proxy = state
+                .map(|view| view.enabled && view.route != ServiceRoute::Direct)
+                .unwrap_or(false);
+            if proxy {
+                proxy_domains.extend(service.domains.iter().cloned());
+            }
+        }
+        let custom_domains = lock_unpoisoned(&self.custom_sites).enabled_domains();
+        options.direct_domains = direct_domains;
+        options.proxy_domains = proxy_domains;
+        options.custom_proxy_domains = custom_domains;
+        options
     }
 
     /// `telegram.connect`: запускает мост в пользовательской сессии.

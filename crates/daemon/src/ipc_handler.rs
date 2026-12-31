@@ -48,6 +48,7 @@ pub const SENSITIVE_METHODS: &[&str] = &[
     "dns.enable",
     "dns.disable",
     "custom_sites.import",
+    "mobile.export_profile",
 ];
 
 /// Относится ли метод к опасным (требует проверки доверия клиента).
@@ -589,6 +590,9 @@ where
                 shared.op_remove_subscription()
             })
         }
+        methods::MOBILE_EXPORT_PROFILE => {
+            with_params::<EmptyParams, _, _>(params, |_parsed| shared.op_mobile_export_profile())
+        }
         methods::UPDATES_CHECK | methods::UPDATES_APPLY => DispatchOutcome::err(ErrorBody::new(
             ErrorCode::NotAvailable,
             "обновления будут доступны начиная с M3",
@@ -670,6 +674,7 @@ mod tests {
             "dns.enable",
             "dns.disable",
             "custom_sites.import",
+            "mobile.export_profile",
         ] {
             assert!(is_sensitive_method(method), "{method} должен быть опасным");
         }

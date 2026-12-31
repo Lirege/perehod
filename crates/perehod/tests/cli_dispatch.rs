@@ -571,6 +571,66 @@ fn autostart_usage_errors_exit_code_2() {
 }
 
 #[test]
+fn ctl_mobile_export_help_bad_args_and_missing_service() {
+    let help = run(&["ctl", "--help"]);
+    assert!(help.status.success(), "stderr={}", stderr(&help));
+    let text = stdout(&help);
+    assert!(
+        text.contains("mobile export [--out <file>] [--force]"),
+        "в справке ctl нет mobile export: {text}"
+    );
+    assert!(text.contains("содержит секреты подписки"), "{text}");
+
+    for args in [
+        &["ctl", "mobile"][..],
+        &["ctl", "mobile", "bogus"][..],
+        &["ctl", "mobile", "export", "--out"][..],
+        &["ctl", "mobile", "export", "--out="][..],
+        &["ctl", "mobile", "export", "extra"][..],
+        &["ctl", "mobile", "export", "--force=1"][..],
+    ] {
+        let out = run(args);
+        assert_eq!(
+            out.status.code(),
+            Some(2),
+            "args={args:?}; stderr={}",
+            stderr(&out)
+        );
+        assert!(!stderr(&out).trim().is_empty(), "args={args:?}");
+    }
+
+    // Без службы: код 3, файл не создаётся, секретов в выводе нет.
+    let pipe = format!(r"\\.\pipe\perehod-mobile-missing-{}", std::process::id());
+    let target = std::env::temp_dir().join(format!(
+        "perehod-cli-mobile-missing-{}.json",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_file(&target);
+    let target_s = target.to_string_lossy().into_owned();
+    let out = run(&[
+        "ctl",
+        "--pipe-name",
+        &pipe,
+        "--timeout",
+        "1",
+        "--json",
+        "mobile",
+        "export",
+        "--out",
+        &target_s,
+    ]);
+    assert_eq!(out.status.code(), Some(3), "stderr={}", stderr(&out));
+    assert!(!target.exists(), "файл не должен создаваться без службы");
+    let combined = format!("{}{}", stdout(&out), stderr(&out));
+    assert!(
+        combined.contains("подключиться") || combined.contains("ctl_error"),
+        "{combined}"
+    );
+    assert!(!combined.contains("90909090"), "{combined}");
+    let _ = std::fs::remove_file(&target);
+}
+
+#[test]
 fn ctl_shortcut_status_routes_to_ctl_and_fails_on_missing_pipe() {
     let pipe = format!(r"\\.\pipe\perehod-shortcut-missing-{}", std::process::id());
     let out = run(&["status", "--json", "--pipe-name", &pipe, "--timeout", "1"]);

@@ -1,0 +1,31 @@
+Perehod Mobile Core (perehod-mobile-core)
+Copyright (C) 2026 Perehod contributors
+
+This program is free software: you can redistribute it and/or modify
+it under the terms of the GNU General Public License as published by
+the Free Software Foundation, either version 3 of the License, or
+(at your option) any later version.
+
+This program is distributed in the hope that it will be useful,
+but WITHOUT ANY WARRANTY; without even the implied warranty of
+MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+GNU General Public License for more details.
+
+You should have received a copy of the GNU General Public License
+along with this program.  If not, see <https://www.gnu.org/licenses/gpl-3.0.txt>.
+
+---
+
+Полный текст GNU GPL v3 доступен по адресу:
+https://www.gnu.org/licenses/gpl-3.0.txt
+
+Примечание о лицензиях и сторонних компонентах:
+- `perehod-mobile-core` распространяется под GNU GPL v3 (или новее).
+- Мобильные приложения Perehod, использующие `libbox` (официальную
+  библиотеку sing-box, https://github.com/SagerNet/sing-box, тег v1.14.11),
+  являются производными произведениями под GNU GPL v3 с дополнительным
+  условием sing-box (запрет использования имени и подразумевания связи).
+- `libbox`/`sing-box` НЕ входят в этот крейт и поставляются отдельно со
+  своим LICENSE (GPL-3.0 + дополнительное условие); исходники sing-box
+  доступны по тегу v1.14.11.
+- Исходный код Perehod открыт в этом же репозитории под GPL-3.0.

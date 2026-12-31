@@ -935,6 +935,39 @@ pub struct ProxySubscriptionResult {
     pub view: SubscriptionView,
 }
 
+/// Параметры `mobile.export_profile` (`{}`).
+pub type MobileExportParams = EmptyParams;
+
+/// Результат `mobile.export_profile`: готовый мобильный JSON-профиль sing-box.
+///
+/// `config_json` содержит секреты подписки (UUID/пароли/ключи) — не логировать,
+/// не включать в отчёты; `Debug` скрывает содержимое конфига.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MobileExportResult {
+    /// Готовый JSON-конфиг sing-box 1.14.11 (pretty, содержит секреты подписки).
+    pub config_json: String,
+    /// Имя файла экспорта (`perehod-mobile.json`).
+    pub filename: String,
+    /// Число серверов подписки в конфиге.
+    pub servers_count: u32,
+    /// Число proxy-доменов в итоговом конфиге (сервисы + «Мои сайты»).
+    pub proxy_domains_count: u32,
+}
+
+impl fmt::Debug for MobileExportResult {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("MobileExportResult")
+            .field(
+                "config_json",
+                &format!("<json: {} байт, скрыто>", self.config_json.len()),
+            )
+            .field("filename", &self.filename)
+            .field("servers_count", &self.servers_count)
+            .field("proxy_domains_count", &self.proxy_domains_count)
+            .finish()
+    }
+}
+
 /// Результат `updates.check`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UpdatesCheckResult {
@@ -1451,6 +1484,9 @@ pub mod methods {
     pub const OPTIMIZE_ROLLBACK: &str = "optimize.rollback";
     /// `optimize.status` — последняя/ожидающая запись оптимизации.
     pub const OPTIMIZE_STATUS: &str = "optimize.status";
+    /// `mobile.export_profile` — экспорт мобильного JSON-профиля sing-box
+    /// (опасный метод: ответ содержит секреты подписки).
+    pub const MOBILE_EXPORT_PROFILE: &str = "mobile.export_profile";
 }
 
 /// Имена событий IPC.
@@ -2122,7 +2158,31 @@ mod tests {
         );
         assert_eq!(methods::UPDATES_APPLY, "updates.apply");
         assert_eq!(methods::STOP_DAEMON, "stop_daemon");
+        assert_eq!(methods::MOBILE_EXPORT_PROFILE, "mobile.export_profile");
         assert_eq!(events::PROBE_RESULT, "probe_result");
+    }
+
+    #[test]
+    fn mobile_export_result_serde_and_debug_hide_secrets() {
+        let result = MobileExportResult {
+            config_json: r#"{"outbounds":[{"uuid":"11111111-2222-3333-4444-555555555555"}]}"#
+                .to_owned(),
+            filename: "perehod-mobile.json".to_owned(),
+            servers_count: 1,
+            proxy_domains_count: 3,
+        };
+        let value = serde_json::to_value(&result).unwrap();
+        assert_eq!(value["filename"], "perehod-mobile.json");
+        assert_eq!(value["servers_count"], 1);
+        assert_eq!(value["proxy_domains_count"], 3);
+        assert!(value["config_json"].is_string());
+        let back: MobileExportResult = serde_json::from_value(value).unwrap();
+        assert_eq!(back, result);
+        let debug = format!("{result:?}");
+        assert!(!debug.contains("11111111-2222"), "{debug}");
+        assert!(debug.contains("скрыто"), "{debug}");
+        assert!(debug.contains("servers_count: 1"), "{debug}");
+        let _: MobileExportParams = MobileExportParams {};
     }
 
     #[test]

@@ -487,6 +487,147 @@ pub fn import_subscription(
     }
 }
 
+fn normalize_header_names(headers: &BTreeMap<String, String>) -> BTreeMap<String, String> {
+    headers
+        .iter()
+        .map(|(name, value)| (name.trim().to_ascii_lowercase(), value.clone()))
+        .collect()
+}
+
+/// Параметры источника для разбора заранее скачанного HTTP-ответа подписки.
+struct UrlImportSource<'a> {
+    url: &'a str,
+    source_kind: SourceKind,
+    imported_via_crypt1: bool,
+    provider_name: Option<String>,
+    masked_source_override: Option<String>,
+    updated_at: Option<&'a str>,
+}
+
+impl<'a> UrlImportSource<'a> {
+    fn plain(url: &'a str, updated_at: Option<&'a str>) -> Self {
+        Self {
+            url,
+            source_kind: SourceKind::SubscriptionUrl,
+            imported_via_crypt1: false,
+            provider_name: None,
+            masked_source_override: None,
+            updated_at,
+        }
+    }
+}
+
+/// Итог разбора заранее скачанного HTTP-ответа подписки (без сетевых запросов).
+fn finish_url_import(
+    source: UrlImportSource<'_>,
+    status: u16,
+    headers: &BTreeMap<String, String>,
+    body: &[u8],
+) -> Result<ImportResult, SubscriptionError> {
+    match status {
+        404 | 410 => return Err(SubscriptionError::SubscriptionGone),
+        401 | 403 => return Err(SubscriptionError::HwidRequired),
+        status if !(200..300).contains(&status) => {
+            return Err(SubscriptionError::HttpStatus { status })
+        }
+        _ => {}
+    }
+    if body.len() > FETCH_MAX_BYTES {
+        return Err(SubscriptionError::TooLarge {
+            limit: FETCH_MAX_BYTES,
+        });
+    }
+    let parsed = parse_subscription_body(body)?;
+    let mut servers = parsed.servers;
+    let mut skipped = parsed.skipped;
+    truncate_servers(&mut servers, &mut skipped, 0);
+    if servers.is_empty() {
+        return Err(SubscriptionError::NoSupportedServers);
+    }
+    let headers = normalize_header_names(headers);
+    let metadata = merge_metadata(&headers, parsed.metadata, source.provider_name);
+    let masked_source = source
+        .masked_source_override
+        .unwrap_or_else(|| match source.source_kind {
+            SourceKind::Crypt1 => mask_crypt1(source.url),
+            _ => mask_url(source.url),
+        });
+    let id_seed = match host_of_url(source.url) {
+        Some(host) => format!("url:{host}"),
+        None => format!("url:{}", hash_id(source.url)),
+    };
+    let view = build_view(
+        ViewSource {
+            id_seed,
+            kind: source.source_kind,
+            imported_via_crypt1: source.imported_via_crypt1,
+            masked_source,
+        },
+        &metadata,
+        &servers,
+        &skipped,
+        source.updated_at.map(str::to_owned),
+    );
+    Ok(ImportResult {
+        view,
+        servers,
+        metadata,
+        source_kind: source.source_kind,
+        imported_via_crypt1: source.imported_via_crypt1,
+        source_url: Some(source.url.to_owned()),
+    })
+}
+
+/// Разбирает заранее скачанный HTTP-ответ подписки (без сети).
+///
+/// `url` — адрес, по которому был получен ответ: обычно `https://...`, либо
+/// `incy://crypt1/...` / `incy://add/...` (декодируется локально, чтобы
+/// `SubscriptionView.masked_source`/`source_kind`/имя провайдера были как при
+/// обычном импорте). Заголовки принимаются в любом регистре имён; статус
+/// проверяется так же, как в [`import_subscription`] (`404/410` →
+/// `SubscriptionGone`, `401/403` → `HwidRequired`, прочие не-2xx → `HttpStatus`).
+/// Тело — base64/plain ссылки, JSON/outbounds, WireGuard `.conf` (как в
+/// [`parse_subscription_body`]).
+pub fn parse_subscription_response(
+    url: &str,
+    status: u16,
+    headers: &BTreeMap<String, String>,
+    body: &[u8],
+    updated_at: Option<&str>,
+) -> Result<ImportResult, SubscriptionError> {
+    let trimmed = url.trim();
+    if trimmed.starts_with("incy://") {
+        return match decode_incy_link(trimmed)? {
+            IncyLink::Crypt1(decoded) => finish_url_import(
+                UrlImportSource {
+                    url: &decoded.url,
+                    source_kind: SourceKind::Crypt1,
+                    imported_via_crypt1: true,
+                    provider_name: decoded.name,
+                    masked_source_override: Some(mask_crypt1(trimmed)),
+                    updated_at,
+                },
+                status,
+                headers,
+                body,
+            ),
+            IncyLink::DirectUrl { url, .. } => finish_url_import(
+                UrlImportSource::plain(&url, updated_at),
+                status,
+                headers,
+                body,
+            ),
+        };
+    }
+    let url = validate_subscription_url(trimmed)?;
+    finish_url_import(
+        UrlImportSource::plain(&url, updated_at),
+        status,
+        headers,
+        body,
+    )
+}
+
 fn import_from_url(
     url: &str,
     source_kind: SourceKind,
@@ -496,58 +637,19 @@ fn import_from_url(
     updated_at: Option<&str>,
 ) -> Result<ImportResult, SubscriptionError> {
     let response = fetcher.fetch(url)?;
-    match response.status {
-        404 | 410 => return Err(SubscriptionError::SubscriptionGone),
-        401 | 403 => return Err(SubscriptionError::HwidRequired),
-        status if !(200..300).contains(&status) => {
-            return Err(SubscriptionError::HttpStatus { status })
-        }
-        _ => {}
-    }
-    if response.body.len() > FETCH_MAX_BYTES {
-        return Err(SubscriptionError::TooLarge {
-            limit: FETCH_MAX_BYTES,
-        });
-    }
-    let parsed = parse_subscription_body(&response.body)?;
-    let mut servers = parsed.servers;
-    let mut skipped = parsed.skipped;
-    truncate_servers(&mut servers, &mut skipped, 0);
-    if servers.is_empty() {
-        return Err(SubscriptionError::NoSupportedServers);
-    }
-    let metadata = merge_metadata(&response.headers, parsed.metadata, provider_name);
-    let masked_source = match source_kind {
-        SourceKind::Crypt1 => mask_crypt1(url),
-        _ => mask_url(url),
-    };
-    let id_seed = match host_of_url(url) {
-        Some(host) => format!("url:{host}"),
-        None => format!("url:{}", hash_id(url)),
-    };
-    let view = build_view(
-        ViewSource {
-            id_seed,
-            kind: source_kind,
-            imported_via_crypt1,
-            masked_source,
-        },
-        &metadata,
-        &servers,
-        &skipped,
-        updated_at.map(str::to_owned),
-    );
-    Ok(ImportResult {
-        view,
-        servers,
-        metadata,
+    let source = UrlImportSource {
+        url,
         source_kind,
         imported_via_crypt1,
-        source_url: Some(url.to_owned()),
-    })
+        provider_name,
+        masked_source_override: None,
+        updated_at,
+    };
+    finish_url_import(source, response.status, &response.headers, &response.body)
 }
 
-fn import_links(
+/// Импортирует набор share-ссылок без сети (см. [`SubscriptionInput::Links`]).
+pub fn import_links(
     links: &[String],
     updated_at: Option<&str>,
 ) -> Result<ImportResult, SubscriptionError> {
@@ -603,7 +705,8 @@ fn import_links(
     })
 }
 
-fn import_singbox_json(
+/// Импортирует outbound-ы JSON sing-box без сети (см. [`SubscriptionInput::SingBoxJson`]).
+pub fn import_singbox_json(
     text: &str,
     updated_at: Option<&str>,
 ) -> Result<ImportResult, SubscriptionError> {

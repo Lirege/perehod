@@ -3028,6 +3028,7 @@ dependencies = [
  "perehod-common",
  "perehod-core",
  "perehod-engines",
+ "perehod-mobile-core",
  "perehod-win",
  "serde",
  "serde_json",
@@ -3053,6 +3054,17 @@ dependencies = [
  "sha2",
  "thiserror 2.0.24",
  "zip",
+]
+
+[[package]]
+name = "perehod-mobile-core"
+version = "0.3.0"
+dependencies = [
+ "perehod-common",
+ "perehod-core",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.24",
 ]
 
 [[package]]
