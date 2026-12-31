@@ -18,7 +18,9 @@ use perehod_common::{
     HelloParams, HelloResult, MeasurementKind, MeasurementRunSummary, MetricsCompareParams,
     MetricsErrorEvent, MetricsGetStateResult, MetricsHistoryParams, MetricsHistoryResult,
     MetricsProgressEvent, MetricsResultEvent, MetricsRunParams, MetricsRunResult, MetricsSuite,
-    Mode, OkResult, PauseParams, PickCancelParams, PickCancelResult, PickProgress,
+    Mode, OkResult, OptimizeApplyParams, OptimizeApplyResult, OptimizeOutcome, OptimizePlanParams,
+    OptimizePlanResult, OptimizeRecord, OptimizeRecordParams, OptimizeRecordResult, OptimizeState,
+    OptimizeStatusResult, PauseParams, PickCancelParams, PickCancelResult, PickProgress,
     PickProgressState, PickStrategyParams, PickStrategyResult, PingSeries, ProbeResult,
     ProbeServiceParams, ProbeServiceResult, ServiceRoute, ServiceRuntime, ServiceStateView,
     SetModeParams, SetServiceParams, SetServiceResult, StateResult, StopDaemonParams,
@@ -60,6 +62,12 @@ perehod-ctl — управление службой Perehod (perehod-daemon)
                                 запустить замер (metrics.run), дождаться результата и напечатать итог
   optimize measure --quick|--full
                                 быстрый/полный замер (алиас measure quick|full)
+  optimize plan [--run <id>]    предложения оптимизации по последнему/указанному замеру
+  optimize apply <proposal-id> --yes
+                                применить предложение (без --yes — код 2)
+  optimize keep <record-id>     оставить применённое изменение
+  optimize rollback <record-id> вернуть настройки как было
+  optimize status               последняя/ожидающая запись оптимизации
   ping <host> [--port <p>] [--count <n>]
                                 пинг цели (host, host:port или http(s)://…), первая серия PingSeries
   dns bench                     DNS-бенчмарк (системный резолвер и DoH-провайдеры)
@@ -72,6 +80,10 @@ perehod-ctl — управление службой Perehod (perehod-daemon)
   proxy remove [id]             удалить подписку
   updates <check|apply>         проверка/установка обновлений
   stop                          остановить демон (в консольном режиме; служба — sc stop)
+
+Коды выхода: 0 — успех; 1 — ошибка выполнения; 2 — неверные аргументы/BadRequest;
+3 — конфликт (идёт задача) или нет связи со службой; 4 — откат не удался
+(RollbackFailed) или ошибка протокола.
 ";
 
 /// Ошибка CLI/транспорта.
@@ -99,6 +111,9 @@ pub enum CtlError {
         /// Уточняющий код (если есть).
         detail_code: Option<String>,
     },
+    /// Операция выполнена, но итог записи — `RollbackFailed` (код выхода 4).
+    #[error("{0}")]
+    Unconfirmed(String),
 }
 
 impl CtlError {
@@ -109,7 +124,12 @@ impl CtlError {
             Self::Connect(_) => 3,
             Self::Io(_) => 3,
             Self::Protocol(_) => 4,
-            Self::Daemon { .. } => 1,
+            Self::Daemon { code, .. } => match code.as_str() {
+                "conflict" => 3,
+                "bad_request" => 2,
+                _ => 1,
+            },
+            Self::Unconfirmed(_) => 4,
         }
     }
 
@@ -207,6 +227,28 @@ pub enum Command {
         /// Набор замера.
         suite: MetricsSuite,
     },
+    /// `optimize plan [--run <id>]`.
+    OptimizePlan {
+        /// Идентификатор замера (`None` — последний).
+        run_id: Option<String>,
+    },
+    /// `optimize apply <proposal-id> --yes`.
+    OptimizeApply {
+        /// Идентификатор предложения из текущего плана.
+        proposal_id: String,
+    },
+    /// `optimize keep <record-id>`.
+    OptimizeKeep {
+        /// Идентификатор записи оптимизации.
+        record_id: String,
+    },
+    /// `optimize rollback <record-id>`.
+    OptimizeRollback {
+        /// Идентификатор записи оптимизации.
+        record_id: String,
+    },
+    /// `optimize status`.
+    OptimizeStatus,
     /// `ping <host> [--port <p>] [--count <n>]`.
     Ping {
         /// Хост/IP/URL цели (или `host:port`).
@@ -328,6 +370,8 @@ where
     let mut ping_count: Option<u32> = None;
     let mut optimize_quick = false;
     let mut optimize_full = false;
+    let mut optimize_yes = false;
+    let mut optimize_run: Option<String> = None;
 
     while let Some(arg) = iter.next() {
         let (flag, inline) = match arg.split_once('=') {
@@ -477,6 +521,23 @@ where
                     return Err(CtlError::Cli("--full не принимает значения".to_owned()));
                 }
                 optimize_full = true;
+            }
+            "--yes" => {
+                if inline.is_some() {
+                    return Err(CtlError::Cli("--yes не принимает значения".to_owned()));
+                }
+                optimize_yes = true;
+            }
+            "--run" => {
+                let value = match inline {
+                    Some(value) => value,
+                    None => require_value(&mut iter, "--run")?,
+                };
+                let trimmed = value.trim();
+                if trimmed.is_empty() {
+                    return Err(CtlError::Cli("--run: укажите id замера".to_owned()));
+                }
+                optimize_run = Some(trimmed.to_owned());
             }
             "--version" | "-V" => {
                 options.command = Command::Version;
@@ -642,30 +703,102 @@ where
         "optimize" => {
             let Some(sub) = rest.first() else {
                 return Err(CtlError::Cli(
-                    "использование: optimize measure --quick|--full".to_owned(),
+                    "использование: optimize <measure|plan|apply|keep|rollback|status>".to_owned(),
                 ));
             };
-            if sub != "measure" {
-                return Err(CtlError::Cli(format!(
-                    "optimize: неизвестная подкоманда «{sub}» (measure)"
-                )));
+            let sub_args = &rest[1..];
+            match sub.as_str() {
+                "measure" => {
+                    ensure_max_args(sub_args, 0, "optimize measure")?;
+                    let suite = match (optimize_quick, optimize_full) {
+                        (true, true) => {
+                            return Err(CtlError::Cli(
+                                "optimize measure: укажите что-то одно — --quick или --full"
+                                    .to_owned(),
+                            ));
+                        }
+                        (true, false) => MetricsSuite::Quick,
+                        (false, true) => MetricsSuite::Full,
+                        (false, false) => {
+                            return Err(CtlError::Cli(
+                                "optimize measure: укажите --quick или --full".to_owned(),
+                            ));
+                        }
+                    };
+                    Command::Measure { suite }
+                }
+                "plan" => {
+                    ensure_no_args(sub_args, "optimize plan")?;
+                    Command::OptimizePlan {
+                        run_id: optimize_run.clone(),
+                    }
+                }
+                "apply" => {
+                    ensure_max_args(sub_args, 1, "optimize apply")?;
+                    let Some(id) = sub_args.first() else {
+                        return Err(CtlError::Cli(
+                            "использование: optimize apply <proposal-id> --yes".to_owned(),
+                        ));
+                    };
+                    let id = id.trim();
+                    if id.is_empty()
+                        || id.len() > 128
+                        || id.chars().any(|ch| ch.is_whitespace() || ch.is_control())
+                    {
+                        return Err(CtlError::Cli(
+                            "optimize apply: некорректный proposal-id".to_owned(),
+                        ));
+                    }
+                    if !optimize_yes {
+                        return Err(CtlError::Cli(
+                            "optimize apply: подтвердите применение флагом --yes".to_owned(),
+                        ));
+                    }
+                    Command::OptimizeApply {
+                        proposal_id: id.to_owned(),
+                    }
+                }
+                "keep" | "rollback" => {
+                    let label = if sub == "keep" {
+                        "optimize keep"
+                    } else {
+                        "optimize rollback"
+                    };
+                    ensure_max_args(sub_args, 1, label)?;
+                    let Some(id) = sub_args.first() else {
+                        return Err(CtlError::Cli(format!(
+                            "использование: {label} <record-id>"
+                        )));
+                    };
+                    let id = id.trim();
+                    if id.is_empty()
+                        || id.len() > 128
+                        || id.chars().any(|ch| ch.is_whitespace() || ch.is_control())
+                    {
+                        return Err(CtlError::Cli(format!(
+                            "{label}: некорректный record-id"
+                        )));
+                    }
+                    if sub == "keep" {
+                        Command::OptimizeKeep {
+                            record_id: id.to_owned(),
+                        }
+                    } else {
+                        Command::OptimizeRollback {
+                            record_id: id.to_owned(),
+                        }
+                    }
+                }
+                "status" => {
+                    ensure_no_args(sub_args, "optimize status")?;
+                    Command::OptimizeStatus
+                }
+                other => {
+                    return Err(CtlError::Cli(format!(
+                        "optimize: неизвестная подкоманда «{other}» (measure, plan, apply, keep, rollback, status)"
+                    )))
+                }
             }
-            ensure_max_args(&rest[1..], 0, "optimize measure")?;
-            let suite = match (optimize_quick, optimize_full) {
-                (true, true) => {
-                    return Err(CtlError::Cli(
-                        "optimize measure: укажите что-то одно — --quick или --full".to_owned(),
-                    ));
-                }
-                (true, false) => MetricsSuite::Quick,
-                (false, true) => MetricsSuite::Full,
-                (false, false) => {
-                    return Err(CtlError::Cli(
-                        "optimize measure: укажите --quick или --full".to_owned(),
-                    ));
-                }
-            };
-            Command::Measure { suite }
         }
         "ping" => {
             let Some(host) = rest.first() else {
@@ -839,9 +972,21 @@ where
             "опции --port и --count допустимы только для команды ping".to_owned(),
         ));
     }
-    if (optimize_quick || optimize_full) && head != "optimize" {
+    if (optimize_quick || optimize_full)
+        && (head != "optimize" || !matches!(command, Command::Measure { .. }))
+    {
         return Err(CtlError::Cli(
             "опции --quick и --full допустимы только для optimize measure".to_owned(),
+        ));
+    }
+    if optimize_yes && !matches!(command, Command::OptimizeApply { .. }) {
+        return Err(CtlError::Cli(
+            "опция --yes допустима только для optimize apply".to_owned(),
+        ));
+    }
+    if optimize_run.is_some() && !matches!(command, Command::OptimizePlan { .. }) {
+        return Err(CtlError::Cli(
+            "опция --run допустима только для optimize plan".to_owned(),
         ));
     }
     options.command = command;
@@ -1898,6 +2043,141 @@ fn print_metrics_compare(result: &CompareResult, out: &mut dyn Write) -> std::io
     Ok(())
 }
 
+fn optimize_state_ru(state: OptimizeState) -> &'static str {
+    match state {
+        OptimizeState::Applying => "применяется",
+        OptimizeState::PendingKeep => "ждёт подтверждения",
+        OptimizeState::Kept => "оставлено",
+        OptimizeState::RolledBack => "откачено",
+        OptimizeState::RollbackFailed => "откат не удался",
+    }
+}
+
+fn optimize_outcome_ru(outcome: OptimizeOutcome) -> &'static str {
+    match outcome {
+        OptimizeOutcome::Kept => "оставлено",
+        OptimizeOutcome::RolledBackNoEffect => "эффект не подтверждён — откачено",
+        OptimizeOutcome::RolledBackError => "ошибка применения — откачено",
+        OptimizeOutcome::RollbackFailed => "откат не удался",
+        OptimizeOutcome::RolledBackTimeout => "таймаут — откачено",
+        OptimizeOutcome::RolledBackByUser => "возвращено вручную",
+    }
+}
+
+fn print_optimize_plan(result: &OptimizePlanResult, out: &mut dyn Write) -> std::io::Result<()> {
+    if result.proposals.is_empty() {
+        writeln!(out, "Рекомендаций нет — всё в порядке.")?;
+        return Ok(());
+    }
+    writeln!(out, "Предложения оптимизации ({}):", result.proposals.len())?;
+    for proposal in &result.proposals {
+        writeln!(
+            out,
+            "  {} — {} [{}] (риск: {}, обратимо: {})",
+            proposal.id,
+            proposal.title,
+            proposal.kind,
+            proposal.risk.title_ru(),
+            if proposal.reversible {
+                "да"
+            } else {
+                "нет"
+            }
+        )?;
+        writeln!(out, "    Причина: {}", proposal.reason)?;
+        writeln!(out, "    Ожидаемый эффект: {}", proposal.expected_effect)?;
+    }
+    Ok(())
+}
+
+fn print_optimize_record(record: &OptimizeRecord, out: &mut dyn Write) -> std::io::Result<()> {
+    writeln!(
+        out,
+        "Запись {}: {} [{}]",
+        record.id, record.proposal.title, record.proposal.kind
+    )?;
+    writeln!(
+        out,
+        "  Состояние: {} ({})",
+        optimize_state_ru(record.state),
+        record.state
+    )?;
+    if let Some(outcome) = record.outcome {
+        writeln!(
+            out,
+            "  Исход: {} ({})",
+            optimize_outcome_ru(outcome),
+            outcome
+        )?;
+    }
+    if let Some(rollback_at) = &record.rollback_at {
+        writeln!(out, "  Оставить до: {rollback_at}")?;
+    }
+    if let Some(confirmed) = record.effect_confirmed {
+        writeln!(
+            out,
+            "  Эффект подтверждён: {}",
+            if confirmed { "да" } else { "нет" }
+        )?;
+    }
+    if let Some(summary) = &record.effect_summary {
+        writeln!(out, "  Оценка эффекта: {summary}")?;
+    }
+    if let Some(after_run) = &record.after_run_id {
+        writeln!(out, "  Проверочный замер: {after_run}")?;
+    }
+    if let Some(finished_at) = &record.finished_at {
+        writeln!(out, "  Завершено: {finished_at}")?;
+    }
+    if let Some(error) = &record.error {
+        writeln!(out, "  Ошибка: {error}")?;
+    }
+    Ok(())
+}
+
+fn print_optimize_status(
+    status: &OptimizeStatusResult,
+    out: &mut dyn Write,
+) -> std::io::Result<()> {
+    match (&status.record, &status.pending) {
+        (None, None) => {
+            writeln!(out, "Записей оптимизации нет")?;
+        }
+        (Some(record), pending) => {
+            print_optimize_record(record, out)?;
+            if let Some(pending) = pending {
+                if pending.id != record.id {
+                    writeln!(out, "Ожидающая запись:")?;
+                    print_optimize_record(pending, out)?;
+                }
+            }
+        }
+        (None, Some(pending)) => {
+            writeln!(out, "Ожидающая запись:")?;
+            print_optimize_record(pending, out)?;
+        }
+    }
+    Ok(())
+}
+
+/// Итог записи `RollbackFailed` → код выхода 4 (остальные исходы — 0, детали в JSON/выводе).
+fn check_optimize_record_outcome(record: &OptimizeRecord) -> Result<(), CtlError> {
+    if record.state == OptimizeState::RollbackFailed
+        || record.outcome == Some(OptimizeOutcome::RollbackFailed)
+    {
+        return Err(CtlError::Unconfirmed(format!(
+            "оптимизация {}: откат не удался{}",
+            record.id,
+            record
+                .error
+                .as_deref()
+                .map(|error| format!(" ({error})"))
+                .unwrap_or_default()
+        )));
+    }
+    Ok(())
+}
+
 fn command_timeout(options: &Options) -> Duration {
     if let Some(timeout) = options.timeout {
         return timeout;
@@ -2012,6 +2292,32 @@ pub fn run_with<C: CtlTransport>(
                 b: b.clone(),
             }),
         ),
+        Command::OptimizePlan { run_id } => (
+            methods::OPTIMIZE_PLAN,
+            json!(OptimizePlanParams {
+                run_id: run_id.clone(),
+            }),
+        ),
+        Command::OptimizeApply { proposal_id } => (
+            methods::OPTIMIZE_APPLY,
+            json!(OptimizeApplyParams {
+                proposal_id: proposal_id.clone(),
+                confirm: true,
+            }),
+        ),
+        Command::OptimizeKeep { record_id } => (
+            methods::OPTIMIZE_KEEP,
+            json!(OptimizeRecordParams {
+                record_id: record_id.clone(),
+            }),
+        ),
+        Command::OptimizeRollback { record_id } => (
+            methods::OPTIMIZE_ROLLBACK,
+            json!(OptimizeRecordParams {
+                record_id: record_id.clone(),
+            }),
+        ),
+        Command::OptimizeStatus => (methods::OPTIMIZE_STATUS, json!(EmptyParams {})),
         Command::Pause(minutes) => (methods::PAUSE, json!(PauseParams { minutes: *minutes })),
         Command::Diag => (methods::GET_DIAGNOSTICS, json!(EmptyParams {})),
         Command::Report => (methods::EXPORT_REPORT, json!(EmptyParams {})),
@@ -2060,6 +2366,17 @@ pub fn run_with<C: CtlTransport>(
                 .unwrap_or_else(|_| "{\"ok\":true}".to_owned())
         )
         .ok();
+        match &options.command {
+            Command::OptimizeApply { .. } => {
+                let applied: OptimizeApplyResult = from_value(result, "optimize.apply")?;
+                check_optimize_record_outcome(&applied.record)?;
+            }
+            Command::OptimizeKeep { .. } | Command::OptimizeRollback { .. } => {
+                let updated: OptimizeRecordResult = from_value(result, "optimize.keep/rollback")?;
+                check_optimize_record_outcome(&updated.record)?;
+            }
+            _ => {}
+        }
         return Ok(());
     }
     match &options.command {
@@ -2126,6 +2443,27 @@ pub fn run_with<C: CtlTransport>(
         Command::MetricsCompare { .. } => {
             let comparison: CompareResult = from_value(result, "metrics.compare")?;
             print_metrics_compare(&comparison, out).ok();
+        }
+        Command::OptimizePlan { .. } => {
+            let plan: OptimizePlanResult = from_value(result, "optimize.plan")?;
+            print_optimize_plan(&plan, out).ok();
+        }
+        Command::OptimizeApply { .. } => {
+            let applied: OptimizeApplyResult = from_value(result, "optimize.apply")?;
+            print_optimize_record(&applied.record, out).ok();
+            if let Some(rollback_at) = &applied.rollback_at {
+                writeln!(out, "Оставить до: {rollback_at}").ok();
+            }
+            check_optimize_record_outcome(&applied.record)?;
+        }
+        Command::OptimizeKeep { .. } | Command::OptimizeRollback { .. } => {
+            let updated: OptimizeRecordResult = from_value(result, "optimize.keep/rollback")?;
+            print_optimize_record(&updated.record, out).ok();
+            check_optimize_record_outcome(&updated.record)?;
+        }
+        Command::OptimizeStatus => {
+            let status: OptimizeStatusResult = from_value(result, "optimize.status")?;
+            print_optimize_status(&status, out).ok();
         }
         Command::Diag => {
             let diag: DiagnosticsResult = from_value(result, "get_diagnostics")?;
@@ -2232,7 +2570,11 @@ where
         Ok(()) => 0,
         Err(error) => {
             if options.json {
-                let _ = writeln!(out, "{}", error.to_json());
+                // Для Unconfirmed JSON-результат уже напечатан в run_with;
+                // повторно ошибку не выводим, только код выхода 4.
+                if !matches!(error, CtlError::Unconfirmed(_)) {
+                    let _ = writeln!(out, "{}", error.to_json());
+                }
             } else {
                 let _ = writeln!(err, "perehod-ctl: {error}");
             }
@@ -2436,6 +2778,7 @@ mod tests {
             quic_policy: Default::default(),
             pick: None,
             metrics_job: None,
+            optimization: None,
         }
     }
 
@@ -3435,5 +3778,301 @@ mod tests {
             }
             other => panic!("ожидалась ошибка службы, получено {other}"),
         }
+    }
+
+    fn sample_optimize_proposal() -> perehod_common::OptimizeProposal {
+        perehod_common::OptimizeProposal {
+            id: "prop-run-1-1".into(),
+            kind: perehod_common::OptimizeProposalKind::QuicPolicy,
+            title: "Переключить QUIC на TCP".into(),
+            reason: "YouTube p50 620 мс при QUIC fake".into(),
+            expected_effect: "YouTube через TCP быстрее".into(),
+            risk: perehod_common::RiskLevel::Low,
+            reversible: true,
+            requires_confirm: false,
+            before: json!({"quic_policy": "fake"}),
+            action: perehod_common::OptimizeAction::SetQuicPolicy {
+                policy: perehod_common::QuicPolicy::BlockUdp443,
+            },
+        }
+    }
+
+    fn sample_optimize_record(
+        id: &str,
+        state: OptimizeState,
+        outcome: Option<OptimizeOutcome>,
+    ) -> OptimizeRecord {
+        OptimizeRecord {
+            id: id.into(),
+            proposal: sample_optimize_proposal(),
+            before_run_id: "run-1".into(),
+            after_run_id: Some("run-2".into()),
+            state,
+            outcome,
+            applied_at: "2026-12-31T10:00:00Z".into(),
+            rollback_at: Some("2026-12-31T10:01:00Z".into()),
+            finished_at: Some("2026-12-31T10:00:30Z".into()),
+            error: None,
+            effect_confirmed: Some(true),
+            effect_summary: Some("YouTube p50 620.0 → 300.0 мс".into()),
+        }
+    }
+
+    #[test]
+    fn parse_optimize_commands_flags_and_usage() {
+        assert_eq!(
+            parse(&["optimize", "plan"]).unwrap().command,
+            Command::OptimizePlan { run_id: None }
+        );
+        assert_eq!(
+            parse(&["optimize", "plan", "--run", "run-1"])
+                .unwrap()
+                .command,
+            Command::OptimizePlan {
+                run_id: Some("run-1".into())
+            }
+        );
+        assert_eq!(
+            parse(&["optimize", "plan", "--run=run-2"]).unwrap().command,
+            Command::OptimizePlan {
+                run_id: Some("run-2".into())
+            }
+        );
+        assert_eq!(
+            parse(&["optimize", "apply", "prop-run-1-1", "--yes"])
+                .unwrap()
+                .command,
+            Command::OptimizeApply {
+                proposal_id: "prop-run-1-1".into()
+            }
+        );
+        assert_eq!(
+            parse(&["optimize", "keep", "opt-1-1"]).unwrap().command,
+            Command::OptimizeKeep {
+                record_id: "opt-1-1".into()
+            }
+        );
+        assert_eq!(
+            parse(&["optimize", "rollback", "opt-1-1"]).unwrap().command,
+            Command::OptimizeRollback {
+                record_id: "opt-1-1".into()
+            }
+        );
+        assert_eq!(
+            parse(&["optimize", "status"]).unwrap().command,
+            Command::OptimizeStatus
+        );
+
+        // Без --yes apply — ошибка аргументов (код 2) с подсказкой.
+        let error = parse(&["optimize", "apply", "prop-1"]).unwrap_err();
+        assert_eq!(error.exit_code(), 2);
+        assert!(error.to_string().contains("--yes"), "{error}");
+        assert!(parse(&["optimize", "apply", "prop-1", "--yes", "extra"]).is_err());
+        assert!(parse(&["optimize", "apply", "--yes"]).is_err());
+        assert!(parse(&["optimize", "plan", "extra"]).is_err());
+        assert!(parse(&["optimize", "plan", "--yes"]).is_err());
+        assert!(parse(&["optimize", "plan", "--quick"]).is_err());
+        assert!(parse(&["optimize", "apply", "prop-1", "--yes", "--run", "r"]).is_err());
+        assert!(parse(&["optimize", "keep"]).is_err());
+        assert!(parse(&["optimize", "rollback"]).is_err());
+        assert!(parse(&["optimize", "status", "--yes"]).is_err());
+        assert!(parse(&["optimize", "status", "--run", "r"]).is_err());
+        assert!(parse(&["optimize", "unknown"]).is_err());
+        assert!(parse(&["--yes", "status"]).is_err());
+        assert!(parse(&["--run", "r", "status"]).is_err());
+        assert!(parse(&["optimize", "measure", "--quick"]).is_ok());
+        assert!(parse(&["optimize", "measure", "--full"]).is_ok());
+
+        for needle in [
+            "optimize plan [--run <id>]",
+            "optimize apply <proposal-id> --yes",
+            "optimize keep <record-id>",
+            "optimize rollback <record-id>",
+            "optimize status",
+            "Коды выхода",
+        ] {
+            assert!(USAGE.contains(needle), "нет «{needle}» в USAGE");
+        }
+    }
+
+    #[test]
+    fn run_optimize_plan_apply_status_human_and_json() {
+        // plan (human)
+        let result = OptimizePlanResult {
+            proposals: vec![sample_optimize_proposal()],
+        };
+        let mut transport = MockTransport {
+            responses: vec![Ok(serde_json::to_value(&result).unwrap())],
+            calls: vec![],
+        };
+        let options = parse(&["optimize", "plan"]).unwrap();
+        let mut out = Vec::new();
+        run_with(&mut transport, &options, &mut out).unwrap();
+        let text = String::from_utf8(out).unwrap();
+        assert!(text.contains("prop-run-1-1"), "{text}");
+        assert!(text.contains("Переключить QUIC на TCP"), "{text}");
+        assert!(text.contains("quic_policy"), "{text}");
+        assert!(text.contains("Низкий"), "{text}");
+        assert!(text.contains("Причина: YouTube p50 620"), "{text}");
+        assert!(
+            text.contains("Ожидаемый эффект: YouTube через TCP"),
+            "{text}"
+        );
+        assert_eq!(transport.calls[0].0, methods::OPTIMIZE_PLAN);
+        assert_eq!(transport.calls[0].1, json!({}));
+
+        // plan --run --json
+        let mut transport = MockTransport {
+            responses: vec![Ok(serde_json::to_value(&result).unwrap())],
+            calls: vec![],
+        };
+        let options = parse(&["--json", "optimize", "plan", "--run", "run-7"]).unwrap();
+        let mut out = Vec::new();
+        run_with(&mut transport, &options, &mut out).unwrap();
+        let parsed: Value = serde_json::from_str(&String::from_utf8(out).unwrap()).unwrap();
+        assert_eq!(parsed["ok"], true);
+        assert_eq!(parsed["result"]["proposals"][0]["id"], "prop-run-1-1");
+        assert_eq!(transport.calls[0].1, json!({"run_id": "run-7"}));
+
+        // apply --yes (human)
+        let record = sample_optimize_record("opt-1-1", OptimizeState::PendingKeep, None);
+        let apply_result = OptimizeApplyResult {
+            record: record.clone(),
+            rollback_at: record.rollback_at.clone(),
+        };
+        let mut transport = MockTransport {
+            responses: vec![Ok(serde_json::to_value(&apply_result).unwrap())],
+            calls: vec![],
+        };
+        let options = parse(&["optimize", "apply", "prop-run-1-1", "--yes"]).unwrap();
+        let mut out = Vec::new();
+        run_with(&mut transport, &options, &mut out).unwrap();
+        let text = String::from_utf8(out).unwrap();
+        assert!(text.contains("opt-1-1"), "{text}");
+        assert!(text.contains("ждёт подтверждения"), "{text}");
+        assert!(text.contains("Оставить до: 2026-12-31T10:01:00Z"), "{text}");
+        assert!(text.contains("Эффект подтверждён: да"), "{text}");
+        assert_eq!(transport.calls[0].0, methods::OPTIMIZE_APPLY);
+        assert_eq!(
+            transport.calls[0].1,
+            json!({"proposal_id": "prop-run-1-1", "confirm": true})
+        );
+
+        // keep / rollback / status: методы, params, человекочитаемый вывод.
+        let kept =
+            sample_optimize_record("opt-1-1", OptimizeState::Kept, Some(OptimizeOutcome::Kept));
+        let mut transport = MockTransport {
+            responses: vec![Ok(serde_json::to_value(OptimizeRecordResult {
+                record: kept.clone(),
+            })
+            .unwrap())],
+            calls: vec![],
+        };
+        let options = parse(&["optimize", "keep", "opt-1-1"]).unwrap();
+        let mut out = Vec::new();
+        run_with(&mut transport, &options, &mut out).unwrap();
+        let text = String::from_utf8(out).unwrap();
+        assert!(text.contains("оставлено"), "{text}");
+        assert_eq!(transport.calls[0].0, methods::OPTIMIZE_KEEP);
+        assert_eq!(transport.calls[0].1, json!({"record_id": "opt-1-1"}));
+
+        let rolled = sample_optimize_record(
+            "opt-1-1",
+            OptimizeState::RolledBack,
+            Some(OptimizeOutcome::RolledBackByUser),
+        );
+        let mut transport = MockTransport {
+            responses: vec![Ok(serde_json::to_value(OptimizeRecordResult {
+                record: rolled,
+            })
+            .unwrap())],
+            calls: vec![],
+        };
+        let options = parse(&["optimize", "rollback", "opt-1-1"]).unwrap();
+        let mut out = Vec::new();
+        run_with(&mut transport, &options, &mut out).unwrap();
+        let text = String::from_utf8(out).unwrap();
+        assert!(text.contains("откачено"), "{text}");
+        assert!(text.contains("возвращено вручную"), "{text}");
+        assert_eq!(transport.calls[0].0, methods::OPTIMIZE_ROLLBACK);
+        assert_eq!(transport.calls[0].1, json!({"record_id": "opt-1-1"}));
+
+        let mut transport = MockTransport {
+            responses: vec![Ok(serde_json::to_value(OptimizeStatusResult {
+                record: Some(kept),
+                pending: None,
+            })
+            .unwrap())],
+            calls: vec![],
+        };
+        let options = parse(&["optimize", "status"]).unwrap();
+        let mut out = Vec::new();
+        run_with(&mut transport, &options, &mut out).unwrap();
+        let text = String::from_utf8(out).unwrap();
+        assert!(text.contains("opt-1-1"), "{text}");
+        assert_eq!(transport.calls[0].0, methods::OPTIMIZE_STATUS);
+        assert_eq!(transport.calls[0].1, json!({}));
+    }
+
+    #[test]
+    fn optimize_exit_codes_for_conflict_bad_request_and_rollback_failed() {
+        // Conflict → 3, BadRequest → 2, остальные ошибки Daemon → 1.
+        let conflict = CtlError::Daemon {
+            code: "conflict".into(),
+            message: "идёт проверка".into(),
+            detail_code: None,
+        };
+        assert_eq!(conflict.exit_code(), 3);
+        let bad = CtlError::Daemon {
+            code: "bad_request".into(),
+            message: "требуется подтверждение".into(),
+            detail_code: None,
+        };
+        assert_eq!(bad.exit_code(), 2);
+        let other = CtlError::Daemon {
+            code: "not_found".into(),
+            message: "нет".into(),
+            detail_code: None,
+        };
+        assert_eq!(other.exit_code(), 1);
+
+        // RollbackFailed в результате apply/keep/rollback → Err(Unconfirmed) с кодом 4.
+        let mut failed = sample_optimize_record(
+            "opt-1-1",
+            OptimizeState::RollbackFailed,
+            Some(OptimizeOutcome::RollbackFailed),
+        );
+        failed.error = Some("сбой отката".into());
+        let apply_result = OptimizeApplyResult {
+            record: failed.clone(),
+            rollback_at: None,
+        };
+        let mut transport = MockTransport {
+            responses: vec![Ok(serde_json::to_value(&apply_result).unwrap())],
+            calls: vec![],
+        };
+        let options = parse(&["optimize", "apply", "prop-run-1-1", "--yes"]).unwrap();
+        let mut out = Vec::new();
+        let error = run_with(&mut transport, &options, &mut out).unwrap_err();
+        assert_eq!(error.exit_code(), 4);
+        assert!(error.to_string().contains("откат не удался"), "{error}");
+        let text = String::from_utf8(out).unwrap();
+        assert!(text.contains("откат не удался"), "{text}");
+
+        // --json при RollbackFailed: JSON результата напечатан, код 4.
+        let mut transport = MockTransport {
+            responses: vec![Ok(serde_json::to_value(OptimizeRecordResult {
+                record: failed,
+            })
+            .unwrap())],
+            calls: vec![],
+        };
+        let options = parse(&["--json", "optimize", "rollback", "opt-1-1"]).unwrap();
+        let mut out = Vec::new();
+        let error = run_with(&mut transport, &options, &mut out).unwrap_err();
+        assert_eq!(error.exit_code(), 4);
+        let parsed: Value = serde_json::from_str(&String::from_utf8(out).unwrap()).unwrap();
+        assert_eq!(parsed["ok"], true);
+        assert_eq!(parsed["result"]["record"]["state"], "rollback_failed");
     }
 }

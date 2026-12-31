@@ -81,6 +81,12 @@ pub const METRICS_RUNS_FILE: &str = "runs.jsonl";
 pub const METRICS_LATEST_FILE: &str = "latest.json";
 /// Имя подкаталога эталонов «до» для A/B (`baselines`).
 pub const METRICS_BASELINES_DIR_NAME: &str = "baselines";
+/// Имя каталога оптимизаций (`optimization`).
+pub const OPTIMIZATION_DIR_NAME: &str = "optimization";
+/// Имя файла истории оптимизаций (`history.jsonl`).
+pub const OPTIMIZATION_HISTORY_FILE: &str = "history.jsonl";
+/// Имя файла незавершённой оптимизации (`pending.json`).
+pub const OPTIMIZATION_PENDING_FILE: &str = "pending.json";
 /// Имя каталога seed-файлов.
 pub const SEED_DIR_NAME: &str = "seed";
 /// Имя каталога seed-профилей внутри `seed`.
@@ -233,6 +239,21 @@ impl DaemonPaths {
         self.metrics_dir().join(METRICS_BASELINES_DIR_NAME)
     }
 
+    /// Каталог оптимизаций (`optimization`).
+    pub fn optimization_dir(&self) -> PathBuf {
+        self.program_data.join(OPTIMIZATION_DIR_NAME)
+    }
+
+    /// Путь к истории оптимизаций (`optimization\history.jsonl`).
+    pub fn optimization_history_file(&self) -> PathBuf {
+        self.optimization_dir().join(OPTIMIZATION_HISTORY_FILE)
+    }
+
+    /// Путь к незавершённой оптимизации (`optimization\pending.json`).
+    pub fn optimization_pending_file(&self) -> PathBuf {
+        self.optimization_dir().join(OPTIMIZATION_PENDING_FILE)
+    }
+
     /// Каталог seed-файлов (`seed`).
     pub fn seed_dir(&self) -> PathBuf {
         self.program_data.join(SEED_DIR_NAME)
@@ -339,6 +360,18 @@ mod tests {
         assert_eq!(
             paths.metrics_baselines_dir(),
             Path::new(r"C:\PD\Perehod\metrics\baselines")
+        );
+        assert_eq!(
+            paths.optimization_dir(),
+            Path::new(r"C:\PD\Perehod\optimization")
+        );
+        assert_eq!(
+            paths.optimization_history_file(),
+            Path::new(r"C:\PD\Perehod\optimization\history.jsonl")
+        );
+        assert_eq!(
+            paths.optimization_pending_file(),
+            Path::new(r"C:\PD\Perehod\optimization\pending.json")
         );
         assert_eq!(paths.seed_dir(), Path::new(r"C:\PD\Perehod\seed"));
         assert_eq!(

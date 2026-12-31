@@ -80,6 +80,7 @@ use crate::metrics_store::MetricsStore;
 use crate::network_profiles::{
     NetworkProfilesStore, NetworkSource, NetworkWatch, SystemNetworkSource, WatchOutcome,
 };
+use crate::optimize_runtime::{OptimizeRuntime, OptimizeSystemBackend, SystemOptimizeBackend};
 use crate::proxy_runtime::{ProxyAdmin, ProxyAdminError, RuntimeProxy};
 use crate::reapply_queue::{ReapplyKind, ReapplyQueue, ReapplyRequest};
 use crate::report::{engine_report_entries, write_report, ReportData, REPORT_LOG_TAIL_BYTES};
@@ -210,7 +211,7 @@ impl Default for ShutdownSignal {
     }
 }
 
-fn lock_unpoisoned<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+pub(crate) fn lock_unpoisoned<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -598,6 +599,8 @@ pub struct DaemonInit {
     pub client_identity_provider: Option<ClientIdentityProvider>,
     /// Бэкенд замеров метрик `metrics.run` (`None` — системный [`SystemMetricsBackend`]).
     pub metrics_backend: Option<Arc<dyn MetricsBackend>>,
+    /// Системный бэкенд действий оптимизатора (`None` — [`SystemOptimizeBackend`]).
+    pub optimize_actions: Option<Arc<dyn OptimizeSystemBackend>>,
 }
 
 impl fmt::Debug for DaemonInit {
@@ -618,6 +621,7 @@ impl fmt::Debug for DaemonInit {
                 &self.client_identity_provider.is_some(),
             )
             .field("metrics_backend", &self.metrics_backend.is_some())
+            .field("optimize_actions", &self.optimize_actions.is_some())
             .finish_non_exhaustive()
     }
 }
@@ -642,6 +646,7 @@ impl DaemonInit {
             preflight_provider: None,
             client_identity_provider: None,
             metrics_backend: None,
+            optimize_actions: None,
         }
     }
 
@@ -732,8 +737,8 @@ where
     P: ProbeExecutor + Send + 'static,
     X: ProxyStub + Send + 'static,
 {
-    core: Mutex<DaemonCore<D, P, X>>,
-    bus: EventBus,
+    pub(crate) core: Mutex<DaemonCore<D, P, X>>,
+    pub(crate) bus: EventBus,
     paths: DaemonPaths,
     pipe_name: String,
     is_service: bool,
@@ -754,11 +759,14 @@ where
     custom_sites: Mutex<CustomSitesStore>,
     quic_policy_handle: Arc<Mutex<QuicPolicy>>,
     diagnose_runner: Arc<dyn DiagnoseRunner>,
-    metrics_store: Mutex<MetricsStore>,
+    pub(crate) metrics_store: Mutex<MetricsStore>,
     metrics_backend: Arc<dyn MetricsBackend>,
     metrics_job: Mutex<Option<MetricsJobView>>,
-    network_profiles: Mutex<NetworkProfilesStore>,
-    network_source: Arc<dyn NetworkSource>,
+    pub(crate) optimize: Mutex<OptimizeRuntime>,
+    pub(crate) optimize_actions: Arc<dyn OptimizeSystemBackend>,
+    pub(crate) optimize_validation_in_progress: AtomicBool,
+    pub(crate) network_profiles: Mutex<NetworkProfilesStore>,
+    pub(crate) network_source: Arc<dyn NetworkSource>,
     network_watch: Mutex<NetworkWatch>,
     pending_network_pick: AtomicBool,
     /// Подтверждённая смена сети применяется/запускает автоподбор (защита очереди
@@ -800,7 +808,7 @@ enum ReapplyDrain {
 }
 
 #[derive(Clone, Debug)]
-enum PickRequest {
+pub(crate) enum PickRequest {
     All {
         targets: Vec<String>,
     },
@@ -868,6 +876,11 @@ where
         }
         let network_profiles = NetworkProfilesStore::open(&init.paths);
         let metrics_store = MetricsStore::open(&init.paths);
+        let optimize = OptimizeRuntime::open(&init.paths);
+        let optimize_actions: Arc<dyn OptimizeSystemBackend> = init
+            .optimize_actions
+            .clone()
+            .unwrap_or_else(|| Arc::new(SystemOptimizeBackend::new(init.paths.clone())));
         let mut startup_notices: Vec<String> = Vec::new();
         for notice in network_profiles.notices() {
             startup_notices.push(notice.clone());
@@ -952,6 +965,9 @@ where
                 .metrics_backend
                 .unwrap_or_else(|| Arc::new(SystemMetricsBackend::new())),
             metrics_job: Mutex::new(None),
+            optimize: Mutex::new(optimize),
+            optimize_actions,
+            optimize_validation_in_progress: AtomicBool::new(false),
             network_profiles: Mutex::new(network_profiles),
             network_source: init
                 .network_source
@@ -2113,7 +2129,7 @@ where
         }
     }
 
-    fn launch_pick_job(
+    pub(crate) fn launch_pick_job(
         self: &Arc<Self>,
         request: PickRequest,
     ) -> Result<PickStrategyResult, ErrorBody> {
@@ -2312,9 +2328,14 @@ where
         PickCancelResult { cancelled: active }
     }
 
-    /// Снимок прогресса подбора для `get_state` (не требует мьютекса ядра).
-    fn pick_progress_snapshot(&self) -> Option<PickProgress> {
+    /// Снимок прогресса подбора для `get_state`/оптимизатора (не требует мьютекса ядра).
+    pub(crate) fn pick_progress_snapshot(&self) -> Option<PickProgress> {
         lock_unpoisoned(&self.pick_progress).clone()
+    }
+
+    /// Идентификатор текущей задачи подбора (если идёт).
+    pub(crate) fn pick_job_snapshot(&self) -> Option<String> {
+        lock_unpoisoned(&self.pick_job).clone()
     }
 
     fn apply_pick_progress_update(&self, job_id: &str, update: PickProgressUpdate) {
@@ -2362,6 +2383,7 @@ where
     pub fn op_export_report(&self) -> Result<ExportReportResult, ErrorBody> {
         let now = SystemTime::now();
         let last_measurements = lock_unpoisoned(&self.metrics_store).latest();
+        let optimizations = self.optimize_history(20);
         let data = {
             let core = lock_unpoisoned(&self.core);
             let proxy_status = self
@@ -2397,6 +2419,7 @@ where
                 engines,
                 incidents: recent_incident_summaries(&self.paths.incidents_dir(), 20),
                 last_measurements,
+                optimizations,
             }
         };
         let log_tail = read_log_tail(&self.paths.daemon_log_file(), REPORT_LOG_TAIL_BYTES);
@@ -2597,7 +2620,7 @@ where
     /// Начальная инициализация после создания: метаданные подписки/Telegram,
     /// применение сетевого профиля (если передан `legacy_fingerprint` — обычный
     /// запуск службы), сброс событий в лог, сохранение state и заполнение кэша.
-    pub fn initialize_startup(&self, legacy_fingerprint: Option<&str>) {
+    pub fn initialize_startup(self: &Arc<Self>, legacy_fingerprint: Option<&str>) {
         let now = SystemTime::now();
         let mut core = lock_unpoisoned(&self.core);
         // Crash-recovery: если прошлый запуск упал с активным снапшотом,
@@ -2648,6 +2671,9 @@ where
         self.refresh_cached_state(&core);
         drop(core);
         self.run_preflight_once();
+        // Crash-recovery оптимизатора: после восстановления NetGuard откатываем
+        // незавершённую настройку из optimization/pending.json.
+        self.recover_optimize_pending(now);
     }
 
     /// Восстанавливает сеть по персистентному снапшоту прошлого запуска.
@@ -2753,6 +2779,7 @@ where
         instant: Instant,
         now: SystemTime,
     ) -> Option<NetworkChangeOutcome> {
+        self.optimize_tick(now);
         {
             let watch = lock_unpoisoned(&self.network_watch);
             if !watch.poll_due(instant) {
@@ -2851,6 +2878,9 @@ where
     /// persist; при стабильной сети запускает фоновую проверку warm standby.
     /// Смена сети обрабатывается отдельно через [`DaemonShared::network_tick`].
     pub fn tick_once(self: &Arc<Self>, now: SystemTime) {
+        // Таймер оптимизатора (авто-откат pending по rollback_at) — до захвата
+        // мьютекса ядра, т.к. откат QUIC-политики сам берёт core.
+        self.optimize_tick(now);
         let mut core = lock_unpoisoned(&self.core);
         let canary_result = core.orchestrator.canary_tick(now);
         let mut changed = !matches!(canary_result, CanaryTickResult::Skipped(_));
@@ -3031,9 +3061,11 @@ where
             }
             Err(TryLockError::WouldBlock) => {
                 if let Some(mut cached) = lock_unpoisoned(&self.cached).clone() {
-                    // Прогресс подбора/замера берём из отдельных мьютексов, даже если ядро занято.
+                    // Прогресс подбора/замера и сводку оптимизатора берём из
+                    // отдельных мьютексов, даже если ядро занято.
                     cached.state.pick = self.pick_progress_snapshot();
                     cached.state.metrics_job = self.metrics_job_snapshot();
+                    cached.state.optimization = self.optimization_snapshot();
                     return cached;
                 }
                 let core = lock_unpoisoned(&self.core);
@@ -3043,6 +3075,7 @@ where
         };
         view.state.pick = self.pick_progress_snapshot();
         view.state.metrics_job = self.metrics_job_snapshot();
+        view.state.optimization = self.optimization_snapshot();
         *lock_unpoisoned(&self.cached) = Some(view.clone());
         view
     }
@@ -3092,6 +3125,7 @@ where
         let mut view = build_cached_view(core, proxy_status, telegram_view, telegram_engine);
         view.state.pick = self.pick_progress_snapshot();
         view.state.metrics_job = self.metrics_job_snapshot();
+        view.state.optimization = self.optimization_snapshot();
         *lock_unpoisoned(&self.cached) = Some(view);
     }
 
@@ -3523,6 +3557,7 @@ where
         quic_policy: config.quic_policy,
         pick: None,
         metrics_job: None,
+        optimization: None,
     }
 }
 
@@ -3782,6 +3817,7 @@ pub fn run_daemon(
         preflight_provider: None,
         client_identity_provider: None,
         metrics_backend: None,
+        optimize_actions: None,
     };
     let shared = DaemonShared::new(
         init,

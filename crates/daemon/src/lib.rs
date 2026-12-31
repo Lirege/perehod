@@ -37,6 +37,10 @@ pub mod metrics_runtime;
 pub mod metrics_store;
 /// Сетевые профили v2 (`network-profiles.json`), watcher и источник сети.
 pub mod network_profiles;
+/// Рантайм оптимизатора M6.1 (`optimize.plan/apply/keep/rollback/status`).
+pub mod optimize_runtime;
+/// Хранилище оптимизаций M6.1 (`optimization/history.jsonl`, `pending.json`).
+pub mod optimize_store;
 pub mod proxy_runtime;
 /// Очередь отложенного пере-применения активной DPI-стратегии.
 pub mod reapply_queue;

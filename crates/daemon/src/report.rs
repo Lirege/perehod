@@ -2,8 +2,11 @@
 //!
 //! В архив попадают только безопасные данные: `state.json`, `config.json` (без
 //! секретов), `diagnostics.json` (пробы, статус движка, версии ОС/демона, список
-//! движков из seed `engines.json`) и хвост `daemon.log`. Каждый текстовый файл
-//! дополнительно проходит [`perehod_common::redact::redact_text`]. Секреты,
+//! движков из seed `engines.json`) и хвост `daemon.log`; аддитивно —
+//! `last_measurements.json` (если снимок есть) и `optimization.json`
+//! (`{"schema_version":1,"records":[...]}` — последние ≤ 20 записей истории
+//! оптимизаций, если история не пуста). Каждый текстовый файл дополнительно
+//! проходит [`perehod_common::redact::redact_text`]. Секреты,
 //! `proxy.log`/`TgWsProxy_data` и конфиги движков в отчёт не включаются.
 
 use std::fs::{self, File};
@@ -14,7 +17,7 @@ use std::time::SystemTime;
 use perehod_common::redact::redact_text;
 use perehod_common::{
     Config, DiagnosticsResult, EngineManifest, EngineStatus, InstallLayout, MeasurementSnapshot,
-    ProbeRecord, State,
+    OptimizeRecord, ProbeRecord, State,
 };
 use serde::Serialize;
 use thiserror::Error;
@@ -89,6 +92,16 @@ pub struct ReportData {
     /// Последний снимок замеров `metrics/latest.json` (если сохранён);
     /// включается в архив как `last_measurements.json` только при `Some`.
     pub last_measurements: Option<MeasurementSnapshot>,
+    /// Последние записи истории оптимизаций (`OptimizeStore::last_records(20)`);
+    /// включаются как `optimization.json` (`{"schema_version":1,"records":[...]}`)
+    /// только при непустом списке.
+    pub optimizations: Vec<OptimizeRecord>,
+}
+
+#[derive(Serialize)]
+struct OptimizationReport<'a> {
+    schema_version: u32,
+    records: &'a [OptimizeRecord],
 }
 
 #[derive(Serialize)]
@@ -200,6 +213,15 @@ pub fn write_report(
         if snapshot_json.len() <= perehod_common::MAX_LATEST_SNAPSHOT_BYTES {
             entries.push(("last_measurements.json", format!("{snapshot_json}\n")));
         }
+    }
+    if !data.optimizations.is_empty() {
+        let report = OptimizationReport {
+            schema_version: 1,
+            records: &data.optimizations,
+        };
+        let report_json = serde_json::to_string_pretty(&report)
+            .map_err(|error| ReportError::Json(error.to_string()))?;
+        entries.push(("optimization.json", format!("{report_json}\n")));
     }
 
     let result = (|| -> Result<(), ReportError> {
@@ -313,6 +335,7 @@ mod tests {
             }],
             incidents: Vec::new(),
             last_measurements: None,
+            optimizations: Vec::new(),
         }
     }
 
@@ -441,6 +464,59 @@ mod tests {
         let path = write_report(&dir.path, &data, "", now).expect("report without");
         let names: Vec<String> = read_zip(&path).into_iter().map(|(name, _)| name).collect();
         assert!(!names.iter().any(|name| name == "last_measurements.json"));
+    }
+
+    #[test]
+    fn report_includes_optimization_history_without_secrets() {
+        use perehod_common::{
+            OptimizeAction, OptimizeOutcome, OptimizeProposal, OptimizeProposalKind, OptimizeState,
+            QuicPolicy, RiskLevel,
+        };
+        let dir = TempDir::new("optimization");
+        let now = SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_798_365_600);
+        let mut data = sample_data();
+        data.optimizations = vec![OptimizeRecord {
+            id: "opt-1-1".into(),
+            proposal: OptimizeProposal {
+                id: "prop-run-1-1".into(),
+                kind: OptimizeProposalKind::QuicPolicy,
+                title: "Переключить QUIC на TCP".into(),
+                reason: "YouTube p50 620 мс".into(),
+                expected_effect: "Ниже задержка".into(),
+                risk: RiskLevel::Low,
+                reversible: true,
+                requires_confirm: false,
+                before: serde_json::json!({"quic_policy": "fake"}),
+                action: OptimizeAction::SetQuicPolicy {
+                    policy: QuicPolicy::BlockUdp443,
+                },
+            },
+            before_run_id: "run-1".into(),
+            after_run_id: Some("run-2".into()),
+            state: OptimizeState::Kept,
+            outcome: Some(OptimizeOutcome::Kept),
+            applied_at: "2026-12-31T10:00:00Z".into(),
+            rollback_at: Some("2026-12-31T10:01:00Z".into()),
+            finished_at: Some("2026-12-31T10:00:30Z".into()),
+            error: None,
+            effect_confirmed: Some(true),
+            effect_summary: Some("YouTube p50 620.0 → 300.0 мс".into()),
+        }];
+        let path = write_report(&dir.path, &data, "", now).expect("report");
+        let entries = read_zip(&path);
+        let text = entries
+            .iter()
+            .find(|(name, _)| name == "optimization.json")
+            .map(|(_, text)| text.as_str())
+            .expect("optimization.json в отчёте");
+        let value: serde_json::Value = serde_json::from_str(text).expect("json");
+        assert_eq!(value["schema_version"], 1);
+        assert_eq!(value["records"][0]["id"], "opt-1-1");
+        assert_eq!(value["records"][0]["state"], "kept");
+        let lower = text.to_ascii_lowercase();
+        assert!(!lower.contains("password"));
+        assert!(!lower.contains("secret"));
+        assert!(!text.contains("tg://"));
     }
 
     #[test]

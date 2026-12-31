@@ -10,6 +10,7 @@ use serde_json::Value;
 use crate::error::{InstallError, IpcValidationError, SubscriptionError, TelegramError};
 use crate::metrics::{CompareResult, MeasurementKind, MeasurementRunSummary, QualityScore};
 use crate::network_profile::NetworkProfile;
+use crate::optimize::{OptimizeProposal, OptimizeRecord};
 use crate::paths::{ENVELOPE_VERSION, IPC_MAX_MESSAGE_BYTES, IPC_PROTOCOL_VERSION};
 use crate::probe::ProbeResult;
 use crate::state::{CoreState, HealthSummary, Mode, QuicPolicy, ServiceRoute, ServiceRuntime};
@@ -330,6 +331,8 @@ pub enum SubscribeTopic {
     Toast,
     /// События `metrics.progress`/`metrics.result`/`metrics.error` (M6.1).
     Metrics,
+    /// События `optimize.state` (M6.1).
+    Optimize,
 }
 
 /// Параметры `subscribe`.
@@ -868,6 +871,24 @@ pub struct GetStateResult {
     /// Задача замеров `metrics.run` (текущая или последняя; M6.1, аддитивно).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub metrics_job: Option<MetricsJobView>,
+    /// Сводка оптимизатора (M6.1, аддитивно; `None` — нет данных/записей).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub optimization: Option<GetStateOptimization>,
+}
+
+/// Сводка оптимизатора для `get_state.optimization` (без секретов).
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct GetStateOptimization {
+    /// Последняя/текущая запись оптимизации (если была).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_record: Option<OptimizeRecord>,
+    /// Ожидающая подтверждения/применения запись (если есть).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending: Option<OptimizeRecord>,
+    /// Оценка качества последнего замера (0..10), если есть.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_quality: Option<QualityScore>,
 }
 
 /// Параметры `set_quic_policy`.
@@ -1174,6 +1195,79 @@ pub struct MetricsErrorEvent {
     pub message: String,
 }
 
+/// Параметры `optimize.plan`.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct OptimizePlanParams {
+    /// Идентификатор замера (если не задан — последний сохранённый).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub run_id: Option<String>,
+}
+
+/// Результат `optimize.plan`: предложения по последнему/указанному замеру.
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct OptimizePlanResult {
+    /// Предложения оптимизации (детерминированный порядок планировщика).
+    pub proposals: Vec<OptimizeProposal>,
+}
+
+/// Параметры `optimize.apply`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OptimizeApplyParams {
+    /// Идентификатор предложения из текущего плана (`optimize.plan`).
+    pub proposal_id: String,
+    /// Явное подтверждение применения (обязательно `true`).
+    #[serde(default)]
+    pub confirm: bool,
+}
+
+/// Результат `optimize.apply`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct OptimizeApplyResult {
+    /// Созданная запись оптимизации.
+    pub record: OptimizeRecord,
+    /// Дедлайн «Оставить» (RFC3339 UTC), если запись применена и ожидает.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rollback_at: Option<String>,
+}
+
+/// Параметры `optimize.keep` и `optimize.rollback`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OptimizeRecordParams {
+    /// Идентификатор записи оптимизации (`opt-...`).
+    pub record_id: String,
+}
+
+/// Результат `optimize.keep` и `optimize.rollback`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct OptimizeRecordResult {
+    /// Обновлённая запись оптимизации.
+    pub record: OptimizeRecord,
+}
+
+/// Параметры `optimize.status` (`{}`).
+pub type OptimizeStatusParams = EmptyParams;
+
+/// Результат `optimize.status`.
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct OptimizeStatusResult {
+    /// Последняя/текущая запись оптимизации (если была).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub record: Option<OptimizeRecord>,
+    /// Ожидающая подтверждения/применения запись (если есть).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pending: Option<OptimizeRecord>,
+}
+
+/// Событие `optimize.state`: изменение состояния записи оптимизации.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct OptimizeStateEvent {
+    /// Запись оптимизации после изменения.
+    pub record: OptimizeRecord,
+}
+
 /// Параметры `get_state` (`{}`).
 pub type GetStateParams = EmptyParams;
 /// Параметры `get_diagnostics` (`{}`).
@@ -1347,6 +1441,16 @@ pub mod methods {
     pub const METRICS_COMPARE: &str = "metrics.compare";
     /// `metrics.run` — запуск замера в фоне (`{job_id}` + события `metrics.*`).
     pub const METRICS_RUN: &str = "metrics.run";
+    /// `optimize.plan` — предложения оптимизации по замеру.
+    pub const OPTIMIZE_PLAN: &str = "optimize.plan";
+    /// `optimize.apply` — применение предложения (опасный метод, `confirm=true`).
+    pub const OPTIMIZE_APPLY: &str = "optimize.apply";
+    /// `optimize.keep` — оставить применённое изменение.
+    pub const OPTIMIZE_KEEP: &str = "optimize.keep";
+    /// `optimize.rollback` — вернуть настройки как было.
+    pub const OPTIMIZE_ROLLBACK: &str = "optimize.rollback";
+    /// `optimize.status` — последняя/ожидающая запись оптимизации.
+    pub const OPTIMIZE_STATUS: &str = "optimize.status";
 }
 
 /// Имена событий IPC.
@@ -1367,6 +1471,8 @@ pub mod events {
     pub const METRICS_RESULT: &str = "metrics.result";
     /// `metrics.error` — фатальная ошибка задачи замера (`{job_id, message}`).
     pub const METRICS_ERROR: &str = "metrics.error";
+    /// `optimize.state` — изменение записи оптимизации (`{record}`).
+    pub const OPTIMIZE_STATE: &str = "optimize.state";
 }
 
 #[cfg(test)]
@@ -1825,6 +1931,7 @@ mod tests {
             quic_policy: QuicPolicy::BlockUdp443,
             pick: None,
             metrics_job: None,
+            optimization: None,
         };
 
         let value = serde_json::to_value(&result).unwrap();
@@ -2641,5 +2748,88 @@ mod tests {
             json!({"job_id": "metrics-1-1", "message": "сбой бэкенда"})
         );
         assert_eq!(MAX_METRICS_TARGETS, 10);
+    }
+
+    #[test]
+    fn optimize_ipc_types_names_and_get_state_additive() {
+        assert_eq!(methods::OPTIMIZE_PLAN, "optimize.plan");
+        assert_eq!(methods::OPTIMIZE_APPLY, "optimize.apply");
+        assert_eq!(methods::OPTIMIZE_KEEP, "optimize.keep");
+        assert_eq!(methods::OPTIMIZE_ROLLBACK, "optimize.rollback");
+        assert_eq!(methods::OPTIMIZE_STATUS, "optimize.status");
+        assert_eq!(events::OPTIMIZE_STATE, "optimize.state");
+        assert_eq!(
+            serde_json::to_value(SubscribeTopic::Optimize).unwrap(),
+            json!("optimize")
+        );
+        let subscribe: SubscribeParams =
+            serde_json::from_value(json!({"topics": ["optimize"]})).unwrap();
+        assert_eq!(subscribe.topics, vec![SubscribeTopic::Optimize]);
+
+        assert_eq!(
+            serde_json::to_value(OptimizePlanParams::default()).unwrap(),
+            json!({})
+        );
+        assert_eq!(
+            serde_json::to_value(OptimizePlanParams {
+                run_id: Some("run-1".into())
+            })
+            .unwrap(),
+            json!({"run_id": "run-1"})
+        );
+        assert_eq!(
+            serde_json::to_value(OptimizePlanResult::default()).unwrap(),
+            json!({"proposals": []})
+        );
+        let apply: OptimizeApplyParams =
+            serde_json::from_value(json!({"proposal_id": "prop-run-1-1"})).unwrap();
+        assert!(!apply.confirm);
+        let apply = OptimizeApplyParams {
+            proposal_id: "prop-run-1-1".into(),
+            confirm: true,
+        };
+        assert_eq!(
+            serde_json::to_value(&apply).unwrap(),
+            json!({"proposal_id": "prop-run-1-1", "confirm": true})
+        );
+        assert_eq!(
+            serde_json::to_value(OptimizeRecordParams {
+                record_id: "opt-1-1".into()
+            })
+            .unwrap(),
+            json!({"record_id": "opt-1-1"})
+        );
+        assert_eq!(
+            serde_json::to_value(OptimizeStatusResult::default()).unwrap(),
+            json!({})
+        );
+        assert_eq!(
+            serde_json::to_value(GetStateOptimization::default()).unwrap(),
+            json!({})
+        );
+
+        // Аддитивность: старый get_state без optimization читается.
+        let old: GetStateResult = serde_json::from_value(json!({
+            "core_state": {"state": "off"},
+            "mode": "auto",
+            "services": [],
+            "health": {"healthy": true, "last_check_at": null, "last_failure": null},
+            "telegram": {
+                "state": {"status": "stopped"},
+                "port": 1443,
+                "secret_configured": false
+            },
+            "subscription": {
+                "configured": false,
+                "display_name": null,
+                "masked_source": null,
+                "updated_at": null,
+                "servers_count": 0
+            }
+        }))
+        .unwrap();
+        assert!(old.optimization.is_none());
+        let value = serde_json::to_value(&old).unwrap();
+        assert!(value.get("optimization").is_none());
     }
 }

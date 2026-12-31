@@ -1138,6 +1138,74 @@ where
     Ok(saved)
 }
 
+/// Проверочный замер оптимизатора (`optimize.apply` → валидация эффекта):
+/// тот же набор, что `quick` (пинг 4 целей включая `youtube`, DNS 3 домена,
+/// PMTU/маршрут/Wi‑Fi), но без событий `metrics.progress/result` и без слота
+/// `metrics_job`. Результат сохраняется в `MetricsStore` с заметкой
+/// `note` (например, «проверочный замер оптимизации opt-…»).
+pub(crate) fn run_optimize_validation_measurement<D, P, X>(
+    shared: &Arc<DaemonShared<D, P, X>>,
+    note: &str,
+) -> Result<MeasurementRunSummary, String>
+where
+    D: DpiEngine + DpiEngineDiagnostics + Send + 'static,
+    P: ProbeExecutor + Send + 'static,
+    X: ProxyStub + Send + 'static,
+{
+    let paths = shared.paths();
+    let backend = shared.metrics_backend();
+    let profile_id = shared.current_metrics_profile_id();
+    let route_snapshot = shared.capture_metrics_route_snapshot();
+    let started = Instant::now();
+    let deadline = started + Duration::from_millis(QUICK_TOTAL_BUDGET_MS);
+    let at = format_rfc3339_utc(SystemTime::now());
+    let mut run = MeasurementRunSummary::new(MeasurementKind::Quick, at, profile_id);
+    run.route_snapshot = route_snapshot;
+    let mut notes = NoteSink::new();
+    notes.push(note);
+
+    let latency_seed = load_latency_seed(paths, &mut notes)?;
+    let targets = select_ping_targets(&latency_seed, &[], true);
+    run.ping = run_ping_stage(
+        backend.as_ref(),
+        &targets,
+        &PingOptions::quick(),
+        &mut notes,
+    )?;
+
+    let dns_seed = load_dns_seed(paths, &mut notes)?;
+    let domains: Vec<String> = dns_seed
+        .test_domains
+        .iter()
+        .take(QUICK_DNS_DOMAINS)
+        .cloned()
+        .collect();
+    let dns_options = DnsBenchOptions {
+        timeout_ms: QUICK_DNS_TIMEOUT_MS,
+        budget_ms: QUICK_DNS_BUDGET_MS,
+        ..DnsBenchOptions::default()
+    };
+    let dns = backend.run_dns(&dns_seed, &domains, &dns_options)?;
+    push_dns_notes(&dns, &mut notes);
+    run.dns = dns;
+
+    let mut report = |_stage: &str, _percent: u8| {};
+    run_route_stage(
+        backend.as_ref(),
+        &RouteStageMode::Quick,
+        deadline,
+        &mut report,
+        &mut run,
+        &mut notes,
+    )?;
+
+    run.quality = quality_score_v2(&run);
+    run.notes = notes.into_vec();
+    shared
+        .record_metrics_run(run)
+        .map_err(|error| format!("не удалось сохранить проверочный замер: {}", error.message))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

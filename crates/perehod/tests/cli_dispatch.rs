@@ -119,6 +119,50 @@ fn ctl_measure_ping_dns_bad_args_exit_code_2() {
 }
 
 #[test]
+fn ctl_optimize_plan_apply_keep_rollback_status_help_and_bad_args() {
+    let help = run(&["ctl", "--help"]);
+    assert!(help.status.success(), "stderr={}", stderr(&help));
+    let text = stdout(&help);
+    for needle in [
+        "optimize plan [--run <id>]",
+        "optimize apply <proposal-id> --yes",
+        "optimize keep <record-id>",
+        "optimize rollback <record-id>",
+        "optimize status",
+        "Коды выхода",
+    ] {
+        assert!(text.contains(needle), "в справке ctl нет {needle}: {text}");
+    }
+
+    // apply без --yes → код 2 и подсказка «--yes».
+    let out = run(&["ctl", "optimize", "apply", "prop-1"]);
+    assert_eq!(out.status.code(), Some(2), "stderr={}", stderr(&out));
+    assert!(stderr(&out).contains("--yes"), "stderr={}", stderr(&out));
+
+    for args in [
+        &["ctl", "optimize"][..],
+        &["ctl", "optimize", "bogus"][..],
+        &["ctl", "optimize", "plan", "extra"][..],
+        &["ctl", "optimize", "plan", "--yes"][..],
+        &["ctl", "optimize", "apply", "--yes"][..],
+        &["ctl", "optimize", "apply", "prop-1", "--yes", "extra"][..],
+        &["ctl", "optimize", "keep"][..],
+        &["ctl", "optimize", "rollback"][..],
+        &["ctl", "optimize", "status", "--yes"][..],
+        &["ctl", "optimize", "status", "--run", "run-1"][..],
+    ] {
+        let out = run(args);
+        assert_eq!(
+            out.status.code(),
+            Some(2),
+            "args={args:?}; stderr={}",
+            stderr(&out)
+        );
+        assert!(!stderr(&out).trim().is_empty(), "args={args:?}");
+    }
+}
+
+#[test]
 fn ctl_without_args_prints_help_and_bad_command_is_code_2() {
     let help = run(&["ctl"]);
     assert!(help.status.success(), "stderr={}", stderr(&help));

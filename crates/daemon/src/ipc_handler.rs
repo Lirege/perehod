@@ -19,11 +19,12 @@ use perehod_common::{
     validate_envelope, CustomSiteAddParams, CustomSiteImportParams, CustomSiteParams,
     CustomSiteSetEnabledParams, CustomSiteUpdateParams, CustomSitesParams, DiagnoseParams,
     EmptyParams, Envelope, EnvelopeKind, ErrorBody, ErrorCode, GetDiagnosticsParams, HelloParams,
-    HelloResult, MetricsCompareParams, MetricsHistoryParams, OkResult, PauseParams,
-    PickCancelParams, PickStrategyParams, ProbeServiceParams, ProxyImportSubscriptionParams,
-    ProxyRefreshSubscriptionParams, ProxyRemoveSubscriptionParams, ResponseError, SetModeParams,
-    SetQuicPolicyParams, SetServiceParams, StopDaemonParams, SubscribeParams, SubscribeTopic,
-    TelegramConnectParams, TelegramDisconnectParams, TelegramGetLinkParams, TelegramStatusParams,
+    HelloResult, MetricsCompareParams, MetricsHistoryParams, OkResult, OptimizeApplyParams,
+    OptimizePlanParams, OptimizeRecordParams, PauseParams, PickCancelParams, PickStrategyParams,
+    ProbeServiceParams, ProxyImportSubscriptionParams, ProxyRefreshSubscriptionParams,
+    ProxyRemoveSubscriptionParams, ResponseError, SetModeParams, SetQuicPolicyParams,
+    SetServiceParams, StopDaemonParams, SubscribeParams, SubscribeTopic, TelegramConnectParams,
+    TelegramDisconnectParams, TelegramGetLinkParams, TelegramStatusParams,
 };
 use perehod_core::orchestrator::{DpiEngine, ProbeExecutor, ProxyStub};
 use perehod_win::pipe::{
@@ -508,6 +509,21 @@ where
             with_params::<perehod_common::MetricsRunParams, _, _>(params, |parsed| {
                 shared.op_metrics_run(parsed)
             })
+        }
+        methods::OPTIMIZE_PLAN => with_params::<OptimizePlanParams, _, _>(params, |parsed| {
+            shared.op_optimize_plan(parsed.run_id.as_deref())
+        }),
+        methods::OPTIMIZE_APPLY => with_params::<OptimizeApplyParams, _, _>(params, |parsed| {
+            shared.op_optimize_apply(&parsed.proposal_id, parsed.confirm)
+        }),
+        methods::OPTIMIZE_KEEP => with_params::<OptimizeRecordParams, _, _>(params, |parsed| {
+            shared.op_optimize_keep(&parsed.record_id)
+        }),
+        methods::OPTIMIZE_ROLLBACK => with_params::<OptimizeRecordParams, _, _>(params, |parsed| {
+            shared.op_optimize_rollback(&parsed.record_id)
+        }),
+        methods::OPTIMIZE_STATUS => {
+            with_params::<EmptyParams, _, _>(params, |_| Ok(shared.op_optimize_status()))
         }
         methods::PAUSE => {
             with_params::<PauseParams, _, _>(params, |parsed| Ok(shared.op_pause(parsed.minutes)))

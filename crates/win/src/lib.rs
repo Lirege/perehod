@@ -55,9 +55,10 @@ pub use netguard::{
     capture_snapshot, cleanup_our_windivert, diff_summary, parse_sc_state, parse_tcp_timestamps,
     read_snapshot_file, remove_snapshot_file, restore_default_routes, restore_dns_servers,
     restore_mtu, restore_qos_policies, restore_snapshot, restore_system_snapshot,
-    restore_timestamps, save_snapshot_file, DefaultRouteSpec, IfaceDns, IfaceMtu, NetSnapshot,
-    NetguardError, RestoreReport, ScState, ServiceSnapshot, TcpGlobals, NETGUARD_SNAPSHOT_FILE,
-    NET_SNAPSHOT_SCHEMA_VERSION, QOS_POLICY_PREFIX, WINDIVERT_SERVICE_NAMES,
+    restore_timestamps, save_snapshot_file, set_interface_mtu, set_tcp_autotuning,
+    DefaultRouteSpec, IfaceDns, IfaceMtu, NetSnapshot, NetguardError, RestoreReport, ScState,
+    ServiceSnapshot, TcpGlobals, NETGUARD_SNAPSHOT_FILE, NET_SNAPSHOT_SCHEMA_VERSION,
+    QOS_POLICY_PREFIX, WINDIVERT_SERVICE_NAMES,
 };
 pub use pipe::{
     encode_line, ClientId, ClientIdentity, FrameDecoder, FrameError, PipeClient, PipeError,

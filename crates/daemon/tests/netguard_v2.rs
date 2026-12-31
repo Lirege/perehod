@@ -613,8 +613,9 @@ fn trusted_dev_client_passes_guard_and_reaches_normal_dispatch() {
     let import = client.request("s1b", "custom_sites.import", json!({"data": "example.com"}));
     let body = ok_result(&import);
     assert_eq!(body["added"], json!(1), "{body:?}");
+    // optimize.apply теперь реализован: пустые params — BadRequest (не Forbidden).
     let optimize = client.request("s2", "optimize.apply", json!({}));
-    assert_eq!(error_code(&optimize), "unknown_method");
+    assert_eq!(error_code(&optimize), "bad_request");
     // updates.apply реализован как NotAvailable — доверенный клиент получает его, не Forbidden.
     let updates = client.request("s3", "updates.apply", json!({}));
     assert_eq!(error_code(&updates), "not_available");

@@ -57,6 +57,7 @@ fn sample_state() -> GetStateResult {
         quic_policy: Default::default(),
         pick: None,
         metrics_job: None,
+        optimization: None,
     }
 }
 

@@ -497,6 +497,7 @@ impl UiModel {
                     quic_policy: Default::default(),
                     pick,
                     metrics_job: None,
+                    optimization: None,
                 });
             }
         }
@@ -878,6 +879,7 @@ mod tests {
             quic_policy: Default::default(),
             pick: None,
             metrics_job: None,
+            optimization: None,
         }
     }
 

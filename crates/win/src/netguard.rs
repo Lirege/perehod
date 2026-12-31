@@ -1141,6 +1141,48 @@ pub fn restore_timestamps(
     Ok(true)
 }
 
+/// Устанавливает MTU IPv4 интерфейса через
+/// `netsh interface ipv4 set subinterface "<alias>" mtu=<mtu> store=persistent`.
+///
+/// Имя интерфейса валидируется (без кавычек/управляющих символов); допустимый
+/// диапазон MTU — 576..=9000 байт. Используется оптимизатором (T6.1.7b) и
+/// откатом; логика проверяется mock-раннером без изменения системы.
+pub fn set_interface_mtu(
+    runner: &dyn CommandRunner,
+    iface_alias: &str,
+    mtu: u32,
+) -> Result<(), NetguardError> {
+    validate_netsh_name(iface_alias)?;
+    if !(576..=9000).contains(&mtu) {
+        return Err(NetguardError::InvalidData(format!(
+            "некорректный MTU {mtu} (допустимо 576..=9000)"
+        )));
+    }
+    apply_mtu(runner, "ipv4", iface_alias, mtu)
+}
+
+/// Устанавливает глобальный TCP-параметр автонастройки окна приёма:
+/// `netsh interface tcp set global autotuninglevel=<normal|restricted|disabled>`.
+///
+/// Другие значения отклоняются [`NetguardError::InvalidData`] без запуска
+/// команды (S5: `disabled` вреден, но откат к сохранённому значению должен
+/// уметь вернуть и его).
+pub fn set_tcp_autotuning(runner: &dyn CommandRunner, value: &str) -> Result<(), NetguardError> {
+    let normalized = value.trim().to_ascii_lowercase();
+    if !matches!(normalized.as_str(), "normal" | "restricted" | "disabled") {
+        return Err(NetguardError::InvalidData(format!(
+            "некорректное значение autotuninglevel «{value}» (ожидается normal, restricted или disabled)"
+        )));
+    }
+    let arg = format!("autotuninglevel={normalized}");
+    run_command_checked(
+        runner,
+        "netsh",
+        &["interface", "tcp", "set", "global", &arg],
+        "netsh (set global autotuninglevel)",
+    )
+}
+
 fn validate_netsh_name(name: &str) -> Result<(), NetguardError> {
     if name.trim().is_empty() || name.chars().any(|ch| ch == '"' || ch.is_control()) {
         return Err(NetguardError::InvalidData(format!(
@@ -2789,6 +2831,67 @@ mod tests {
             || call.contains("set dnsservers")
             || call.contains("set subinterface")
             || call.contains("set global")));
+    }
+
+    #[test]
+    fn set_interface_mtu_runs_netsh_and_validates_input() {
+        let runner = MockRunner::new(vec![ok("Ok.\n")]);
+        set_interface_mtu(&runner, "Ethernet 2", 1400).expect("mtu");
+        assert_eq!(
+            runner.calls(),
+            vec!["netsh interface ipv4 set subinterface Ethernet 2 mtu=1400 store=persistent"]
+        );
+
+        // Некорректное имя/MTU — ошибка без запуска команды.
+        let runner = MockRunner::new(Vec::new());
+        assert!(matches!(
+            set_interface_mtu(&runner, "bad\"name", 1400),
+            Err(NetguardError::InvalidData(_))
+        ));
+        assert!(matches!(
+            set_interface_mtu(&runner, "Ethernet", 100),
+            Err(NetguardError::InvalidData(_))
+        ));
+        assert!(runner.calls().is_empty());
+
+        // Ненулевой код netsh — ошибка команды.
+        let runner = MockRunner::new(vec![exit(1, "")]);
+        assert!(matches!(
+            set_interface_mtu(&runner, "Ethernet", 1400),
+            Err(NetguardError::CommandFailed { .. })
+        ));
+    }
+
+    #[test]
+    fn set_tcp_autotuning_runs_netsh_and_rejects_unknown_values() {
+        let runner = MockRunner::new(vec![ok("Ok.\n")]);
+        set_tcp_autotuning(&runner, " Normal ").expect("normal");
+        assert_eq!(
+            runner.calls(),
+            vec!["netsh interface tcp set global autotuninglevel=normal"]
+        );
+
+        let runner = MockRunner::new(vec![ok("Ok.\n")]);
+        set_tcp_autotuning(&runner, "restricted").expect("restricted");
+        assert_eq!(
+            runner.calls(),
+            vec!["netsh interface tcp set global autotuninglevel=restricted"]
+        );
+
+        let runner = MockRunner::new(Vec::new());
+        for bad in ["", "disabled; rm -rf", "enabled", "custom"] {
+            assert!(matches!(
+                set_tcp_autotuning(&runner, bad),
+                Err(NetguardError::InvalidData(_))
+            ));
+        }
+        assert!(runner.calls().is_empty());
+
+        let runner = MockRunner::new(vec![exit(5, "")]);
+        assert!(matches!(
+            set_tcp_autotuning(&runner, "normal"),
+            Err(NetguardError::CommandFailed { .. })
+        ));
     }
 
     #[test]
