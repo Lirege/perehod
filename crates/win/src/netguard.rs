@@ -922,6 +922,16 @@ pub fn capture_snapshot(runner: &dyn CommandRunner) -> Result<NetSnapshot, Netgu
     let dns_servers = capture_dns_servers();
     let (dns_by_interface, mtu_by_interface) = capture_interface_dns_mtu();
     let (default_routes_v4, default_routes_v6) = query_default_routes(runner).unwrap_or_default();
+    // Маршруты через псевдоинтерфейсы (Teredo/ISATAP/6to4) не снимаем и не
+    // восстанавливаем: ими управляет система, они временные и не относятся к обходу.
+    let default_routes_v4 = default_routes_v4
+        .into_iter()
+        .filter(|route| !default_route_is_pseudo(route))
+        .collect();
+    let default_routes_v6 = default_routes_v6
+        .into_iter()
+        .filter(|route| !default_route_is_pseudo(route))
+        .collect();
     let qos_policies_owned = query_qos_policies_owned(runner).unwrap_or_default();
     Ok(NetSnapshot {
         schema_version: NET_SNAPSHOT_SCHEMA_VERSION,
@@ -1411,9 +1421,23 @@ fn add_default_route(
     )
 }
 
+/// Маршрут по умолчанию идёт через временный псевдоинтерфейс (Teredo, ISATAP,
+/// 6to4)? Такие маршруты принадлежат системе и не восстанавливаются NetGuard'ом.
+fn default_route_is_pseudo(route: &str) -> bool {
+    let Some(spec) = parse_default_route(route) else {
+        return false;
+    };
+    let iface = spec.iface.to_ascii_lowercase();
+    iface.contains("teredo")
+        || iface.contains("pseudo-interface")
+        || iface.contains("isatap")
+        || iface.contains("6to4")
+}
+
 /// Восстанавливает маршруты по умолчанию IPv4/IPv6 к набору из снапшота:
 /// удаляет лишние default-маршруты и возвращает недостающие. Чужие (не
-/// default) маршруты не запрашиваются и не изменяются.
+/// default) маршруты и маршруты псевдоинтерфейсов (Teredo/ISATAP/6to4) не
+/// запрашиваются и не изменяются.
 pub fn restore_default_routes(
     runner: &dyn CommandRunner,
     snapshot: &NetSnapshot,
@@ -1422,12 +1446,29 @@ pub fn restore_default_routes(
         return Ok((Vec::new(), Vec::new()));
     }
     let (cur_v4, cur_v6) = query_default_routes(runner)?;
+    let cur_v4: Vec<String> = cur_v4
+        .into_iter()
+        .filter(|route| !default_route_is_pseudo(route))
+        .collect();
+    let cur_v6: Vec<String> = cur_v6
+        .into_iter()
+        .filter(|route| !default_route_is_pseudo(route))
+        .collect();
+    let snap_v4: Vec<String> = snapshot
+        .default_routes_v4
+        .iter()
+        .filter(|route| !default_route_is_pseudo(route))
+        .cloned()
+        .collect();
+    let snap_v6: Vec<String> = snapshot
+        .default_routes_v6
+        .iter()
+        .filter(|route| !default_route_is_pseudo(route))
+        .cloned()
+        .collect();
     let mut removed = Vec::new();
     let mut added = Vec::new();
-    for (snap_routes, cur_routes) in [
-        (&snapshot.default_routes_v4, &cur_v4),
-        (&snapshot.default_routes_v6, &cur_v6),
-    ] {
+    for (snap_routes, cur_routes) in [(&snap_v4, &cur_v4), (&snap_v6, &cur_v6)] {
         let snap_keys: HashSet<String> = snap_routes.iter().map(|r| normalize_route(r)).collect();
         let cur_keys: HashSet<String> = cur_routes.iter().map(|r| normalize_route(r)).collect();
         if snap_keys == cur_keys {
@@ -2665,6 +2706,32 @@ mod tests {
         assert!(calls[3].contains("Get-NetRoute"));
         assert!(!calls.iter().any(|call| call.contains("10.0.0.0/8")
             || call.contains("Remove-NetRoute -DestinationPrefix '10.")));
+    }
+
+    #[test]
+    fn restore_default_routes_ignores_tunnel_pseudo_interface_routes() {
+        assert!(default_route_is_pseudo(
+            "::/0 via :: (if Teredo Tunneling Pseudo-Interface, metric 256)"
+        ));
+        assert!(!default_route_is_pseudo(
+            "0.0.0.0/0 via 192.168.1.1 (if Ethernet, metric 0)"
+        ));
+        let mut snap = v2_snapshot();
+        snap.default_routes_v4 =
+            vec!["0.0.0.0/0 via 192.168.1.1 (if Ethernet, metric 0)".to_string()];
+        snap.default_routes_v6 =
+            vec!["::/0 via :: (if Teredo Tunneling Pseudo-Interface, metric 256)".to_string()];
+        // Teredo-маршрута сейчас нет (временный псевдоинтерфейс), но NetGuard
+        // не пытается его восстанавливать — только сверяет физический v4.
+        let runner = MockRunner::new(vec![ok("0.0.0.0/0|192.168.1.1|Ethernet|0\n")]);
+        let (removed, added) = restore_default_routes(&runner, &snap).expect("routes restore");
+        assert!(removed.is_empty());
+        assert!(added.is_empty());
+        assert_eq!(runner.calls().len(), 1);
+        assert!(!runner
+            .calls()
+            .iter()
+            .any(|call| call.contains("New-NetRoute") || call.contains("Remove-NetRoute")));
     }
 
     #[test]
