@@ -299,6 +299,31 @@ enum ProbeResult {
 }
 ```
 
+**Health 2.0 (M6.0, T6.0.5):**
+- **Канарейка** — дешёвый цикл в `tick_once` (500 мс): адаптивный интервал `canary_interval_secs`: 15 с штатно,
+  30 с после 4 зелёных циклов, 60 с после 8, 5 с при деградации. Цели — `tcp_connect host:443`, выведенные из
+  проб активных сервисов (`http`/`discord_gateway` URL), плюс 1 контрольная проба protected-сервиса с
+  ротацией; `youtube_video` в канарейке не используется. Живость процесса движка проверяется на каждом
+  вызове. Глубокий цикл 45 с (`youtube_video` каждый 3-й цикл) сохранён.
+- 1 провал канарейки → ретрай через 2 с (`CANARY_RETRY_DELAY_SECS`); 2 подряд → классификация: остановка
+  движка, проверка Direct-контроля (до 2 protected-проб). Если Direct недоступен → `NoInternet`: стратегия
+  приостанавливается (`no_internet = true`, runtime `Direct`), история не штрафуется; при возврате сети
+  приостановленная стратегия перепроверяется и восстанавливается (или failover). Провал только контроля при
+  рабочем Direct игнорируется. Сон (>90 с), пауза, смена сети сбрасывают серии/ретраи/standby.
+- **Warm standby**: после 60 с стабильности (без активного pick, cooldown 300 с при неудаче/отсутствии
+  кандидатов) фоновый поток `perehod-standby` валидирует следующего кандидата (`best` → остальные
+  eligible/seed, кроме активной и `bad`) в транзакции: стоп → старт кандидата → лёгкие целевые пробы +
+  контроль → стоп → восстановление активной; история `best/bad` не меняется. Результат —
+  `StandbyInfo {kind:"strategy"|"fragment_patch", id, validated_at, score}` в `get_state.health.standby`.
+  При деградации — переключение на standby (коммит как active/best, ≤ 10 с), при провале — очистка standby и
+  полный подбор с backoff.
+- **Backoff автопереподбора**: 300 → 600 → 1200 с по числу подряд неудачных автопопыток; сброс при ручном
+  pick/apply, смене сети, успехе, Off/Direct/SafeMode. Лимит 1 автоперезапуска движка за 60 с.
+- **Аддитивные поля `get_state.health`** (`HealthSummary`, `#[serde(default)]`, старые JSON валидны):
+  `canary_interval_ms` (5/15/30/60 с × 1000), `last_canary_at` (RFC3339 UTC), `standby: Option<StandbyInfo>`,
+  `incident_count_24h` (опускается при 0), `recovery_time_ms`, `no_internet` (опускается при `false`).
+  `HealthSummary`/`GetStateResult` — `PartialEq` (без `Eq` из-за `f64 score`).
+
 **Аддитивные поля M6.0 (T6.0.3):**
 - `ProbeDef.family` (`any|v4|v6`, default `any`) прокидывается в `HttpRequest.family`: `curl.exe` получает
   `-4`/`-6` (для `any` — без флага); `tcp_connect`/`dns` фильтруют адреса резолва по семейству.
@@ -404,7 +429,9 @@ Scoring кандидата: до 2 прогонов (`SCORING_RUNS = 2`); пер
   "telegram": {"secret_configured": false, "port": 1443}
 }
 ```
-- `network.fingerprint` — OUI шлюза + подсеть + DNS + MTU (хэш/строка); `history` — по отпечатку сети.
+- `network.fingerprint` — идентификатор профиля сети (`np-…`, см. §5.3); legacy-значение вида
+  `gw-oui:…|subnet:…|dns:…|mtu:…` читается и мигрирует в профиль при старте/совпадении сети; `history` —
+  история по сервисам текущей сети (синхронизируется с `service_history` активного профиля).
 - `network.history_version` — версия формата истории стратегий (текущая — `2`); отсутствие поля в старом
   `state.json` читается как `0` и при загрузке мигрируется: `bad_strategies` очищаются (могли быть накоплены
   из-за прежней пробы `youtube_video`), `best_strategy` сохраняется, выставляется `2` (с notice в лог).
@@ -475,6 +502,76 @@ temp в том же каталоге + `sync_all` + rename):
   `"C:\ProgramData\Perehod\bin\perehod.exe" --service` (в SCM — строка с кавычками вокруг пути exe),
   AUTO_START, recovery restart 5/10/30 с; `perehod.exe service status|start|stop|restart` работает через SCM
   API (`status` — без админа; `start/stop/restart` без прав — сообщение и код 5).
+
+### 5.3 Сетевые профили (`network-profiles.json`, M6.0 / T6.0.4)
+
+`%ProgramData%\Perehod\network-profiles.json` (ACL каталога SYSTEM+Administrators; пишет только daemon,
+атомарно: temp в том же каталоге + `sync_all` + rename):
+
+```json
+{
+  "schema_version": 2,
+  "profiles": [
+    {
+      "id": "np-1a2b3c4d5e6f7788",
+      "label": "Wi-Fi Home",
+      "kind": "wifi",
+      "ssid": "Home",
+      "bssid_hash": "sha256:<64 hex>",
+      "gateway_oui": "aa-bb-cc",
+      "gateway_ip": "192.168.1.1",
+      "subnet": "192.168.1.0/24",
+      "dns_v4": ["192.168.1.1"],
+      "dns_v6": [],
+      "mtu": 1500,
+      "iface_alias": "Wi-Fi",
+      "iface_luid_hash": "sha256:<64 hex>",
+      "capabilities": {"ipv4": true, "ipv6_global": false, "ipv6_working": null},
+      "preferred_scenario": "auto",
+      "last_seen_at": "2026-12-31T18:00:00Z",
+      "history": {
+        "best_strategy": "general-mixed",
+        "best_fragments": {},
+        "service_history": {
+          "youtube": {"best_strategy": "general-mixed", "bad_strategies": ["general-simple-fake"]}
+        },
+        "bad_strategies": ["general-simple-fake"]
+      }
+    }
+  ]
+}
+```
+
+- `id` — детерминированный `np-<sha256(canonical)[..8]>`, где `canonical = ssid|bssid_hash|gateway_oui|subnet|dns`
+  (DNS нормализуются, сортируются и дедуплицируются; IPv6 канонизируется; для проводных сетей `ssid` и
+  `bssid_hash` пустые). `kind` ∈ `wifi | ethernet | other`. `bssid_hash` — `sha256:<hex>` от MAC точки доступа
+  (открытый BSSID не хранится). `gateway_oui` — `aa-bb-cc` из ARP/neighbor-таблицы, если запись есть, иначе
+  `null`. `subnet` — сеть IPv4 (`адрес/префикс`). `iface_luid_hash` — `sha256:<hex>` от LUID (или алиаса).
+- `capabilities`: `ipv4` (есть IPv4 на активном интерфейсе), `ipv6_global` (глобальный IPv6 `2000::/3`),
+  `ipv6_working` (пока `null`).
+- `history`: `best_strategy`/`bad_strategies` — сводка (по `youtube`, иначе первая непустая; объединение bad по
+  всем сервисам), `service_history` — полная история по сервисам (формат `state.network.history`),
+  `best_fragments` — зарезервировано под M6.2 (пока пусто).
+- `NetworkObservation` (вход `NetworkProfilesStore::apply_observation`) строится из
+  `win::netdiag::system_network_info()`: активный интерфейс выбирается по LUID маршрута по умолчанию → up с
+  IPv4 → up Wi-Fi/Ethernet. Без WLAN API профиль всё равно строится (`kind` ethernet/other, `ssid = null`).
+- Дефолтный `label`: «Wi-Fi <ssid>» / «Ethernet <alias>» / «Сеть <id>»; переименование — IPC
+  `network_rename_profile` (trim, 1..=64 символа, без control-символов; `NotFound`/`BadRequest`).
+- Отсутствие файла → создаётся пустой; битый JSON или чужая `schema_version` → файл пересоздаётся пустым,
+  пишется `warn` в лог и однократный toast (не падать).
+- Миграция: при первом применении наблюдения legacy-история `state.network.history` переносится в профиль,
+  если старый `state.network.fingerprint` совпал с id профиля, `legacy_fingerprint` наблюдения
+  (`gw-oui:…|subnet:…|dns:…|mtu:…`) или lightweight-отпечатком источника (либо fingerprint был пуст);
+  другая сеть историю не наследует. После применения `state.network.fingerprint = np-…`,
+  `state.network.history` синхронизируется из профиля (и обратно при `persist_state`).
+- Watcher (`DaemonShared::network_tick`): опрос раз в 3 с, при обнаружении изменения — pending-опрос чаще
+  (250 мс) и debounce 1 с до стабилизации (обнаружение+стабилизация ≤ 5 с); скачок времени > 90 с (сон) —
+  немедленный опрос. Смена сети выставляет `pick_cancel` активному подбору, применяет профиль, вызывает
+  `on_network_change_with_history` (сброс обхода/streak/cooldown), затем в режиме `auto` при активном ядре —
+  `auto_start_on_boot` (валидный `best_strategy` → single candidate с фолбэком в полный подбор; без истории —
+  полный подбор). Повторные события без изменений не создают профили, тосты и подборы.
+- Аддитивные поля `NetInterface` (`win::netdiag`): `luid`, `ipv4_prefix_lengths`; `SystemNetworkInfo`:
+  `gateway_oui_v4`, `default_route_luid_v4` (старые JSON валидны).
 
 ## 6. Seed/feed движков (`engines.json`)
 
@@ -828,6 +925,8 @@ DPAPI: `CryptProtectData` с `CRYPTPROTECT_LOCAL_MACHINE | CRYPTPROTECT_UI_FORBI
 | `cancel_pick` | `{}` | `{cancelled: bool}` (отменяет активный подбор, режим не меняет) | M4 |
 | `probe_service` | `{id}` | `{result: ProbeResult}` | ★ |
 | `diagnose` | `{service?:"youtube"}` **или** `{url?:"https://…"}` (ровно одно поле) | `DiagnosisReport` (шаги L0–L8, `verdict`, `verdict_text_ru`, `actions`, `evidence`, `timings?`, `checked_at`); ошибки: `BadRequest` (пусто/оба поля/некорректный URL), `NotFound` (неизвестный сервис) | M6.0 |
+| `network_profiles` | `{}` | `{profiles:[NetworkProfile...], current_id?, current_label?}` (см. §5.3) | M6.0 |
+| `network_rename_profile` | `{id, label}` (trim 1..=64, без control-символов) | `{profile:NetworkProfile}` (persist + toast; `NotFound`/`BadRequest`) | M6.0 |
 | `pause` | `{minutes: 0\|30\|60\|...}` | `{state}` | ★ |
 | `get_diagnostics` | `{}` | `{last_probes:[...], engine_status, netguard_snapshot_summary}` | ★ |
 | `export_report` | `{}` | `{path}` (zip в reports, без секретов) | ★ |
@@ -931,3 +1030,36 @@ DPAPI: `CryptProtectData` с `CRYPTPROTECT_LOCAL_MACHINE | CRYPTPROTECT_UI_FORBI
   версии движков/ОС, хвост логов (redaction), список установленных движков и их SHA-256. **Не включать**:
   `secrets\*`, `config.json`/`proxy.log` tg-ws-proxy и `TgWsProxy_data` целиком, `sing-box-*.json` из `run\`,
   переменные окружения, ключ/подписку INCY. Автотест: фиктивные секреты не встречаются в zip.
+
+### 10.1 «Чёрный ящик» инцидентов (`incidents/`, M6.0 / T6.0.5)
+
+`%ProgramData%\Perehod\incidents\incident-<YYYYMMDDTHHMMSSZ>[-N].json` (атомарная запись temp + `sync_all` +
+rename; ≤ 64 КиБ на файл с обрезкой хвоста/сообщения/проб; хранятся последние 20, старые удаляются; дедуп
+одинаковых инцидентов 30 с). Каталог битый/недоступный — ошибка в лог, служба не падает.
+
+```json
+{
+  "schema_version": 1,
+  "at": "2026-12-31T18:10:00Z",
+  "network": {"id": "np-…", "label": "Wi-Fi Home"},
+  "active_strategy": "general-mixed",
+  "candidate": "general-fake-tls-auto",
+  "probes": [
+    {"service": "youtube", "probe": "canary", "status": "fail", "class": "timeout", "latency_ms": 3000}
+  ],
+  "action": "canary_failure",
+  "outcome": "switched_standby",
+  "message": "…",
+  "engine_versions": {"winws2": "…", "sing-box": "…", "tg-ws-proxy": "…"},
+  "log_tail": ["… ≤20 последних redacted строк лога …"]
+}
+```
+
+- `action`: `canary_failure | control_failure | health_failure | engine_lost | standby_switch | full_pick |
+  direct_fallback | rollback | no_internet | recovery`.
+- `outcome`: `switched_standby | picked | restored | direct | failed | rolled_back | no_internet | ignored`.
+- `probes[].status`: `ok | fail | unknown`; `class` — `ProbeClass` (для `fail`), `latency_ms`/`mbps` опционально.
+- `log_tail` — кольцевой буфер последних ~20 строк лога (только после `redact_text`, без секретов);
+  сырые `proxy.log`/секреты не читаются. `export_report` включает в `diagnostics.json` поле `incidents` —
+  сводки последних инцидентов `{id, at, action, outcome, active_strategy, candidate, network_id}` (без
+  хвоста лога и секретов).

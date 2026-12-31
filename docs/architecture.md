@@ -468,3 +468,35 @@ Toolhelp32) и ищет `vgc.exe`, `vgtray.exe`, `faceitclient.exe`, `faceit.exe
   освобождения слота задачи автоматически запускается полный подбор (`PickRequest::All`). Пере-применение
   активной стратегии после `custom_sites.*`/`set_quic_policy` (`fallback_full: false`) полный подбор не
   запускает.
+## M6.0 (0.3.0) — фундамент: диагностика, сетевые профили, Health 2.0, feed v2
+
+- **Диагностика (`diagnose`, T6.0.2):** `win::netdiag` (read-only: интерфейсы/шлюзы/DNS/MTU/SSID + хэш BSSID,
+  ICMP v4/v6, traceroute, mock-бэкенды) → `core::diagnose` (шаги L0–L8, `BlockerClass`, вердикт/рекомендации,
+  бюджет ≤ 15 с, мьютекс ядра не удерживается во время сетевых шагов) → `daemon::diagnose_runtime` → IPC
+  `diagnose` → `perehod.exe [ctl] diagnose <сервис|url> [--json]`.
+- **Пробы v2 (T6.0.3):** `ProbeFamily` (`any|v4|v6` → `curl -4/-6`), `curl -w` тайминги через stderr-маркер
+  (`HttpTimings`: dns/connect/tls/ttfb/total, remote_ip, http_version, http_code, size_download) в
+  `ProbeResult::Ok.timings` и событиях `probe_result`.
+- **Сетевые профили v2 (T6.0.4):** `%ProgramData%\Perehod\network-profiles.json` (schema 2), id `np-…`,
+  миграция legacy `state.network.fingerprint`/`history` (см. `docs/formats.md` §5.3). `NetworkWatch` в daemon:
+  poll 3 с, debounce 1 с, немедленный опрос после скачка времени > 90 с; при смене сети — `pick_cancel`
+  активному подбору до захвата мьютекса ядра, `apply_observation_locked` (профиль/история), `on_network_change_with_history`,
+  затем `auto_start_on_boot` (best → `SingleCandidate` с фолбэком в полный подбор; без истории — полный
+  подбор; при занятом pick_job — отложенный `pending_network_pick`). `persist_state` синхронизирует историю
+  профиля из `state.network.history`. Стоимость полного `system_network_info()` ~2.6 мс, опрос 3 с (~0.09%
+  ядра); полное наблюдение применяется только при подтверждённой смене.
+- **Health 2.0 (T6.0.5):** канарейка в `tick_once` (liveness движка ≤ 1 с; адаптивный интервал 5/15/30/60 с;
+  `tcp_connect` цели + 1 ротируемый protected-контроль), ретрай через 2 с, классификация при 2 провалах с
+  Direct-контролем (`NoInternet` — стратегия приостановлена, Direct, без штрафа; возврат сети → перепроверка
+  и восстановление). Warm standby: фоновый поток `perehod-standby` после 60 с стабильности, транзакция
+  стоп→кандидат→пробы→стоп→восстановление active, результат в `health.standby`, использование при
+  деградации (≤ 10 с) с фолбэком в полный подбор и backoff 300→600→1200 с, лимит 1 автоперезапуска движка
+  за 60 с. «Чёрный ящик»: кольцо логов/проб, дедуп 30 с, `incidents/incident-*.json` (≤ 20 файлов, ≤ 64 КиБ,
+  redaction), сводка в `export_report`/`diagnostics.json`.
+- **Feed v2 (T6.0.8):** реальный Ed25519-ключ владельца (`FEED_PUBLIC_KEY_HEX`; приватный seed — вне репо,
+  `%LOCALAPPDATA%\Perehod\keys\feed-ed25519.seed`), `FeedPayload` v2 (`profile_packs: Vec<ProfilePackRef>`,
+  https + size + sha256), `ProfilePack` (`schema_version: 1`, 1..32 профиля, валидатор `core::dpi`, запрет
+  базовых id) и `ProfilePackStore` (A/B-слоты, staging/activate/rollback, сверка meta/sha256/size),
+  `runtime::load_seed` подмешивает активный пак к 9 базовым профилям (при ошибке — предупреждение и пропуск).
+  CLI: `daemon --feed-keygen`, `daemon --sign-feed`, `daemon --apply-profile-pack`, `--rollback-profile-pack`
+  (сеть/загрузка по URL — M7.0).
