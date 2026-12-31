@@ -13,15 +13,20 @@
 
 #![warn(missing_docs)]
 
+mod actions;
 pub mod app;
 pub mod cli;
 pub mod ipc_client;
 pub mod model;
+mod panels;
 /// Запуск UI из мультиколл-бинаря `perehod.exe` (включая `--tray`).
 pub mod runner;
 /// Локальные настройки UI (тема и т.п.), `%LocalAppData%\Perehod\ui-settings.json`.
 pub mod settings;
 pub mod single_instance;
+mod telegram_open;
 pub mod theme;
 pub mod tray;
 pub mod view_model;
+mod widgets;
+mod window_ops;
