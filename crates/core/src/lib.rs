@@ -4,6 +4,7 @@
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
 
+pub mod diagnose;
 pub mod dpi;
 pub mod orchestrator;
 pub mod policy;
@@ -11,6 +12,11 @@ pub mod probes;
 pub mod scoring;
 pub mod subscription;
 
+pub use diagnose::{
+    classify_steps, resolve_reference_doh, run_diagnosis, DiagnoseError, DiagnoseLimits,
+    DiagnoseTarget, DiagnoseTransport, HttpProbeOutcome, NetDiagProvider, SystemDiagnoseTransport,
+    UdpProbeOutcome, CONTROL_URL, DIAG_HTTP_MAX_BYTES, DOH_JSON_ENDPOINTS,
+};
 pub use orchestrator::{
     CoreEvent, DpiEngine, EngineError, HealthTickResult, NetGuardAction, Orchestrator,
     OrchestratorError, PickOutcome, ProbeExecutor, ProxyStub, HEALTH_INTERVAL_SECS,

@@ -135,6 +135,7 @@ impl<T: ProbeTransport> ProbeEngine<T> {
             range: None,
             connect_timeout: connect_timeout(total),
             total_timeout: total,
+            family: probe.family,
         };
         match self.transport.http_get(&request) {
             Ok(response) => {
@@ -143,6 +144,7 @@ impl<T: ProbeTransport> ProbeEngine<T> {
                     ProbeResult::Ok {
                         latency_ms,
                         mbps: None,
+                        timings: response.timings,
                     }
                 } else {
                     fail(ProbeClass::Http, latency_ms)
@@ -187,6 +189,7 @@ impl<T: ProbeTransport> ProbeEngine<T> {
                 range: None,
                 connect_timeout: connect.min(player_timeout),
                 total_timeout: player_timeout,
+                family: probe.family,
             };
             let body = youtube_player_request_body(&video_id);
             if let Ok(response) = self.transport.http_post(&player_request, body.as_bytes()) {
@@ -216,6 +219,7 @@ impl<T: ProbeTransport> ProbeEngine<T> {
             range: None,
             connect_timeout: connect,
             total_timeout: total,
+            family: probe.family,
         };
         let watch_response = match self.transport.http_get(&watch_request) {
             Ok(response) => response,
@@ -254,6 +258,7 @@ impl<T: ProbeTransport> ProbeEngine<T> {
             range: Some((0, VIDEO_RANGE_BYTES - 1)),
             connect_timeout: connect,
             total_timeout: total,
+            family: probe.family,
         };
         let response = match self.transport.http_get(&range_request) {
             Ok(response) => response,
@@ -273,6 +278,7 @@ impl<T: ProbeTransport> ProbeEngine<T> {
             ProbeResult::Ok {
                 latency_ms,
                 mbps: Some(mbps),
+                timings: response.timings,
             }
         } else {
             fail(ProbeClass::Throttled, latency_ms)
@@ -289,6 +295,7 @@ impl<T: ProbeTransport> ProbeEngine<T> {
             range: None,
             connect_timeout: connect_timeout(total),
             total_timeout: total,
+            family: probe.family,
         };
         match self.transport.http_get(&request) {
             Ok(response) => {
@@ -297,6 +304,7 @@ impl<T: ProbeTransport> ProbeEngine<T> {
                     ProbeResult::Ok {
                         latency_ms,
                         mbps: None,
+                        timings: response.timings,
                     }
                 } else {
                     fail(ProbeClass::Http, latency_ms)
@@ -318,6 +326,7 @@ impl<T: ProbeTransport> ProbeEngine<T> {
                     Ok(()) => ProbeResult::Ok {
                         latency_ms,
                         mbps: None,
+                        timings: None,
                     },
                     Err(_) => fail(ProbeClass::Udp, latency_ms),
                 }
@@ -332,10 +341,14 @@ impl<T: ProbeTransport> ProbeEngine<T> {
         };
         let port = probe.port.unwrap_or(DEFAULT_TCP_PORT);
         let timeout = probe_timeout(probe, DEFAULT_CONNECT_TIMEOUT);
-        match self.transport.tcp_connect(host, port, timeout) {
+        match self
+            .transport
+            .tcp_connect_family(host, port, timeout, probe.family)
+        {
             Ok(latency) => ProbeResult::Ok {
                 latency_ms: duration_to_ms(latency),
                 mbps: None,
+                timings: None,
             },
             Err(error) => transport_failure(&error, timeout),
         }
@@ -346,7 +359,7 @@ impl<T: ProbeTransport> ProbeEngine<T> {
             return fail(ProbeClass::Dns, 0);
         };
         let timeout = probe_timeout(probe, DEFAULT_CONNECT_TIMEOUT);
-        match self.transport.resolve(host, timeout) {
+        match self.transport.resolve_family(host, timeout, probe.family) {
             Ok((addresses, elapsed)) => {
                 let latency_ms = duration_to_ms(elapsed);
                 if addresses.is_empty() {
@@ -355,6 +368,7 @@ impl<T: ProbeTransport> ProbeEngine<T> {
                     ProbeResult::Ok {
                         latency_ms,
                         mbps: None,
+                        timings: None,
                     }
                 }
             }
@@ -627,6 +641,7 @@ mod tests {
             min_mbps: None,
             host: None,
             port: None,
+            family: perehod_common::ProbeFamily::Any,
         };
         assert_eq!(
             probe_timeout(&probe, DEFAULT_TOTAL_TIMEOUT),

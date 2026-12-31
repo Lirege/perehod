@@ -11,8 +11,8 @@ use std::net::{IpAddr, Ipv4Addr};
 use std::time::{Duration, UNIX_EPOCH};
 
 use perehod_common::{
-    seed_services, Config, Mode, ProbeClass, ProbeDef, ProbeKind, ProbeResult, ServiceRuntime,
-    State, StrategyProfile,
+    seed_services, Config, HttpTimings, Mode, ProbeClass, ProbeDef, ProbeFamily, ProbeKind,
+    ProbeResult, ServiceRuntime, State, StrategyProfile,
 };
 use perehod_core::orchestrator::{
     CoreEvent, DpiEngine, EngineError, Orchestrator, PickOutcome, ProbeExecutor, ProxyStub,
@@ -60,6 +60,8 @@ struct MockTransport {
     udp_calls: Vec<UdpCall>,
     resolve: VecDeque<Result<(Vec<IpAddr>, Duration), TransportError>>,
     resolve_calls: Vec<(String, Duration)>,
+    tcp_families: Vec<ProbeFamily>,
+    resolve_families: Vec<ProbeFamily>,
 }
 
 impl MockTransport {
@@ -76,6 +78,8 @@ impl MockTransport {
             udp_calls: Vec::new(),
             resolve: VecDeque::new(),
             resolve_calls: Vec::new(),
+            tcp_families: Vec::new(),
+            resolve_families: Vec::new(),
         }
     }
 
@@ -161,6 +165,17 @@ impl ProbeTransport for MockTransport {
             .unwrap_or_else(|| Err(TransportError::Io("mock: нет сценария tcp".to_owned())))
     }
 
+    fn tcp_connect_family(
+        &mut self,
+        host: &str,
+        port: u16,
+        timeout: Duration,
+        family: ProbeFamily,
+    ) -> Result<Duration, TransportError> {
+        self.tcp_families.push(family);
+        self.tcp_connect(host, port, timeout)
+    }
+
     fn udp_stun(
         &mut self,
         host: &str,
@@ -206,6 +221,16 @@ impl ProbeTransport for MockTransport {
             .pop_front()
             .unwrap_or_else(|| Err(TransportError::Io("mock: нет сценария resolve".to_owned())))
     }
+
+    fn resolve_family(
+        &mut self,
+        host: &str,
+        timeout: Duration,
+        family: ProbeFamily,
+    ) -> Result<(Vec<IpAddr>, Duration), TransportError> {
+        self.resolve_families.push(family);
+        self.resolve(host, timeout)
+    }
 }
 
 fn smart_http_response(request: &HttpRequest) -> HttpResponse {
@@ -217,6 +242,8 @@ fn smart_http_response(request: &HttpRequest) -> HttpResponse {
             body,
             elapsed: Duration::from_millis(100),
             truncated: false,
+            timings: None,
+            location: None,
         };
     }
     if request.url.contains("videoplayback") {
@@ -227,6 +254,8 @@ fn smart_http_response(request: &HttpRequest) -> HttpResponse {
             body,
             elapsed: Duration::from_secs(2),
             truncated: false,
+            timings: None,
+            location: None,
         };
     }
     if request.url == DEFAULT_DISCORD_GATEWAY_URL {
@@ -237,6 +266,8 @@ fn smart_http_response(request: &HttpRequest) -> HttpResponse {
             body,
             elapsed: Duration::from_millis(80),
             truncated: false,
+            timings: None,
+            location: None,
         };
     }
     let body = b"ok".to_vec();
@@ -246,6 +277,8 @@ fn smart_http_response(request: &HttpRequest) -> HttpResponse {
         body,
         elapsed: Duration::from_millis(30),
         truncated: false,
+        timings: None,
+        location: None,
     }
 }
 
@@ -260,6 +293,8 @@ fn http_response(
         body: body.to_vec(),
         elapsed: Duration::from_millis(elapsed_ms),
         truncated: false,
+        timings: None,
+        location: None,
     })
 }
 
@@ -274,6 +309,8 @@ fn range_response(
         body: vec![0u8; usize::try_from(bytes).unwrap_or(0)],
         elapsed,
         truncated: false,
+        timings: None,
+        location: None,
     })
 }
 
@@ -286,6 +323,7 @@ fn probe_def(kind: ProbeKind) -> ProbeDef {
         min_mbps: None,
         host: None,
         port: None,
+        family: ProbeFamily::Any,
     }
 }
 
@@ -350,7 +388,8 @@ fn http_probe_statuses_and_request_fields() {
             result,
             ProbeResult::Ok {
                 latency_ms: 123,
-                mbps: None
+                mbps: None,
+                timings: None
             },
             "статус {status} должен считатьcя успехом"
         );
@@ -458,7 +497,9 @@ fn youtube_video_success_request_shape_and_speed() {
     let probe = video_probe(Some(2.0), Some(10_000));
     let result = engine.run_probe("youtube", &probe);
     match result {
-        ProbeResult::Ok { latency_ms, mbps } => {
+        ProbeResult::Ok {
+            latency_ms, mbps, ..
+        } => {
             assert_eq!(latency_ms, 2000);
             let mbps = mbps.expect("у youtube_video должен быть mbps");
             assert!(
@@ -531,7 +572,9 @@ fn youtube_video_speed_thresholds() {
     ]));
     let result = engine.run_probe("youtube", &video_probe(None, None));
     match result {
-        ProbeResult::Ok { latency_ms, mbps } => {
+        ProbeResult::Ok {
+            latency_ms, mbps, ..
+        } => {
             assert_eq!(latency_ms, 1000);
             assert!((mbps.unwrap() - 2.0).abs() < 1e-6);
         }
@@ -653,6 +696,8 @@ fn youtube_video_failure_paths() {
         body: vec![0u8; VIDEO_RANGE_BYTES as usize],
         elapsed: Duration::from_secs(2),
         truncated: true,
+        timings: None,
+        location: None,
     });
     let mut engine = ProbeEngine::new(MockTransport::new().with_http([watch(), ignored_range]));
     let result = engine.run_probe("youtube", &probe);
@@ -667,7 +712,9 @@ fn youtube_video_uses_innertube_player_and_direct_url() {
     let probe = video_probe(Some(2.0), Some(10_000));
     let result = engine.run_probe("youtube", &probe);
     match result {
-        ProbeResult::Ok { latency_ms, mbps } => {
+        ProbeResult::Ok {
+            latency_ms, mbps, ..
+        } => {
             assert_eq!(latency_ms, 2000);
             let mbps = mbps.expect("у youtube_video должен быть mbps");
             assert!((mbps - 8.388_608).abs() < 1e-3);
@@ -738,7 +785,9 @@ fn youtube_video_falls_back_to_watch_page_when_player_post_fails() {
     );
     let probe = video_probe(None, None);
     match engine.run_probe("youtube", &probe) {
-        ProbeResult::Ok { latency_ms, mbps } => {
+        ProbeResult::Ok {
+            latency_ms, mbps, ..
+        } => {
             assert_eq!(latency_ms, 1000);
             assert!((mbps.unwrap() - 2.0).abs() < 1e-6);
         }
@@ -804,7 +853,8 @@ fn discord_gateway_probe_scenarios() {
         engine.run_probe("discord", &probe),
         ProbeResult::Ok {
             latency_ms: 150,
-            mbps: None
+            mbps: None,
+            timings: None
         }
     );
     let request = &engine.transport().http_requests[0];
@@ -866,7 +916,8 @@ fn udp_stun_probe_scenarios() {
         engine.run_probe("discord", &probe),
         ProbeResult::Ok {
             latency_ms: 42,
-            mbps: None
+            mbps: None,
+            timings: None
         }
     );
     let calls = &engine.transport().udp_calls;
@@ -944,7 +995,8 @@ fn tcp_connect_probe_scenarios() {
         engine.run_probe("svc", &probe),
         ProbeResult::Ok {
             latency_ms: 37,
-            mbps: None
+            mbps: None,
+            timings: None
         }
     );
     assert_eq!(
@@ -1009,7 +1061,8 @@ fn dns_probe_scenarios() {
         engine.run_probe("svc", &probe),
         ProbeResult::Ok {
             latency_ms: 25,
-            mbps: None
+            mbps: None,
+            timings: None
         }
     );
     assert_eq!(
@@ -1071,10 +1124,129 @@ fn probe_executor_trait_delegates_to_run_probe() {
         result,
         ProbeResult::Ok {
             latency_ms: 77,
-            mbps: None
+            mbps: None,
+            timings: None
         }
     );
     assert_eq!(engine.transport().http_requests.len(), 1);
+}
+
+#[test]
+fn http_probe_carries_family_and_timings() {
+    let timings = HttpTimings {
+        dns_ms: Some(5),
+        connect_ms: Some(20),
+        tls_ms: Some(60),
+        ttfb_ms: Some(90),
+        total_ms: Some(95),
+        remote_ip: Some("192.0.2.10".to_owned()),
+        http_version: Some("2".to_owned()),
+        http_code: Some(200),
+        size_download: Some(4),
+    };
+    let mut response = http_response(200, b"body", 95).unwrap();
+    response.timings = Some(timings.clone());
+    let mut engine = ProbeEngine::new(MockTransport::new().with_http([Ok(response)]));
+    let mut probe = http_probe("https://example.com/", Some(4000));
+    probe.family = ProbeFamily::V6;
+    let result = engine.run_probe("svc", &probe);
+    assert_eq!(
+        result,
+        ProbeResult::Ok {
+            latency_ms: 95,
+            mbps: None,
+            timings: Some(timings.clone()),
+        }
+    );
+    assert_eq!(result.timings(), Some(&timings));
+    assert_eq!(engine.transport().http_requests[0].family, ProbeFamily::V6);
+
+    // Транспортные ошибки (Fail) несут latency и не паникуют.
+    let mut engine = ProbeEngine::new(
+        MockTransport::new().with_http([Err(TransportError::Tls("reset".to_owned()))]),
+    );
+    let result = engine.run_probe("svc", &probe);
+    assert_eq!(
+        result,
+        ProbeResult::Fail {
+            class: ProbeClass::Tls,
+            latency_ms: 0,
+        }
+    );
+    assert_eq!(result.timings(), None);
+}
+
+#[test]
+fn tcp_and_dns_probes_pass_family_to_transport() {
+    let mut tcp = tcp_probe("example.com", Some(443), Some(1500));
+    tcp.family = ProbeFamily::V4;
+    let mut engine =
+        ProbeEngine::new(MockTransport::new().with_tcp([Ok(Duration::from_millis(12))]));
+    assert!(engine.run_probe("svc", &tcp).is_ok());
+    assert_eq!(engine.transport().tcp_families, vec![ProbeFamily::V4]);
+
+    let mut dns = dns_probe("example.com", Some(1200));
+    dns.family = ProbeFamily::V6;
+    let addrs = vec![IpAddr::V6(std::net::Ipv6Addr::LOCALHOST)];
+    let mut engine = ProbeEngine::new(
+        MockTransport::new().with_resolve([Ok((addrs, Duration::from_millis(7)))]),
+    );
+    assert!(engine.run_probe("svc", &dns).is_ok());
+    assert_eq!(engine.transport().resolve_families, vec![ProbeFamily::V6]);
+}
+
+#[test]
+fn youtube_video_carries_range_request_timings() {
+    let range_timings = HttpTimings {
+        dns_ms: Some(3),
+        connect_ms: Some(12),
+        tls_ms: Some(30),
+        ttfb_ms: Some(50),
+        total_ms: Some(2000),
+        remote_ip: Some("203.0.113.5".to_owned()),
+        http_version: Some("2".to_owned()),
+        http_code: Some(206),
+        size_download: Some(VIDEO_RANGE_BYTES),
+    };
+    let mut range = range_response(206, VIDEO_RANGE_BYTES, Duration::from_secs(2)).unwrap();
+    range.timings = Some(range_timings.clone());
+    let watch = http_response(200, WATCH_HTML.as_bytes(), 100);
+    let mut engine = ProbeEngine::new(MockTransport::new().with_http([watch, Ok(range)]));
+    let result = engine.run_probe("youtube", &video_probe(Some(2.0), Some(10_000)));
+    assert!(result.is_ok());
+    assert_eq!(result.timings(), Some(&range_timings));
+    // Запрос Range несёт семейство пробы.
+    let mut probe = video_probe(Some(2.0), Some(10_000));
+    probe.family = ProbeFamily::V4;
+    let mut range2 = range_response(206, VIDEO_RANGE_BYTES, Duration::from_secs(2)).unwrap();
+    range2.timings = None;
+    let mut engine = ProbeEngine::new(
+        MockTransport::new()
+            .with_http([http_response(200, WATCH_HTML.as_bytes(), 100), Ok(range2)]),
+    );
+    assert!(engine.run_probe("youtube", &probe).is_ok());
+    assert!(engine
+        .transport()
+        .http_requests
+        .iter()
+        .all(|request| request.family == ProbeFamily::V4));
+}
+
+#[test]
+fn discord_gateway_carries_timings_and_family() {
+    let timings = HttpTimings {
+        total_ms: Some(80),
+        http_code: Some(200),
+        ..HttpTimings::default()
+    };
+    let mut response = http_response(200, br#"{"url":"wss://gateway.discord.gg"}"#, 80).unwrap();
+    response.timings = Some(timings.clone());
+    let mut engine = ProbeEngine::new(MockTransport::new().with_http([Ok(response)]));
+    let mut probe = discord_probe(None, Some(4000));
+    probe.family = ProbeFamily::V4;
+    let result = engine.run_probe("discord", &probe);
+    assert_eq!(result.timings(), Some(&timings));
+    assert_eq!(engine.transport().http_requests[0].family, ProbeFamily::V4);
 }
 
 struct SimpleDpiEngine {

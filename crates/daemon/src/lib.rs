@@ -21,6 +21,8 @@ pub mod cli;
 pub mod config;
 /// Пользовательские сайты/приложения (домены в `list-general-user.txt`).
 pub mod custom_sites;
+/// Рантайм диагностики «Почему не работает» (`diagnose`).
+pub mod diagnose_runtime;
 /// Единая точка входа CLI/службы (используется мультиколл-бинарями `perehod.exe`).
 pub mod entry;
 pub mod feed_cli;

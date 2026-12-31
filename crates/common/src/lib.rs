@@ -13,6 +13,7 @@
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
 
+pub mod diagnose;
 pub mod engine;
 pub mod error;
 pub mod ipc;
@@ -25,6 +26,10 @@ pub mod state;
 pub mod subscription;
 pub mod telegram;
 
+pub use diagnose::{
+    format_rfc3339_utc, BlockerClass, DiagnosisReport, DiagnosisStep, Evidence, InterfaceKind,
+    NetInterface, RouteSnapshot, StepStatus, SuggestedAction, SystemNetworkInfo,
+};
 pub use engine::{ArchiveKind, EngineEntry, EngineManifest, InstallLayout};
 pub use error::{
     InstallError, IpcValidationError, SecretHexError, ServiceValidationError, SubscriptionError,
@@ -33,19 +38,19 @@ pub use error::{
 pub use ipc::{
     validate_envelope, ClientKind, CustomSiteAddParams, CustomSiteKind, CustomSiteParams,
     CustomSiteResult, CustomSiteSetEnabledParams, CustomSiteView, CustomSitesListResult,
-    CustomSitesParams, DiagnosticsResult, EmptyParams, EngineProcessStatus, EngineStatus, Envelope,
-    EnvelopeKind, ErrorBody, ErrorCode, ExportReportResult, GetDiagnosticsParams, GetStateParams,
-    GetStateResult, HelloParams, HelloResult, LogEvent, LogLevel, OkResult, PauseParams,
-    PickCancelParams, PickCancelResult, PickProgress, PickProgressState, PickStrategyParams,
-    PickStrategyResult, ProbeRecord, ProbeResultEvent, ProbeServiceParams, ProbeServiceResult,
-    ProxyImportSubscriptionParams, ProxyRefreshSubscriptionParams, ProxyRemoveSubscriptionParams,
-    ProxySubscriptionResult, ResponseError, ResponseOk, ServiceStateView, ServiceStatusEvent,
-    SetModeParams, SetQuicPolicyParams, SetQuicPolicyResult, SetServiceParams, SetServiceResult,
-    StateEvent, StateResult, StopDaemonParams, SubscribeParams, SubscribeTopic,
-    SubscriptionStatusView, TelegramClientStats, TelegramConnectParams, TelegramDisconnectParams,
-    TelegramGetLinkParams, TelegramGetLinkResult, TelegramStateResult, TelegramStatusParams,
-    TelegramStatusView, ToastEvent, ToastLevel, UpdatesApplyParams, UpdatesCheckParams,
-    UpdatesCheckResult,
+    CustomSitesParams, DiagnoseParams, DiagnoseResult, DiagnosticsResult, EmptyParams,
+    EngineProcessStatus, EngineStatus, Envelope, EnvelopeKind, ErrorBody, ErrorCode,
+    ExportReportResult, GetDiagnosticsParams, GetStateParams, GetStateResult, HelloParams,
+    HelloResult, LogEvent, LogLevel, OkResult, PauseParams, PickCancelParams, PickCancelResult,
+    PickProgress, PickProgressState, PickStrategyParams, PickStrategyResult, ProbeRecord,
+    ProbeResultEvent, ProbeServiceParams, ProbeServiceResult, ProxyImportSubscriptionParams,
+    ProxyRefreshSubscriptionParams, ProxyRemoveSubscriptionParams, ProxySubscriptionResult,
+    ResponseError, ResponseOk, ServiceStateView, ServiceStatusEvent, SetModeParams,
+    SetQuicPolicyParams, SetQuicPolicyResult, SetServiceParams, SetServiceResult, StateEvent,
+    StateResult, StopDaemonParams, SubscribeParams, SubscribeTopic, SubscriptionStatusView,
+    TelegramClientStats, TelegramConnectParams, TelegramDisconnectParams, TelegramGetLinkParams,
+    TelegramGetLinkResult, TelegramStateResult, TelegramStatusParams, TelegramStatusView,
+    ToastEvent, ToastLevel, UpdatesApplyParams, UpdatesCheckParams, UpdatesCheckResult,
 };
 pub use paths::{
     DaemonPaths, ARGV_MAX_LEN, CONFIG_VERSION, DEFAULT_TELEGRAM_HOST, DEFAULT_TELEGRAM_PORT,
@@ -53,15 +58,15 @@ pub use paths::{
     LOG_MAX_FILE_BYTES, PIPE_NAME, PROFILE_MAX_FILTERS, SCHEMA_VERSION, STATE_VERSION,
     SUBSCRIPTION_MAX_BYTES, SUBSCRIPTION_MAX_SERVERS,
 };
-pub use probe::{ProbeClass, ProbeKind, ProbeResult};
+pub use probe::{HttpTimings, ProbeClass, ProbeKind, ProbeResult};
 pub use profile::{
     CaptureSpec, DesyncStep, FilterL7, FilterSpec, OptsMap, PayloadType, PortSpec, Protocol,
     StrategyProfile,
 };
 pub use redact::{mask_crypt1, mask_link, mask_url, redact_text, SecretString, MASK};
 pub use service::{
-    is_valid_service_id, seed_services, validate_services, ProbeDef, ServiceDef, ServicePolicy,
-    ServicePrefer, ServicesManifest,
+    is_valid_service_id, seed_services, validate_services, ProbeDef, ProbeFamily, ServiceDef,
+    ServicePolicy, ServicePrefer, ServicesManifest,
 };
 pub use state::{
     Config, CoreState, DevConfig, HealthSummary, Mode, NetworkState, QuicPolicy, ServiceConfig,

@@ -29,14 +29,14 @@ use std::time::{Duration, Instant, SystemTime};
 use perehod_common::redact::redact_text;
 use perehod_common::{
     Config, CoreState, CustomSiteKind, CustomSiteResult, CustomSitesListResult, DaemonPaths,
-    DiagnosticsResult, EngineManifest, EngineProcessStatus, EngineStatus, Envelope, ErrorBody,
-    ErrorCode, ExportReportResult, GetStateResult, LogEvent, LogLevel, Mode, PickCancelResult,
-    PickProgress, PickProgressState, PickStrategyResult, ProbeDef, ProbeKind, ProbeRecord,
-    ProbeResult, ProbeResultEvent, ProbeServiceResult, ProxySubscriptionResult, QuicPolicy,
-    ServiceDef, ServiceRoute, SetQuicPolicyResult, SetServiceResult, State, StateEvent,
-    StateResult, StrategyProfile, SubscribeTopic, SubscriptionInput, SubscriptionStatusView,
-    TelegramBridgeState, TelegramGetLinkResult, TelegramStateResult, TelegramStatusView,
-    ToastEvent,
+    DiagnosisReport, DiagnosticsResult, EngineManifest, EngineProcessStatus, EngineStatus,
+    Envelope, ErrorBody, ErrorCode, ExportReportResult, GetStateResult, LogEvent, LogLevel, Mode,
+    PickCancelResult, PickProgress, PickProgressState, PickStrategyResult, ProbeDef, ProbeKind,
+    ProbeRecord, ProbeResult, ProbeResultEvent, ProbeServiceResult, ProxySubscriptionResult,
+    QuicPolicy, RouteSnapshot, ServiceDef, ServiceRoute, SetQuicPolicyResult, SetServiceResult,
+    State, StateEvent, StateResult, StrategyProfile, SubscribeTopic, SubscriptionInput,
+    SubscriptionStatusView, TelegramBridgeState, TelegramGetLinkResult, TelegramStateResult,
+    TelegramStatusView, ToastEvent,
 };
 use perehod_core::orchestrator::{
     CoreEvent, DpiEngine, HealthTickResult, NetGuardAction, Orchestrator, OrchestratorError,
@@ -59,6 +59,7 @@ use tracing_subscriber::filter::LevelFilter;
 use crate::cli::RunOptions;
 use crate::config::{resolve_paths, ConfigStore};
 use crate::custom_sites::{CustomSitesStore, UserListSyncOutcome};
+use crate::diagnose_runtime::{DiagnoseRunner, SystemDiagnoseRunner};
 use crate::logging::{init_logging, parse_log_level, read_log_tail, LOG_LEVEL_ENV};
 use crate::proxy_runtime::{ProxyAdmin, ProxyAdminError, RuntimeProxy};
 use crate::report::{engine_report_entries, write_report, ReportData, REPORT_LOG_TAIL_BYTES};
@@ -298,6 +299,26 @@ pub fn summarize_netguard(snapshot: &NetSnapshot) -> String {
     format!("timestamps={timestamps}; winDivert=[{services}]; hosts={hosts}; route={route}; dns=[{dns}]")
 }
 
+/// Возвращает URL для диагностики сервиса: HTTP-проба (приоритет `http`),
+/// иначе любая проба с `url`, иначе `https://<первый_домен>/`.
+pub fn service_diagnose_url(service: &ServiceDef) -> Option<String> {
+    if let Some(url) = service
+        .probes
+        .iter()
+        .find(|probe| probe.kind == ProbeKind::Http)
+        .and_then(|probe| probe.url.clone())
+    {
+        return Some(url);
+    }
+    if let Some(url) = service.probes.iter().find_map(|probe| probe.url.clone()) {
+        return Some(url);
+    }
+    service
+        .domains
+        .first()
+        .map(|domain| format!("https://{domain}/"))
+}
+
 /// Лёгкий отпечаток сети для детекта смены: маршрут по умолчанию + DNS-серверы
 /// (read-only WinAPI `GetIpForwardTable2`/`GetAdaptersAddresses`, без netsh/sc).
 pub fn system_network_fingerprint() -> String {
@@ -491,6 +512,8 @@ pub struct DaemonInit {
     /// Разделяемый handle политики QUIC DPI-движка (`None` — движок без handle,
     /// например в тестах с mock-движком; демон создаст свой).
     pub quic_policy_handle: Option<Arc<Mutex<QuicPolicy>>>,
+    /// Исполнитель диагностики `diagnose` (`None` — системный `SystemDiagnoseRunner`).
+    pub diagnose_runner: Option<Arc<dyn DiagnoseRunner>>,
 }
 
 impl fmt::Debug for DaemonInit {
@@ -503,6 +526,7 @@ impl fmt::Debug for DaemonInit {
             .field("proxy_admin", &self.proxy_admin.is_some())
             .field("telegram_admin", &self.telegram_admin.is_some())
             .field("quic_policy_handle", &self.quic_policy_handle.is_some())
+            .field("diagnose_runner", &self.diagnose_runner.is_some())
             .finish_non_exhaustive()
     }
 }
@@ -522,6 +546,7 @@ impl DaemonInit {
             telegram_admin: None,
             proxy_runtime: None,
             quic_policy_handle: None,
+            diagnose_runner: None,
         }
     }
 
@@ -618,6 +643,7 @@ where
     anticheat: Mutex<AntiCheatState>,
     custom_sites: Mutex<CustomSitesStore>,
     quic_policy_handle: Arc<Mutex<QuicPolicy>>,
+    diagnose_runner: Arc<dyn DiagnoseRunner>,
 }
 
 #[derive(Default)]
@@ -761,6 +787,9 @@ where
             anticheat: Mutex::new(AntiCheatState::default()),
             custom_sites: Mutex::new(custom_sites),
             quic_policy_handle,
+            diagnose_runner: init
+                .diagnose_runner
+                .unwrap_or_else(|| Arc::new(SystemDiagnoseRunner::new())),
         })
     }
 
@@ -939,6 +968,110 @@ where
         })
     }
 
+    /// `diagnose`: пошаговая диагностика сервиса или URL (L0–L8).
+    ///
+    /// Ровно один из параметров `service`/`url` должен быть непустым; иначе
+    /// `BadRequest`. Неизвестный сервис — `NotFound`. Мьютекс ядра удерживается
+    /// только на чтение снимка сервиса/маршрута; сетевые шаги выполняются вне
+    /// блокировки и ограничены бюджетом времени внутри ядра диагностики.
+    pub fn op_diagnose(
+        &self,
+        service: Option<&str>,
+        url: Option<&str>,
+    ) -> Result<DiagnosisReport, ErrorBody> {
+        let service = service.map(str::trim).filter(|value| !value.is_empty());
+        let url = url.map(str::trim).filter(|value| !value.is_empty());
+        let (service, url) = match (service, url) {
+            (Some(service), None) => (Some(service), None),
+            (None, Some(url)) => (None, Some(url)),
+            _ => {
+                return Err(ErrorBody::new(
+                    ErrorCode::BadRequest,
+                    "укажите ровно один параметр: service или url",
+                ));
+            }
+        };
+
+        let (target, active_strategy) = if let Some(id) = service {
+            let core = lock_unpoisoned(&self.core);
+            let Some(definition) = core
+                .services
+                .iter()
+                .find(|service| service.id == id)
+                .cloned()
+            else {
+                return Err(ErrorBody::new(
+                    ErrorCode::NotFound,
+                    format!("сервис «{id}» не найден"),
+                ));
+            };
+            let Some(target_url) = service_diagnose_url(&definition) else {
+                return Err(ErrorBody::new(
+                    ErrorCode::BadRequest,
+                    format!("у сервиса «{id}» нет URL или домена для диагностики"),
+                ));
+            };
+            let target = perehod_core::diagnose::DiagnoseTarget::service(id, &target_url)
+                .map_err(|error| ErrorBody::new(ErrorCode::BadRequest, error.to_string()))?;
+            let strategy = core.orchestrator.active_strategy().map(str::to_owned);
+            (target, strategy)
+        } else {
+            let raw_url = url.unwrap_or_default();
+            let target = perehod_core::diagnose::DiagnoseTarget::url(raw_url)
+                .map_err(|error| ErrorBody::new(ErrorCode::BadRequest, error.to_string()))?;
+            let strategy = {
+                let core = lock_unpoisoned(&self.core);
+                core.orchestrator.active_strategy().map(str::to_owned)
+            };
+            (target, strategy)
+        };
+
+        let state = self.cached_view_or_compute().state;
+        let core_state = match &state.core_state {
+            CoreState::Off => "off",
+            CoreState::Active => "active",
+            CoreState::Paused { .. } => "paused",
+            CoreState::SafeMode => "safe_mode",
+        }
+        .to_owned();
+        let telegram_state = match &state.telegram.state {
+            TelegramBridgeState::Stopped => "stopped",
+            TelegramBridgeState::Starting => "starting",
+            TelegramBridgeState::Running { .. } => "running",
+            TelegramBridgeState::Degraded { .. } => "degraded",
+            TelegramBridgeState::Stopping => "stopping",
+            TelegramBridgeState::Failed { .. } => "failed",
+        }
+        .to_owned();
+        let engine_failed = matches!(state.core_state, CoreState::SafeMode)
+            || (matches!(state.core_state, CoreState::Active) && active_strategy.is_none());
+        let route = RouteSnapshot {
+            core_state: Some(core_state),
+            mode: Some(state.mode.as_str().to_owned()),
+            active_strategy,
+            proxy_configured: state.subscription.configured,
+            telegram_state: Some(telegram_state),
+            quic_policy: Some(
+                match state.quic_policy {
+                    QuicPolicy::Fake => "fake",
+                    QuicPolicy::BlockUdp443 => "block_udp443",
+                }
+                .to_owned(),
+            ),
+            engine_failed,
+        };
+
+        // Сетевые шаги — без удержания мьютекса ядра (параллельные pick/health не блокируются).
+        let report = self.diagnose_runner.run(&target, &route);
+        tracing::info!(
+            "diagnose: цель {} — вердикт {} ({} шагов)",
+            report.target,
+            report.verdict,
+            report.steps.len()
+        );
+        Ok(report)
+    }
+
     /// `set_quic_policy`: меняет политику QUIC, сохраняет `config.json` и при
     /// активной DPI-стратегии инициирует перезапуск движка с новой политикой.
     pub fn op_set_quic_policy(
@@ -1058,6 +1191,7 @@ where
             min_mbps: None,
             host: None,
             port: None,
+            family: perehod_common::ProbeFamily::Any,
         };
         let mut core = lock_unpoisoned(&self.core);
         let result = core
@@ -2392,6 +2526,7 @@ pub fn run_daemon(
         telegram_admin: Some(telegram_admin),
         proxy_runtime: Some(proxy_runtime.clone()),
         quic_policy_handle: Some(quic_policy_handle),
+        diagnose_runner: None,
     };
     let shared = DaemonShared::new(
         init,
@@ -2499,10 +2634,12 @@ mod tests {
         let ok_fast = ProbeResult::Ok {
             latency_ms: 10,
             mbps: None,
+            timings: None,
         };
         let ok_slow = ProbeResult::Ok {
             latency_ms: 90,
             mbps: Some(5.0),
+            timings: None,
         };
         let fail = ProbeResult::Fail {
             class: ProbeClass::Timeout,

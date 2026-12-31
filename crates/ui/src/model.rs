@@ -826,6 +826,7 @@ mod tests {
                 result: ProbeResult::Ok {
                     latency_ms: index as u32,
                     mbps: None,
+                    timings: None,
                 },
             });
         }
@@ -1197,6 +1198,7 @@ mod tests {
                 result: ProbeResult::Ok {
                     latency_ms: 55,
                     mbps: None,
+                    timings: None,
                 },
                 at: None,
             },

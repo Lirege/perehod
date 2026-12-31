@@ -27,8 +27,8 @@ const EXIT_USAGE: u8 = 2;
 
 /// Команды `ctl`, которые можно вызывать без префикса `ctl`.
 const CTL_SHORTCUTS: &[&str] = &[
-    "hello", "status", "mode", "pick", "cancel", "probe", "pause", "diag", "report", "telegram",
-    "proxy", "updates", "stop",
+    "hello", "status", "mode", "pick", "cancel", "probe", "diagnose", "pause", "diag", "report",
+    "telegram", "proxy", "updates", "stop",
 ];
 
 fn main() -> ExitCode {
@@ -183,16 +183,18 @@ fn help_text() -> String {
          Режимы:\n\
          \x20 (без аргументов)   UI Perehod в обычном окне\n\
          \x20 --tray              UI Perehod скрыто в системном трее (без окна)\n\
-         \x20 ctl ...             CLI управления: status, mode, pick, probe, telegram, ...\n\
+         \x20 ctl ...             CLI управления: status, mode, pick, probe, diagnose, telegram, ...\n\
          \x20 service ...         служба Windows perehod-daemon: status, start, stop, restart\n\
          \x20 autostart ...       автозапуск UI: status, on, off\n\
-         \x20 <ctl-команда> ...   сокращение для ctl: hello, status, mode, pick, cancel, probe, pause, diag, report, telegram, proxy, updates, stop\n\
+         \x20 <ctl-команда> ...   сокращение для ctl: hello, status, mode, pick, cancel, probe, diagnose, pause, diag, report, telegram, proxy, updates, stop\n\
          \x20 daemon ...          консольный демон (--console), движки, feed\n\
          \x20 --service           внутренний режим службы Windows (для SCM)\n\
          \n\
          Примеры:\n\
          \x20 perehod.exe ctl status --json\n\
          \x20 perehod.exe status --json\n\
+         \x20 perehod.exe ctl diagnose youtube\n\
+         \x20 perehod.exe diagnose https://example.com/ --json\n\
          \x20 perehod.exe service restart\n\
          \x20 perehod.exe autostart status\n\
          \x20 perehod.exe daemon --install-engines --only zapret",

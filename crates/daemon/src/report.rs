@@ -265,6 +265,7 @@ mod tests {
                     result: ProbeResult::Ok {
                         latency_ms: 120,
                         mbps: None,
+                        timings: None,
                     },
                     at: Some("2026-12-27T09:59:00Z".to_owned()),
                 }],

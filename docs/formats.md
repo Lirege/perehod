@@ -40,7 +40,7 @@
   "ips": [],
   "ports": [443, 80],
   "probes": [
-    {"kind": "http", "name": "web", "url": "https://www.youtube.com/", "timeout_ms": 4000},
+    {"kind": "http", "name": "web", "url": "https://www.youtube.com/", "timeout_ms": 4000, "family": "any"},
     {"kind": "youtube_video", "name": "video", "timeout_ms": 10000, "min_mbps": 2.0}
   ],
   "policy": {"prefer": "dpi", "proxy_fallback": true, "protected": false}
@@ -52,7 +52,9 @@
 - `domains` — суффиксы доменов без схемы/пути (можно `^dns.google`-нотацию hostlist только в списках, не здесь);
   `ips` — CIDR (для M2/M3); `ports` — TCP/UDP порты сервиса (для подсказок/списков).
 - `probes`: `kind` ∈ `http | youtube_video | discord_gateway | udp_stun | tcp_connect | dns`;
-  `name` уникален в сервисе; остальные поля зависят от `kind` (см. §4).
+  `name` уникален в сервисе; остальные поля зависят от `kind` (см. §4). Аддитивное поле
+  `family` ∈ `any | v4 | v6` (M6.0, по умолчанию `any`; `any` при сериализации опускается) —
+  семейство IP для пробы; старые seed `services.json` и JSON без поля валидны.
 - `policy`: `prefer` ∈ `dpi | proxy` (по умолчанию в M1 у всех `dpi`); `proxy_fallback` — можно ли уводить в VPN
   при неудаче DPI; `protected: true` — сервис **никогда** не попадает под desync и его пробы обязательны для
   любой активной стратегии (контрольные).
@@ -280,11 +282,40 @@ winws2.exe
 ```rust
 enum ProbeKind { Http, YoutubeVideo, DiscordGateway, UdpStun, TcpConnect, Dns }
 enum ProbeClass { Dns, TcpReset, Timeout, Tls, Http, Throttled, Udp, Engine }
+enum ProbeFamily { Any, V4, V6 } // serde: "any" | "v4" | "v6"; default Any, в JSON опускается
+struct HttpTimings {
+    dns_ms: Option<u32>, connect_ms: Option<u32>, tls_ms: Option<u32>,
+    ttfb_ms: Option<u32>, total_ms: Option<u32>,
+    remote_ip: Option<String>, http_version: Option<String>,
+    http_code: Option<u16>, size_download: Option<u64>,
+}
 enum ProbeResult {
-    Ok { latency_ms: u32, mbps: Option<f32> },
+    Ok { latency_ms: u32, mbps: Option<f32>, timings: Option<HttpTimings> },
     Fail { class: ProbeClass, latency_ms: u32 },
     Unknown,
 }
+```
+
+**Аддитивные поля M6.0 (T6.0.3):**
+- `ProbeDef.family` (`any|v4|v6`, default `any`) прокидывается в `HttpRequest.family`: `curl.exe` получает
+  `-4`/`-6` (для `any` — без флага); `tcp_connect`/`dns` фильтруют адреса резолва по семейству.
+- `curl -w`: транспорт добавляет к `curl.exe` формат `-w '%{stderr}__PEREHOD_CURL_TIMINGS__…'` (разделитель `|`,
+  поля `time_namelookup|time_connect|time_appconnect|time_starttransfer|time_total|remote_ip|http_version|
+  http_code|size_download`). Блок пишется в **stderr** с маркером, поэтому не попадает в stdout с заголовками
+  (`-D -`) и телом (включая бинарное); из stderr он вырезается до классификации кода выхода. При обрезке тела
+  по `max_bytes` процесс завершается до вывода `-w` — `timings = None`, тело/статус не меняются.
+- `HttpTimings` (значения времени — **кумулятивные** отметки `curl` от старта запроса, мс, округление
+  saturating; отсутствующие/битые поля → `None`; для `http://` `tls_ms = None`). `HttpResponse.timings:
+  Option<HttpTimings>` и `HttpResponse.location: Option<String>` (заголовок `Location` из `-D -`).
+- `ProbeResult::Ok { timings?: HttpTimings }` — сериализуется только при `Some` (`skip_serializing_if`), старый
+  JSON без `timings` читается; в событиях `probe_result` и `get_diagnostics.last_probes` тайминги идут
+  аддитивно. `ProbeEngine` заполняет `timings` для `http`, `discord_gateway`, `youtube_video` (Range-запрос;
+  для остальных типов — `None`). `ProbeResult::timings()` возвращает `Option<&HttpTimings>`.
+
+Пример `ProbeResult` с таймингами:
+```json
+{"status":"ok","latency_ms":95,"timings":{"dns_ms":5,"connect_ms":20,"tls_ms":60,"ttfb_ms":90,
+ "total_ms":95,"remote_ip":"192.0.2.10","http_version":"2","http_code":200,"size_download":1024}}
 ```
 
 - `http`: TLS-хендшейк + HTTP GET, успех — статус ≤ 499; `url`, `timeout_ms` (по умолчанию connect 3 с,
@@ -705,6 +736,7 @@ DPAPI: `CryptProtectData` с `CRYPTPROTECT_LOCAL_MACHINE | CRYPTPROTECT_UI_FORBI
 | `pick_strategy` | `{services?:[...]}` | `{job_id}` (события `probe_result`/`service_status`; прогресс — `get_state.pick`) | ★ |
 | `cancel_pick` | `{}` | `{cancelled: bool}` (отменяет активный подбор, режим не меняет) | M4 |
 | `probe_service` | `{id}` | `{result: ProbeResult}` | ★ |
+| `diagnose` | `{service?:"youtube"}` **или** `{url?:"https://…"}` (ровно одно поле) | `DiagnosisReport` (шаги L0–L8, `verdict`, `verdict_text_ru`, `actions`, `evidence`, `timings?`, `checked_at`); ошибки: `BadRequest` (пусто/оба поля/некорректный URL), `NotFound` (неизвестный сервис) | M6.0 |
 | `pause` | `{minutes: 0\|30\|60\|...}` | `{state}` | ★ |
 | `get_diagnostics` | `{}` | `{last_probes:[...], engine_status, netguard_snapshot_summary}` | ★ |
 | `export_report` | `{}` | `{path}` (zip в reports, без секретов) | ★ |
@@ -736,6 +768,66 @@ DPAPI: `CryptProtectData` с `CRYPTPROTECT_LOCAL_MACHINE | CRYPTPROTECT_UI_FORBI
   `Conflict` (транзакция идёт), `EngineError{code}`, `SubscriptionError{code}`, `Internal`.
 - Секреты: `proxy.import_subscription` принимает секрет только внутрь; обратно — `SubscriptionView` (маска).
   `telegram.get_link` — единственный метод, возвращающий `tg://`-ссылку (UI); в события/логи она не попадает.
+
+### 9.1 Диагностика `diagnose` (M6.0, T6.0.2)
+
+`ctl diagnose <service_id|url> [--json]` → IPC `diagnose` → `DiagnosisReport` (синхронный вызов, общий бюджет
+≤ 15 с внутри daemon; мьютекс ядра не удерживается во время сетевых шагов; `ctl` ждёт ответ до 20 с).
+Сервис берёт URL: приоритет — HTTP-проба `kind:"http"`, иначе любая проба с `url`, иначе `https://<первый
+домен>/`. Произвольный URL должен быть `http://`/`https://`; в отчёт попадает только маска (`mask_url`, без
+пути/query/userinfo) и хост; секреты в `evidence`/логах не пишутся.
+
+```json
+{
+  "id": "diag-1798365600000",
+  "target": "service:youtube",
+  "target_kind": "service",
+  "checked_at": "2026-12-31T10:00:02Z",
+  "started_at": "2026-12-31T10:00:00Z",
+  "route": {"core_state": "active", "mode": "auto", "active_strategy": "general",
+            "proxy_configured": false, "telegram_state": "stopped",
+            "quic_policy": "fake", "engine_failed": false},
+  "steps": [
+    {"id": "l0_link", "title": "Локальная сеть и шлюз", "status": "pass", "detail": "…", "latency_ms": 2},
+    {"id": "l1_internet", "title": "Доступ в интернет (контроль)", "status": "pass", "detail": "HTTP 200"},
+    {"id": "l2_dns_system", "title": "Системный DNS", "status": "pass", "detail": "192.0.2.10"},
+    {"id": "l2_dns_doh", "title": "Эталонный DoH", "status": "pass", "detail": "совпадает: 192.0.2.10"},
+    {"id": "l3_tcp4", "title": "TCP-соединение (IPv4)", "status": "pass", "detail": "192.0.2.10:443 25 мс", "latency_ms": 25},
+    {"id": "l3_tcp6", "title": "TCP-соединение (IPv6)", "status": "skip", "detail": "AAAA-записи нет"},
+    {"id": "l4_tls", "title": "TLS/SNI-рукопожатие", "status": "pass", "detail": "TLS установлен (42 мс)", "latency_ms": 42},
+    {"id": "l5_http", "title": "HTTP-ответ и TTFB", "status": "pass", "detail": "HTTP 200, TTFB 75 мс", "latency_ms": 80},
+    {"id": "l6_quic", "title": "QUIC / UDP", "status": "skip", "detail": "UDP/QUIC-проба не выполнялась"},
+    {"id": "l7_ipv6", "title": "IPv6 (AAAA)", "status": "skip", "detail": "AAAA-записи нет — IPv6 не используется"},
+    {"id": "l8_route", "title": "Маршрут и обход", "status": "pass", "detail": "ядро: active; …"}
+  ],
+  "verdict": "ok_direct",
+  "verdict_text_ru": "Доступ работает: проверка прошла успешно.",
+  "actions": [{"id": "ok_direct-1", "title": "Ничего делать не нужно.", "kind": "none"}],
+  "evidence": [{"label": "DNS (система)", "value": "192.0.2.10"}],
+  "timings": {"dns_ms": 4, "connect_ms": 18, "tls_ms": 42, "ttfb_ms": 75, "total_ms": 80,
+              "remote_ip": "192.0.2.10", "http_version": "2", "http_code": 200, "size_download": 16}
+}
+```
+
+- `BlockerClass` (`verdict`, serde `snake_case` + `title_ru()`/`verdict_ru()`/`actions_ru()`):
+  `ok_direct`, `dns_failure`, `dns_spoofed`, `ip_blocked`, `sni_reset`, `sni_timeout`, `tls_blocked`,
+  `quic_blocked`, `ipv6_broken`, `captive_portal`, `geo_or_auth`, `throttled`, `no_internet`, `engine_failed`,
+  `unknown`.
+- Шаги: `l0_link` (интерфейс/шлюз + ICMP ping), `l1_internet` (контрольный `https://ya.ru/`, 4 с),
+  `l2_dns_system` (системный резолв, 3 с), `l2_dns_doh` (эталонный DoH JSON через `curl.exe`, 3 с),
+  `l3_tcp4` (TCP до 2 системных IP, при расхождении DNS/ошибке — до 2 эталонных IP; 2 с), `l3_tcp6`
+  (IPv6 при AAAA), `l4_tls` (TLS/SNI: reset → `sni_reset`, таймаут → `sni_timeout`, ошибка
+  сертификата/перехват → `tls_blocked`), `l5_http` (статус/TTFB; 403/451/капча → `geo_or_auth`;
+  редирект на чужой хост/портал → `captive_portal`; ≥500 → `unknown`), `l6_quic` (UDP/QUIC: при
+  недоступности пробы честно `skip`/«не проверялось», при явном провале → `quic_blocked`), `l7_ipv6`
+  (AAAA есть, v6 не работает, v4 работает → `ipv6_broken`), `l8_route` (снимок DPI/VPN/Telegram/QUIC;
+  `engine_failed` при `SafeMode` или `Active` без стратегии).
+- Вердикт не делается по одному симптому: `dns_spoofed` — только если системный IP не работает, а
+  эталонный (DoH) работает; при расхождении DNS без рабочего эталона и недоступном TCP → `ip_blocked`;
+  `no_internet` — при отсутствии активного интерфейса или провале контроля вместе с недоступностью цели;
+  успешная HTTP-проба важнее `engine_failed` (protected-сервис может работать напрямую). Тайминги основного
+  HTTP-запроса — в `timings` (аддитивно, `skip_serializing_if=None`).
+- Статусы шагов (`status`): `pass | warn | fail | skip`; `class` у шага — подсказка класса, если шаг его выявил.
 
 ## 10. Логи и отчёты
 

@@ -25,6 +25,7 @@ mod handle;
 pub mod dpapi;
 pub mod job;
 pub mod mutex;
+pub mod netdiag;
 pub mod netguard;
 pub mod pipe;
 pub mod process;
@@ -34,6 +35,12 @@ pub mod session;
 pub use dpapi::{protect_machine, unprotect_machine, DpapiError};
 pub use job::{JobError, JobSupervisor, ManagedProcess, KILL_TREE_TIMEOUT};
 pub use mutex::{AcquireError, SingleInstance};
+pub use netdiag::{
+    bssid_hash_from_mac, default_gateways, icmp_ping, parse_ping_reply, ping_ip, ssid_to_string,
+    system_network_info, traceroute, traceroute_with_runner, wifi_current_connection,
+    NetDiagBackend, PingReply, SystemNetDiag, TracerouteHop, WifiConnection,
+    DEFAULT_TRACEROUTE_HOP_TIMEOUT, DEFAULT_TRACEROUTE_MAX_HOPS, DEFAULT_TRACEROUTE_TOTAL_TIMEOUT,
+};
 pub use netguard::{
     capture_snapshot, cleanup_our_windivert, diff_summary, parse_sc_state, parse_tcp_timestamps,
     restore_timestamps, CleanupAction, CleanupEntry, CleanupReport, NetSnapshot, NetguardError,

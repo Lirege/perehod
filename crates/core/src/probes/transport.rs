@@ -13,14 +13,14 @@ use std::sync::mpsc::{self, RecvTimeoutError};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use perehod_common::ProbeClass;
+use perehod_common::{HttpTimings, ProbeClass, ProbeFamily};
 use thiserror::Error;
 
 #[cfg(windows)]
 use super::curl::CREATE_NO_WINDOW;
 use super::curl::{
     build_curl_args, build_curl_post_args, classify_curl_exit, parse_curl_response_headers,
-    read_curl_stdout,
+    parse_curl_response_location, read_curl_stdout, split_curl_stderr,
 };
 
 /// Таймаут установления соединения по умолчанию (3 с).
@@ -49,6 +49,8 @@ pub struct HttpRequest {
     pub connect_timeout: Duration,
     /// Общий таймаут запроса (включая чтение тела).
     pub total_timeout: Duration,
+    /// Семейство IP-адресов (`any`/`v4`/`v6`).
+    pub family: ProbeFamily,
 }
 
 impl HttpRequest {
@@ -61,6 +63,7 @@ impl HttpRequest {
             range: None,
             connect_timeout: DEFAULT_CONNECT_TIMEOUT,
             total_timeout: DEFAULT_TOTAL_TIMEOUT,
+            family: ProbeFamily::Any,
         }
     }
 }
@@ -78,6 +81,10 @@ pub struct HttpResponse {
     pub bytes_received: u64,
     /// Тело было обрезано лимитом `max_bytes` (получены лишние байты).
     pub truncated: bool,
+    /// Тайминги `curl -w` (`None` для mock-транспорта/при обрезке лимитом).
+    pub timings: Option<HttpTimings>,
+    /// Заголовок `Location` ответа (для диагностики captive portal), если был.
+    pub location: Option<String>,
 }
 
 /// Типизированная ошибка транспорта (без URL с query и секретов в деталях).
@@ -154,6 +161,18 @@ pub trait ProbeTransport {
         timeout: Duration,
     ) -> Result<Duration, TransportError>;
 
+    /// TCP-connect с учётом семейства IP; по умолчанию делегирует в [`Self::tcp_connect`].
+    fn tcp_connect_family(
+        &mut self,
+        host: &str,
+        port: u16,
+        timeout: Duration,
+        family: ProbeFamily,
+    ) -> Result<Duration, TransportError> {
+        let _ = family;
+        self.tcp_connect(host, port, timeout)
+    }
+
     /// Отправляет готовые байты STUN Binding Request по UDP на `host:port` и ждёт
     /// ответ (до `timeout`); возвращает (сырые байты ответа, RTT). Валидацию
     /// STUN-ответа (тип, cookie, transaction id) выполняет вызывающий.
@@ -171,6 +190,17 @@ pub trait ProbeTransport {
         host: &str,
         timeout: Duration,
     ) -> Result<(Vec<IpAddr>, Duration), TransportError>;
+
+    /// Резолв с фильтром семейства IP; по умолчанию делегирует в [`Self::resolve`].
+    fn resolve_family(
+        &mut self,
+        host: &str,
+        timeout: Duration,
+        family: ProbeFamily,
+    ) -> Result<(Vec<IpAddr>, Duration), TransportError> {
+        let _ = family;
+        self.resolve(host, timeout)
+    }
 }
 
 /// Реальный транспорт проб: `curl.exe` для HTTP(S), `std::net` для TCP/UDP/DNS.
@@ -302,11 +332,12 @@ impl SystemTransport {
         };
         let elapsed = started.elapsed();
         let stderr_text = stderr_handle.join().unwrap_or_default();
+        let (stderr_clean, mut timings) = split_curl_stderr(&stderr_text);
 
         if !capture.truncated {
             let exit_code = exit_status.and_then(|status| status.code());
             if exit_code != Some(0) {
-                return Err(classify_curl_exit(exit_code, &stderr_text));
+                return Err(classify_curl_exit(exit_code, &stderr_clean));
             }
         }
         let Some(status) = parse_curl_response_headers(&capture.headers) else {
@@ -314,6 +345,18 @@ impl SystemTransport {
                 "в ответе curl.exe нет HTTP-статуса".to_owned(),
             ));
         };
+        // Для http:// TLS-этапа нет: curl отдаёт time_appconnect=0.000 — не
+        // выдаём это за измеренный TLS-хендшейк.
+        if !request.url.starts_with("https://") {
+            if let Some(timings) = timings.as_mut() {
+                timings.tls_ms = None;
+            }
+        }
+        // При обрезке тела процесс завершается до вывода `-w` — таймингов нет.
+        if capture.truncated {
+            timings = None;
+        }
+        let location = parse_curl_response_location(&capture.headers);
         let bytes_received = capture.body.len() as u64;
         Ok(HttpResponse {
             status,
@@ -321,6 +364,8 @@ impl SystemTransport {
             elapsed,
             bytes_received,
             truncated: capture.truncated,
+            timings,
+            location,
         })
     }
 }
@@ -344,13 +389,23 @@ impl ProbeTransport for SystemTransport {
         port: u16,
         timeout: Duration,
     ) -> Result<Duration, TransportError> {
+        self.tcp_connect_family(host, port, timeout, ProbeFamily::Any)
+    }
+
+    fn tcp_connect_family(
+        &mut self,
+        host: &str,
+        port: u16,
+        timeout: Duration,
+        family: ProbeFamily,
+    ) -> Result<Duration, TransportError> {
         let started = Instant::now();
         let deadline = started + timeout;
         let initial = deadline.saturating_duration_since(Instant::now());
         if initial.is_zero() {
             return Err(TransportError::Timeout("таймаут TCP-connect".to_owned()));
         }
-        let (ips, _) = self.resolve(host, initial)?;
+        let (ips, _) = self.resolve_family(host, initial, family)?;
         let mut last_error: Option<std::io::Error> = None;
         for ip in ips {
             let remaining = deadline.saturating_duration_since(Instant::now());
@@ -453,15 +508,26 @@ impl ProbeTransport for SystemTransport {
         host: &str,
         timeout: Duration,
     ) -> Result<(Vec<IpAddr>, Duration), TransportError> {
-        resolve_with_timeout(host, timeout)
+        resolve_with_timeout(host, timeout, ProbeFamily::Any)
+    }
+
+    fn resolve_family(
+        &mut self,
+        host: &str,
+        timeout: Duration,
+        family: ProbeFamily,
+    ) -> Result<(Vec<IpAddr>, Duration), TransportError> {
+        resolve_with_timeout(host, timeout, family)
     }
 }
 
 /// Резолв хоста в отдельном потоке с таймаутом на ожидание (`ToSocketAddrs`
 /// в std не принимает таймаут). Поток detached: при таймауте он завершится сам.
-fn resolve_with_timeout(
+/// При заданном семействе (`V4`/`V6`) возвращаются только адреса этого семейства.
+pub(crate) fn resolve_with_timeout(
     host: &str,
     timeout: Duration,
+    family: ProbeFamily,
 ) -> Result<(Vec<IpAddr>, Duration), TransportError> {
     if host.trim().is_empty() {
         return Err(TransportError::Dns("пустой host".to_owned()));
@@ -476,7 +542,7 @@ fn resolve_with_timeout(
                 let mut ips: Vec<IpAddr> = Vec::new();
                 for address in addresses {
                     let ip = address.ip();
-                    if !ips.contains(&ip) {
+                    if family_matches(family, ip) && !ips.contains(&ip) {
                         ips.push(ip);
                     }
                 }
@@ -489,9 +555,11 @@ fn resolve_with_timeout(
         Ok(Ok(ips)) => {
             let elapsed = started.elapsed();
             if ips.is_empty() {
-                Err(TransportError::Dns(
-                    "DNS вернул пустой список адресов".to_owned(),
-                ))
+                Err(TransportError::Dns(match family {
+                    ProbeFamily::Any => "DNS вернул пустой список адресов".to_owned(),
+                    ProbeFamily::V4 => "DNS вернул пустой список адресов IPv4".to_owned(),
+                    ProbeFamily::V6 => "DNS вернул пустой список адресов IPv6".to_owned(),
+                }))
             } else {
                 Ok((ips, elapsed))
             }
@@ -503,6 +571,15 @@ fn resolve_with_timeout(
         Err(RecvTimeoutError::Disconnected) => Err(TransportError::Io(
             "поток DNS-резолва завершился без результата".to_owned(),
         )),
+    }
+}
+
+/// Подходит ли IP-адрес выбранному семейству пробы.
+fn family_matches(family: ProbeFamily, ip: IpAddr) -> bool {
+    match family {
+        ProbeFamily::Any => true,
+        ProbeFamily::V4 => ip.is_ipv4(),
+        ProbeFamily::V6 => ip.is_ipv6(),
     }
 }
 
@@ -635,6 +712,19 @@ mod tests {
         assert!(request.max_bytes.is_none());
         assert!(request.range.is_none());
         assert!(request.headers.is_empty());
+        assert_eq!(request.family, ProbeFamily::Any);
+    }
+
+    #[test]
+    fn family_matches_filters_addresses() {
+        let v4: IpAddr = "192.0.2.1".parse().unwrap();
+        let v6: IpAddr = "2001:db8::1".parse().unwrap();
+        assert!(family_matches(ProbeFamily::Any, v4));
+        assert!(family_matches(ProbeFamily::Any, v6));
+        assert!(family_matches(ProbeFamily::V4, v4));
+        assert!(!family_matches(ProbeFamily::V4, v6));
+        assert!(family_matches(ProbeFamily::V6, v6));
+        assert!(!family_matches(ProbeFamily::V6, v4));
     }
 
     #[test]

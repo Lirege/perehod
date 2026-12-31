@@ -5,7 +5,10 @@
 
 use std::ffi::OsString;
 use std::io::{self, Read};
+use std::net::IpAddr;
 use std::time::Duration;
+
+use perehod_common::{HttpTimings, ProbeFamily};
 
 use super::transport::{HttpRequest, TransportError};
 
@@ -15,6 +18,20 @@ pub(crate) const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 /// Максимальный размер блока заголовков ответа `curl.exe`, байт (64 КиБ).
 const MAX_HEADER_BYTES: usize = 64 * 1024;
+
+/// Маркер блока таймингов в stderr `curl.exe`.
+///
+/// Блок выводится через `-w '%{stderr}…'`, поэтому не попадает в stdout с
+/// заголовками/телом (включая бинарное тело) и не ломает разбор ответа.
+pub const CURL_TIMINGS_MARKER: &str = "__PEREHOD_CURL_TIMINGS__";
+
+/// Формат `-w` для сбора компактных таймингов в stderr.
+///
+/// Используется разделитель и явный список полей (а не `%{json}`), чтобы формат
+/// работал и на старых версиях системного `curl.exe` (Windows 10), где
+/// `%{json}`/`%{stderr}` могут отсутствовать; поля `time_*`/`remote_ip`/
+/// `http_version`/`http_code`/`size_download` доступны с curl 7.55+.
+pub const CURL_TIMINGS_FORMAT: &str = "%{stderr}__PEREHOD_CURL_TIMINGS__%{time_namelookup}|%{time_connect}|%{time_appconnect}|%{time_starttransfer}|%{time_total}|%{remote_ip}|%{http_version}|%{http_code}|%{size_download}\n";
 
 /// Собирает аргументы `curl.exe` для HTTP(S) GET-запроса.
 ///
@@ -53,8 +70,13 @@ pub fn build_curl_args(request: &HttpRequest) -> Result<Vec<OsString>, Transport
         }
     }
 
-    let mut args: Vec<OsString> = vec![
-        OsString::from("-sS"),
+    let mut args: Vec<OsString> = vec![OsString::from("-sS")];
+    match request.family {
+        ProbeFamily::Any => {}
+        ProbeFamily::V4 => args.push(OsString::from("-4")),
+        ProbeFamily::V6 => args.push(OsString::from("-6")),
+    }
+    args.extend([
         OsString::from("--globoff"),
         OsString::from("--noproxy"),
         OsString::from("*"),
@@ -66,7 +88,9 @@ pub fn build_curl_args(request: &HttpRequest) -> Result<Vec<OsString>, Transport
         OsString::from(format_curl_seconds(request.total_timeout)),
         OsString::from("-D"),
         OsString::from("-"),
-    ];
+        OsString::from("-w"),
+        OsString::from(CURL_TIMINGS_FORMAT),
+    ]);
 
     for (name, value) in &request.headers {
         validate_header(name, value)?;
@@ -151,6 +175,124 @@ pub fn parse_curl_response_headers(raw: &[u8]) -> Option<u16> {
         }
     }
     status
+}
+
+/// Достаёт заголовок `Location` из блока заголовков ответа `curl.exe -D -`.
+///
+/// Возвращает последнее непустое значение (без `\r`/переводов строк); при
+/// отсутствии заголовка — `None`.
+pub fn parse_curl_response_location(raw: &[u8]) -> Option<String> {
+    let mut location = None;
+    for line in raw.split(|&byte| byte == b'\n') {
+        let line = line.strip_suffix(b"\r").unwrap_or(line);
+        let Some(colon) = line.iter().position(|&byte| byte == b':') else {
+            continue;
+        };
+        let name = &line[..colon];
+        if !name.eq_ignore_ascii_case(b"location") {
+            continue;
+        }
+        let value = String::from_utf8_lossy(&line[colon + 1..])
+            .trim()
+            .to_owned();
+        if !value.is_empty() && !value.chars().any(|ch| ch.is_control()) {
+            location = Some(value);
+        }
+    }
+    location
+}
+
+/// Разбирает одну строку таймингов `curl -w` (поля через `|`).
+///
+/// Порядок полей: `time_namelookup`, `time_connect`, `time_appconnect`,
+/// `time_starttransfer`, `time_total`, `remote_ip`, `http_version`, `http_code`,
+/// `size_download`. Пустые/битые значения превращаются в `None` соответствующего
+/// поля; если строка пуста — `None`.
+pub fn parse_curl_timings_line(line: &str) -> Option<HttpTimings> {
+    let line = line.trim();
+    if line.is_empty() {
+        return None;
+    }
+    let fields: Vec<&str> = line.split('|').collect();
+    let field = |index: usize| fields.get(index).map(|value| value.trim()).unwrap_or("");
+    let seconds_to_ms = |index: usize| parse_seconds_to_ms(field(index));
+
+    let timings = HttpTimings {
+        dns_ms: seconds_to_ms(0),
+        connect_ms: seconds_to_ms(1),
+        tls_ms: seconds_to_ms(2),
+        ttfb_ms: seconds_to_ms(3),
+        total_ms: seconds_to_ms(4),
+        remote_ip: parse_remote_ip(field(5)),
+        http_version: parse_http_version(field(6)),
+        http_code: parse_http_code(field(7)),
+        size_download: parse_size_download(field(8)),
+    };
+    if timings == HttpTimings::default() {
+        None
+    } else {
+        Some(timings)
+    }
+}
+
+/// Разделяет stderr `curl.exe` на текст ошибок и тайминги по маркеру.
+///
+/// Возвращает `(stderr без блока таймингов, тайминги)`. Текст до маркера
+/// используется для классификации кода выхода; блок таймингов вырезается.
+pub fn split_curl_stderr(stderr: &str) -> (String, Option<HttpTimings>) {
+    let Some(position) = stderr.rfind(CURL_TIMINGS_MARKER) else {
+        return (stderr.to_owned(), None);
+    };
+    let before = stderr[..position].trim_end_matches(['\r', '\n']).to_owned();
+    let after = &stderr[position + CURL_TIMINGS_MARKER.len()..];
+    let line = after.lines().next().unwrap_or("");
+    (before, parse_curl_timings_line(line))
+}
+
+/// Достаёт тайминги из stderr `curl.exe` (без изменения текста ошибок).
+pub fn parse_curl_timings(stderr: &str) -> Option<HttpTimings> {
+    split_curl_stderr(stderr).1
+}
+
+fn parse_seconds_to_ms(value: &str) -> Option<u32> {
+    let seconds: f64 = value.parse().ok()?;
+    if !seconds.is_finite() || seconds < 0.0 {
+        return None;
+    }
+    let millis = (seconds * 1000.0).round();
+    if millis.is_finite() && millis >= 0.0 {
+        Some(millis.min(f64::from(u32::MAX)) as u32)
+    } else {
+        None
+    }
+}
+
+fn parse_remote_ip(value: &str) -> Option<String> {
+    if value.is_empty() {
+        return None;
+    }
+    let ip: IpAddr = value.parse().ok()?;
+    Some(ip.to_string())
+}
+
+fn parse_http_version(value: &str) -> Option<String> {
+    if value.is_empty() || value == "0" {
+        return None;
+    }
+    Some(value.to_owned())
+}
+
+fn parse_http_code(value: &str) -> Option<u16> {
+    let code: u16 = value.parse().ok()?;
+    if code == 0 {
+        None
+    } else {
+        Some(code)
+    }
+}
+
+fn parse_size_download(value: &str) -> Option<u64> {
+    value.parse().ok()
 }
 
 /// Классифицирует ненулевой код выхода `curl.exe` (и текст stderr) в [`TransportError`].
@@ -306,7 +448,68 @@ mod tests {
             range: Some((0, 2_097_151)),
             connect_timeout: Duration::from_secs(3),
             total_timeout: Duration::from_secs(8),
+            family: ProbeFamily::Any,
         }
+    }
+
+    #[test]
+    fn build_args_golden_argv_for_families() {
+        for (family, flag) in [
+            (ProbeFamily::Any, None),
+            (ProbeFamily::V4, Some("-4")),
+            (ProbeFamily::V6, Some("-6")),
+        ] {
+            let mut request = sample_request();
+            request.family = family;
+            let text = args_to_strings(&build_curl_args(&request).unwrap());
+            let mut expected = vec!["-sS".to_owned()];
+            if let Some(flag) = flag {
+                expected.push(flag.to_owned());
+            }
+            expected.extend(
+                [
+                    "--globoff",
+                    "--noproxy",
+                    "*",
+                    "--proto",
+                    "=http,https",
+                    "--connect-timeout",
+                    "3.000",
+                    "--max-time",
+                    "8.000",
+                    "-D",
+                    "-",
+                    "-w",
+                    CURL_TIMINGS_FORMAT,
+                    "-H",
+                    "Accept-Language: en-US",
+                    "-H",
+                    "Range: bytes=0-2097151",
+                    "--url",
+                    "https://example.com/videoplayback?expire=1",
+                ]
+                .iter()
+                .map(|value| (*value).to_owned()),
+            );
+            assert_eq!(text, expected, "family={family}");
+        }
+    }
+
+    #[test]
+    fn build_post_args_keep_family_flag_before_post_body() {
+        let mut request = sample_request();
+        request.range = None;
+        request.headers.clear();
+        request.family = ProbeFamily::V6;
+        let text = args_to_strings(&build_curl_post_args(&request).unwrap());
+        assert!(text.contains(&"-6".to_owned()));
+        let family_pos = text.iter().position(|value| value == "-6").unwrap();
+        let data_pos = text
+            .iter()
+            .position(|value| value == "--data-binary")
+            .unwrap();
+        let url_pos = text.iter().position(|value| value == "--url").unwrap();
+        assert!(family_pos < data_pos && data_pos < url_pos);
     }
 
     fn args_to_strings(args: &[OsString]) -> Vec<String> {
@@ -555,6 +758,92 @@ mod tests {
         let capture = read_curl_stdout(&mut reader, None).unwrap();
         assert!(capture.body.is_empty());
         assert_eq!(capture.headers, b"HTTP/1.1 200 OK\r\nX: 1".to_vec());
+    }
+
+    #[test]
+    fn parse_timings_from_curl_write_out_fixture() {
+        let stderr = "curl: (6) Could not resolve host: example.invalid\n__PEREHOD_CURL_TIMINGS__0.036397|0.284519|0.468513|0.513347|0.513406|8.6.112.1|1.1|200|577\n";
+        let (clean, timings) = split_curl_stderr(stderr);
+        assert_eq!(clean, "curl: (6) Could not resolve host: example.invalid");
+        let timings = timings.expect("timings");
+        assert_eq!(
+            timings,
+            HttpTimings {
+                dns_ms: Some(36),
+                connect_ms: Some(285),
+                tls_ms: Some(469),
+                ttfb_ms: Some(513),
+                total_ms: Some(513),
+                remote_ip: Some("8.6.112.1".to_owned()),
+                http_version: Some("1.1".to_owned()),
+                http_code: Some(200),
+                size_download: Some(577),
+            }
+        );
+    }
+
+    #[test]
+    fn parse_timings_handles_missing_and_broken_values() {
+        // Пустые/битые поля → None, остальные разбираются.
+        let line = "abc|1.500|NaN||2.000|not-an-ip|0|000|xyz";
+        let timings = parse_curl_timings_line(line).expect("частичные тайминги");
+        assert_eq!(timings.dns_ms, None);
+        assert_eq!(timings.connect_ms, Some(1500));
+        assert_eq!(timings.tls_ms, None);
+        assert_eq!(timings.ttfb_ms, None);
+        assert_eq!(timings.total_ms, Some(2000));
+        assert_eq!(timings.remote_ip, None);
+        assert_eq!(timings.http_version, None);
+        assert_eq!(timings.http_code, None);
+        assert_eq!(timings.size_download, None);
+
+        // Короткая строка (меньше полей) не паникует.
+        let short = parse_curl_timings_line("0.010|0.020").expect("короткая строка");
+        assert_eq!(short.dns_ms, Some(10));
+        assert_eq!(short.connect_ms, Some(20));
+        assert_eq!(short.ttfb_ms, None);
+        assert_eq!(short.total_ms, None);
+
+        // Отрицательные/бесконечные значения отбрасываются.
+        let broken = parse_curl_timings_line("-1|inf|0.0004|0.0005|0.0006|2001:db8::1|2|404|0");
+        let broken = broken.expect("битые времена");
+        assert_eq!(broken.dns_ms, None);
+        assert_eq!(broken.connect_ms, None);
+        assert_eq!(broken.tls_ms, Some(0));
+        assert_eq!(broken.ttfb_ms, Some(1));
+        assert_eq!(broken.total_ms, Some(1));
+        assert_eq!(broken.remote_ip.as_deref(), Some("2001:db8::1"));
+        assert_eq!(broken.http_version.as_deref(), Some("2"));
+        assert_eq!(broken.http_code, Some(404));
+        assert_eq!(broken.size_download, Some(0));
+
+        // Пустой блок/мусор/отсутствие маркера.
+        assert_eq!(parse_curl_timings_line(""), None);
+        assert_eq!(parse_curl_timings_line("garbage"), None);
+        assert_eq!(parse_curl_timings("no marker here"), None);
+        assert_eq!(parse_curl_timings("__PEREHOD_CURL_TIMINGS__\n"), None);
+        // Насыщение u32::MAX для огромного времени.
+        let huge = parse_curl_timings_line("99999999|0|0|0|0|||200|1").unwrap();
+        assert_eq!(huge.dns_ms, Some(u32::MAX));
+    }
+
+    #[test]
+    fn parse_location_header_is_case_insensitive_and_ignores_garbage() {
+        let raw = b"HTTP/1.1 302 Found\r\nLocation:  http://portal.example/login \r\nX: 1\r\n\r\n";
+        assert_eq!(
+            parse_curl_response_location(raw).as_deref(),
+            Some("http://portal.example/login")
+        );
+        assert_eq!(
+            parse_curl_response_location(b"HTTP/1.1 200 OK\r\nContent-Type: text/html\r\n\r\n"),
+            None
+        );
+        let multiple =
+            b"HTTP/1.1 302\r\nlocation: https://a.example/\r\nLocation: https://b.example/\r\n\r\n";
+        assert_eq!(
+            parse_curl_response_location(multiple).as_deref(),
+            Some("https://b.example/")
+        );
     }
 
     #[test]

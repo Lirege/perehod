@@ -117,6 +117,7 @@ impl ProbeExecutor for MockProbes {
             ProbeResult::Ok {
                 latency_ms: 20,
                 mbps: Some(12.0),
+                timings: None,
             }
         }
     }

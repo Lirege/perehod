@@ -400,7 +400,7 @@ pub fn is_bad_for_network(consecutive_failures: u32) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use perehod_common::{ProbeDef, ProbeKind};
+    use perehod_common::{ProbeDef, ProbeFamily, ProbeKind};
 
     fn approx(actual: f64, expected: f64) {
         assert!(
@@ -418,6 +418,7 @@ mod tests {
             min_mbps: None,
             host: None,
             port: None,
+            family: ProbeFamily::Any,
         }
     }
 
@@ -430,6 +431,7 @@ mod tests {
             min_mbps: Some(min_mbps),
             host: None,
             port: None,
+            family: ProbeFamily::Any,
         }
     }
 
@@ -468,7 +470,8 @@ mod tests {
             &http,
             &ProbeResult::Ok {
                 latency_ms: 100,
-                mbps: None
+                mbps: None,
+                timings: None
             }
         ));
         assert!(!probe_pass(
@@ -492,28 +495,32 @@ mod tests {
             &video,
             &ProbeResult::Ok {
                 latency_ms: 200,
-                mbps: Some(2.0)
+                mbps: Some(2.0),
+                timings: None
             }
         ));
         assert!(probe_pass(
             &video,
             &ProbeResult::Ok {
                 latency_ms: 200,
-                mbps: Some(5.5)
+                mbps: Some(5.5),
+                timings: None
             }
         ));
         assert!(!probe_pass(
             &video,
             &ProbeResult::Ok {
                 latency_ms: 200,
-                mbps: Some(1.99)
+                mbps: Some(1.99),
+                timings: None
             }
         ));
         assert!(!probe_pass(
             &video,
             &ProbeResult::Ok {
                 latency_ms: 200,
-                mbps: Some(f32::NAN)
+                mbps: Some(f32::NAN),
+                timings: None
             }
         ));
         // Ok без замера скорости считается успехом (порог проверяет сама проба).
@@ -521,7 +528,8 @@ mod tests {
             &video,
             &ProbeResult::Ok {
                 latency_ms: 200,
-                mbps: None
+                mbps: None,
+                timings: None
             }
         ));
         assert!(!probe_pass(
@@ -542,6 +550,7 @@ mod tests {
             &ProbeResult::Ok {
                 latency_ms: 100,
                 mbps: Some(4.0),
+                timings: None,
             },
         );
         assert!(from_ok.passed);

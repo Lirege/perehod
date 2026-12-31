@@ -50,7 +50,11 @@ fn profile(id: &str) -> StrategyProfile {
 }
 
 fn ok(latency_ms: u32, mbps: Option<f32>) -> ProbeResult {
-    ProbeResult::Ok { latency_ms, mbps }
+    ProbeResult::Ok {
+        latency_ms,
+        mbps,
+        timings: None,
+    }
 }
 
 fn fail(class: ProbeClass) -> ProbeResult {

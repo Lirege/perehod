@@ -10,17 +10,19 @@ use std::time::{Duration, Instant};
 
 use perehod_common::ipc::methods;
 use perehod_common::{
-    seed_services, ClientKind, Config, CoreState, CustomSiteKind, CustomSiteResult,
-    CustomSitesListResult, DaemonPaths, DiagnosticsResult, EngineProcessStatus, Envelope,
-    EnvelopeKind, ExportReportResult, GetStateResult, HelloParams, HelloResult, Mode, PauseParams,
-    PickCancelResult, PickProgressState, PickStrategyParams, PickStrategyResult, ProbeDef,
-    ProbeKind, ProbeResult, ProbeResultEvent, ProbeServiceParams, ProbeServiceResult, QuicPolicy,
-    ServiceRoute, ServiceRuntime, SetModeParams, SetQuicPolicyResult, SetServiceParams,
-    SetServiceResult, State, StateResult, StopDaemonParams, StrategyProfile, SubscribeParams,
-    SubscribeTopic,
+    seed_services, BlockerClass, ClientKind, Config, CoreState, CustomSiteKind, CustomSiteResult,
+    CustomSitesListResult, DaemonPaths, DiagnosisReport, DiagnosisStep, DiagnosticsResult,
+    EngineProcessStatus, Envelope, EnvelopeKind, ExportReportResult, GetStateResult, HelloParams,
+    HelloResult, HttpTimings, Mode, PauseParams, PickCancelResult, PickProgressState,
+    PickStrategyParams, PickStrategyResult, ProbeDef, ProbeKind, ProbeResult, ProbeResultEvent,
+    ProbeServiceParams, ProbeServiceResult, QuicPolicy, RouteSnapshot, ServiceRoute,
+    ServiceRuntime, SetModeParams, SetQuicPolicyResult, SetServiceParams, SetServiceResult, State,
+    StateResult, StepStatus, StopDaemonParams, StrategyProfile, SubscribeParams, SubscribeTopic,
 };
+use perehod_core::diagnose::DiagnoseTarget;
 use perehod_core::orchestrator::{DpiEngine, EngineError, ProbeExecutor};
 use perehod_daemon::app::{DaemonInit, DaemonShared, NetGuardBackend};
+use perehod_daemon::diagnose_runtime::DiagnoseRunner;
 use perehod_daemon::ipc_handler::start_ipc_server;
 use perehod_daemon::runtime::{DpiEngineDiagnostics, NoProxy};
 use perehod_win::netguard::{NetSnapshot, ScState, ServiceSnapshot};
@@ -504,6 +506,7 @@ fn hello_state_subscriptions_and_errors() {
         MockProbes::new(ProbeResult::Ok {
             latency_ms: 25,
             mbps: None,
+            timings: None,
         }),
         false,
     );
@@ -735,7 +738,8 @@ fn hello_state_subscriptions_and_errors() {
         probe.result,
         ProbeResult::Ok {
             latency_ms: 25,
-            mbps: None
+            mbps: None,
+            timings: None
         }
     );
     for probe_name in ["web", "video"] {
@@ -849,6 +853,7 @@ fn pick_strategy_runs_in_background_with_events_and_netguard() {
     let probes = MockProbes::new(ProbeResult::Ok {
         latency_ms: 20,
         mbps: Some(12.0),
+        timings: None,
     })
     .with_gate(Arc::clone(&gate));
     let env = TestEnv::start(
@@ -1148,6 +1153,7 @@ fn pick_strategy_captures_netguard_before_engine_start() {
     let probes = MockProbes::new(ProbeResult::Ok {
         latency_ms: 20,
         mbps: Some(12.0),
+        timings: None,
     });
     let env = TestEnv::start(
         "pick-order",
@@ -1198,6 +1204,7 @@ fn set_mode_off_cancels_running_pick_and_allows_new_pick() {
     let probes = MockProbes::new(ProbeResult::Ok {
         latency_ms: 20,
         mbps: Some(12.0),
+        timings: None,
     })
     .with_gate(Arc::clone(&gate));
     let env = TestEnv::start(
@@ -1316,6 +1323,7 @@ fn cancel_pick_cancels_running_pick_without_changing_mode_and_allows_new_pick() 
     let probes = MockProbes::new(ProbeResult::Ok {
         latency_ms: 20,
         mbps: Some(12.0),
+        timings: None,
     })
     .with_gate(Arc::clone(&gate));
     let env = TestEnv::start(
@@ -1475,6 +1483,7 @@ fn probe_service_aggregates_failure_and_records() {
     let probes = MockProbes::new(ProbeResult::Ok {
         latency_ms: 15,
         mbps: None,
+        timings: None,
     })
     .with_override(
         "youtube",
@@ -1547,6 +1556,7 @@ fn tick_detects_network_change_and_does_not_probe_in_off() {
         MockProbes::new(ProbeResult::Ok {
             latency_ms: 10,
             mbps: None,
+            timings: None,
         }),
         false,
     );
@@ -1613,6 +1623,7 @@ fn custom_sites_ipc_crud_validation_file_sync_and_probe() {
     let probes = MockProbes::new(ProbeResult::Ok {
         latency_ms: 30,
         mbps: None,
+        timings: None,
     });
     let probe_defs = probes.probe_defs_handle();
     let env = TestEnv::start("custom-sites-ipc", Mode::Off, Vec::new(), probes, false);
@@ -1726,7 +1737,8 @@ fn custom_sites_ipc_crud_validation_file_sync_and_probe() {
         probe.result,
         ProbeResult::Ok {
             latency_ms: 30,
-            mbps: None
+            mbps: None,
+            timings: None
         }
     );
     {
@@ -1778,6 +1790,7 @@ fn set_quic_policy_persists_reports_in_state_and_reapplies_active_strategy() {
     let probes = MockProbes::new(ProbeResult::Ok {
         latency_ms: 20,
         mbps: Some(12.0),
+        timings: None,
     });
     let env = TestEnv::start(
         "quic-policy",
@@ -1953,6 +1966,7 @@ fn custom_sites_change_reapplies_active_strategy_only_when_active() {
     let probes = MockProbes::new(ProbeResult::Ok {
         latency_ms: 20,
         mbps: Some(12.0),
+        timings: None,
     });
     let env = TestEnv::start(
         "custom-reapply",
@@ -2061,6 +2075,231 @@ fn custom_sites_change_reapplies_active_strategy_only_when_active() {
         youtube.runtime,
         ServiceRuntime::Dpi {
             strategy_id: "general".to_owned()
+        }
+    );
+    env.shared.shutdown();
+}
+
+struct MockDiagnoseRunner {
+    seen: Mutex<Vec<String>>,
+}
+
+impl DiagnoseRunner for MockDiagnoseRunner {
+    fn run(&self, target: &DiagnoseTarget, route: &RouteSnapshot) -> DiagnosisReport {
+        self.seen
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .push(target.label.clone());
+        DiagnosisReport::from_verdict(
+            "diag-mock",
+            target.label.clone(),
+            target.target_kind.clone(),
+            None,
+            "2026-12-31T10:00:00Z",
+            route.clone(),
+            vec![DiagnosisStep {
+                id: "l5_http".to_owned(),
+                title: "HTTP-ответ и TTFB".to_owned(),
+                status: StepStatus::Pass,
+                class: None,
+                detail: "HTTP 200".to_owned(),
+                latency_ms: Some(10),
+            }],
+            BlockerClass::OkDirect,
+            Vec::new(),
+            None,
+        )
+    }
+}
+
+#[test]
+fn diagnose_ipc_uses_runner_validates_params_and_hides_secrets() {
+    let dir = TempDir::new("diagnose");
+    let paths = dir.paths();
+    let pipe = unique_pipe("diagnose");
+    let runner = Arc::new(MockDiagnoseRunner {
+        seen: Mutex::new(Vec::new()),
+    });
+    let mut init = DaemonInit::new(paths, pipe.clone(), false);
+    init.diagnose_runner = Some(runner.clone());
+    let shared = DaemonShared::new(
+        init,
+        Config {
+            mode: Mode::Auto,
+            ..Config::default()
+        },
+        State::default(),
+        seed_services(),
+        Vec::new(),
+        MockEngine::new(
+            Arc::new(Mutex::new(EngineObserved::default())),
+            Arc::new(Mutex::new(Vec::new())),
+        ),
+        MockProbes::new(ProbeResult::Unknown),
+        NoProxy,
+        Box::new(MockNetGuard::new(
+            Arc::new(Mutex::new(NetGuardLog::default())),
+            Arc::new(Mutex::new(Vec::new())),
+        )),
+    );
+    shared.initialize_startup(None);
+    let server = start_ipc_server(&pipe, Arc::clone(&shared)).expect("IPC сервер");
+    let mut client = TestClient::connect(&pipe);
+
+    // Сервис: берётся URL HTTP-пробы сервиса из seed, отчёт с шагами и вердиктом.
+    let report: DiagnosisReport = serde_json::from_value(ok_result(&client.request(
+        "d1",
+        methods::DIAGNOSE,
+        json!({"service": "youtube"}),
+    )))
+    .unwrap();
+    assert_eq!(report.target, "service:youtube");
+    assert_eq!(report.target_kind, "service");
+    assert_eq!(report.verdict, BlockerClass::OkDirect);
+    assert_eq!(report.verdict_text_ru, BlockerClass::OkDirect.verdict_ru());
+    assert_eq!(report.steps.len(), 1);
+    assert_eq!(report.steps[0].id, "l5_http");
+    assert_eq!(report.route.mode.as_deref(), Some("auto"));
+    assert_eq!(report.route.quic_policy.as_deref(), Some("fake"));
+
+    // URL с query-секретом: в отчёт/ответ и цель раннера попадает только маска.
+    let response = client.request(
+        "d2",
+        methods::DIAGNOSE,
+        json!({"url": "https://example.com/private?token=TOPSECRET"}),
+    );
+    let response_text = serde_json::to_string(&response).unwrap();
+    assert!(
+        !response_text.contains("TOPSECRET"),
+        "секрет в ответе IPC: {response_text}"
+    );
+    let report: DiagnosisReport = serde_json::from_value(ok_result(&response)).unwrap();
+    assert_eq!(report.target, "https://example.com/••••");
+    assert_eq!(report.target_kind, "url");
+
+    {
+        let seen = runner.seen.lock().unwrap_or_else(|p| p.into_inner());
+        assert_eq!(seen[0], "service:youtube");
+        assert_eq!(seen[1], "https://example.com/••••");
+        assert!(!seen.iter().any(|label| label.contains("TOPSECRET")));
+    }
+
+    // Ошибки параметров: пусто/оба поля → BadRequest, неизвестный сервис → NotFound,
+    // некорректный URL → BadRequest.
+    assert_eq!(
+        err_code(&client.request("d3", methods::DIAGNOSE, json!({}))),
+        "bad_request"
+    );
+    assert_eq!(
+        err_code(&client.request(
+            "d4",
+            methods::DIAGNOSE,
+            json!({"service": "youtube", "url": "https://example.com/"})
+        )),
+        "bad_request"
+    );
+    assert_eq!(
+        err_code(&client.request("d5", methods::DIAGNOSE, json!({"service": "nope"}))),
+        "not_found"
+    );
+    assert_eq!(
+        err_code(&client.request(
+            "d6",
+            methods::DIAGNOSE,
+            json!({"url": "ftp://example.com/"})
+        )),
+        "bad_request"
+    );
+    assert_eq!(
+        err_code(&client.request("d7", methods::DIAGNOSE, json!({"service": "   "}))),
+        "bad_request"
+    );
+    // Раннер не вызывался на ошибочных запросах.
+    assert_eq!(
+        runner.seen.lock().unwrap_or_else(|p| p.into_inner()).len(),
+        2
+    );
+    drop(client);
+    drop(server);
+    shared.shutdown();
+}
+
+#[test]
+fn probe_result_timings_reach_probe_service_events_and_diagnostics() {
+    let timings = HttpTimings {
+        dns_ms: Some(5),
+        connect_ms: Some(20),
+        tls_ms: Some(60),
+        ttfb_ms: Some(90),
+        total_ms: Some(95),
+        remote_ip: Some("192.0.2.10".to_owned()),
+        http_version: Some("2".to_owned()),
+        http_code: Some(200),
+        size_download: Some(16),
+    };
+    let probes = MockProbes::new(ProbeResult::Ok {
+        latency_ms: 95,
+        mbps: None,
+        timings: Some(timings.clone()),
+    });
+    let env = TestEnv::start("probe-timings", Mode::Off, Vec::new(), probes, false);
+    let mut client = env.client();
+    let _ = ok_result(
+        &client.request(
+            "s1",
+            methods::SUBSCRIBE,
+            serde_json::to_value(SubscribeParams {
+                topics: vec![SubscribeTopic::ProbeResult],
+            })
+            .unwrap(),
+        ),
+    );
+    let probed: ProbeServiceResult = serde_json::from_value(ok_result(
+        &client.request(
+            "p1",
+            methods::PROBE_SERVICE,
+            serde_json::to_value(ProbeServiceParams {
+                id: "youtube".to_owned(),
+            })
+            .unwrap(),
+        ),
+    ))
+    .unwrap();
+    assert_eq!(probed.result.timings(), Some(&timings));
+
+    // Событие probe_result несёт тайминги аддитивно.
+    let event = client
+        .wait_event_matching("probe_result", WAIT, |env| {
+            env.params["service_id"] == json!("youtube")
+                && env.params["result"]["timings"]["total_ms"] == json!(95)
+        })
+        .expect("событие probe_result с таймингами");
+    let parsed: ProbeResultEvent = serde_json::from_value(event.params.clone()).unwrap();
+    assert_eq!(parsed.result.timings(), Some(&timings));
+
+    // last_probes в get_diagnostics также содержит тайминги.
+    let diagnostics: DiagnosticsResult = serde_json::from_value(ok_result(&client.request(
+        "d1",
+        methods::GET_DIAGNOSTICS,
+        json!({}),
+    )))
+    .unwrap();
+    let record = diagnostics
+        .last_probes
+        .iter()
+        .find(|record| record.service_id == "youtube" && record.probe == "web")
+        .expect("запись пробы web");
+    assert_eq!(record.result.timings(), Some(&timings));
+    // Старый JSON без timings в записи читается.
+    let old: serde_json::Value =
+        serde_json::from_str(r#"{"status":"ok","latency_ms":50}"#).unwrap();
+    let old: ProbeResult = serde_json::from_value(old).unwrap();
+    assert_eq!(
+        old,
+        ProbeResult::Ok {
+            latency_ms: 50,
+            mbps: None,
+            timings: None
         }
     );
     env.shared.shutdown();

@@ -211,6 +211,7 @@ fn build_reply(state: &MockState, envelope: &Envelope) -> Result<Envelope, serde
                 result: ProbeResult::Ok {
                     latency_ms: 80,
                     mbps: None,
+                    timings: None,
                 },
             })?;
             Envelope::response_ok(id, method, &result)
@@ -237,6 +238,7 @@ fn build_reply(state: &MockState, envelope: &Envelope) -> Result<Envelope, serde
                     result: ProbeResult::Ok {
                         latency_ms: 100,
                         mbps: None,
+                        timings: None,
                     },
                     at: Some("2026-12-27T10:00:00Z".to_owned()),
                 }],
@@ -393,6 +395,7 @@ fn build_reply(state: &MockState, envelope: &Envelope) -> Result<Envelope, serde
                 result: ProbeResult::Ok {
                     latency_ms: 42,
                     mbps: None,
+                    timings: None,
                 },
             })?;
             Envelope::response_ok(id, method, &result)
@@ -619,6 +622,7 @@ fn connects_handshakes_and_applies_events() {
             result: ProbeResult::Ok {
                 latency_ms: 50,
                 mbps: None,
+                timings: None,
             },
         })
         .unwrap(),
@@ -635,6 +639,7 @@ fn connects_handshakes_and_applies_events() {
                             == (ProbeResult::Ok {
                                 latency_ms: 50,
                                 mbps: None,
+                                timings: None,
                             })
                 })
             })
@@ -823,6 +828,7 @@ fn commands_reach_server_with_methods_and_params() {
                             == (ProbeResult::Ok {
                                 latency_ms: 80,
                                 mbps: None,
+                                timings: None,
                             })
                 });
                 let paused = matches!(m.core_state(), Some(CoreState::Paused { .. }));
@@ -1443,6 +1449,7 @@ fn custom_sites_flow_through_client_and_model() {
                                 == (ProbeResult::Ok {
                                     latency_ms: 42,
                                     mbps: None,
+                                    timings: None,
                                 })
                         })
             })

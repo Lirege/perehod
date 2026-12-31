@@ -12,13 +12,13 @@ use std::time::Duration;
 use perehod_common::ipc::methods;
 use perehod_common::redact::redact_text;
 use perehod_common::{
-    ClientKind, CoreState, DiagnosticsResult, EmptyParams, Envelope, EnvelopeKind, ErrorBody,
-    ExportReportResult, GetStateResult, HelloParams, HelloResult, Mode, OkResult, PauseParams,
-    PickCancelParams, PickCancelResult, PickProgress, PickProgressState, PickStrategyParams,
-    PickStrategyResult, ProbeResult, ProbeServiceParams, ProbeServiceResult, ServiceRoute,
-    ServiceRuntime, ServiceStateView, SetModeParams, SetServiceParams, SetServiceResult,
-    StateResult, StopDaemonParams, SubscriptionInput, TelegramGetLinkParams, TelegramGetLinkResult,
-    PIPE_NAME,
+    ClientKind, CoreState, DiagnoseParams, DiagnosisReport, DiagnosticsResult, EmptyParams,
+    Envelope, EnvelopeKind, ErrorBody, ExportReportResult, GetStateResult, HelloParams,
+    HelloResult, Mode, OkResult, PauseParams, PickCancelParams, PickCancelResult, PickProgress,
+    PickProgressState, PickStrategyParams, PickStrategyResult, ProbeResult, ProbeServiceParams,
+    ProbeServiceResult, ServiceRoute, ServiceRuntime, ServiceStateView, SetModeParams,
+    SetServiceParams, SetServiceResult, StateResult, StopDaemonParams, SubscriptionInput,
+    TelegramGetLinkParams, TelegramGetLinkResult, PIPE_NAME,
 };
 use perehod_win::pipe::PipeClient;
 use serde::de::DeserializeOwned;
@@ -36,7 +36,7 @@ perehod-ctl — управление службой Perehod (perehod-daemon)
 Общие опции:
   --pipe-name <name>   имя named pipe (по умолчанию \\\\.\\pipe\\perehod-daemon-v1)
   --json               печатать результат в JSON (машиночитаемо)
-  --timeout <sec>      таймаут ожидания ответа (по умолчанию 15 с; probe — 90 с)
+  --timeout <sec>      таймаут ожидания ответа (по умолчанию 15 с; probe — 90 с; diagnose — 20 с)
 
 Команды:
   hello                         проверить связь со службой
@@ -47,6 +47,7 @@ perehod-ctl — управление службой Perehod (perehod-daemon)
   pick [--services a,b]         подобрать и включить стратегию (в фоне)
   cancel                        отменить активный подбор стратегии (режим не меняется)
   probe <service_id>            выполнить пробы сервиса
+  diagnose <service|url>        пошаговая диагностика «Почему не работает» (L0–L8)
   pause <minutes>               пауза (0 — снять паузу)
   diag                          диагностика (движки, последние пробы)
   report                        собрать отчёт (zip) и показать путь
@@ -166,6 +167,11 @@ pub enum Command {
     Probe {
         /// Идентификатор сервиса.
         id: String,
+    },
+    /// `diagnose <service|url>`.
+    Diagnose {
+        /// Идентификатор сервиса или URL (`http://`/`https://`).
+        target: String,
     },
     /// `pause <minutes>`.
     Pause(u32),
@@ -444,6 +450,29 @@ where
             };
             ensure_max_args(&rest[1..], 0, "probe")?;
             Command::Probe { id: id.clone() }
+        }
+        "diagnose" => {
+            let Some(target) = rest.first() else {
+                return Err(CtlError::Cli(
+                    "использование: diagnose <service_id|url>".to_owned(),
+                ));
+            };
+            ensure_max_args(&rest[1..], 0, "diagnose")?;
+            let trimmed = target.trim();
+            let is_url = trimmed.starts_with("http://") || trimmed.starts_with("https://");
+            if trimmed.is_empty()
+                || (!is_url && !perehod_common::is_valid_service_id(trimmed))
+                || trimmed
+                    .chars()
+                    .any(|ch| ch.is_whitespace() || ch.is_control())
+            {
+                return Err(CtlError::Cli(format!(
+                    "diagnose: «{target}» не похоже на id сервиса ([a-z0-9-]+) или URL http(s)://…"
+                )));
+            }
+            Command::Diagnose {
+                target: trimmed.to_owned(),
+            }
         }
         "pause" => {
             let Some(value) = rest.first() else {
@@ -802,7 +831,9 @@ fn core_state_ru(state: &CoreState) -> String {
 
 fn format_probe(result: &ProbeResult) -> String {
     match result {
-        ProbeResult::Ok { latency_ms, mbps } => match mbps {
+        ProbeResult::Ok {
+            latency_ms, mbps, ..
+        } => match mbps {
             Some(mbps) => format!("OK {latency_ms} мс, {mbps:.2} Мбит/с"),
             None => format!("OK {latency_ms} мс"),
         },
@@ -997,12 +1028,74 @@ fn print_probe_result(result: &ProbeServiceResult, out: &mut dyn Write) -> std::
     writeln!(out, "Результат пробы: {}", format_probe(&result.result))
 }
 
+fn print_diagnose(report: &DiagnosisReport, out: &mut dyn Write) -> std::io::Result<()> {
+    writeln!(
+        out,
+        "Диагностика: {} ({})",
+        report.target, report.checked_at
+    )?;
+    writeln!(out, "Шаги:")?;
+    for step in &report.steps {
+        let latency = step
+            .latency_ms
+            .map(|ms| format!(" ({ms} мс)"))
+            .unwrap_or_default();
+        writeln!(
+            out,
+            "  [{}] {} — {}{}",
+            step.status.title_ru(),
+            step.title,
+            step.detail,
+            latency
+        )?;
+    }
+    writeln!(
+        out,
+        "Вердикт: {} ({})",
+        report.verdict.title_ru(),
+        report.verdict.as_str()
+    )?;
+    writeln!(out, "{}", report.verdict_text_ru)?;
+    if !report.actions.is_empty() {
+        writeln!(out, "Рекомендации:")?;
+        for action in &report.actions {
+            writeln!(out, "  - {}", action.title)?;
+        }
+    }
+    if let Some(timings) = &report.timings {
+        let mut parts: Vec<String> = Vec::new();
+        if let Some(dns) = timings.dns_ms {
+            parts.push(format!("DNS {dns} мс"));
+        }
+        if let Some(connect) = timings.connect_ms {
+            parts.push(format!("TCP {connect} мс"));
+        }
+        if let Some(tls) = timings.tls_ms {
+            parts.push(format!("TLS {tls} мс"));
+        }
+        if let Some(ttfb) = timings.ttfb_ms {
+            parts.push(format!("TTFB {ttfb} мс"));
+        }
+        if let Some(total) = timings.total_ms {
+            parts.push(format!("всего {total} мс"));
+        }
+        if let Some(version) = &timings.http_version {
+            parts.push(format!("HTTP {version}"));
+        }
+        if !parts.is_empty() {
+            writeln!(out, "Тайминги: {}", parts.join(", "))?;
+        }
+    }
+    Ok(())
+}
+
 fn command_timeout(options: &Options) -> Duration {
     if let Some(timeout) = options.timeout {
         return timeout;
     }
     match options.command {
         Command::Probe { .. } => Duration::from_secs(90),
+        Command::Diagnose { .. } => Duration::from_secs(20),
         Command::Report => Duration::from_secs(30),
         _ => Duration::from_secs(15),
     }
@@ -1059,6 +1152,20 @@ pub fn run_with<C: CtlTransport>(
             methods::PROBE_SERVICE,
             json!(ProbeServiceParams { id: id.clone() }),
         ),
+        Command::Diagnose { target } => {
+            let params = if target.starts_with("http://") || target.starts_with("https://") {
+                DiagnoseParams {
+                    service: None,
+                    url: Some(target.clone()),
+                }
+            } else {
+                DiagnoseParams {
+                    service: Some(target.clone()),
+                    url: None,
+                }
+            };
+            (methods::DIAGNOSE, json!(params))
+        }
         Command::Pause(minutes) => (methods::PAUSE, json!(PauseParams { minutes: *minutes })),
         Command::Diag => (methods::GET_DIAGNOSTICS, json!(EmptyParams {})),
         Command::Report => (methods::EXPORT_REPORT, json!(EmptyParams {})),
@@ -1157,6 +1264,10 @@ pub fn run_with<C: CtlTransport>(
         Command::Probe { .. } => {
             let probed: ProbeServiceResult = from_value(result, "probe_service")?;
             print_probe_result(&probed, out).ok();
+        }
+        Command::Diagnose { .. } => {
+            let report: DiagnosisReport = from_value(result, "diagnose")?;
+            print_diagnose(&report, out).ok();
         }
         Command::Diag => {
             let diag: DiagnosticsResult = from_value(result, "get_diagnostics")?;
@@ -1668,6 +1779,7 @@ mod tests {
                 result: ProbeResult::Ok {
                     latency_ms: 120,
                     mbps: None,
+                    timings: None,
                 },
             })
             .unwrap())],
@@ -1742,6 +1854,99 @@ mod tests {
         run_with(&mut transport, &options, &mut out).unwrap();
         assert_eq!(transport.calls[0].0, methods::STOP_DAEMON);
         assert_eq!(transport.calls[0].1["confirm"], true);
+    }
+
+    fn sample_diagnose_report() -> DiagnosisReport {
+        DiagnosisReport::from_verdict(
+            "diag-1",
+            "service:youtube",
+            "service",
+            Some("2026-12-31T10:00:00Z".into()),
+            "2026-12-31T10:00:02Z",
+            perehod_common::RouteSnapshot::default(),
+            vec![perehod_common::DiagnosisStep {
+                id: "l0_link".into(),
+                title: "Локальная сеть и шлюз".into(),
+                status: perehod_common::StepStatus::Pass,
+                class: None,
+                detail: "активные интерфейсы: Wi-Fi".into(),
+                latency_ms: Some(3),
+            }],
+            perehod_common::BlockerClass::OkDirect,
+            vec![],
+            Some(perehod_common::HttpTimings {
+                dns_ms: Some(4),
+                total_ms: Some(80),
+                http_version: Some("2".into()),
+                ..perehod_common::HttpTimings::default()
+            }),
+        )
+    }
+
+    #[test]
+    fn parse_diagnose_service_and_url() {
+        assert_eq!(
+            parse(&["diagnose", "youtube"]).unwrap().command,
+            Command::Diagnose {
+                target: "youtube".into()
+            }
+        );
+        assert_eq!(
+            parse(&["diagnose", "https://example.com/path?x=1"])
+                .unwrap()
+                .command,
+            Command::Diagnose {
+                target: "https://example.com/path?x=1".into()
+            }
+        );
+        assert!(parse(&["diagnose"]).is_err());
+        assert!(parse(&["diagnose", "example.com"]).is_err());
+        assert!(parse(&["diagnose", "YouTube"]).is_err());
+        assert!(parse(&["diagnose", "youtube", "extra"]).is_err());
+        assert!(parse(&["diagnose", "https://example.com/a b"]).is_err());
+        let help = parse(&["--help"]).unwrap();
+        assert_eq!(help.command, Command::Help);
+        assert!(USAGE.contains("diagnose <service|url>"));
+    }
+
+    #[test]
+    fn run_diagnose_human_json_and_params() {
+        let report = sample_diagnose_report();
+        let mut transport = MockTransport {
+            responses: vec![Ok(serde_json::to_value(&report).unwrap())],
+            calls: vec![],
+        };
+        let options = parse(&["diagnose", "youtube"]).unwrap();
+        let mut out = Vec::new();
+        run_with(&mut transport, &options, &mut out).unwrap();
+        let text = String::from_utf8(out).unwrap();
+        assert!(text.contains("Диагностика: service:youtube"), "{text}");
+        assert!(text.contains("[OK] Локальная сеть и шлюз"), "{text}");
+        assert!(text.contains("Вердикт: Работает (ok_direct)"), "{text}");
+        assert!(text.contains("Рекомендации:"), "{text}");
+        assert!(text.contains("TTFB") || text.contains("DNS 4 мс"), "{text}");
+        let (method, params, timeout) = &transport.calls[0];
+        assert_eq!(method, methods::DIAGNOSE);
+        assert_eq!(params["service"], "youtube");
+        assert!(params.get("url").is_none());
+        assert_eq!(*timeout, Duration::from_secs(20));
+
+        // URL → поле url, без service; --json отдаёт объект ok/result.
+        let mut transport = MockTransport {
+            responses: vec![Ok(serde_json::to_value(&report).unwrap())],
+            calls: vec![],
+        };
+        let options = parse(&["--json", "diagnose", "https://example.com/"]).unwrap();
+        let mut out = Vec::new();
+        run_with(&mut transport, &options, &mut out).unwrap();
+        let (method, params, _) = &transport.calls[0];
+        assert_eq!(method, methods::DIAGNOSE);
+        assert_eq!(params["url"], "https://example.com/");
+        assert!(params.get("service").is_none());
+        let text = String::from_utf8(out).unwrap();
+        let parsed: Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(parsed["ok"], true);
+        assert_eq!(parsed["result"]["verdict"], "ok_direct");
     }
 
     #[test]

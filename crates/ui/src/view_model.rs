@@ -701,7 +701,9 @@ pub fn probe_class_label(class: ProbeClass) -> &'static str {
 /// Подпись результата пробы (успех/сбой/неизвестно, задержка, скорость).
 pub fn probe_result_label(result: &ProbeResult) -> String {
     match result {
-        ProbeResult::Ok { latency_ms, mbps } => match mbps {
+        ProbeResult::Ok {
+            latency_ms, mbps, ..
+        } => match mbps {
             Some(mbps) if mbps.is_finite() => {
                 format!("Успех · {latency_ms} мс · {mbps:.1} Мбит/с")
             }
@@ -1623,14 +1625,16 @@ mod tests {
         assert_eq!(
             probe_result_label(&ProbeResult::Ok {
                 latency_ms: 120,
-                mbps: Some(12.5)
+                mbps: Some(12.5),
+                timings: None
             }),
             "Успех · 120 мс · 12.5 Мбит/с"
         );
         assert_eq!(
             probe_result_label(&ProbeResult::Ok {
                 latency_ms: 80,
-                mbps: None
+                mbps: None,
+                timings: None
             }),
             "Успех · 80 мс"
         );
@@ -1646,7 +1650,8 @@ mod tests {
         assert_eq!(
             probe_result_color(&ProbeResult::Ok {
                 latency_ms: 1,
-                mbps: None
+                mbps: None,
+                timings: None
             }),
             StatusColor::Green
         );
@@ -1674,6 +1679,7 @@ mod tests {
             result: ProbeResult::Ok {
                 latency_ms: 100,
                 mbps: None,
+                timings: None,
             },
             at: Some("2026-12-27T10:00:00Z".to_owned()),
         };
@@ -2315,6 +2321,7 @@ mod tests {
             result: ProbeResult::Ok {
                 latency_ms: 42,
                 mbps: None,
+                timings: None,
             },
             at: Some("2026-12-28T11:22:33Z".to_owned()),
         };

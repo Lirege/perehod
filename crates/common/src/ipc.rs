@@ -479,6 +479,21 @@ pub struct ProbeServiceParams {
     pub id: String,
 }
 
+/// Параметры `diagnose` (`service` или `url`, ровно одно поле).
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DiagnoseParams {
+    /// Идентификатор сервиса из seed (`youtube`, `discord`, …).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub service: Option<String>,
+    /// Произвольный URL (`http://` или `https://`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+}
+
+/// Результат `diagnose` — полный отчёт диагностики.
+pub type DiagnoseResult = crate::diagnose::DiagnosisReport;
+
 /// Результат `probe_service`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ProbeServiceResult {
@@ -923,6 +938,8 @@ pub mod methods {
     pub const CANCEL_PICK: &str = "cancel_pick";
     /// `probe_service`.
     pub const PROBE_SERVICE: &str = "probe_service";
+    /// `diagnose` — пошаговая диагностика сервиса или URL.
+    pub const DIAGNOSE: &str = "diagnose";
     /// `pause`.
     pub const PAUSE: &str = "pause";
     /// `get_diagnostics`.
@@ -1256,6 +1273,7 @@ mod tests {
                 result: ProbeResult::Ok {
                     latency_ms: 100,
                     mbps: None,
+                    timings: None,
                 },
                 at: Some("2026-12-27T10:00:00Z".to_owned()),
             }],
@@ -1517,6 +1535,7 @@ mod tests {
             result: ProbeResult::Ok {
                 latency_ms: 50,
                 mbps: Some(3.5),
+                timings: None,
             },
         };
         assert_eq!(

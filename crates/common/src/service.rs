@@ -59,6 +59,44 @@ impl Default for ServicePolicy {
     }
 }
 
+/// Семейство IP-адресов для пробы.
+///
+/// JSON: `any` (по умолчанию, поле можно не указывать), `v4`, `v6`.
+/// Старые seed `services.json` без поля `family` читаются как [`ProbeFamily::Any`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProbeFamily {
+    /// Любое семейство (выбор ОС/транспорта).
+    #[default]
+    Any,
+    /// Только IPv4 (`curl -4`).
+    V4,
+    /// Только IPv6 (`curl -6`).
+    V6,
+}
+
+impl ProbeFamily {
+    /// Строковое имя значения (совпадает с JSON).
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Any => "any",
+            Self::V4 => "v4",
+            Self::V6 => "v6",
+        }
+    }
+
+    /// Явно ли семейство не задано (`Any` опускается при сериализации).
+    pub fn is_any(&self) -> bool {
+        matches!(self, Self::Any)
+    }
+}
+
+impl fmt::Display for ProbeFamily {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
 /// Описание одной пробы сервиса (поля зависят от `kind`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ProbeDef {
@@ -81,6 +119,9 @@ pub struct ProbeDef {
     /// Порт для `udp_stun`/`tcp_connect`/`dns`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub port: Option<u16>,
+    /// Семейство IP-адресов пробы (`any` по умолчанию; аддитивное поле).
+    #[serde(default, skip_serializing_if = "ProbeFamily::is_any")]
+    pub family: ProbeFamily,
 }
 
 /// Описание сервиса из seed `services.json`.
@@ -362,6 +403,7 @@ fn http_probe(name: &str, url: &str, timeout_ms: u32) -> ProbeDef {
         min_mbps: None,
         host: None,
         port: None,
+        family: ProbeFamily::Any,
     }
 }
 
@@ -429,6 +471,7 @@ pub fn seed_services() -> Vec<ServiceDef> {
                     min_mbps: Some(2.0),
                     host: None,
                     port: None,
+                    family: ProbeFamily::Any,
                 },
             ],
             false,
@@ -451,6 +494,7 @@ pub fn seed_services() -> Vec<ServiceDef> {
                     min_mbps: None,
                     host: None,
                     port: None,
+                    family: ProbeFamily::Any,
                 },
                 http_probe("cdn", "https://cdn.discordapp.com/", 4000),
                 ProbeDef {
@@ -461,6 +505,7 @@ pub fn seed_services() -> Vec<ServiceDef> {
                     min_mbps: None,
                     host: Some("stun.l.google.com".to_owned()),
                     port: Some(19302),
+                    family: ProbeFamily::Any,
                 },
             ],
             false,
@@ -747,6 +792,47 @@ mod tests {
         let roundtrip: ServiceDef =
             serde_json::from_str(&serde_json::to_string(&service).unwrap()).unwrap();
         assert_eq!(roundtrip, service);
+        // Старый JSON без family читается как Any.
+        assert!(service
+            .probes
+            .iter()
+            .all(|probe| probe.family == ProbeFamily::Any));
+    }
+
+    #[test]
+    fn probe_family_serde_and_validation() {
+        for (family, name) in [
+            (ProbeFamily::Any, "any"),
+            (ProbeFamily::V4, "v4"),
+            (ProbeFamily::V6, "v6"),
+        ] {
+            assert_eq!(
+                serde_json::to_value(family).unwrap(),
+                serde_json::json!(name)
+            );
+            assert_eq!(
+                serde_json::from_value::<ProbeFamily>(serde_json::json!(name)).unwrap(),
+                family
+            );
+            assert_eq!(family.as_str(), name);
+        }
+        assert!(ProbeFamily::default().is_any());
+        assert!(!ProbeFamily::V4.is_any());
+
+        let mut service = minimal_service("family");
+        service.probes[0].family = ProbeFamily::V6;
+        assert!(service.validate().is_ok());
+        let value = serde_json::to_value(&service).unwrap();
+        assert_eq!(value["probes"][0]["family"], "v6");
+        let back: ServiceDef = serde_json::from_value(value).unwrap();
+        assert_eq!(back, service);
+
+        // Any опускается при сериализации (обратная совместимость формы).
+        let value = serde_json::to_value(minimal_service("any")).unwrap();
+        assert!(value["probes"][0].get("family").is_none());
+
+        // Неизвестное семейство отклоняется.
+        assert!(serde_json::from_value::<ProbeFamily>(serde_json::json!("v5")).is_err());
     }
 
     #[test]
@@ -859,6 +945,7 @@ mod tests {
             min_mbps: None,
             host: None,
             port: Some(19302),
+            family: ProbeFamily::Any,
         }];
         assert!(matches!(
             service.validate(),
@@ -874,6 +961,7 @@ mod tests {
             min_mbps: None,
             host: Some("example.com".to_owned()),
             port: None,
+            family: ProbeFamily::Any,
         }];
         assert!(matches!(
             service.validate(),

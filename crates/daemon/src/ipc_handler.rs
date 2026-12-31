@@ -16,7 +16,7 @@ use perehod_common::ipc::{methods, ExportReportParams};
 use perehod_common::redact::redact_text;
 use perehod_common::{
     validate_envelope, CustomSiteAddParams, CustomSiteParams, CustomSiteSetEnabledParams,
-    CustomSitesParams, EmptyParams, Envelope, EnvelopeKind, ErrorBody, ErrorCode,
+    CustomSitesParams, DiagnoseParams, EmptyParams, Envelope, EnvelopeKind, ErrorBody, ErrorCode,
     GetDiagnosticsParams, HelloParams, HelloResult, OkResult, PauseParams, PickCancelParams,
     PickStrategyParams, ProbeServiceParams, ProxyImportSubscriptionParams,
     ProxyRefreshSubscriptionParams, ProxyRemoveSubscriptionParams, ResponseError, SetModeParams,
@@ -317,6 +317,9 @@ where
         }
         methods::PROBE_SERVICE => with_params::<ProbeServiceParams, _, _>(params, |parsed| {
             shared.op_probe_service(&parsed.id)
+        }),
+        methods::DIAGNOSE => with_params::<DiagnoseParams, _, _>(params, |parsed| {
+            shared.op_diagnose(parsed.service.as_deref(), parsed.url.as_deref())
         }),
         methods::CUSTOM_SITES_LIST => with_params::<CustomSitesParams, _, _>(params, |_parsed| {
             Ok(shared.op_custom_sites_list())

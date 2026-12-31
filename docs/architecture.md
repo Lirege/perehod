@@ -51,13 +51,13 @@ perehod.exe --service — служба Windows (SYSTEM, имя службы pere
 
 | Крат | Тип | Ответственность |
 |---|---|---|
-| `perehod-common` | lib | Модели данных, IPC-конверт и сообщения (включая `custom_sites.*`, `set_quic_policy`, `TelegramClientStats`), коды ошибок, константы путей/лимитов; без WinAPI и I/O |
-| `perehod-core` | lib | Policy, state machine, scoring/classifier, компилятор `StrategyProfile` → argv winws2 + валидатор, генератор конфига sing-box, парсер подписок/`crypt1`, маска/redaction, интерфейсы проб (чистая логика; время/сеть — через инъекцию) |
-| `perehod-win` | lib | Служба Windows, named-pipe сервер (ACL), job supervisor, NetGuard, DPAPI, NLM-события (сеть/сон), single instance, запуск процесса в пользовательской сессии (`WTSQueryUserToken`), autostart (`HKCU Run\Perehod`) |
+| `perehod-common` | lib | Модели данных, IPC-конверт и сообщения (включая `custom_sites.*`, `set_quic_policy`, `diagnose`, `TelegramClientStats`), коды ошибок, константы путей/лимитов, модели диагностики (`DiagnosisReport`, `BlockerClass`, `HttpTimings`, `ProbeFamily`, сетевая сводка); без WinAPI и I/O |
+| `perehod-core` | lib | Policy, state machine, scoring/classifier, компилятор `StrategyProfile` → argv winws2 + валидатор, генератор конфига sing-box, парсер подписок/`crypt1`, маска/redaction, интерфейсы проб (чистая логика; время/сеть — через инъекцию), пробы v2 (`family` → `curl -4/-6`, тайминги `curl -w` через stderr-маркер), `diagnose` (шаги L0–L8, классификатор `BlockerClass`, DoH-эталон через `curl.exe`) |
+| `perehod-win` | lib | Служба Windows, named-pipe сервер (ACL), job supervisor, NetGuard, DPAPI, NLM-события (сеть/сон), single instance, запуск процесса в пользовательской сессии (`WTSQueryUserToken`), autostart (`HKCU Run\Perehod`), read-only `netdiag` (интерфейсы/шлюз/DNS/MTU, Wi-Fi SSID/BSSID-хэш через `wlanapi`, ICMP v4/v6, traceroute через `ping.exe -i`) |
 | `perehod-engines` | lib | Адаптеры внешних процессов: `dpi` (winws2), `proxy` (sing-box), `telegram` (tg-ws-proxy, `pool_size: 0` по умолчанию) + загрузчик/установщик движков с проверкой SHA-256 (feed/updater — M3) |
-| `perehod-daemon` | lib (+ тестовая обёртка `perehod-daemon.exe`) | Служба (`entry::run_main` для `--service`/`daemon`), конфиг/состояние, логи, проводка всего, IPC-обработчики, `custom_sites`, QUIC-reapply, Telegram-runtime; тестовая обёртка в поставку не входит |
+| `perehod-daemon` | lib (+ тестовая обёртка `perehod-daemon.exe`) | Служба (`entry::run_main` для `--service`/`daemon`), конфиг/состояние, логи, проводка всего, IPC-обработчики, `custom_sites`, QUIC-reapply, Telegram-runtime, `diagnose_runtime` (связка `win::netdiag` + `core::diagnose` + `op_diagnose` вне мьютекса ядра); тестовая обёртка в поставку не входит |
 | `perehod-ui` | lib (+ тестовая обёртка `perehod-ui.exe`) | egui-экраны + трей, темы (`Palette`/`ui-settings.json`), IPC-клиент, настройки/автозапуск, открытие `tg://` через `ShellExecuteW`; тестовая обёртка в поставку не входит |
-| `perehod-ctl` | lib (+ тестовая обёртка `perehod-ctl.exe`) | CLI status/mode/pick/probe/pause/diag/report/telegram/proxy/stop поверх того же IPC; тестовая обёртка в поставку не входит |
+| `perehod-ctl` | lib (+ тестовая обёртка `perehod-ctl.exe`) | CLI status/mode/pick/probe/diagnose/pause/diag/report/telegram/proxy/stop поверх того же IPC; тестовая обёртка в поставку не входит |
 | `perehod` | bin | Единый `perehod.exe`: диспетчер режимов UI/`--tray`/`--service`/`daemon`/`ctl`/`service`/`autostart`, консольный вывод при GUI-subsystem (`AttachConsole`/`SetStdHandle`), SCM-команды службы |
 
 Зависимости между кратами: `common` ← все; `core` ← `common` (без `win`, `engines`); `win` ← `common`;
@@ -331,6 +331,26 @@ Toolhelp32) и ищет `vgc.exe`, `vgtray.exe`, `faceitclient.exe`, `faceit.exe
 - Логи: служба — `%ProgramData%\Perehod\logs\` (5×10 МБ), UI — `%LocalAppData%\Perehod\logs\`. Отчёт
   `export_report` — zip с диагностикой (`state.json`, `config.json`, `diagnostics.json`, `daemon.log`) и
   хвостом логов, прошедший redaction; `proxy.log`, `secrets` и `TgWsProxy_data` в отчёт не включаются.
+- [M6.0] Пробы v2 и диагностика «Почему не работает» (T6.0.3/T6.0.2):
+  - `ProbeDef.family` (`any|v4|v6`) → `HttpRequest.family` → `curl -4/-6` (TCP/DNS-резолв фильтруется по
+    семейству); `curl -w` пишет компактные тайминги в **stderr** по маркеру `__PEREHOD_CURL_TIMINGS__`
+    (`dns/connect/tls/ttfb/total/remote_ip/http_version/http_code/size_download`), не загрязняя
+    stdout-заголовки/тело; `HttpTimings` кладётся в `HttpResponse.timings` и аддитивно в `ProbeResult::Ok`
+    (события `probe_result`, `get_diagnostics.last_probes`); при обрезке тела таймингов нет.
+  - Поток `perehod.exe ctl diagnose <service|url>` (сокращение `perehod.exe diagnose ...`): CLI `crates/ctl`
+    → IPC `diagnose {service?|url?}` → `DaemonShared::op_diagnose` валидирует параметры (ровно одно поле;
+    `BadRequest`/`NotFound`), снимает с сервиса URL HTTP-пробы и краткий снимок маршрута (ядро/режим/DPI/
+    VPN/Telegram/QUIC), **отпускает мьютекс ядра** и вызывает `DiagnoseRunner` (`diagnose_runtime`:
+    `SystemNetDiagProvider` поверх `win::netdiag` + `SystemDiagnoseTransport` поверх `SystemTransport` и
+    DoH JSON `curl.exe`); `core::diagnose::run_diagnosis` проходит шаги L0–L8 с общим бюджетом ≤ 15 с,
+    `classify_steps` выбирает `BlockerClass`, отчёт (`DiagnosisReport`) возвращается в CLI/`--json`.
+  - `win::netdiag`: read-only `system_network_info` (`GetAdaptersAddresses` + `GetIpForwardTable2` +
+    `WlanQueryInterface`: интерфейсы, IPv4/IPv6, шлюзы, DNS, MTU, SSID/BSSID-хэш `sha256:…`),
+    `icmp_ping`/`ping_ip` (`IcmpSendEcho2`/`Icmp6SendEcho2`, таймаут), `traceroute_with_runner` (`ping.exe
+    -i <ttl>`, инъектируемый `CommandRunner`, общий лимит ≤ 15 с) и трейт `NetDiagBackend` для mock-тестов.
+  - `core::diagnose` не зависит от WinAPI: `NetDiagProvider`/`DiagnoseTransport` инъектируются, фикстуры
+    классов (DNS fail/spoof, IP block, SNI reset/timeout, TLS, IPv6 broken, captive portal, 403/капча,
+    QUIC, engine failed, no internet, ok) проверяются на mock без сети.
 
 ## 9. Безопасность и привилегии
 
