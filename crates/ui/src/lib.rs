@@ -16,7 +16,9 @@
 mod actions;
 pub mod app;
 pub mod cli;
+pub mod home_model;
 pub mod ipc_client;
+mod mobile_export;
 pub mod model;
 mod panels;
 /// Запуск UI из мультиколл-бинаря `perehod.exe` (включая `--tray`).

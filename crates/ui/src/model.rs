@@ -9,15 +9,22 @@ use std::time::{Duration, Instant};
 
 use perehod_common::{
     BlockerClass, CompareResult, CoreState, CustomSiteExportResult, CustomSiteImportSkip,
-    CustomSiteKind, CustomSitePreset, CustomSiteView, DiagnosticsResult, EngineStatus,
-    ExportReportResult, GetStateOptimization, GetStateResult, HealthSummary, HelloResult, LogEvent,
-    LogLevel, MeasurementRunSummary, MetricsErrorEvent, MetricsGetStateResult,
-    MetricsHistoryResult, MetricsJobState, MetricsJobView, MetricsProgressEvent, MetricsSuite,
-    Mode, OptimizeApplyResult, OptimizePlanResult, OptimizeProposal, OptimizeRecord, OptimizeState,
-    OptimizeStatusResult, PickCancelResult, PickProgress, PickProgressState, ProbeRecord,
-    ProbeResult, ProbeResultEvent, QualityScore, QuicPolicy, RiskLevel, ServiceRoute,
-    ServiceRuntime, ServiceStateView, ServiceStatusEvent, StateEvent, TelegramBridgeState,
-    TelegramStatusView, ToastEvent, ToastLevel, DEFAULT_TELEGRAM_PORT,
+    CustomSiteKind, CustomSitePreset, CustomSiteView, DiagnosisReport, DiagnosticsResult,
+    EngineStatus, ExportReportResult, GetStateOptimization, GetStateResult, HealthSummary,
+    HelloResult, LogEvent, LogLevel, MeasurementRunSummary, MetricsErrorEvent,
+    MetricsGetStateResult, MetricsHistoryResult, MetricsJobState, MetricsJobView,
+    MetricsProgressEvent, MetricsSuite, Mode, NetworkProfilesResult, OptimizeApplyResult,
+    OptimizePlanResult, OptimizeProposal, OptimizeRecord, OptimizeState, OptimizeStatusResult,
+    PickCancelResult, PickProgress, PickProgressState, ProbeRecord, ProbeResult, ProbeResultEvent,
+    QualityScore, QuicPolicy, RiskLevel, ScenarioApplyResult, ScenarioPreview, ScenariosListResult,
+    ServiceRoute, ServiceRuntime, ServiceStateView, ServiceStatusEvent, StateEvent,
+    TelegramBridgeState, TelegramStatusView, ToastEvent, ToastLevel, DEFAULT_TELEGRAM_PORT,
+};
+
+pub use crate::home_model::{
+    CheckStatus, HomeEvent, HomeUi, MobileExportInfo, MobileExportUi, OnboardingCommand,
+    OnboardingProbeResult, OnboardingRunStage, OnboardingStep, OnboardingUi, ServiceDiagnosis,
+    SiteCheckEntry, SiteCheckState, SiteCheckTarget, SiteCheckUi,
 };
 
 /// Максимальное число записей журнала, хранимых в модели.
@@ -1316,6 +1323,12 @@ pub struct UiModel {
     pub service_action_pending: bool,
     /// Состояние вкладки «Оптимизация» (замеры, рекомендации, история, монитор).
     pub optimize: OptimizeUi,
+    /// Состояние Главной (сценарии, чипы сервисов, события, сеть, проверка сайтов).
+    pub home: HomeUi,
+    /// Мастер первого запуска (онбординг).
+    pub onboarding: OnboardingUi,
+    /// Экспорт профиля для телефона (без секретов: только путь/метаданные).
+    pub mobile_export: MobileExportUi,
     next_toast_id: u64,
 }
 
@@ -1372,6 +1385,9 @@ impl Default for UiModel {
             quic_pending: false,
             service_action_pending: false,
             optimize: OptimizeUi::default(),
+            home: HomeUi::default(),
+            onboarding: OnboardingUi::default(),
+            mobile_export: MobileExportUi::default(),
             next_toast_id: 1,
         }
     }
@@ -1405,6 +1421,20 @@ impl UiModel {
             self.custom_sites_error = None;
             self.custom_site_presets_loaded = false;
             self.custom_site_presets_error = None;
+            self.home.scenarios_loaded = false;
+            self.home.scenarios_loading = false;
+            self.home.scenarios_error = None;
+            self.home.preview_loading_id = None;
+            self.home.apply_pending = None;
+            self.home.service_diagnose_pending = None;
+            self.home.network_profiles_loaded = false;
+            self.home.network_profiles_loading = false;
+            self.home.site_check.running = false;
+            self.home.site_check.queue.clear();
+            self.home.site_check.pending = None;
+            self.mobile_export.pending = false;
+            self.mobile_export.confirm_open = false;
+            self.onboarding.on_disconnected();
             self.optimize.on_disconnected();
             if let Some(snapshot) = &mut self.snapshot {
                 snapshot.pick = None;
@@ -1424,6 +1454,10 @@ impl UiModel {
         self.custom_sites_error = None;
         self.custom_site_presets_loaded = false;
         self.custom_site_presets_error = None;
+        self.home.scenarios_loaded = false;
+        self.home.scenarios_loading = false;
+        self.home.network_profiles_loaded = false;
+        self.home.network_profiles_loading = false;
     }
 
     /// Сбрасывает признаки выполняющихся команд (таймаут/обрыв/ошибка).
@@ -1444,6 +1478,16 @@ impl UiModel {
         self.custom_site_removing = None;
         self.custom_site_toggling = None;
         self.quic_pending = false;
+        self.home.scenarios_loading = false;
+        self.home.preview_loading_id = None;
+        self.home.apply_pending = None;
+        self.home.service_diagnose_pending = None;
+        self.home.network_profiles_loading = false;
+        self.home.site_check.running = false;
+        self.home.site_check.queue.clear();
+        self.home.site_check.pending = None;
+        self.mobile_export.pending = false;
+        self.onboarding.apply_in_flight = false;
         self.optimize.reset_transient();
     }
 
@@ -1459,6 +1503,10 @@ impl UiModel {
     /// `Done`/`Cancelled`/`Failed` один раз порождает итоговое уведомление.
     pub fn apply_state(&mut self, mut state: GetStateResult) {
         self.state_revision = self.state_revision.wrapping_add(1);
+        let previous_state = self
+            .snapshot
+            .as_ref()
+            .map(|snapshot| (snapshot.core_state.clone(), snapshot.mode));
         let progress = state.pick.clone();
         self.apply_pick(progress);
         if let Some(job) = state.metrics_job.clone() {
@@ -1469,9 +1517,410 @@ impl UiModel {
         }
         // Актуальный прогресс всегда синхронизирован с полем `pick`.
         state.pick = self.pick.clone();
+        self.home
+            .sync_scenario_from_state(&state.scenario, state.previous_scenario.as_deref());
+        if let Some((old_core, old_mode)) = previous_state {
+            if old_core != state.core_state || old_mode != state.mode {
+                self.home.push_event(
+                    ToastLevel::Info,
+                    crate::view_model::state_change_event(
+                        &old_core,
+                        old_mode,
+                        &state.core_state,
+                        state.mode,
+                    ),
+                );
+            }
+        }
         self.snapshot = Some(state);
         self.normalize_telegram_client_stats();
         self.sync_telegram_link_with_state();
+    }
+
+    /// Применяет ответ `scenarios.list`.
+    pub fn apply_scenarios_list(&mut self, result: ScenariosListResult) {
+        self.home.apply_scenarios_list(result);
+    }
+
+    /// Ошибка загрузки `scenarios.list` (мягко, inline).
+    pub fn apply_scenarios_error(&mut self, message: String) {
+        self.home.apply_scenarios_error(message);
+    }
+
+    /// Применяет ответ `scenarios.preview`.
+    pub fn apply_scenario_preview(&mut self, preview: ScenarioPreview) {
+        self.home.apply_scenario_preview(preview);
+    }
+
+    /// Ошибка предпросмотра сценария (inline + мягкий тост).
+    pub fn apply_scenario_preview_error(&mut self, message: &str) {
+        self.home.apply_scenario_preview_error(message.to_owned());
+        self.push_notice(
+            ToastLevel::Error,
+            format!("Не удалось подготовить сценарий: {message}"),
+        );
+    }
+
+    /// Применяет ответ `scenarios.apply`: закрывает модалку, обновляет снимок,
+    /// показывает тост и продвигает мастер настройки (если он ждёт сценарий).
+    pub fn apply_scenario_apply(&mut self, result: ScenarioApplyResult) {
+        let (level, text) = self.home.apply_scenario_apply(result.clone());
+        if let Some(snapshot) = &mut self.snapshot {
+            snapshot.scenario = result.current.clone();
+            snapshot.previous_scenario = result.previous.clone();
+        }
+        self.push_notice(level, text.clone());
+        self.home.push_event(ToastLevel::Info, text);
+        if self.onboarding.open
+            && self.onboarding.step == OnboardingStep::FirstRun
+            && self.onboarding.run_stage == OnboardingRunStage::ApplyingScenario
+        {
+            self.onboarding.scenario_step_done();
+        }
+    }
+
+    /// Ошибка `scenarios.apply` (inline + тост; мастер мягко продолжает включение).
+    pub fn apply_scenario_apply_error(&mut self, message: &str) {
+        self.home.apply_scenario_apply_error(message.to_owned());
+        self.push_notice(
+            ToastLevel::Error,
+            format!("Не удалось применить сценарий: {message}"),
+        );
+        if self.onboarding.open
+            && self.onboarding.step == OnboardingStep::FirstRun
+            && self.onboarding.run_stage == OnboardingRunStage::ApplyingScenario
+        {
+            self.onboarding.run_error = Some(format!("Сценарий не применён: {message}"));
+            self.onboarding.scenario_step_done();
+        }
+    }
+
+    /// Применяет `network_profiles` (название текущей сети для Главной).
+    pub fn apply_network_profiles(&mut self, result: NetworkProfilesResult) {
+        self.home.apply_network_profiles(result.current_label);
+    }
+
+    /// Ошибка загрузки `network_profiles` (мягко).
+    pub fn apply_network_profiles_error(&mut self) {
+        self.home.apply_network_profiles_error();
+    }
+
+    /// Применяет ответ `diagnose` для сервиса (карточка чипа или мастер).
+    pub fn apply_service_diagnose(&mut self, service: &str, report: DiagnosisReport) {
+        if self.home.service_diagnose_pending.as_deref() == Some(service) {
+            self.home.service_diagnose_pending = None;
+        }
+        self.home.service_diagnoses.insert(
+            service.to_owned(),
+            ServiceDiagnosis {
+                verdict: report.verdict,
+                verdict_text_ru: report.verdict_text_ru.clone(),
+            },
+        );
+        if self.onboarding.open && self.onboarding.check_running.as_deref() == Some(service) {
+            self.onboarding.apply_check_report(service, report);
+        }
+    }
+
+    /// Ошибка `diagnose` для сервиса.
+    pub fn apply_service_diagnose_error(&mut self, service: &str, onboarding: bool, message: &str) {
+        if self.home.service_diagnose_pending.as_deref() == Some(service) {
+            self.home.service_diagnose_pending = None;
+        }
+        if onboarding && self.onboarding.check_running.as_deref() == Some(service) {
+            self.onboarding.fail_check(service, message);
+        } else if !onboarding {
+            self.push_notice(
+                ToastLevel::Error,
+                format!("Не удалось выполнить диагностику: {message}"),
+            );
+        }
+    }
+
+    /// Применяет результат `probe_service` (ручная проверка из чипа/трея/мастера/«Проверки сайтов»).
+    pub fn apply_service_probe_result(&mut self, service_id: &str, result: ProbeResult) {
+        self.service_probing = None;
+        let record = ProbeRecord {
+            service_id: service_id.to_owned(),
+            probe: MANUAL_PROBE_NAME.to_owned(),
+            result: result.clone(),
+            at: None,
+        };
+        self.apply_probe_record(record);
+        self.home.site_check.on_service_probe(service_id, &result);
+        let onboarding_was_probing = self.onboarding.probe_running.as_deref() == Some(service_id);
+        let was_stage = self.onboarding.run_stage;
+        self.onboarding.on_probe_result(service_id, result.clone());
+        if onboarding_was_probing
+            && was_stage != OnboardingRunStage::Done
+            && self.onboarding.run_stage == OnboardingRunStage::Done
+        {
+            self.home
+                .push_event(ToastLevel::Info, "Мастер настройки: защита включена");
+        }
+        if !onboarding_was_probing {
+            self.push_notice(
+                ToastLevel::Info,
+                format!(
+                    "Проверка {}: {}",
+                    crate::view_model::service_title(service_id),
+                    crate::view_model::probe_result_label(&result)
+                ),
+            );
+        }
+        if let Some(text) = crate::view_model::probe_event_text(service_id, &result) {
+            self.home.push_event(ToastLevel::Warn, text);
+        }
+    }
+
+    /// Ошибка команды `probe_service`.
+    pub fn apply_service_probe_error(&mut self, service_id: &str, message: &str) {
+        self.service_probing = None;
+        let site_target = SiteCheckTarget::Service(service_id.to_owned());
+        if self.home.site_check.pending.as_ref() == Some(&site_target) {
+            self.home.site_check.fail_pending(message);
+        }
+        let onboarding_probe = self.onboarding.probe_running.as_deref() == Some(service_id);
+        if onboarding_probe {
+            let was_stage = self.onboarding.run_stage;
+            self.onboarding.on_probe_error(service_id, message);
+            if was_stage != OnboardingRunStage::Done
+                && self.onboarding.run_stage == OnboardingRunStage::Done
+            {
+                self.home
+                    .push_event(ToastLevel::Info, "Мастер настройки: защита включена");
+            }
+        }
+    }
+
+    /// Успешный экспорт профиля для телефона (в модели только путь/метаданные).
+    pub fn apply_mobile_export_success(&mut self, info: MobileExportInfo) {
+        let text = self.mobile_export.apply_success(info);
+        self.push_notice(ToastLevel::Info, text);
+    }
+
+    /// Ошибка экспорта профиля для телефона (`Forbidden`/`BadRequest`/запись).
+    pub fn apply_mobile_export_error(&mut self, message: &str) {
+        let text = self.mobile_export.apply_error(message.to_owned());
+        self.push_notice(ToastLevel::Error, text);
+    }
+
+    /// Ошибка команды `set_mode` во время мастера настройки.
+    pub fn onboarding_on_mode_error(&mut self, message: &str) {
+        if self.onboarding.open
+            && self.onboarding.step == OnboardingStep::FirstRun
+            && matches!(
+                self.onboarding.run_stage,
+                OnboardingRunStage::EnablingMode | OnboardingRunStage::WaitingPick
+            )
+        {
+            self.onboarding
+                .fail_run(format!("Не удалось включить защиту: {message}"));
+        }
+    }
+
+    /// Переход мастера: «Начать» (шаг 1 → проверка сети).
+    pub fn onboarding_begin(&mut self) {
+        self.onboarding.start_checks();
+    }
+
+    /// Переход мастера: «Повторить» проверку сети.
+    pub fn onboarding_retry_checks(&mut self) {
+        self.onboarding.start_checks();
+    }
+
+    /// Переход мастера: шаг проверки → рекомендация (если проверки завершены).
+    pub fn onboarding_checks_next(&mut self) {
+        if self.onboarding.step == OnboardingStep::Checking && self.onboarding.checks_finished() {
+            self.onboarding.step = OnboardingStep::Recommendation;
+        }
+    }
+
+    /// Переход мастера: рекомендация → «что будет включено».
+    pub fn onboarding_confirm_scenario(&mut self) {
+        self.onboarding.confirm_recommendation();
+    }
+
+    /// Переход мастера: назад к выбору сценария.
+    pub fn onboarding_back(&mut self) {
+        self.onboarding.back_to_recommendation();
+    }
+
+    /// Нужно ли применять выбранный в мастере сценарий (отличается от текущего).
+    pub fn onboarding_scenario_needs_apply(&self) -> bool {
+        self.home.current_scenario.as_deref() != Some(self.onboarding.selected_scenario.as_str())
+    }
+
+    /// Шаг 4 → шаг 5: начать первый запуск (сценарий → set_mode auto → пробы).
+    pub fn onboarding_start_first_run(&mut self) {
+        let needs_apply = self.onboarding_scenario_needs_apply();
+        let baseline = self.pick.as_ref().map(|pick| pick.job_id.clone());
+        self.onboarding.begin_first_run(needs_apply, baseline);
+    }
+
+    /// «Повторить» первый запуск после ошибки.
+    pub fn onboarding_retry_first_run(&mut self) {
+        self.onboarding_start_first_run();
+    }
+
+    /// Включён ли Telegram в выбранном сценарии мастера.
+    pub fn onboarding_scenario_telegram_enabled(&self) -> bool {
+        match self
+            .home
+            .scenarios
+            .iter()
+            .find(|scenario| scenario.id == self.onboarding.selected_scenario)
+        {
+            Some(scenario) => scenario.telegram_enabled,
+            None => matches!(
+                self.onboarding.selected_scenario.as_str(),
+                "auto" | "telegram"
+            ),
+        }
+    }
+
+    /// Сервисы для итоговой проверки шага 5: включённые в выбранном сценарии
+    /// (не более 3) + Telegram, если сценарий включает мост.
+    pub fn onboarding_probe_services(&self) -> Vec<String> {
+        let mut services: Vec<String> = Vec::new();
+        if let Some(scenario) = self
+            .home
+            .scenarios
+            .iter()
+            .find(|scenario| scenario.id == self.onboarding.selected_scenario)
+        {
+            for id in &scenario.enabled_services {
+                if services.len() >= 3 {
+                    break;
+                }
+                if !services.contains(id)
+                    && crate::view_model::service_group(id)
+                        != crate::view_model::ServiceGroup::Control
+                {
+                    services.push(id.clone());
+                }
+            }
+        } else if self.onboarding.selected_scenario == "auto" {
+            services.push("youtube".to_owned());
+            services.push("discord".to_owned());
+        }
+        if self.onboarding_scenario_telegram_enabled()
+            && !services.iter().any(|id| id == "telegram")
+            && services.len() < 4
+        {
+            services.push("telegram".to_owned());
+        }
+        services
+    }
+
+    /// Переход мастера: итог первого запуска → шаг Telegram.
+    pub fn onboarding_go_telegram(&mut self) {
+        if self.onboarding.open && self.onboarding.step == OnboardingStep::FirstRun {
+            self.onboarding.step = OnboardingStep::Telegram;
+        }
+    }
+
+    /// Завершает мастер: закрывает окно (признак `onboarding_done` сохраняет `app.rs`).
+    pub fn onboarding_finish(&mut self) {
+        self.onboarding.open = false;
+        self.onboarding.apply_in_flight = false;
+    }
+
+    /// Опрашивает мастер и возвращает следующую команду для отправки (`app.rs`).
+    pub fn onboarding_poll(&mut self, now: Instant) -> Option<OnboardingCommand> {
+        if !self.onboarding.open {
+            return None;
+        }
+        match self.onboarding.step {
+            OnboardingStep::Checking => {
+                if let Some(service) = self.onboarding.take_next_check() {
+                    return Some(OnboardingCommand::SendDiagnose(service));
+                }
+            }
+            OnboardingStep::FirstRun => match self.onboarding.run_stage {
+                OnboardingRunStage::ApplyingScenario => {
+                    if !self.onboarding.apply_in_flight {
+                        self.onboarding.apply_in_flight = true;
+                        return Some(OnboardingCommand::SendApplyScenario(
+                            self.onboarding.selected_scenario.clone(),
+                        ));
+                    }
+                }
+                OnboardingRunStage::EnablingMode => {
+                    let already_active = self.snapshot.as_ref().is_some_and(|snapshot| {
+                        matches!(snapshot.core_state, CoreState::Active)
+                            && snapshot.mode != Mode::Off
+                    });
+                    self.onboarding.mode_step_started(now);
+                    if !already_active {
+                        return Some(OnboardingCommand::SendSetModeAuto);
+                    }
+                }
+                OnboardingRunStage::WaitingPick => {
+                    if self.pick_is_running() {
+                        return None;
+                    }
+                    let baseline = self.onboarding.pick_baseline.clone();
+                    let new_pick = self
+                        .pick
+                        .as_ref()
+                        .filter(|pick| Some(&pick.job_id) != baseline.as_ref());
+                    if let Some(pick) = new_pick {
+                        match pick.state {
+                            PickProgressState::Failed => {
+                                let line = crate::view_model::pick_progress_line(pick);
+                                self.onboarding.fail_run(line);
+                                self.home.push_event(
+                                    ToastLevel::Error,
+                                    "Не удалось подобрать правило для обхода",
+                                );
+                                return None;
+                            }
+                            PickProgressState::Cancelled => {
+                                self.onboarding.fail_run("Подбор отменён");
+                                return None;
+                            }
+                            _ => {}
+                        }
+                    }
+                    let waited = self
+                        .onboarding
+                        .mode_sent_at
+                        .map(|sent| now.saturating_duration_since(sent))
+                        .unwrap_or_default();
+                    let active = self
+                        .snapshot
+                        .as_ref()
+                        .is_some_and(|snapshot| matches!(snapshot.core_state, CoreState::Active));
+                    let pick_done =
+                        new_pick.is_some_and(|pick| pick.state == PickProgressState::Done);
+                    if active && (waited >= Duration::from_millis(1_500) || pick_done) {
+                        let services = self.onboarding_probe_services();
+                        self.onboarding.begin_probes(services);
+                    } else if !active && waited >= Duration::from_secs(6) {
+                        self.onboarding
+                            .fail_run("Обход не запустился — проверьте сеть и нажмите «Повторить»");
+                        self.home.push_event(
+                            ToastLevel::Error,
+                            "Мастер настройки: защита не включилась",
+                        );
+                    }
+                }
+                OnboardingRunStage::Probing => {
+                    if let Some(service) = self.onboarding.take_next_probe() {
+                        return Some(OnboardingCommand::SendProbe(service));
+                    }
+                }
+                OnboardingRunStage::Idle
+                | OnboardingRunStage::Done
+                | OnboardingRunStage::Failed => {}
+            },
+            OnboardingStep::Intro
+            | OnboardingStep::Recommendation
+            | OnboardingStep::Summary
+            | OnboardingStep::Telegram => {}
+        }
+        None
     }
 
     /// Применяет ответ `metrics.get_state`.
@@ -1501,12 +1950,25 @@ impl UiModel {
 
     /// Применяет событие `metrics.result`.
     pub fn apply_metrics_result(&mut self, run: MeasurementRunSummary) {
+        let monitor_tick = self.optimize.monitor.active && self.optimize.monitor.tick_in_flight;
+        let notice = crate::view_model::metrics_result_notice(&run);
         self.optimize.apply_metrics_result(run);
+        if !monitor_tick {
+            self.push_notice(ToastLevel::Info, notice.clone());
+            self.home.push_event(ToastLevel::Info, notice);
+        }
     }
 
     /// Применяет событие `metrics.error`.
     pub fn apply_metrics_error(&mut self, event: &MetricsErrorEvent) {
+        let monitor_tick = self.optimize.monitor.active && self.optimize.monitor.tick_in_flight;
         self.optimize.apply_metrics_error(event);
+        if !monitor_tick {
+            self.push_notice(
+                ToastLevel::Error,
+                format!("Замер не удался: {}", event.message),
+            );
+        }
     }
 
     /// Применяет ошибку IPC-команды `metrics.run`.
@@ -1521,17 +1983,36 @@ impl UiModel {
 
     /// Применяет ответ `optimize.apply`.
     pub fn apply_optimize_apply(&mut self, result: OptimizeApplyResult) {
+        let before = self.optimize.record.clone().map(|r| (r.id, r.state));
         self.optimize.apply_optimize_apply(result);
+        self.track_optimize_event(before);
     }
 
     /// Применяет ответ `optimize.keep` / `optimize.rollback`.
     pub fn apply_optimize_record(&mut self, record: OptimizeRecord) {
+        let before = self.optimize.record.clone().map(|r| (r.id, r.state));
         self.optimize.apply_optimize_record(record);
+        self.track_optimize_event(before);
     }
 
     /// Применяет событие `optimize.state`.
     pub fn apply_optimize_state_event(&mut self, record: OptimizeRecord) {
+        let before = self.optimize.record.clone().map(|r| (r.id, r.state));
         self.optimize.apply_optimize_state_event(record);
+        self.track_optimize_event(before);
+    }
+
+    fn track_optimize_event(&mut self, before: Option<(String, OptimizeState)>) {
+        let Some(record) = self.optimize.record.as_ref() else {
+            return;
+        };
+        let after = (record.id.clone(), record.state);
+        if before.as_ref() == Some(&after) {
+            return;
+        }
+        if let Some((level, text)) = crate::view_model::optimize_event_text(record) {
+            self.home.push_event(level, text);
+        }
     }
 
     /// Применяет ответ `optimize.status`.
@@ -1576,6 +2057,10 @@ impl UiModel {
                     // Новая задача подбора — старая отмена больше не относится к ней.
                     self.pick_cancel_requested = false;
                 }
+                if !was_active {
+                    self.home
+                        .push_event(ToastLevel::Info, "Подбор правила запущен");
+                }
                 self.picking = true;
                 self.job_id = Some(progress.job_id.clone());
                 self.pick = Some(progress);
@@ -1587,6 +2072,7 @@ impl UiModel {
                         .is_none_or(|job_id| job_id == progress.job_id);
                 if belongs_to_active {
                     let (level, text) = crate::view_model::pick_completion_notice(&progress);
+                    self.home.push_event(level, text.clone());
                     self.push_notice(level, text);
                     self.picking = false;
                     self.job_id = None;
@@ -1645,8 +2131,17 @@ impl UiModel {
     /// завершится по `pick.state`, а не по событию `state`.
     pub fn apply_state_event(&mut self, event: StateEvent) {
         let pick = self.pick.clone();
+        let mut transition = None;
         match &mut self.snapshot {
             Some(snapshot) => {
+                if snapshot.core_state != event.core_state || snapshot.mode != event.mode {
+                    transition = Some((
+                        snapshot.core_state.clone(),
+                        snapshot.mode,
+                        event.core_state.clone(),
+                        event.mode,
+                    ));
+                }
                 snapshot.core_state = event.core_state;
                 snapshot.mode = event.mode;
                 if snapshot.pick.is_none() {
@@ -1675,6 +2170,12 @@ impl UiModel {
                     previous_scenario: None,
                 });
             }
+        }
+        if let Some((old_core, old_mode, new_core, new_mode)) = transition {
+            self.home.push_event(
+                ToastLevel::Info,
+                crate::view_model::state_change_event(&old_core, old_mode, &new_core, new_mode),
+            );
         }
     }
 
@@ -1929,9 +2430,23 @@ impl UiModel {
         self.custom_site_presets_error = Some(message);
     }
 
-    /// Запоминает результат ручной пробы своего сайта/приложения.
+    /// Применяет результат ручной пробы своего сайта/приложения.
     pub fn apply_custom_site_probe(&mut self, site_id: String, record: ProbeRecord) {
         let failed = matches!(record.result, ProbeResult::Fail { .. });
+        self.home
+            .site_check
+            .on_custom_probe(&site_id, &record.result);
+        if failed {
+            let name = self
+                .custom_site(&site_id)
+                .map(|site| site.name.clone())
+                .unwrap_or_else(|| site_id.clone());
+            let line = format!(
+                "Проверка сайта «{name}»: {}",
+                crate::view_model::probe_result_label(&record.result)
+            );
+            self.home.push_event(ToastLevel::Warn, line);
+        }
         self.custom_site_probes.insert(site_id.clone(), record);
         self.custom_site_probing = None;
         // Новая проба: старый вердикт больше не актуален; при провале его
@@ -3727,5 +4242,686 @@ mod tests {
         optimize.run_pending = false;
         optimize.pending = Some(optimize_sample_record(OptimizeState::PendingKeep));
         assert_eq!(optimize.header_pill().0, "Есть замечания");
+    }
+}
+
+#[cfg(test)]
+mod home_integration_tests {
+    use super::*;
+    use perehod_common::{
+        DiagnosisReport, MeasurementKind, PickProgress, ScenarioView, ServiceRoute, ServiceRuntime,
+        StepStatus, SubscriptionStatusView, TelegramBridgeState, TelegramStatusView,
+        DEFAULT_TELEGRAM_PORT,
+    };
+    use std::time::{Duration, Instant};
+
+    fn state_with(core: CoreState, mode: Mode) -> GetStateResult {
+        GetStateResult {
+            core_state: core,
+            mode,
+            services: vec![
+                ServiceStateView {
+                    id: "youtube".to_owned(),
+                    enabled: true,
+                    route: ServiceRoute::Auto,
+                    runtime: ServiceRuntime::Dpi {
+                        strategy_id: "general".to_owned(),
+                    },
+                },
+                ServiceStateView {
+                    id: "github".to_owned(),
+                    enabled: true,
+                    route: ServiceRoute::Direct,
+                    runtime: ServiceRuntime::Direct,
+                },
+            ],
+            health: HealthSummary {
+                healthy: true,
+                ..HealthSummary::default()
+            },
+            telegram: TelegramStatusView {
+                state: TelegramBridgeState::Stopped,
+                port: DEFAULT_TELEGRAM_PORT,
+                secret_configured: false,
+                client_stats: None,
+                client_seen: false,
+            },
+            subscription: SubscriptionStatusView::default(),
+            quic_policy: QuicPolicy::Fake,
+            pick: None,
+            metrics_job: None,
+            optimization: None,
+            scenario: "auto".to_owned(),
+            previous_scenario: None,
+        }
+    }
+
+    fn scenario(
+        id: &str,
+        name: &str,
+        enabled: &[&str],
+        telegram: bool,
+        direct: bool,
+    ) -> ScenarioView {
+        ScenarioView {
+            id: id.to_owned(),
+            name: name.to_owned(),
+            description: "Описание".to_owned(),
+            mode: if direct { Mode::Off } else { Mode::Auto },
+            enabled_services: enabled.iter().map(|id| (*id).to_owned()).collect(),
+            telegram_enabled: telegram,
+            quic_policy: QuicPolicy::Fake,
+            is_direct: direct,
+            notes: Vec::new(),
+            recommendations: Vec::new(),
+        }
+    }
+
+    fn scenarios_list() -> ScenariosListResult {
+        ScenariosListResult {
+            scenarios: vec![
+                scenario("auto", "Авто", &["youtube", "discord"], true, false),
+                scenario(
+                    "streaming",
+                    "Стриминг",
+                    &["youtube", "twitch"],
+                    false,
+                    false,
+                ),
+                scenario("telegram", "Telegram", &["telegram"], true, false),
+                scenario("direct", "Напрямую", &[], false, true),
+            ],
+            current: "auto".to_owned(),
+            previous: None,
+        }
+    }
+
+    fn report(verdict: BlockerClass) -> DiagnosisReport {
+        DiagnosisReport {
+            id: "diag-test".to_owned(),
+            target: "service:youtube".to_owned(),
+            target_kind: "service".to_owned(),
+            checked_at: "2026-12-31T10:00:00Z".to_owned(),
+            started_at: None,
+            route: Default::default(),
+            steps: vec![perehod_common::DiagnosisStep {
+                id: "l7_ipv6".to_owned(),
+                title: "IPv6".to_owned(),
+                status: StepStatus::Skip,
+                class: None,
+                detail: "AAAA-записи нет".to_owned(),
+                latency_ms: None,
+            }],
+            verdict,
+            verdict_text_ru: "Текст вердикта".to_owned(),
+            actions: Vec::new(),
+            evidence: Vec::new(),
+            timings: None,
+        }
+    }
+
+    fn connected() -> UiModel {
+        let mut model = UiModel::new();
+        model.set_connection(ConnectionState::Connected);
+        model.apply_state(state_with(CoreState::Off, Mode::Auto));
+        model
+    }
+
+    fn pick(state: PickProgressState, job_id: &str) -> PickProgress {
+        PickProgress {
+            job_id: job_id.to_owned(),
+            state,
+            candidate_id: Some("general".to_owned()),
+            candidate_index: 1,
+            candidate_total: 2,
+            run: 1,
+            runs_total: 2,
+            service_id: Some("youtube".to_owned()),
+            probe_name: Some("web".to_owned()),
+            started_at: "2026-12-31T10:00:00Z".to_owned(),
+            finished_at: None,
+            message: Some("general: ok".to_owned()),
+            score: None,
+            score_v2: None,
+        }
+    }
+
+    #[test]
+    fn onboarding_full_flow_checks_scenario_mode_and_probes() {
+        let mut model = connected();
+        model.apply_scenarios_list(scenarios_list());
+        model.onboarding.open = true;
+        model.onboarding.reopen();
+        model.onboarding_begin();
+        assert_eq!(model.onboarding.step, OnboardingStep::Checking);
+        let now = Instant::now();
+        let mut order = Vec::new();
+        while let Some(OnboardingCommand::SendDiagnose(service)) = model.onboarding_poll(now) {
+            order.push(service.clone());
+            if service == "instagram" {
+                model.onboarding.fail_check(&service, "timeout");
+            } else {
+                model
+                    .onboarding
+                    .apply_check_report(&service, report(BlockerClass::OkDirect));
+            }
+        }
+        assert_eq!(order, vec!["youtube", "discord", "telegram", "instagram"]);
+        assert!(model.onboarding.checks_finished());
+        model.onboarding_checks_next();
+        assert_eq!(model.onboarding.step, OnboardingStep::Recommendation);
+        model.onboarding.select_scenario("streaming");
+        model.onboarding_confirm_scenario();
+        assert_eq!(model.onboarding.step, OnboardingStep::Summary);
+        // streaming: youtube, twitch (без Telegram).
+        assert_eq!(
+            model.onboarding_probe_services(),
+            vec!["youtube".to_owned(), "twitch".to_owned()]
+        );
+        assert!(!model.onboarding_scenario_telegram_enabled());
+        model.onboarding_start_first_run();
+        assert_eq!(model.onboarding.step, OnboardingStep::FirstRun);
+        assert_eq!(
+            model.onboarding.run_stage,
+            OnboardingRunStage::ApplyingScenario
+        );
+        // 1) scenarios.apply
+        assert_eq!(
+            model.onboarding_poll(now),
+            Some(OnboardingCommand::SendApplyScenario("streaming".to_owned()))
+        );
+        // Пока ответа нет — повторно не шлём.
+        assert_eq!(model.onboarding_poll(now), None);
+        model.apply_scenario_apply(ScenarioApplyResult {
+            current: "streaming".to_owned(),
+            previous: None,
+            changed: true,
+            preview: ScenarioPreview {
+                scenario: scenario(
+                    "streaming",
+                    "Стриминг",
+                    &["youtube", "twitch"],
+                    false,
+                    false,
+                ),
+                mode_change: None,
+                services_enable: vec!["twitch".to_owned()],
+                services_disable: vec!["discord".to_owned()],
+                telegram_enabled_change: Some(false),
+                quic_policy_change: None,
+                scenario_change: None,
+                preserved_note: perehod_common::SCENARIO_PRESERVED_NOTE.to_owned(),
+                notes: Vec::new(),
+                recommendations: Vec::new(),
+            },
+        });
+        assert_eq!(model.onboarding.run_stage, OnboardingRunStage::EnablingMode);
+        assert_eq!(model.home.current_scenario.as_deref(), Some("streaming"));
+        assert_eq!(model.snapshot.as_ref().unwrap().scenario, "streaming");
+        // 2) set_mode auto
+        assert_eq!(
+            model.onboarding_poll(now),
+            Some(OnboardingCommand::SendSetModeAuto)
+        );
+        assert_eq!(model.onboarding.run_stage, OnboardingRunStage::WaitingPick);
+        // Ядро ещё Off, грейс не истёк — ждём, ничего не шлём.
+        assert_eq!(
+            model.onboarding_poll(now + Duration::from_millis(500)),
+            None
+        );
+        assert_eq!(model.onboarding.run_stage, OnboardingRunStage::WaitingPick);
+        // Ядро стало активным после грейса → переходим к пробам.
+        model.apply_state_event(StateEvent {
+            core_state: CoreState::Active,
+            mode: Mode::Auto,
+        });
+        assert_eq!(
+            model.onboarding_poll(now + Duration::from_millis(1_600)),
+            None
+        );
+        assert_eq!(model.onboarding.run_stage, OnboardingRunStage::Probing);
+        assert_eq!(
+            model.onboarding_poll(now),
+            Some(OnboardingCommand::SendProbe("youtube".to_owned()))
+        );
+        model.apply_service_probe_result(
+            "youtube",
+            ProbeResult::Ok {
+                latency_ms: 40,
+                mbps: None,
+                timings: None,
+            },
+        );
+        assert_eq!(
+            model.onboarding_poll(now),
+            Some(OnboardingCommand::SendProbe("twitch".to_owned()))
+        );
+        model.apply_service_probe_result(
+            "twitch",
+            ProbeResult::Ok {
+                latency_ms: 55,
+                mbps: None,
+                timings: None,
+            },
+        );
+        assert_eq!(model.onboarding.run_stage, OnboardingRunStage::Done);
+        assert!(model.onboarding.probe_succeeded());
+        assert_eq!(model.onboarding.working_services().len(), 2);
+        assert!(model
+            .home
+            .events
+            .iter()
+            .any(|event| event.text.contains("Мастер настройки: защита включена")));
+        // Завершение закрывает мастер; признаки сохраняет app.
+        model.onboarding_finish();
+        assert!(!model.onboarding.open);
+    }
+
+    #[test]
+    fn onboarding_pick_failure_and_retry_and_scenario_error_soft() {
+        let mut model = connected();
+        let now = Instant::now();
+        model.onboarding.open = true;
+        model.onboarding.reopen();
+        model.onboarding.select_scenario("auto");
+        // Текущий сценарий auto совпадает → применение сценария не нужно.
+        model.onboarding_start_first_run();
+        assert_eq!(model.onboarding.run_stage, OnboardingRunStage::EnablingMode);
+        assert_eq!(
+            model.onboarding_poll(now),
+            Some(OnboardingCommand::SendSetModeAuto)
+        );
+        // Новый подбор завершился провалом (job id отличается от baseline).
+        let mut failed = pick(PickProgressState::Failed, "job-new");
+        failed.message = Some("нет доступных кандидатов".to_owned());
+        let mut state = state_with(CoreState::Off, Mode::Auto);
+        state.pick = Some(failed);
+        model.apply_state(state);
+        assert_eq!(model.onboarding_poll(now), None);
+        assert_eq!(model.onboarding.run_stage, OnboardingRunStage::Failed);
+        assert!(model
+            .onboarding
+            .run_error
+            .as_deref()
+            .unwrap()
+            .contains("нет доступных кандидатов"));
+        assert!(model
+            .home
+            .events
+            .iter()
+            .any(|event| event.text.contains("Не удалось подобрать правило")));
+        // Повтор возвращает этап включения режима.
+        model.onboarding_retry_first_run();
+        assert_eq!(model.onboarding.run_stage, OnboardingRunStage::EnablingMode);
+        // Ошибка set_mode мягко переводит в Failed.
+        model.onboarding_on_mode_error("служба занята");
+        assert_eq!(model.onboarding.run_stage, OnboardingRunStage::Failed);
+        assert!(model
+            .onboarding
+            .run_error
+            .as_deref()
+            .unwrap()
+            .contains("служба занята"));
+
+        // Сценарий не применился — мягко продолжаем включать защиту.
+        let mut model = connected();
+        model.onboarding.open = true;
+        model.onboarding.reopen();
+        model.onboarding.select_scenario("streaming");
+        model.onboarding_start_first_run();
+        model.onboarding_poll(now);
+        model.apply_scenario_apply_error("сценарий не найден");
+        assert_eq!(model.onboarding.run_stage, OnboardingRunStage::EnablingMode);
+        assert!(model
+            .onboarding
+            .run_error
+            .as_deref()
+            .unwrap()
+            .contains("сценарий не найден"));
+        assert!(model.home.apply_error.is_some());
+        assert!(model
+            .toasts
+            .iter()
+            .any(|toast| toast.text.contains("Не удалось применить сценарий")));
+    }
+
+    #[test]
+    fn onboarding_disconnect_and_probe_error_are_honest() {
+        let mut model = connected();
+        let now = Instant::now();
+        model.onboarding.open = true;
+        model.onboarding.reopen();
+        model.onboarding.select_scenario("auto");
+        model.onboarding_start_first_run();
+        model.onboarding_poll(now);
+        model.set_connection(ConnectionState::Disconnected {
+            reason: "нет связи".to_owned(),
+        });
+        assert_eq!(model.onboarding.run_stage, OnboardingRunStage::Failed);
+        assert!(model
+            .onboarding
+            .run_error
+            .as_deref()
+            .unwrap()
+            .contains("Связь со службой потеряна"));
+        // Восстановление и повтор: проба с ошибкой даёт честный итог.
+        model.set_connection(ConnectionState::Connected);
+        model.apply_state(state_with(CoreState::Active, Mode::Auto));
+        model.onboarding_retry_first_run();
+        model.onboarding_poll(now);
+        model.onboarding_poll(now + Duration::from_millis(1_600));
+        assert_eq!(model.onboarding.run_stage, OnboardingRunStage::Probing);
+        // auto: youtube, discord + telegram (мост).
+        let services = model.onboarding_probe_services();
+        assert_eq!(services, vec!["youtube", "discord", "telegram"]);
+        assert_eq!(
+            model.onboarding_poll(now),
+            Some(OnboardingCommand::SendProbe("youtube".to_owned()))
+        );
+        model.apply_service_probe_result(
+            "youtube",
+            ProbeResult::Fail {
+                class: perehod_common::ProbeClass::Timeout,
+                latency_ms: 3000,
+            },
+        );
+        assert_eq!(
+            model.onboarding_poll(now),
+            Some(OnboardingCommand::SendProbe("discord".to_owned()))
+        );
+        model.apply_service_probe_error("discord", "служба не ответила");
+        assert_eq!(
+            model.onboarding_poll(now),
+            Some(OnboardingCommand::SendProbe("telegram".to_owned()))
+        );
+        model.apply_service_probe_result(
+            "telegram",
+            ProbeResult::Ok {
+                latency_ms: 70,
+                mbps: None,
+                timings: None,
+            },
+        );
+        assert_eq!(model.onboarding.run_stage, OnboardingRunStage::Done);
+        assert!(!model.onboarding.probe_succeeded());
+        assert_eq!(
+            model.onboarding.working_services(),
+            vec!["telegram".to_owned()]
+        );
+        assert_eq!(
+            model.onboarding.failing_services(),
+            vec!["youtube".to_owned(), "discord".to_owned()]
+        );
+        // Во время мастера пробы не тостятся как «Проверка …».
+        assert!(!model
+            .toasts
+            .iter()
+            .any(|toast| toast.text.starts_with("Проверка YouTube")));
+    }
+
+    #[test]
+    fn home_events_record_state_mode_pick_and_scenario_changes() {
+        let mut model = connected();
+        // Смена состояния Active → событие.
+        model.apply_state(state_with(CoreState::Active, Mode::Auto));
+        assert!(model
+            .home
+            .events
+            .iter()
+            .any(|event| event.text == "Защита включена"));
+        let after_active = model.home.events.len();
+        // Повторный тот же снимок не добавляет записей.
+        model.apply_state(state_with(CoreState::Active, Mode::Auto));
+        assert_eq!(model.home.events.len(), after_active);
+        // Остановка → событие.
+        model.apply_state(state_with(CoreState::Off, Mode::Off));
+        assert!(model
+            .home
+            .events
+            .iter()
+            .any(|event| event.text.contains("Обход остановлен")));
+        // Событие state.
+        model.apply_state_event(StateEvent {
+            core_state: CoreState::Active,
+            mode: Mode::Auto,
+        });
+        assert!(model
+            .home
+            .events
+            .iter()
+            .any(|event| event.text == "Защита включена"));
+        // Подбор: старт и завершение.
+        let mut state = state_with(CoreState::Active, Mode::Auto);
+        state.pick = Some(pick(PickProgressState::Running, "job-1"));
+        model.apply_state(state);
+        assert!(model
+            .home
+            .events
+            .iter()
+            .any(|event| event.text == "Подбор правила запущен"));
+        let mut state = state_with(CoreState::Active, Mode::Auto);
+        state.pick = Some(pick(PickProgressState::Done, "job-1"));
+        model.apply_state(state);
+        assert!(model
+            .home
+            .events
+            .iter()
+            .any(|event| event.text.starts_with("Подбор завершён")));
+        // Применение сценария → событие + тост.
+        model.apply_scenario_apply(ScenarioApplyResult {
+            current: "direct".to_owned(),
+            previous: Some("auto".to_owned()),
+            changed: true,
+            preview: ScenarioPreview {
+                scenario: scenario("direct", "Напрямую", &[], false, true),
+                mode_change: Some(perehod_common::ModeChange {
+                    from: Mode::Auto,
+                    to: Mode::Off,
+                }),
+                services_enable: Vec::new(),
+                services_disable: Vec::new(),
+                telegram_enabled_change: None,
+                quic_policy_change: None,
+                scenario_change: None,
+                preserved_note: perehod_common::SCENARIO_PRESERVED_NOTE.to_owned(),
+                notes: Vec::new(),
+                recommendations: Vec::new(),
+            },
+        });
+        assert!(model
+            .home
+            .events
+            .iter()
+            .any(|event| event.text == "Сценарий „Напрямую“ применён"));
+        assert_eq!(model.home.previous_scenario.as_deref(), Some("auto"));
+        assert!(!model.home.events.is_empty());
+    }
+
+    #[test]
+    fn home_requests_state_soft_errors_and_service_diagnose() {
+        let mut model = connected();
+        model.apply_scenarios_error("таймаут".to_owned());
+        assert!(model.home.scenarios_loaded);
+        assert!(model.home.scenarios_error.is_some());
+        assert!(model.toasts.is_empty());
+        model.home.scenarios_error = None;
+        model.apply_scenarios_list(scenarios_list());
+        assert!(model.home.scenarios_error.is_none());
+
+        model.apply_network_profiles(NetworkProfilesResult {
+            profiles: Vec::new(),
+            current_id: Some("np-1".to_owned()),
+            current_label: Some("Домашний Wi-Fi".to_owned()),
+        });
+        assert_eq!(model.home.network_label.as_deref(), Some("Домашний Wi-Fi"));
+        model.apply_network_profiles_error();
+        assert!(model.home.network_profiles_loaded);
+
+        // Диагностика сервиса из карточки чипа.
+        model.home.service_diagnose_pending = Some("youtube".to_owned());
+        model.apply_service_diagnose("youtube", report(BlockerClass::IpBlocked));
+        assert!(model.home.service_diagnose_pending.is_none());
+        assert_eq!(
+            model.home.service_diagnoses.get("youtube").unwrap().verdict,
+            BlockerClass::IpBlocked
+        );
+        // Ошибка диагностики сервиса — тост, если это не мастер.
+        model.apply_service_diagnose_error("youtube", false, "нет связи");
+        assert!(model
+            .toasts
+            .iter()
+            .any(|toast| toast.text.contains("Не удалось выполнить диагностику")));
+        // Ошибка в мастере — без тоста, статус «не удалось проверить».
+        model.onboarding.open = true;
+        model.onboarding.start_checks();
+        let service = model.onboarding.take_next_check().unwrap();
+        let toasts_before = model.toasts.len();
+        model.apply_service_diagnose_error(&service, true, "таймаут");
+        assert_eq!(model.toasts.len(), toasts_before);
+        assert!(matches!(
+            model.onboarding.checks[0].1,
+            CheckStatus::Failed(_)
+        ));
+    }
+
+    #[test]
+    fn service_probe_hooks_site_check_and_toast() {
+        let mut model = connected();
+        model.custom_sites.push(CustomSiteView {
+            id: "custom-1".to_owned(),
+            name: "Свой сайт".to_owned(),
+            kind: CustomSiteKind::Site,
+            domains: vec!["example.com".to_owned()],
+            enabled: true,
+        });
+        model.home.site_check.start(vec![
+            SiteCheckTarget::Service("youtube".to_owned()),
+            SiteCheckTarget::CustomSite("custom-1".to_owned()),
+        ]);
+        assert_eq!(
+            model.home.site_check.take_next(),
+            Some(SiteCheckTarget::Service("youtube".to_owned()))
+        );
+        model.apply_service_probe_result(
+            "youtube",
+            ProbeResult::Ok {
+                latency_ms: 80,
+                mbps: Some(15.0),
+                timings: None,
+            },
+        );
+        assert!(model
+            .toasts
+            .iter()
+            .any(|toast| toast.text.contains("Проверка YouTube")));
+        assert_eq!(
+            model.home.site_check.entry("svc:youtube").unwrap().state,
+            SiteCheckState::Ok {
+                latency_ms: 80,
+                mbps: Some(15.0)
+            }
+        );
+        assert!(model.home.site_check.running);
+        assert_eq!(
+            model.home.site_check.take_next(),
+            Some(SiteCheckTarget::CustomSite("custom-1".to_owned()))
+        );
+        model.apply_custom_site_probe(
+            "custom-1".to_owned(),
+            ProbeRecord {
+                service_id: "custom-1".to_owned(),
+                probe: MANUAL_PROBE_NAME.to_owned(),
+                result: ProbeResult::Fail {
+                    class: perehod_common::ProbeClass::Timeout,
+                    latency_ms: 5000,
+                },
+                at: None,
+            },
+        );
+        assert!(!model.home.site_check.running);
+        assert!(model.home.site_check.take_just_finished());
+        assert!(matches!(
+            model.home.site_check.entry("site:custom-1").unwrap().state,
+            SiteCheckState::Failed { .. }
+        ));
+        // Ошибка команды пробы для сервиса из очереди — цель не зависает.
+        model
+            .home
+            .site_check
+            .start(vec![SiteCheckTarget::Service("discord".to_owned())]);
+        model.home.site_check.take_next();
+        model.apply_service_probe_error("discord", "таймаут");
+        assert!(!model.home.site_check.running);
+        assert!(matches!(
+            model.home.site_check.entry("svc:discord").unwrap().state,
+            SiteCheckState::Error(_)
+        ));
+    }
+
+    #[test]
+    fn mobile_export_and_metrics_toasts_update_model_safely() {
+        let mut model = connected();
+        model.mobile_export.open_confirm();
+        assert!(model.mobile_export.confirm_open);
+        model.mobile_export.mark_sent();
+        model.apply_mobile_export_success(MobileExportInfo {
+            path: r"C:\Users\T\Documents\perehod-mobile.json".to_owned(),
+            filename: "perehod-mobile.json".to_owned(),
+            servers_count: 4,
+            proxy_domains_count: 9,
+        });
+        assert!(model.mobile_export.result.is_some());
+        assert!(model
+            .toasts
+            .iter()
+            .any(|toast| toast.text.contains("Профиль для телефона сохранён")));
+        model.apply_mobile_export_error("подписка не настроена");
+        assert_eq!(
+            model.mobile_export.error.as_deref(),
+            Some("подписка не настроена")
+        );
+        assert!(model
+            .toasts
+            .iter()
+            .any(|toast| toast.text.contains("Не удалось экспортировать профиль")));
+
+        // Результат быстрого замера даёт тост и событие «Проверка связи завершена».
+        let run = MeasurementRunSummary {
+            id: "run-quick".to_owned(),
+            kind: MeasurementKind::Quick,
+            at: "2026-12-31T10:00:00Z".to_owned(),
+            network_profile_id: "np-1".to_owned(),
+            route_snapshot: Default::default(),
+            ping: Vec::new(),
+            speed: None,
+            dns: Vec::new(),
+            mtu: None,
+            trace: None,
+            quality: Some(QualityScore {
+                total: 7.2,
+                components: Default::default(),
+            }),
+            notes: Vec::new(),
+        };
+        model.apply_metrics_result(run.clone());
+        assert!(model.toasts.iter().any(|toast| toast
+            .text
+            .contains("Проверка связи завершена: оценка 7.2/10")));
+        assert!(model
+            .home
+            .events
+            .iter()
+            .any(|event| event.text.contains("Проверка связи завершена")));
+        // Тик монитора не порождает тост/событие.
+        model.optimize.monitor.active = true;
+        model.optimize.monitor.tick_in_flight = true;
+        let toasts_before = model.toasts.len();
+        let events_before = model.home.events.len();
+        let mut tick = run;
+        tick.id = "run-tick".to_owned();
+        tick.kind = MeasurementKind::PingOnly;
+        model.apply_metrics_result(tick);
+        assert_eq!(model.toasts.len(), toasts_before);
+        assert_eq!(model.home.events.len(), events_before);
     }
 }

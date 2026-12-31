@@ -8,15 +8,16 @@
 //!
 //! Тёмная палитра сохраняет прежний вид: фон `#0F141B`, карточки `#1A2230`,
 //! акцент `#2DD4BF`. Светлая: фон `#F3F5F9`, сайдбар/карточки `#FFFFFF`,
-//! рамки `#D6DEE9`, текст `#0F172A`, акцент `#0F766E`/`#0D9488`,
+//! рамки `#D6DEE9`, текст `#0F172A`, акцент `#0F766E` (hover `#0E7A70`),
 //! семантика: зелёный `#15803D`, янтарный `#B45309`, красный `#B91C1C`, серый `#64748B`.
+//! С M6.1 доступны 4 акцента (Teal/Violet/Blue/Amber) для обеих тем.
 
 use eframe::egui::{
     self, Align, Color32, CornerRadius, CursorIcon, FontId, Frame, InnerResponse, Layout, Margin,
     Response, RichText, Sense, Stroke, StrokeKind, Ui, Vec2,
 };
 
-use crate::settings::{system_theme, ThemeMode};
+use crate::settings::{system_theme, Accent, ThemeMode};
 use crate::view_model::StatusColor;
 
 /// Полный набор цветовых ролей интерфейса.
@@ -122,7 +123,9 @@ impl Palette {
         border: rgb(214, 222, 233),
         border_strong: rgb(184, 196, 212),
         accent: rgb(15, 118, 110),
-        accent_hover: rgb(13, 148, 136),
+        // Hover затемнён относительно spec M5 (#0D9488), чтобы белый текст на
+        // заливке держал контраст ≥ 4.5:1 (M6.1).
+        accent_hover: rgb(14, 122, 112),
         accent_active: rgb(17, 94, 89),
         accent_dark: rgb(255, 255, 255),
         indigo: rgb(79, 70, 229),
@@ -145,6 +148,96 @@ impl Palette {
             StatusColor::Gray => self.gray,
             StatusColor::Red => self.red,
         }
+    }
+
+    /// Тёмная палитра с выбранным акцентом.
+    pub const fn dark_with_accent(accent: Accent) -> Palette {
+        let mut palette = Palette::DARK;
+        let (normal, hover, active, on_accent) = dark_accent_colors(accent);
+        palette.accent = normal;
+        palette.accent_hover = hover;
+        palette.accent_active = active;
+        palette.accent_dark = on_accent;
+        palette
+    }
+
+    /// Светлая палитра с выбранным акцентом.
+    pub const fn light_with_accent(accent: Accent) -> Palette {
+        let mut palette = Palette::LIGHT;
+        let (normal, hover, active, on_accent) = light_accent_colors(accent);
+        palette.accent = normal;
+        palette.accent_hover = hover;
+        palette.accent_active = active;
+        palette.accent_dark = on_accent;
+        palette
+    }
+
+    /// Палитра темы с выбранным акцентом.
+    pub const fn for_theme(theme: Theme, accent: Accent) -> Palette {
+        match theme {
+            Theme::Dark => Palette::dark_with_accent(accent),
+            Theme::Light => Palette::light_with_accent(accent),
+        }
+    }
+}
+
+/// Цвета акцента для тёмной темы: `(accent, accent_hover, accent_active, текст на акценте)`.
+const fn dark_accent_colors(accent: Accent) -> (Color32, Color32, Color32, Color32) {
+    match accent {
+        Accent::Teal => (
+            rgb(45, 212, 191),
+            rgb(94, 234, 212),
+            rgb(20, 184, 166),
+            rgb(6, 35, 31),
+        ),
+        Accent::Violet => (
+            rgb(167, 139, 250),
+            rgb(196, 181, 253),
+            rgb(139, 92, 246),
+            rgb(18, 8, 31),
+        ),
+        Accent::Blue => (
+            rgb(96, 165, 250),
+            rgb(147, 197, 253),
+            rgb(59, 130, 246),
+            rgb(10, 27, 51),
+        ),
+        Accent::Amber => (
+            rgb(251, 191, 36),
+            rgb(252, 211, 77),
+            rgb(245, 158, 11),
+            rgb(43, 26, 2),
+        ),
+    }
+}
+
+/// Цвета акцента для светлой темы (контраст текста на заливке ≥ 4.5:1).
+const fn light_accent_colors(accent: Accent) -> (Color32, Color32, Color32, Color32) {
+    match accent {
+        Accent::Teal => (
+            rgb(15, 118, 110),
+            rgb(14, 122, 112),
+            rgb(17, 94, 89),
+            rgb(255, 255, 255),
+        ),
+        Accent::Violet => (
+            rgb(109, 40, 217),
+            rgb(124, 58, 237),
+            rgb(91, 33, 182),
+            rgb(255, 255, 255),
+        ),
+        Accent::Blue => (
+            rgb(29, 78, 216),
+            rgb(37, 99, 235),
+            rgb(30, 64, 175),
+            rgb(255, 255, 255),
+        ),
+        Accent::Amber => (
+            rgb(180, 83, 9),
+            rgb(146, 64, 14),
+            rgb(120, 53, 15),
+            rgb(255, 255, 255),
+        ),
     }
 }
 
@@ -180,12 +273,17 @@ impl Theme {
         Theme::resolve(mode, system_is_light)
     }
 
-    /// Палитра темы.
+    /// Палитра темы (акцент по умолчанию — бирюзовый).
     pub fn palette(self) -> Palette {
         match self {
             Theme::Dark => Palette::DARK,
             Theme::Light => Palette::LIGHT,
         }
+    }
+
+    /// Палитра темы с выбранным акцентом.
+    pub fn palette_with(self, accent: Accent) -> Palette {
+        Palette::for_theme(self, accent)
     }
 
     /// Светлая ли тема.
@@ -202,10 +300,15 @@ pub fn palette(ctx: &egui::Context) -> Palette {
         .unwrap_or(Palette::DARK)
 }
 
-/// Запоминает активную палитру в контексте egui.
+/// Запоминает активную палитру в контексте egui (акцент по умолчанию — бирюзовый).
 pub fn set_active_palette(ctx: &egui::Context, theme: Theme) {
+    set_active_palette_with_accent(ctx, theme, Accent::Teal);
+}
+
+/// Запоминает активную палитру с выбранным акцентом в контексте egui.
+pub fn set_active_palette_with_accent(ctx: &egui::Context, theme: Theme, accent: Accent) {
     ctx.data_mut(|data| {
-        data.insert_temp(egui::Id::unique(PALETTE_ID), theme.palette());
+        data.insert_temp(egui::Id::unique(PALETTE_ID), theme.palette_with(accent));
     });
 }
 
@@ -276,15 +379,20 @@ fn build_visuals(palette: &Palette, theme: Theme) -> egui::Visuals {
     visuals
 }
 
-/// Применяет палитру, скругления, отступы и размеры шрифтов Perehod.
+/// Применяет палитру (акцент по умолчанию — бирюзовый), скругления, отступы и шрифты Perehod.
 pub fn setup_style(ctx: &egui::Context, theme: Theme) {
-    set_active_palette(ctx, theme);
+    setup_style_with_accent(ctx, theme, Accent::Teal);
+}
+
+/// Применяет палитру с выбранным акцентом, скругления, отступы и размеры шрифтов Perehod.
+pub fn setup_style_with_accent(ctx: &egui::Context, theme: Theme, accent: Accent) {
+    set_active_palette_with_accent(ctx, theme, accent);
     ctx.set_theme(if theme.is_light() {
         egui::ThemePreference::Light
     } else {
         egui::ThemePreference::Dark
     });
-    let palette = theme.palette();
+    let palette = theme.palette_with(accent);
     ctx.all_styles_mut(|style| {
         style.visuals = build_visuals(&palette, theme);
         style.spacing.item_spacing = egui::vec2(10.0, 8.0);
@@ -939,7 +1047,7 @@ mod tests {
         assert_eq!(p.text, rgb(15, 23, 42));
         assert_eq!(p.text_dim, rgb(100, 116, 139));
         assert_eq!(p.accent, rgb(15, 118, 110));
-        assert_eq!(p.accent_hover, rgb(13, 148, 136));
+        assert_eq!(p.accent_hover, rgb(14, 122, 112));
         assert_eq!(p.accent_dark, rgb(255, 255, 255));
         assert_eq!(p.green, rgb(21, 128, 61));
         assert_eq!(p.yellow, rgb(180, 83, 9));
@@ -1025,5 +1133,62 @@ mod tests {
         );
         setup_style(&ctx, Theme::Dark);
         assert_eq!(palette(&ctx), Palette::DARK);
+        setup_style_with_accent(&ctx, Theme::Dark, Accent::Violet);
+        assert_eq!(palette(&ctx), Palette::dark_with_accent(Accent::Violet));
+        assert_eq!(
+            palette(&ctx).accent,
+            Palette::dark_with_accent(Accent::Violet).accent
+        );
+        set_active_palette_with_accent(&ctx, Theme::Light, Accent::Amber);
+        assert_eq!(palette(&ctx), Palette::light_with_accent(Accent::Amber));
+    }
+
+    #[test]
+    fn accent_palettes_cover_all_accents_with_contrast() {
+        assert_eq!(Palette::dark_with_accent(Accent::Teal), Palette::DARK);
+        assert_eq!(Palette::light_with_accent(Accent::Teal), Palette::LIGHT);
+        let mut seen_dark = std::collections::HashSet::new();
+        let mut seen_light = std::collections::HashSet::new();
+        for accent in Accent::ALL {
+            let dark = Palette::dark_with_accent(accent);
+            let light = Palette::light_with_accent(accent);
+            assert!(!dark.is_light);
+            assert!(light.is_light);
+            assert!(seen_dark.insert((dark.accent.r(), dark.accent.g(), dark.accent.b())));
+            assert!(seen_light.insert((light.accent.r(), light.accent.g(), light.accent.b())));
+            for (name, p) in [("dark", &dark), ("light", &light)] {
+                assert_palette_roles(p, &format!("{name}/{accent:?}"));
+                // Ключевые пары текста на акцентных заливках (включая hover/active).
+                for (role, bg) in [
+                    ("accent", p.accent),
+                    ("accent_hover", p.accent_hover),
+                    ("accent_active", p.accent_active),
+                ] {
+                    let ratio = contrast(p.accent_dark, bg);
+                    assert!(
+                        ratio >= 4.5,
+                        "{name}/{accent:?}: текст на {role} {ratio:.2} < 4.5"
+                    );
+                }
+                // Акцентный текст/графика на карточке и фоне.
+                let on_card = contrast(p.accent, p.card);
+                assert!(
+                    on_card >= 4.5,
+                    "{name}/{accent:?}: accent на card {on_card:.2} < 4.5"
+                );
+                let on_bg = contrast(p.accent, p.bg);
+                assert!(
+                    on_bg >= 4.0,
+                    "{name}/{accent:?}: accent на bg {on_bg:.2} < 4.0"
+                );
+                let soft_card = contrast(p.text_soft, p.card);
+                assert!(
+                    soft_card >= 7.0,
+                    "{name}/{accent:?}: text_soft на card {soft_card:.2}"
+                );
+            }
+            // Тёмная и светлая палитры одного акцента различаются.
+            assert_ne!(dark.accent, light.accent);
+        }
     }
 }

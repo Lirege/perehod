@@ -2,7 +2,7 @@
 
 use crate::ipc_client::IpcCommand;
 use crate::model::CompareSlot;
-use crate::settings::{ServiceAction, ThemeMode};
+use crate::settings::{Accent, ServiceAction, ThemeMode};
 use crate::view_model::Tab;
 
 /// Действие пользователя в интерфейсе, применяемое после отрисовки кадра.
@@ -82,4 +82,62 @@ pub(crate) enum UiAction {
     OptimizeRetryHistory,
     /// Закрыть ошибку сравнения/сбросить.
     OptimizeClearCompareError,
+    /// Сменить цветовой акцент (M6.1).
+    SetAccent(Accent),
+    /// Переключить компактный вид 360×132 (`true` — включить).
+    CompactToggle(bool),
+    /// Открыть предпросмотр сценария (`scenarios.preview`).
+    ScenarioPreview(String),
+    /// Применить сценарий из модалки (`scenarios.apply`).
+    ScenarioApply(String),
+    /// Вернуть предыдущий сценарий после «Напрямую» (без модалки).
+    ScenarioReturn(String),
+    /// Закрыть модалку предпросмотра сценария.
+    ScenarioClosePreview,
+    /// Повторить загрузку списка сценариев.
+    ScenarioReload,
+    /// Открыть карточку сервиса (чип на Главной).
+    ServiceChipOpen(String),
+    /// Закрыть карточку сервиса.
+    ServiceChipClose,
+    /// Запустить диагностику сервиса из карточки чипа.
+    ServiceDiagnose(String),
+    /// Свернуть/развернуть секцию «Проверка сайтов» на Главной.
+    SiteCheckToggle,
+    /// Запустить последовательную проверку сайтов.
+    SiteCheckStart,
+    /// Мастер настройки: «Начать» (к проверке сети).
+    OnboardingStart,
+    /// Мастер настройки: «Пропустить» (сохраняет `onboarding_done`).
+    OnboardingSkip,
+    /// Мастер настройки: «Повторить» проверку сети.
+    OnboardingRetryChecks,
+    /// Мастер настройки: «Далее» после проверки сети.
+    OnboardingNextStep,
+    /// Мастер настройки: «Далее» после выбора сценария.
+    OnboardingConfirmScenario,
+    /// Мастер настройки: перейти к шагу Telegram после итога.
+    OnboardingGoTelegram,
+    /// Мастер настройки: выбрать сценарий.
+    OnboardingSelectScenario(String),
+    /// Мастер настройки: назад к выбору сценария.
+    OnboardingBack,
+    /// Мастер настройки: «Включить защиту» (первый запуск).
+    OnboardingStartRun,
+    /// Мастер настройки: «Повторить» первый запуск после ошибки.
+    OnboardingRetryRun,
+    /// Мастер настройки: «Почему не работает?» → Диагностика (и завершить мастер).
+    OnboardingOpenDiagnostics,
+    /// Мастер настройки: «Подключить Telegram» (вкладка Telegram, завершить).
+    OnboardingConnectTelegram,
+    /// Мастер настройки: «Позже» на шаге Telegram (завершить).
+    OnboardingFinishTelegramLater,
+    /// Открыть мастер настройки заново из Настроек.
+    OnboardingReopen,
+    /// Открыть подтверждение экспорта профиля для телефона.
+    MobileExportOpenConfirm,
+    /// Закрыть подтверждение экспорта для телефона.
+    MobileExportCancel,
+    /// Подтвердить экспорт профиля для телефона (`mobile.export_profile`).
+    MobileExportConfirm,
 }

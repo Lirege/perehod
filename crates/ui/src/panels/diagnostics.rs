@@ -107,6 +107,11 @@ pub(crate) fn diagnostics_tab(ui: &mut Ui, model: &UiModel, actions: &mut Vec<Ui
         ui.add_space(12.0);
     }
 
+    if let Some(snapshot) = &model.snapshot {
+        crate::panels::status::site_check_section(ui, model, snapshot, actions);
+        ui.add_space(12.0);
+    }
+
     theme::card(ui, |ui| {
         theme::section_title(ui, "Движки");
         ui.add_space(8.0);

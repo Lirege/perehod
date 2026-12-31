@@ -12,7 +12,7 @@ use crate::view_model::{self, Tab};
 
 fn tab_header(tab: Tab) -> (&'static str, &'static str) {
     match tab {
-        Tab::Status => ("Статус", "Что сейчас происходит и что можно сделать"),
+        Tab::Status => (view_model::HOME_TITLE, view_model::HOME_SUBTITLE),
         Tab::Optimize => (view_model::OPTIMIZE_TITLE, view_model::OPTIMIZE_SUBTITLE),
         Tab::Services => (
             "Сервисы",
@@ -368,8 +368,8 @@ pub(crate) fn nav_ui(
     });
 }
 
-/// Шапка экрана: заголовок с подзаголовком и статус-пилюля.
-pub(crate) fn header_ui(ui: &mut Ui, model: &UiModel, tab: Tab) {
+/// Шапка экрана: заголовок с подзаголовком, переключатель компактного вида и статус-пилюля.
+pub(crate) fn header_ui(ui: &mut Ui, model: &UiModel, tab: Tab, actions: &mut Vec<UiAction>) {
     let p = theme::palette(ui.ctx());
     let (title, subtitle) = tab_header(tab);
     let total = ui.available_width();
@@ -398,6 +398,19 @@ pub(crate) fn header_ui(ui: &mut Ui, model: &UiModel, tab: Tab) {
                 let label =
                     view_model::header_status_label(&model.connection, model.snapshot.as_ref());
                 theme::status_pill(ui, &label, status);
+            }
+            ui.add_space(8.0);
+            if theme::button(
+                ui,
+                "Компактный вид",
+                theme::ButtonStyle::Ghost,
+                true,
+                Vec2::new(0.0, 28.0),
+            )
+            .on_hover_text("Свернуть окно в компактную панель 360×132 поверх других окон")
+            .clicked()
+            {
+                actions.push(UiAction::CompactToggle(true));
             }
         });
     });

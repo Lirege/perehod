@@ -5,16 +5,18 @@
 
 use perehod_common::{
     BlockerClass, BufferbloatGrade, CompareDelta, CompareVerdict, CoreState, CustomSiteKind,
-    CustomSitePreset, DnsBenchEntry, DnsResolverKind, EngineProcessStatus, EngineStatus,
-    GetStateResult, HealthSummary, LogLevel, MeasurementKind, MeasurementRunSummary,
+    CustomSitePreset, DiagnosisReport, DnsBenchEntry, DnsResolverKind, EngineProcessStatus,
+    EngineStatus, GetStateResult, HealthSummary, LogLevel, MeasurementKind, MeasurementRunSummary,
     MetricsJobState, MetricsJobView, MetricsRouteSnapshot, MetricsSuite, Mode, OptimizeOutcome,
     OptimizeProposal, OptimizeProposalKind, OptimizeRecord, OptimizeState, PickProgress,
     PickProgressState, PingSeries, ProbeClass, ProbeFamily, ProbeRecord, ProbeResult, QualityScore,
-    QuicPolicy, RiskLevel, ServiceRoute, ServiceRuntime, ServiceStateView, SpeedResult,
-    SubscriptionStatusView, TelegramBridgeState, TelegramClientStats, TelegramStatusView,
-    ToastLevel, TraceHop, MAX_METRICS_TARGETS, PING_BUCKET_COUNT, PING_BUCKET_UPPER_MS,
+    QuicPolicy, RiskLevel, ScenarioApplyResult, ScenarioPreview, ScenarioView, ServiceRoute,
+    ServiceRuntime, ServiceStateView, SpeedResult, StepStatus, SubscriptionStatusView,
+    TelegramBridgeState, TelegramClientStats, TelegramStatusView, ToastLevel, TraceHop,
+    MAX_METRICS_TARGETS, PING_BUCKET_COUNT, PING_BUCKET_UPPER_MS,
 };
 
+use crate::home_model::{CheckStatus, OnboardingProbeResult, SiteCheckState};
 use crate::model::{ConnectionState, LogEntry};
 use crate::settings::ThemeMode;
 
@@ -121,7 +123,7 @@ impl Tab {
     /// Русский заголовок вкладки.
     pub fn title(self) -> &'static str {
         match self {
-            Self::Status => "Статус",
+            Self::Status => "Главная",
             Self::Optimize => "Оптимизация",
             Self::Services => "Сервисы",
             Self::Telegram => "Telegram",
@@ -130,6 +132,22 @@ impl Tab {
         }
     }
 }
+
+/// Заголовок раздела «Главная» (`Tab::Status`).
+pub const HOME_TITLE: &str = "Главная";
+/// Подзаголовок раздела «Главная».
+pub const HOME_SUBTITLE: &str = "Что сейчас с интернетом";
+/// Обязательная honesty-строка на Главной.
+pub const HOME_HONESTY_LINE: &str =
+    "Защита доступа: обход блокировок. Это не VPN-анонимность: обычный трафик идёт напрямую.";
+/// Текст, когда замеров связи ещё не было.
+pub const HOME_NO_MEASUREMENTS: &str = "Пока не измеряли";
+/// Размер компактного окна 360×132.
+pub const COMPACT_SIZE: [f32; 2] = [360.0, 132.0];
+/// Минимальный размер полного окна.
+pub const FULL_MIN_SIZE: [f32; 2] = [880.0, 580.0];
+/// Размер полного окна по умолчанию (если прежний неизвестен).
+pub const FULL_DEFAULT_SIZE: [f32; 2] = [1060.0, 720.0];
 
 /// Заголовок состояния без службы (требуется по брифу).
 pub const SERVICE_UNAVAILABLE_TEXT: &str = "Служба недоступна — запустите perehod-daemon";
@@ -2628,6 +2646,872 @@ pub fn validate_custom_target(raw: &str) -> Result<String, String> {
     Ok(trimmed.to_owned())
 }
 
+// ---------------------------------------------------------------------------
+// Главная (M6.1): hero-состояние, сценарии, чипы сервисов, «Проверка сайтов»,
+// компактный вид, онбординг, экспорт для телефона.
+// ---------------------------------------------------------------------------
+
+/// Действие большой кнопки/тумблера hero-карточки и компактного вида.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HeroAction {
+    /// Действие недоступно (нет связи/подбор).
+    None,
+    /// Остановить защиту (`set_mode off`, один клик).
+    Stop,
+    /// Включить защиту (`set_mode auto`).
+    Start,
+    /// Снять паузу (`pause 0`).
+    ResumePause,
+    /// Отменить активный подбор (`cancel_pick`).
+    CancelPick,
+}
+
+/// Готовое состояние hero-карточки Главной.
+#[derive(Debug, Clone, PartialEq)]
+pub struct HomeHeroState {
+    /// Цвет акцента карточки.
+    pub color: StatusColor,
+    /// Крупный заголовок.
+    pub title: String,
+    /// Подзаголовок (что происходит с трафиком).
+    pub subtitle: String,
+    /// Действие большой кнопки.
+    pub action: HeroAction,
+    /// Подпись большой кнопки.
+    pub action_label: String,
+    /// Показывать ли кнопку «Почему?» (аварийный режим).
+    pub why_visible: bool,
+    /// Процент подбора (если известен).
+    pub pick_percent: Option<u8>,
+    /// Идёт ли отмена подбора.
+    pub cancel_requested: bool,
+}
+
+/// Склоняет список имён по-русски: «YouTube, Discord и Telegram».
+pub fn join_names_ru(names: &[String]) -> String {
+    match names {
+        [] => String::new(),
+        [one] => one.clone(),
+        [first, second] => format!("{first} и {second}"),
+        many => {
+            let (last, rest) = many.split_last().unwrap_or((&many[0], &[]));
+            format!("{} и {last}", rest.join(", "))
+        }
+    }
+}
+
+/// Включённые не-контрольные сервисы, которые сейчас работают через обход.
+pub fn active_non_control_services(snapshot: &GetStateResult) -> Vec<String> {
+    snapshot
+        .services
+        .iter()
+        .filter(|service| service.enabled && service_group(&service.id) != ServiceGroup::Control)
+        .map(|service| service_title(&service.id))
+        .collect()
+}
+
+/// Подзаголовок активной защиты: какие сервисы работают.
+pub fn hero_active_summary(snapshot: &GetStateResult) -> String {
+    let names = active_non_control_services(snapshot);
+    if names.is_empty() {
+        "Обход включён, но сервисы для обхода не выбраны.".to_owned()
+    } else {
+        format!("{} работают через обход.", join_names_ru(&names))
+    }
+}
+
+/// Считает hero-состояние Главной (чистая функция, тестируется без окна).
+pub fn home_hero(
+    connection: &ConnectionState,
+    snapshot: Option<&GetStateResult>,
+    pick: Option<&PickProgress>,
+    pick_running: bool,
+    cancel_requested: bool,
+) -> HomeHeroState {
+    let base = |color, title: &str, subtitle: &str, action, label: &str| HomeHeroState {
+        color,
+        title: title.to_owned(),
+        subtitle: subtitle.to_owned(),
+        action,
+        action_label: label.to_owned(),
+        why_visible: false,
+        pick_percent: None,
+        cancel_requested,
+    };
+    match connection {
+        ConnectionState::Connecting => base(
+            StatusColor::Yellow,
+            "Подключение к службе…",
+            "Устанавливаем связь со службой perehod-daemon…",
+            HeroAction::None,
+            "Подключение…",
+        ),
+        ConnectionState::Disconnected { .. } => base(
+            StatusColor::Gray,
+            "Служба недоступна",
+            "Обход сейчас не работает. Обычный интернет при этом доступен.",
+            HeroAction::None,
+            "Включить защиту",
+        ),
+        ConnectionState::Connected => {
+            let Some(snapshot) = snapshot else {
+                return base(
+                    StatusColor::Yellow,
+                    "Ожидание данных…",
+                    "Получаем состояние от службы…",
+                    HeroAction::None,
+                    "Включить защиту",
+                );
+            };
+            if pick_running {
+                let percent = pick
+                    .filter(|progress| progress.state == PickProgressState::Running)
+                    .map(|progress| {
+                        (pick_progress_fraction(progress) * 100.0)
+                            .clamp(0.0, 100.0)
+                            .round() as u8
+                    });
+                let subtitle = match percent {
+                    Some(percent) => format!("Подбираем правило… {percent}%"),
+                    None => "Подбираем правило…".to_owned(),
+                };
+                return HomeHeroState {
+                    color: StatusColor::Yellow,
+                    title: "Защита включена · проверяем…".to_owned(),
+                    subtitle,
+                    action: if cancel_requested {
+                        HeroAction::None
+                    } else {
+                        HeroAction::CancelPick
+                    },
+                    action_label: if cancel_requested {
+                        "Отмена…".to_owned()
+                    } else {
+                        "Отменить".to_owned()
+                    },
+                    why_visible: false,
+                    pick_percent: percent,
+                    cancel_requested,
+                };
+            }
+            match &snapshot.core_state {
+                CoreState::SafeMode => HomeHeroState {
+                    why_visible: true,
+                    ..base(
+                        StatusColor::Red,
+                        "Аварийный режим: обход остановлен, проверьте сеть",
+                        "Обход остановлен из-за сбоя, интернет работает напрямую.",
+                        HeroAction::Start,
+                        "Включить защиту",
+                    )
+                },
+                CoreState::Paused { until, .. } => base(
+                    StatusColor::Yellow,
+                    &format!("Защита на паузе до {}", format_rfc3339_time(until)),
+                    "Интернет идёт напрямую; защита включится сама.",
+                    HeroAction::ResumePause,
+                    "Снять паузу",
+                ),
+                CoreState::Active => {
+                    let healthy = health_is_green(&snapshot.health);
+                    if healthy {
+                        base(
+                            StatusColor::Green,
+                            "Защита включена",
+                            &hero_active_summary(snapshot),
+                            HeroAction::Stop,
+                            "Остановить защиту",
+                        )
+                    } else {
+                        base(
+                            StatusColor::Yellow,
+                            "Защита включена · есть замечания",
+                            "Последняя проверка нашла проблему — загляните в Диагностику.",
+                            HeroAction::Stop,
+                            "Остановить защиту",
+                        )
+                    }
+                }
+                CoreState::Off => {
+                    let subtitle = if snapshot.mode == Mode::Off {
+                        "Обход отключён — весь трафик идёт напрямую."
+                    } else {
+                        "Обход ещё не запущен — нажмите «Включить защиту»."
+                    };
+                    base(
+                        StatusColor::Gray,
+                        "Защита выключена · интернет идёт напрямую",
+                        subtitle,
+                        HeroAction::Start,
+                        "Включить защиту",
+                    )
+                }
+            }
+        }
+    }
+}
+
+/// Название сценария по id: из списка `scenarios.list`, иначе встроенный fallback.
+pub fn scenario_display_name(id: &str, scenarios: &[ScenarioView]) -> String {
+    if let Some(scenario) = scenarios.iter().find(|scenario| scenario.id == id) {
+        return scenario.name.clone();
+    }
+    match id {
+        "auto" => "Авто".to_owned(),
+        "games" => "Игры".to_owned(),
+        "streaming" => "Стриминг".to_owned(),
+        "telegram" => "Telegram".to_owned(),
+        "work" => "Работа".to_owned(),
+        "direct" => "Напрямую".to_owned(),
+        other => other.to_owned(),
+    }
+}
+
+/// Сводка предпросмотра сценария для модального окна.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ScenarioPreviewSummary {
+    /// Итоговый режим (`auto`/`off`).
+    pub mode: String,
+    /// Telegram: вкл/выкл.
+    pub telegram: String,
+    /// Человеческая подпись политики QUIC.
+    pub quic: String,
+    /// Названия включаемых сервисов.
+    pub enable: Vec<String>,
+    /// Названия выключаемых сервисов.
+    pub disable: Vec<String>,
+}
+
+/// Готовит строки предпросмотра сценария из `ScenarioPreview`.
+pub fn scenario_preview_summary(preview: &ScenarioPreview) -> ScenarioPreviewSummary {
+    let mode = preview
+        .mode_change
+        .as_ref()
+        .map(|change| change.to)
+        .unwrap_or(preview.scenario.mode);
+    let telegram = preview
+        .telegram_enabled_change
+        .unwrap_or(preview.scenario.telegram_enabled);
+    let quic = preview
+        .quic_policy_change
+        .as_ref()
+        .map(|change| change.to)
+        .unwrap_or(preview.scenario.quic_policy);
+    ScenarioPreviewSummary {
+        mode: mode.as_str().to_owned(),
+        telegram: if telegram { "вкл" } else { "выкл" }.to_owned(),
+        quic: quic_policy_label(quic).to_owned(),
+        enable: preview
+            .services_enable
+            .iter()
+            .map(|id| service_title(id))
+            .collect(),
+        disable: preview
+            .services_disable
+            .iter()
+            .map(|id| service_title(id))
+            .collect(),
+    }
+}
+
+/// Текст тоста после `scenarios.apply` (применён / изменений нет).
+pub fn scenario_apply_notice(result: &ScenarioApplyResult) -> String {
+    let name = &result.preview.scenario.name;
+    if result.changed {
+        format!("Сценарий „{name}“ применён")
+    } else {
+        format!("Сценарий „{name}“ уже применён — изменений нет")
+    }
+}
+
+/// Подпись сценария для кнопки «Вернуть <имя>».
+pub fn scenario_return_label(previous_id: &str, scenarios: &[ScenarioView]) -> String {
+    format!(
+        "Вернуть «{}»",
+        scenario_display_name(previous_id, scenarios)
+    )
+}
+
+/// Текстовый статус чипа сервиса на Главной (иконка+подпись, не только цвет).
+pub fn service_chip_status(service: &ServiceStateView) -> (String, StatusColor) {
+    if !service.enabled {
+        return ("выключен".to_owned(), StatusColor::Gray);
+    }
+    match &service.runtime {
+        ServiceRuntime::Disabled => ("выключен".to_owned(), StatusColor::Gray),
+        ServiceRuntime::Direct => ("напрямую".to_owned(), StatusColor::Green),
+        ServiceRuntime::Dpi { .. } => ("через DPI".to_owned(), StatusColor::Green),
+        ServiceRuntime::Proxy { .. } => ("резерв".to_owned(), StatusColor::Green),
+        ServiceRuntime::TelegramBridge => ("через мост".to_owned(), StatusColor::Green),
+        ServiceRuntime::Probing => ("проверяем…".to_owned(), StatusColor::Yellow),
+        ServiceRuntime::Degraded => ("деградация".to_owned(), StatusColor::Yellow),
+        ServiceRuntime::Failed { .. } => ("ошибка".to_owned(), StatusColor::Red),
+    }
+}
+
+/// Контрольные (protected) сервисы в порядке строки «Обычный интернет».
+pub const CONTROL_SERVICE_IDS: [&str; 5] = ["opencode", "github", "yandex", "gosuslugi", "steam"];
+
+/// Строка контрольных сервисов: «Обычный интернет: OpenCode, GitHub, Яндекс,
+/// Госуслуги, Steam — напрямую ✓».
+pub fn control_services_line(snapshot: &GetStateResult) -> String {
+    let present: Vec<&str> = CONTROL_SERVICE_IDS
+        .iter()
+        .copied()
+        .filter(|id| {
+            snapshot.services.is_empty()
+                || snapshot
+                    .services
+                    .iter()
+                    .any(|service| service.id == *id && service.enabled)
+        })
+        .collect();
+    let ids = if present.is_empty() {
+        CONTROL_SERVICE_IDS.to_vec()
+    } else {
+        present
+    };
+    let names: Vec<String> = ids.iter().map(|id| service_title(id)).collect();
+    format!("Обычный интернет: {} — напрямую ✓", names.join(", "))
+}
+
+/// Подпись состояния строки «Проверки сайтов» (текст + цвет).
+pub fn site_check_state_label(state: &SiteCheckState) -> (String, StatusColor) {
+    match state {
+        SiteCheckState::Idle => ("не проверялся".to_owned(), StatusColor::Gray),
+        SiteCheckState::Checking => ("проверяем…".to_owned(), StatusColor::Yellow),
+        SiteCheckState::Ok { latency_ms, mbps } => match mbps {
+            Some(mbps) if mbps.is_finite() => (
+                format!("OK · {latency_ms} мс · {mbps:.1} Мбит/с"),
+                StatusColor::Green,
+            ),
+            _ => (format!("OK · {latency_ms} мс"), StatusColor::Green),
+        },
+        SiteCheckState::Failed {
+            class: Some(class),
+            latency_ms,
+        } => (
+            format!("Ошибка: {} · {latency_ms} мс", probe_class_label(*class)),
+            StatusColor::Red,
+        ),
+        SiteCheckState::Failed { class: None, .. } => ("Нет данных".to_owned(), StatusColor::Red),
+        SiteCheckState::Disabled => ("выключен".to_owned(), StatusColor::Gray),
+        SiteCheckState::Error(message) => {
+            let text = if message.trim().is_empty() {
+                "Ошибка проверки".to_owned()
+            } else {
+                format!("Ошибка: {message}")
+            };
+            (text, StatusColor::Red)
+        }
+    }
+}
+
+/// Давность результата проверки: «только что», «N с назад», «N мин назад», «N ч назад».
+pub fn freshness_label(elapsed_secs: Option<u64>) -> String {
+    match elapsed_secs {
+        None => "—".to_owned(),
+        Some(secs) if secs <= 5 => "только что".to_owned(),
+        Some(secs) if secs < 60 => format!("{secs} с назад"),
+        Some(secs) if secs < 3600 => format!("{} мин назад", secs / 60),
+        Some(secs) => format!("{} ч назад", secs / 3600),
+    }
+}
+
+/// Строка Telegram в «Проверке сайтов» (мост/клиент из `get_state.telegram`).
+pub fn telegram_site_check_line(snapshot: &GetStateResult) -> (String, StatusColor) {
+    telegram_client_status(&snapshot.telegram)
+}
+
+/// Заголовок компактного вида (360×132).
+pub fn compact_hero_text(
+    connection: &ConnectionState,
+    snapshot: Option<&GetStateResult>,
+    pick_running: bool,
+) -> (String, StatusColor) {
+    if pick_running {
+        return ("Подбираем правило…".to_owned(), StatusColor::Yellow);
+    }
+    match connection {
+        ConnectionState::Connecting => ("Подключение…".to_owned(), StatusColor::Yellow),
+        ConnectionState::Disconnected { .. } => ("Служба недоступна".to_owned(), StatusColor::Gray),
+        ConnectionState::Connected => match snapshot {
+            None => ("Ожидание данных…".to_owned(), StatusColor::Yellow),
+            Some(snapshot) => match &snapshot.core_state {
+                CoreState::Active => {
+                    if health_is_green(&snapshot.health) {
+                        ("Защита включена".to_owned(), StatusColor::Green)
+                    } else {
+                        (
+                            "Защита включена · есть замечания".to_owned(),
+                            StatusColor::Yellow,
+                        )
+                    }
+                }
+                CoreState::Paused { .. } => ("Пауза".to_owned(), StatusColor::Yellow),
+                CoreState::SafeMode => ("Аварийный режим".to_owned(), StatusColor::Red),
+                CoreState::Off => ("Защита выключена".to_owned(), StatusColor::Gray),
+            },
+        },
+    }
+}
+
+/// Метрики компактного вида: пинг p50, скорость, оценка и мини-спарклайн (24 бакета).
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct CompactMetrics {
+    /// p50 пинга YouTube (или первой серии), мс.
+    pub ping_p50_ms: Option<f64>,
+    /// Скорость скачивания, Мбит/с.
+    pub down_mbps: Option<f64>,
+    /// Оценка качества 0..10.
+    pub quality_total: Option<f64>,
+    /// Высоты столбиков спарклайна (24 бакета).
+    pub sparkline_heights: Vec<f32>,
+    /// Короткая строка метрик для отображения.
+    pub summary: String,
+}
+
+fn primary_ping_series(run: &MeasurementRunSummary) -> Option<&PingSeries> {
+    youtube_ping_series(run).or_else(|| {
+        run.ping
+            .iter()
+            .find(|series| series.recv > 0)
+            .or_else(|| run.ping.first())
+    })
+}
+
+/// Считает метрики для компактного вида из последнего замера и оценки.
+pub fn compact_metrics(
+    latest: Option<&MeasurementRunSummary>,
+    quality: Option<&QualityScore>,
+) -> CompactMetrics {
+    let Some(run) = latest else {
+        return CompactMetrics {
+            summary: HOME_NO_MEASUREMENTS.to_owned(),
+            ..CompactMetrics::default()
+        };
+    };
+    let ping_p50_ms = primary_ping_series(run).map(|series| series.rtt_ms.p50);
+    let down_mbps = hero_speed_down(run);
+    let quality_total = quality
+        .map(|score| score.total)
+        .or_else(|| run.quality.as_ref().map(|score| score.total));
+    let sparkline_heights = primary_ping_series(run)
+        .map(|series| sparkline_heights(&series.buckets_ms, 22.0))
+        .unwrap_or_default();
+    let mut parts = Vec::new();
+    if let Some(ping) = ping_p50_ms {
+        parts.push(format!("Ping {}", format_ms(ping)));
+    }
+    if let Some(down) = down_mbps {
+        parts.push(format!("{down:.0} Мбит/с"));
+    }
+    if let Some(total) = quality_total {
+        parts.push(format!("{total:.1}/10"));
+    }
+    let summary = if parts.is_empty() {
+        HOME_NO_MEASUREMENTS.to_owned()
+    } else {
+        parts.join(" · ")
+    };
+    CompactMetrics {
+        ping_p50_ms,
+        down_mbps,
+        quality_total,
+        sparkline_heights,
+        summary,
+    }
+}
+
+/// Действие тумблера в компактном виде (вкл/выкл без подтверждения).
+pub fn compact_toggle_action(
+    connection: &ConnectionState,
+    snapshot: Option<&GetStateResult>,
+    pick_running: bool,
+) -> HeroAction {
+    if !connection.is_connected() || snapshot.is_none() || pick_running {
+        return HeroAction::None;
+    }
+    let Some(snapshot) = snapshot else {
+        return HeroAction::None;
+    };
+    match snapshot.core_state {
+        CoreState::Active => HeroAction::Stop,
+        CoreState::Paused { .. } => HeroAction::ResumePause,
+        CoreState::Off | CoreState::SafeMode => HeroAction::Start,
+    }
+}
+
+/// Человеческая подпись класса блокировки для сервиса в мастере/итогах.
+pub fn onboarding_service_label(service: &str, class: BlockerClass) -> String {
+    let title = service_title(service);
+    let label = match class {
+        BlockerClass::OkDirect => "работает".to_owned(),
+        BlockerClass::DnsFailure => "DNS не отвечает".to_owned(),
+        BlockerClass::DnsSpoofed => "DNS подменяется".to_owned(),
+        BlockerClass::IpBlocked => "IP-блок (нужен резерв)".to_owned(),
+        BlockerClass::SniReset | BlockerClass::SniTimeout => "SNI-блок".to_owned(),
+        BlockerClass::TlsBlocked => "TLS-блок".to_owned(),
+        BlockerClass::QuicBlocked => "QUIC блокируется".to_owned(),
+        BlockerClass::Ipv6Broken => "сломан IPv6".to_owned(),
+        BlockerClass::CaptivePortal => "нужен вход в Wi-Fi".to_owned(),
+        BlockerClass::GeoOrAuth => "ограничение сервиса".to_owned(),
+        BlockerClass::Throttled => "замедляется".to_owned(),
+        BlockerClass::NoInternet => "нет интернета".to_owned(),
+        BlockerClass::EngineFailed => "движок не запущен".to_owned(),
+        BlockerClass::Unknown => "не удалось определить".to_owned(),
+    };
+    format!("{title}: {label}")
+}
+
+/// Цвет вердикта класса блокировки.
+pub fn blocker_class_color(class: BlockerClass) -> StatusColor {
+    match class {
+        BlockerClass::OkDirect => StatusColor::Green,
+        BlockerClass::NoInternet | BlockerClass::EngineFailed | BlockerClass::IpBlocked => {
+            StatusColor::Red
+        }
+        BlockerClass::DnsFailure
+        | BlockerClass::DnsSpoofed
+        | BlockerClass::SniReset
+        | BlockerClass::SniTimeout
+        | BlockerClass::TlsBlocked
+        | BlockerClass::QuicBlocked
+        | BlockerClass::Ipv6Broken
+        | BlockerClass::CaptivePortal
+        | BlockerClass::GeoOrAuth
+        | BlockerClass::Throttled
+        | BlockerClass::Unknown => StatusColor::Yellow,
+    }
+}
+
+/// Строка статуса проверки сервиса на шаге 2 мастера.
+pub fn onboarding_check_line(service: &str, status: &CheckStatus) -> (String, StatusColor) {
+    match status {
+        CheckStatus::Idle => (
+            format!("{}: ожидает проверки", service_title(service)),
+            StatusColor::Gray,
+        ),
+        CheckStatus::Queued => (
+            format!("{}: в очереди", service_title(service)),
+            StatusColor::Gray,
+        ),
+        CheckStatus::Running => (
+            format!("{}: проверяем…", service_title(service)),
+            StatusColor::Yellow,
+        ),
+        CheckStatus::Done(report) => (
+            onboarding_service_label(service, report.verdict),
+            blocker_class_color(report.verdict),
+        ),
+        CheckStatus::Failed(_) => (
+            format!("{}: не удалось проверить", service_title(service)),
+            StatusColor::Yellow,
+        ),
+    }
+}
+
+fn step_status(report: &DiagnosisReport, id: &str) -> Option<StepStatus> {
+    report
+        .steps
+        .iter()
+        .find(|step| step.id == id)
+        .map(|step| step.status)
+}
+
+/// Сводка «Интернет есть / нет связи» по отчётам `diagnose`.
+pub fn onboarding_internet_status(
+    reports: &[&DiagnosisReport],
+    failed_checks: usize,
+) -> (String, StatusColor) {
+    if reports
+        .iter()
+        .any(|report| report.verdict != BlockerClass::NoInternet)
+    {
+        return ("Интернет есть".to_owned(), StatusColor::Green);
+    }
+    if !reports.is_empty() {
+        return ("Нет связи с интернетом".to_owned(), StatusColor::Red);
+    }
+    if failed_checks > 0 {
+        return (
+            "Не удалось проверить интернет".to_owned(),
+            StatusColor::Yellow,
+        );
+    }
+    ("Ожидание проверки…".to_owned(), StatusColor::Gray)
+}
+
+/// Сводка «DNS: подменяется / в порядке / …».
+pub fn onboarding_dns_status(reports: &[&DiagnosisReport]) -> (String, StatusColor) {
+    if reports
+        .iter()
+        .any(|report| report.verdict == BlockerClass::DnsSpoofed)
+    {
+        return ("DNS: подменяется".to_owned(), StatusColor::Yellow);
+    }
+    if reports
+        .iter()
+        .any(|report| report.verdict == BlockerClass::DnsFailure)
+        && reports
+            .iter()
+            .all(|report| report.verdict == BlockerClass::DnsFailure)
+    {
+        return ("DNS: не отвечает".to_owned(), StatusColor::Red);
+    }
+    let dns_ok = reports.iter().any(|report| {
+        matches!(step_status(report, "l2_dns_system"), Some(StepStatus::Pass))
+            || matches!(step_status(report, "l2_dns_doh"), Some(StepStatus::Pass))
+    });
+    if dns_ok {
+        return ("DNS: в порядке".to_owned(), StatusColor::Green);
+    }
+    if reports.is_empty() {
+        return ("DNS: не проверялся".to_owned(), StatusColor::Gray);
+    }
+    ("DNS: не удалось проверить".to_owned(), StatusColor::Yellow)
+}
+
+/// Сводка «IPv6: сломан / работает / нет AAAA / не проверялся».
+pub fn onboarding_ipv6_status(reports: &[&DiagnosisReport]) -> (String, StatusColor) {
+    if reports.iter().any(|report| {
+        report.verdict == BlockerClass::Ipv6Broken
+            || matches!(step_status(report, "l7_ipv6"), Some(StepStatus::Fail))
+    }) {
+        return ("IPv6: сломан".to_owned(), StatusColor::Yellow);
+    }
+    if reports
+        .iter()
+        .any(|report| matches!(step_status(report, "l7_ipv6"), Some(StepStatus::Pass)))
+    {
+        return ("IPv6: работает".to_owned(), StatusColor::Green);
+    }
+    let aaaa_missing = reports.iter().any(|report| {
+        report.steps.iter().any(|step| {
+            step.id == "l7_ipv6"
+                && step.status == StepStatus::Skip
+                && (step.detail.contains("AAAA") || step.detail.contains("IPv6 не используется"))
+        })
+    });
+    if aaaa_missing {
+        return ("IPv6: нет AAAA".to_owned(), StatusColor::Gray);
+    }
+    if reports.is_empty() {
+        return ("IPv6: не проверялся".to_owned(), StatusColor::Gray);
+    }
+    ("IPv6: не проверялся".to_owned(), StatusColor::Gray)
+}
+
+/// Строки-предупреждения про IP-блокировки, которым нужен резервный туннель.
+pub fn onboarding_ip_block_warnings(verdicts: &[(&str, Option<BlockerClass>)]) -> Vec<String> {
+    verdicts
+        .iter()
+        .filter(|(service, verdict)| {
+            matches!(verdict, Some(BlockerClass::IpBlocked))
+                && matches!(*service, "instagram" | "facebook")
+        })
+        .map(|(service, _)| {
+            format!(
+                "{}: нужен резервный туннель (WARP/подписка) — настроить позже в Настройках",
+                service_title(service)
+            )
+        })
+        .collect()
+}
+
+/// Итоговая строка шага 5 мастера: «Готово: YouTube, Discord и Telegram работают».
+pub fn onboarding_result_line(probed: &[OnboardingProbeResult]) -> (String, StatusColor) {
+    if probed.is_empty() {
+        return ("Проверка не выполнялась".to_owned(), StatusColor::Gray);
+    }
+    let ok: Vec<String> = probed
+        .iter()
+        .filter(|entry| {
+            entry.error.is_none() && matches!(entry.result, Some(ProbeResult::Ok { .. }))
+        })
+        .map(|entry| service_title(&entry.service))
+        .collect();
+    let failed: Vec<String> = probed
+        .iter()
+        .filter(|entry| {
+            !(entry.error.is_none() && matches!(entry.result, Some(ProbeResult::Ok { .. })))
+        })
+        .map(|entry| service_title(&entry.service))
+        .collect();
+    if failed.is_empty() {
+        (
+            format!("Готово: {} работают", join_names_ru(&ok)),
+            StatusColor::Green,
+        )
+    } else if !ok.is_empty() {
+        (
+            format!(
+                "Работают: {}. Не прошли проверку: {}.",
+                join_names_ru(&ok),
+                join_names_ru(&failed)
+            ),
+            StatusColor::Yellow,
+        )
+    } else {
+        (
+            "Проверка не прошла — смотрите список ниже.".to_owned(),
+            StatusColor::Red,
+        )
+    }
+}
+
+/// Строка результата одной итоговой пробы мастера.
+pub fn onboarding_probe_line(entry: &OnboardingProbeResult) -> (String, StatusColor) {
+    let title = service_title(&entry.service);
+    match (&entry.result, &entry.error) {
+        (_, Some(error)) => (
+            format!("{title}: не удалось проверить ({error})"),
+            StatusColor::Yellow,
+        ),
+        (Some(ProbeResult::Ok { latency_ms, .. }), _) => (
+            format!("{title}: работает · {latency_ms} мс"),
+            StatusColor::Green,
+        ),
+        (Some(ProbeResult::Fail { class, .. }), _) => (
+            format!("{title}: ошибка — {}", probe_class_label(*class)),
+            StatusColor::Red,
+        ),
+        (Some(ProbeResult::Unknown), _) | (None, None) => {
+            (format!("{title}: нет данных"), StatusColor::Gray)
+        }
+    }
+}
+
+/// Тост об успешном экспорте профиля для телефона.
+pub fn mobile_export_success_notice(path: &str) -> String {
+    format!(
+        "Профиль для телефона сохранён: {path}. {}",
+        crate::mobile_export::MOBILE_EXPORT_INSTRUCTION
+    )
+}
+
+/// Тост об ошибке экспорта профиля для телефона.
+pub fn mobile_export_error_notice(message: &str) -> String {
+    format!("Не удалось экспортировать профиль для телефона: {message}")
+}
+
+/// Всплывающая подсказка трея: «Perehod — Защита включена · YouTube, Discord».
+pub fn tray_tooltip(connection: &ConnectionState, snapshot: Option<&GetStateResult>) -> String {
+    match (connection, snapshot) {
+        (ConnectionState::Connected, Some(snapshot))
+            if matches!(snapshot.core_state, CoreState::Active) =>
+        {
+            let names = active_non_control_services(snapshot);
+            if names.is_empty() {
+                "Perehod — Защита включена".to_owned()
+            } else {
+                format!("Perehod — Защита включена · {}", names.join(", "))
+            }
+        }
+        _ => format!("Perehod — {}", status_headline(connection, snapshot)),
+    }
+}
+
+/// Человеческая запись в ленту «Последнее» при смене состояния ядра/режима.
+pub fn state_change_event(
+    old_core: &CoreState,
+    old_mode: Mode,
+    new_core: &CoreState,
+    new_mode: Mode,
+) -> String {
+    match (old_core, new_core) {
+        (CoreState::Active, CoreState::Off) => {
+            "Обход остановлен — интернет идёт напрямую".to_owned()
+        }
+        (CoreState::Off, CoreState::Active)
+        | (CoreState::SafeMode, CoreState::Active)
+        | (CoreState::Paused { .. }, CoreState::Active) => "Защита включена".to_owned(),
+        (_, CoreState::SafeMode) => "Аварийный режим: обход остановлен".to_owned(),
+        (_, CoreState::Paused { until, .. }) => {
+            format!("Пауза до {}", format_rfc3339_time(until))
+        }
+        _ if old_mode != new_mode => format!("Режим: {}", mode_label(new_mode)),
+        _ => "Состояние защиты изменилось".to_owned(),
+    }
+}
+
+/// Текст тоста после завершения замера «Проверка связи».
+pub fn metrics_result_notice(run: &MeasurementRunSummary) -> String {
+    let mut parts = Vec::new();
+    if let Some(quality) = run
+        .quality
+        .as_ref()
+        .map(|score| score.total)
+        .filter(|total| total.is_finite())
+    {
+        parts.push(format!("оценка {quality:.1}/10"));
+    }
+    if let Some(ping) = primary_ping_series(run)
+        .map(|series| series.rtt_ms.p50)
+        .filter(|ping| ping.is_finite())
+    {
+        parts.push(format!("Ping {}", format_ms(ping)));
+    }
+    if let Some(down) = hero_speed_down(run).filter(|down| down.is_finite()) {
+        parts.push(format!("{down:.0} Мбит/с"));
+    }
+    if parts.is_empty() {
+        "Проверка связи завершена".to_owned()
+    } else {
+        format!("Проверка связи завершена: {}", parts.join(" · "))
+    }
+}
+
+/// Событие ленты «Последнее» по терминальному состоянию оптимизации.
+///
+/// Возвращает `None` для промежуточных состояний (`Applying`/`PendingKeep`).
+pub fn optimize_event_text(record: &OptimizeRecord) -> Option<(ToastLevel, String)> {
+    let title = record.proposal.title.trim();
+    let title = if title.is_empty() {
+        "изменение"
+    } else {
+        title
+    };
+    match record.state {
+        OptimizeState::Kept => Some((ToastLevel::Info, format!("Оптимизация оставлена: {title}"))),
+        OptimizeState::RolledBack => match record.outcome {
+            Some(OptimizeOutcome::RolledBackNoEffect) => Some((
+                ToastLevel::Info,
+                "Изменение не дало подтверждённого эффекта — вернули как было".to_owned(),
+            )),
+            Some(OptimizeOutcome::RolledBackByUser) => {
+                Some((ToastLevel::Info, format!("Изменение отменено: {title}")))
+            }
+            Some(OptimizeOutcome::RolledBackTimeout) => Some((
+                ToastLevel::Warn,
+                "Изменение отменено автоматически: время подтверждения истекло".to_owned(),
+            )),
+            Some(OptimizeOutcome::RolledBackError) => Some((
+                ToastLevel::Warn,
+                format!("Изменение отменено из-за ошибки: {title}"),
+            )),
+            _ => Some((ToastLevel::Info, format!("Изменение отменено: {title}"))),
+        },
+        OptimizeState::RollbackFailed => Some((
+            ToastLevel::Error,
+            format!("Не удалось вернуть изменение: {title}"),
+        )),
+        OptimizeState::Applying | OptimizeState::PendingKeep => None,
+    }
+}
+
+/// Событие ленты «Последнее» о результате пробы сервиса (только провал/ошибка).
+pub fn probe_event_text(service_id: &str, result: &ProbeResult) -> Option<String> {
+    match result {
+        ProbeResult::Ok { .. } => None,
+        other => Some(format!(
+            "Проверка {}: {}",
+            service_title(service_id),
+            probe_result_label(other)
+        )),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2698,7 +3582,7 @@ mod tests {
         assert_eq!(
             titles,
             vec![
-                "Статус",
+                "Главная",
                 "Оптимизация",
                 "Сервисы",
                 "Telegram",
@@ -4815,5 +5699,767 @@ mod tests {
             .contains("длиннее"));
         assert!(validate_custom_target("https://example.com/").is_ok());
         assert_eq!(OPTIMIZE_MAX_CUSTOM_TARGETS, 10);
+    }
+}
+
+#[cfg(test)]
+mod home_view_tests {
+    use super::*;
+    use crate::home_model::{CheckStatus, OnboardingProbeResult, SiteCheckState};
+    use perehod_common::{
+        DiagnosisReport, DiagnosisStep, HealthSummary, PickProgress, ScenarioPreview, ScenarioView,
+        ServiceRoute, ServiceRuntime, ServiceStateView, SubscriptionStatusView, TelegramStatusView,
+        DEFAULT_TELEGRAM_PORT,
+    };
+
+    fn snapshot(core_state: CoreState, healthy: bool) -> GetStateResult {
+        GetStateResult {
+            core_state,
+            mode: Mode::Auto,
+            services: vec![
+                ServiceStateView {
+                    id: "youtube".to_owned(),
+                    enabled: true,
+                    route: ServiceRoute::Auto,
+                    runtime: ServiceRuntime::Dpi {
+                        strategy_id: "general".to_owned(),
+                    },
+                },
+                ServiceStateView {
+                    id: "discord".to_owned(),
+                    enabled: true,
+                    route: ServiceRoute::Auto,
+                    runtime: ServiceRuntime::Dpi {
+                        strategy_id: "general".to_owned(),
+                    },
+                },
+                ServiceStateView {
+                    id: "github".to_owned(),
+                    enabled: true,
+                    route: ServiceRoute::Direct,
+                    runtime: ServiceRuntime::Direct,
+                },
+            ],
+            health: HealthSummary {
+                healthy,
+                last_check_at: if healthy {
+                    None
+                } else {
+                    Some("2026-12-31T10:00:00Z".to_owned())
+                },
+                last_failure: if healthy {
+                    None
+                } else {
+                    Some(ProbeClass::Timeout)
+                },
+                ..HealthSummary::default()
+            },
+            telegram: TelegramStatusView {
+                state: TelegramBridgeState::Stopped,
+                port: DEFAULT_TELEGRAM_PORT,
+                secret_configured: false,
+                client_stats: None,
+                client_seen: false,
+            },
+            subscription: SubscriptionStatusView::default(),
+            quic_policy: QuicPolicy::Fake,
+            pick: None,
+            metrics_job: None,
+            optimization: None,
+            scenario: "auto".to_owned(),
+            previous_scenario: None,
+        }
+    }
+
+    fn pick_running(percent_candidate: usize) -> PickProgress {
+        PickProgress {
+            job_id: "job-1".to_owned(),
+            state: PickProgressState::Running,
+            candidate_id: Some("general".to_owned()),
+            candidate_index: percent_candidate,
+            candidate_total: 4,
+            run: 1,
+            runs_total: 2,
+            service_id: Some("youtube".to_owned()),
+            probe_name: Some("web".to_owned()),
+            started_at: "2026-12-31T10:00:00Z".to_owned(),
+            finished_at: None,
+            message: None,
+            score: None,
+            score_v2: None,
+        }
+    }
+
+    fn diagnosis(verdict: BlockerClass, steps: Vec<DiagnosisStep>) -> DiagnosisReport {
+        DiagnosisReport {
+            id: "diag-1".to_owned(),
+            target: "service:youtube".to_owned(),
+            target_kind: "service".to_owned(),
+            checked_at: "2026-12-31T10:00:00Z".to_owned(),
+            started_at: None,
+            route: Default::default(),
+            steps,
+            verdict,
+            verdict_text_ru: "текст".to_owned(),
+            actions: Vec::new(),
+            evidence: Vec::new(),
+            timings: None,
+        }
+    }
+
+    fn step(id: &str, status: StepStatus, detail: &str) -> DiagnosisStep {
+        DiagnosisStep {
+            id: id.to_owned(),
+            title: id.to_owned(),
+            status,
+            class: None,
+            detail: detail.to_owned(),
+            latency_ms: None,
+        }
+    }
+
+    #[test]
+    fn hero_states_cover_active_picking_off_safe_and_pause() {
+        let connected = ConnectionState::Connected;
+        let active = snapshot(CoreState::Active, true);
+        let hero = home_hero(&connected, Some(&active), None, false, false);
+        assert_eq!(hero.color, StatusColor::Green);
+        assert_eq!(hero.title, "Защита включена");
+        assert!(hero.subtitle.contains("YouTube"));
+        assert!(hero.subtitle.contains("Discord"));
+        assert!(!hero.subtitle.contains("GitHub"));
+        assert_eq!(hero.action, HeroAction::Stop);
+        assert_eq!(hero.action_label, "Остановить защиту");
+        assert!(!hero.why_visible);
+
+        // Активен, но с замечанием — жёлтый, всё ещё можно остановить.
+        let unhealthy = snapshot(CoreState::Active, false);
+        let hero = home_hero(&connected, Some(&unhealthy), None, false, false);
+        assert_eq!(hero.color, StatusColor::Yellow);
+        assert_eq!(hero.action, HeroAction::Stop);
+        assert!(hero.title.contains("Защита включена"));
+
+        // Идёт подбор: «проверяем…», прогресс и «Отменить».
+        let pick = pick_running(2);
+        let hero = home_hero(&connected, Some(&active), Some(&pick), true, false);
+        assert_eq!(hero.color, StatusColor::Yellow);
+        assert_eq!(hero.title, "Защита включена · проверяем…");
+        assert!(hero.subtitle.starts_with("Подбираем правило… "));
+        assert!(hero.subtitle.ends_with('%'));
+        assert_eq!(hero.action, HeroAction::CancelPick);
+        assert_eq!(hero.action_label, "Отменить");
+        assert!(hero.pick_percent.is_some());
+        // Отмена уже запрошена — кнопка неактивна/подпись «Отмена…».
+        let hero = home_hero(&connected, Some(&active), Some(&pick), true, true);
+        assert_eq!(hero.action, HeroAction::None);
+        assert_eq!(hero.action_label, "Отмена…");
+
+        // Выключено.
+        let mut off = snapshot(CoreState::Off, false);
+        off.mode = Mode::Off;
+        let hero = home_hero(&connected, Some(&off), None, false, false);
+        assert_eq!(hero.color, StatusColor::Gray);
+        assert_eq!(hero.title, "Защита выключена · интернет идёт напрямую");
+        assert_eq!(hero.action, HeroAction::Start);
+        assert_eq!(hero.action_label, "Включить защиту");
+
+        // Аварийный режим + «Почему?».
+        let safe = snapshot(CoreState::SafeMode, false);
+        let hero = home_hero(&connected, Some(&safe), None, false, false);
+        assert_eq!(hero.color, StatusColor::Red);
+        assert!(hero.title.starts_with("Аварийный режим"));
+        assert!(hero.why_visible);
+        assert_eq!(hero.action, HeroAction::Start);
+
+        // Пауза.
+        let paused = snapshot(
+            CoreState::Paused {
+                until: "2026-12-31T12:00:00Z".to_owned(),
+                reason: String::new(),
+            },
+            false,
+        );
+        let hero = home_hero(&connected, Some(&paused), None, false, false);
+        assert_eq!(hero.color, StatusColor::Yellow);
+        assert!(hero.title.contains("паузе"));
+        assert_eq!(hero.action, HeroAction::ResumePause);
+
+        // Нет связи/службы — действие недоступно.
+        let hero = home_hero(
+            &ConnectionState::Disconnected {
+                reason: "нет".to_owned(),
+            },
+            None,
+            None,
+            false,
+            false,
+        );
+        assert_eq!(hero.action, HeroAction::None);
+        assert_eq!(hero.title, "Служба недоступна");
+        let hero = home_hero(&connected, None, None, false, false);
+        assert_eq!(hero.action, HeroAction::None);
+        assert!(HOME_HONESTY_LINE.contains("не VPN-анонимность"));
+        assert_eq!(HOME_TITLE, "Главная");
+        assert_eq!(HOME_SUBTITLE, "Что сейчас с интернетом");
+    }
+
+    fn scenario(id: &str, name: &str, telegram: bool) -> ScenarioView {
+        ScenarioView {
+            id: id.to_owned(),
+            name: name.to_owned(),
+            description: "описание".to_owned(),
+            mode: Mode::Auto,
+            enabled_services: vec!["youtube".to_owned()],
+            telegram_enabled: telegram,
+            quic_policy: QuicPolicy::Fake,
+            is_direct: id == "direct",
+            notes: vec!["Заметка".to_owned()],
+            recommendations: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn scenario_helpers_preview_notice_and_fallback_names() {
+        let scenarios = vec![
+            scenario("auto", "Авто", true),
+            scenario("games", "Игры", false),
+        ];
+        assert_eq!(scenario_display_name("games", &scenarios), "Игры");
+        assert_eq!(scenario_display_name("direct", &scenarios), "Напрямую");
+        assert_eq!(scenario_display_name("custom", &scenarios), "custom");
+        assert_eq!(
+            scenario_return_label("streaming", &scenarios),
+            "Вернуть «Стриминг»"
+        );
+
+        let preview = ScenarioPreview {
+            scenario: scenario("games", "Игры", false),
+            mode_change: Some(perehod_common::ModeChange {
+                from: Mode::Off,
+                to: Mode::Auto,
+            }),
+            services_enable: vec!["discord".to_owned()],
+            services_disable: vec!["youtube".to_owned(), "twitch".to_owned()],
+            telegram_enabled_change: Some(false),
+            quic_policy_change: Some(perehod_common::QuicPolicyChange {
+                from: QuicPolicy::BlockUdp443,
+                to: QuicPolicy::Fake,
+            }),
+            scenario_change: None,
+            preserved_note: perehod_common::SCENARIO_PRESERVED_NOTE.to_owned(),
+            notes: Vec::new(),
+            recommendations: Vec::new(),
+        };
+        let summary = scenario_preview_summary(&preview);
+        assert_eq!(summary.mode, "auto");
+        assert_eq!(summary.telegram, "выкл");
+        assert!(summary.quic.contains("Fake"));
+        assert_eq!(summary.enable, vec!["Discord".to_owned()]);
+        assert_eq!(
+            summary.disable,
+            vec!["YouTube".to_owned(), "Twitch".to_owned()]
+        );
+
+        let result = ScenarioApplyResult {
+            current: "games".to_owned(),
+            previous: None,
+            changed: true,
+            preview,
+        };
+        assert_eq!(scenario_apply_notice(&result), "Сценарий „Игры“ применён");
+        let unchanged = ScenarioApplyResult {
+            current: "games".to_owned(),
+            previous: None,
+            changed: false,
+            preview: result.preview.clone(),
+        };
+        assert!(scenario_apply_notice(&unchanged).contains("изменений нет"));
+    }
+
+    #[test]
+    fn service_chips_and_control_line() {
+        let service = |id: &str, enabled: bool, runtime: ServiceRuntime| ServiceStateView {
+            id: id.to_owned(),
+            enabled,
+            route: ServiceRoute::Auto,
+            runtime,
+        };
+        assert_eq!(
+            service_chip_status(&service(
+                "youtube",
+                true,
+                ServiceRuntime::Dpi {
+                    strategy_id: "general".to_owned()
+                }
+            )),
+            ("через DPI".to_owned(), StatusColor::Green)
+        );
+        assert_eq!(
+            service_chip_status(&service("discord", true, ServiceRuntime::Direct)),
+            ("напрямую".to_owned(), StatusColor::Green)
+        );
+        assert_eq!(
+            service_chip_status(&service(
+                "youtube",
+                true,
+                ServiceRuntime::Proxy {
+                    group: "vpn".to_owned()
+                }
+            )),
+            ("резерв".to_owned(), StatusColor::Green)
+        );
+        assert_eq!(
+            service_chip_status(&service("youtube", true, ServiceRuntime::Probing)),
+            ("проверяем…".to_owned(), StatusColor::Yellow)
+        );
+        assert_eq!(
+            service_chip_status(&service(
+                "youtube",
+                true,
+                ServiceRuntime::Failed {
+                    reason: "x".to_owned()
+                }
+            )),
+            ("ошибка".to_owned(), StatusColor::Red)
+        );
+        assert_eq!(
+            service_chip_status(&service("youtube", false, ServiceRuntime::Disabled)),
+            ("выключен".to_owned(), StatusColor::Gray)
+        );
+        assert_eq!(
+            service_chip_status(&service("telegram", true, ServiceRuntime::TelegramBridge)),
+            ("через мост".to_owned(), StatusColor::Green)
+        );
+
+        let snap = snapshot(CoreState::Active, true);
+        let line = control_services_line(&snap);
+        assert_eq!(line, "Обычный интернет: GitHub — напрямую ✓");
+        // Полный список при пустом срезе.
+        let mut empty = snap.clone();
+        empty.services.clear();
+        assert_eq!(
+            control_services_line(&empty),
+            "Обычный интернет: OpenCode, GitHub, Яндекс, Госуслуги, Steam — напрямую ✓"
+        );
+    }
+
+    #[test]
+    fn site_check_labels_and_freshness() {
+        assert_eq!(
+            site_check_state_label(&SiteCheckState::Idle),
+            ("не проверялся".to_owned(), StatusColor::Gray)
+        );
+        assert_eq!(
+            site_check_state_label(&SiteCheckState::Checking),
+            ("проверяем…".to_owned(), StatusColor::Yellow)
+        );
+        assert_eq!(
+            site_check_state_label(&SiteCheckState::Ok {
+                latency_ms: 42,
+                mbps: None
+            }),
+            ("OK · 42 мс".to_owned(), StatusColor::Green)
+        );
+        assert_eq!(
+            site_check_state_label(&SiteCheckState::Ok {
+                latency_ms: 120,
+                mbps: Some(12.34)
+            }),
+            ("OK · 120 мс · 12.3 Мбит/с".to_owned(), StatusColor::Green)
+        );
+        assert_eq!(
+            site_check_state_label(&SiteCheckState::Failed {
+                class: Some(ProbeClass::Timeout),
+                latency_ms: 3000
+            }),
+            ("Ошибка: таймаут · 3000 мс".to_owned(), StatusColor::Red)
+        );
+        assert_eq!(
+            site_check_state_label(&SiteCheckState::Disabled),
+            ("выключен".to_owned(), StatusColor::Gray)
+        );
+        let (text, color) = site_check_state_label(&SiteCheckState::Error("таймаут".to_owned()));
+        assert!(text.contains("таймаут"));
+        assert_eq!(color, StatusColor::Red);
+        assert_eq!(freshness_label(None), "—");
+        assert_eq!(freshness_label(Some(0)), "только что");
+        assert_eq!(freshness_label(Some(5)), "только что");
+        assert_eq!(freshness_label(Some(12)), "12 с назад");
+        assert_eq!(freshness_label(Some(125)), "2 мин назад");
+        assert_eq!(freshness_label(Some(7300)), "2 ч назад");
+    }
+
+    #[test]
+    fn compact_view_text_metrics_and_action() {
+        let connected = ConnectionState::Connected;
+        let active = snapshot(CoreState::Active, true);
+        assert_eq!(
+            compact_hero_text(&connected, Some(&active), false),
+            ("Защита включена".to_owned(), StatusColor::Green)
+        );
+        assert_eq!(
+            compact_hero_text(&connected, Some(&active), true),
+            ("Подбираем правило…".to_owned(), StatusColor::Yellow)
+        );
+        let off = snapshot(CoreState::Off, false);
+        assert_eq!(
+            compact_hero_text(&connected, Some(&off), false),
+            ("Защита выключена".to_owned(), StatusColor::Gray)
+        );
+        assert_eq!(
+            compact_toggle_action(&connected, Some(&active), false),
+            HeroAction::Stop
+        );
+        assert_eq!(
+            compact_toggle_action(&connected, Some(&off), false),
+            HeroAction::Start
+        );
+        assert_eq!(
+            compact_toggle_action(&connected, Some(&active), true),
+            HeroAction::None
+        );
+        assert_eq!(
+            compact_toggle_action(
+                &ConnectionState::Disconnected {
+                    reason: String::new()
+                },
+                None,
+                false
+            ),
+            HeroAction::None
+        );
+
+        let empty = compact_metrics(None, None);
+        assert_eq!(empty.summary, HOME_NO_MEASUREMENTS);
+        assert!(empty.sparkline_heights.is_empty());
+
+        let run = MeasurementRunSummary {
+            id: "run-1".to_owned(),
+            kind: MeasurementKind::Quick,
+            at: "2026-12-31T10:00:00Z".to_owned(),
+            network_profile_id: "np-1".to_owned(),
+            route_snapshot: Default::default(),
+            ping: vec![PingSeries {
+                target: "youtube".to_owned(),
+                kind: Some("tcp".to_owned()),
+                family: ProbeFamily::V4,
+                sent: 10,
+                recv: 10,
+                loss_pct: 0.0,
+                rtt_ms: perehod_common::PingRtt {
+                    min: 30.0,
+                    avg: 40.0,
+                    p50: 38.0,
+                    p95: 50.0,
+                    max: 60.0,
+                },
+                jitter_ms: 2.0,
+                buckets_ms: vec![1; PING_BUCKET_COUNT],
+            }],
+            speed: Some(SpeedResult {
+                down_mbps: 62.0,
+                up_mbps: None,
+                idle_rtt_ms: None,
+                loaded_rtt_ms: None,
+                bufferbloat_delta_ms: None,
+                grade: None,
+                endpoint: "test".to_owned(),
+                bytes: 1,
+                duration_ms: 1,
+            }),
+            dns: Vec::new(),
+            mtu: None,
+            trace: None,
+            quality: Some(QualityScore {
+                total: 7.8,
+                components: Default::default(),
+            }),
+            notes: Vec::new(),
+        };
+        let metrics = compact_metrics(Some(&run), None);
+        assert_eq!(metrics.ping_p50_ms, Some(38.0));
+        assert_eq!(metrics.down_mbps, Some(62.0));
+        assert_eq!(metrics.quality_total, Some(7.8));
+        assert_eq!(metrics.sparkline_heights.len(), PING_BUCKET_COUNT);
+        assert!(metrics.summary.contains("Ping 38 мс"));
+        assert!(metrics.summary.contains("62 Мбит/с"));
+        assert!(metrics.summary.contains("7.8/10"));
+        // Внешняя оценка важнее встроенной.
+        let quality = QualityScore {
+            total: 9.1,
+            components: Default::default(),
+        };
+        assert_eq!(
+            compact_metrics(Some(&run), Some(&quality)).quality_total,
+            Some(9.1)
+        );
+    }
+
+    #[test]
+    fn onboarding_mapping_verdicts_and_summary_lines() {
+        assert_eq!(
+            onboarding_service_label("youtube", BlockerClass::SniReset),
+            "YouTube: SNI-блок"
+        );
+        assert_eq!(
+            onboarding_service_label("telegram", BlockerClass::IpBlocked),
+            "Telegram: IP-блок (нужен резерв)"
+        );
+        assert_eq!(
+            onboarding_service_label("instagram", BlockerClass::IpBlocked),
+            "Instagram: IP-блок (нужен резерв)"
+        );
+        assert_eq!(
+            onboarding_service_label("discord", BlockerClass::OkDirect),
+            "Discord: работает"
+        );
+        assert_eq!(
+            blocker_class_color(BlockerClass::OkDirect),
+            StatusColor::Green
+        );
+        assert_eq!(
+            blocker_class_color(BlockerClass::IpBlocked),
+            StatusColor::Red
+        );
+
+        let report_ok = diagnosis(
+            BlockerClass::OkDirect,
+            vec![
+                step("l2_dns_doh", StepStatus::Pass, "совпадает"),
+                step("l7_ipv6", StepStatus::Skip, "AAAA-записи нет"),
+            ],
+        );
+        let report_sni = diagnosis(
+            BlockerClass::SniReset,
+            vec![
+                step("l2_dns_system", StepStatus::Fail, "подмена"),
+                step("l7_ipv6", StepStatus::Fail, "таймаут"),
+            ],
+        );
+        let report_spoof = diagnosis(BlockerClass::DnsSpoofed, Vec::new());
+        let report_no_internet = diagnosis(BlockerClass::NoInternet, Vec::new());
+
+        assert_eq!(
+            onboarding_internet_status(&[&report_ok], 0),
+            ("Интернет есть".to_owned(), StatusColor::Green)
+        );
+        assert_eq!(
+            onboarding_internet_status(&[&report_no_internet], 0).0,
+            "Нет связи с интернетом"
+        );
+        assert_eq!(
+            onboarding_internet_status(&[], 2).0,
+            "Не удалось проверить интернет"
+        );
+        assert_eq!(
+            onboarding_dns_status(&[&report_ok]),
+            ("DNS: в порядке".to_owned(), StatusColor::Green)
+        );
+        assert_eq!(
+            onboarding_dns_status(&[&report_spoof]).0,
+            "DNS: подменяется"
+        );
+        assert_eq!(onboarding_dns_status(&[]).0, "DNS: не проверялся");
+        assert_eq!(
+            onboarding_ipv6_status(&[&report_ok]),
+            ("IPv6: нет AAAA".to_owned(), StatusColor::Gray)
+        );
+        assert_eq!(onboarding_ipv6_status(&[&report_sni]).0, "IPv6: сломан");
+        assert_eq!(onboarding_ipv6_status(&[]).0, "IPv6: не проверялся");
+
+        let warnings = onboarding_ip_block_warnings(&[
+            ("youtube", Some(BlockerClass::SniReset)),
+            ("instagram", Some(BlockerClass::IpBlocked)),
+            ("telegram", Some(BlockerClass::IpBlocked)),
+        ]);
+        assert_eq!(warnings.len(), 1);
+        assert!(warnings[0].contains("Instagram: нужен резервный туннель"));
+        assert!(warnings[0].contains("Настройках"));
+        assert!(
+            onboarding_ip_block_warnings(&[("instagram", Some(BlockerClass::OkDirect))]).is_empty()
+        );
+
+        let ok_entry = OnboardingProbeResult {
+            service: "youtube".to_owned(),
+            result: Some(ProbeResult::Ok {
+                latency_ms: 40,
+                mbps: None,
+                timings: None,
+            }),
+            error: None,
+        };
+        let fail_entry = OnboardingProbeResult {
+            service: "discord".to_owned(),
+            result: Some(ProbeResult::Fail {
+                class: ProbeClass::Timeout,
+                latency_ms: 3000,
+            }),
+            error: None,
+        };
+        let err_entry = OnboardingProbeResult {
+            service: "telegram".to_owned(),
+            result: None,
+            error: Some("таймаут".to_owned()),
+        };
+        let (line, color) = onboarding_result_line(&[
+            ok_entry.clone(),
+            OnboardingProbeResult {
+                service: "telegram".to_owned(),
+                result: Some(ProbeResult::Ok {
+                    latency_ms: 80,
+                    mbps: None,
+                    timings: None,
+                }),
+                error: None,
+            },
+        ]);
+        assert_eq!(line, "Готово: YouTube и Telegram работают");
+        assert_eq!(color, StatusColor::Green);
+        let (line, color) = onboarding_result_line(&[ok_entry.clone(), fail_entry.clone()]);
+        assert!(line.contains("YouTube") && line.contains("Discord"));
+        assert_eq!(color, StatusColor::Yellow);
+        let (_, color) = onboarding_result_line(&[fail_entry, err_entry.clone()]);
+        assert_eq!(color, StatusColor::Red);
+        let (line, _) = onboarding_probe_line(&err_entry);
+        assert!(line.contains("не удалось проверить"));
+        assert_eq!(onboarding_result_line(&[]).0, "Проверка не выполнялась");
+
+        assert_eq!(
+            onboarding_check_line("youtube", &CheckStatus::Done(Box::new(report_sni))),
+            ("YouTube: SNI-блок".to_owned(), StatusColor::Yellow)
+        );
+        assert_eq!(
+            onboarding_check_line("discord", &CheckStatus::Failed("x".to_owned())).0,
+            "Discord: не удалось проверить"
+        );
+        assert_eq!(
+            onboarding_check_line("telegram", &CheckStatus::Running).0,
+            "Telegram: проверяем…"
+        );
+    }
+
+    #[test]
+    fn mobile_export_notices_and_tray_tooltip() {
+        let ok = mobile_export_success_notice(r"C:\Users\T\Documents\perehod-mobile.json");
+        assert!(ok.contains("perehod-mobile.json"));
+        assert!(ok.contains("sing-box"));
+        assert!(
+            mobile_export_error_notice("подписка не настроена").contains("подписка не настроена")
+        );
+        let active = snapshot(CoreState::Active, true);
+        let tip = tray_tooltip(&ConnectionState::Connected, Some(&active));
+        assert_eq!(tip, "Perehod — Защита включена · YouTube, Discord");
+        let off = snapshot(CoreState::Off, false);
+        let tip = tray_tooltip(&ConnectionState::Connected, Some(&off));
+        assert!(tip.starts_with("Perehod — "));
+        assert_eq!(COMPACT_SIZE, [360.0, 132.0]);
+        assert_eq!(FULL_MIN_SIZE, [880.0, 580.0]);
+        assert_eq!(FULL_DEFAULT_SIZE, [1060.0, 720.0]);
+    }
+
+    #[test]
+    fn event_texts_metrics_notice_and_optimize_events() {
+        assert_eq!(
+            state_change_event(&CoreState::Active, Mode::Auto, &CoreState::Off, Mode::Off),
+            "Обход остановлен — интернет идёт напрямую"
+        );
+        assert_eq!(
+            state_change_event(&CoreState::Off, Mode::Auto, &CoreState::Active, Mode::Auto),
+            "Защита включена"
+        );
+        assert!(state_change_event(
+            &CoreState::Active,
+            Mode::Auto,
+            &CoreState::Active,
+            Mode::Off
+        )
+        .contains("Режим:"));
+
+        let run = MeasurementRunSummary {
+            id: "run-1".to_owned(),
+            kind: MeasurementKind::Quick,
+            at: "2026-12-31T10:00:00Z".to_owned(),
+            network_profile_id: "np-1".to_owned(),
+            route_snapshot: Default::default(),
+            ping: vec![],
+            speed: None,
+            dns: vec![],
+            mtu: None,
+            trace: None,
+            quality: Some(QualityScore {
+                total: 7.8,
+                components: Default::default(),
+            }),
+            notes: vec![],
+        };
+        assert_eq!(
+            metrics_result_notice(&run),
+            "Проверка связи завершена: оценка 7.8/10"
+        );
+        let mut empty = run.clone();
+        empty.quality = None;
+        assert_eq!(metrics_result_notice(&empty), "Проверка связи завершена");
+
+        assert!(probe_event_text(
+            "youtube",
+            &ProbeResult::Ok {
+                latency_ms: 20,
+                mbps: None,
+                timings: None
+            }
+        )
+        .is_none());
+        let fail_text = probe_event_text(
+            "youtube",
+            &ProbeResult::Fail {
+                class: ProbeClass::Timeout,
+                latency_ms: 3000,
+            },
+        )
+        .unwrap();
+        assert!(fail_text.contains("YouTube") && fail_text.contains("таймаут"));
+
+        let proposal = OptimizeProposal {
+            id: "prop-1".to_owned(),
+            kind: OptimizeProposalKind::QuicPolicy,
+            title: "Переключить QUIC".to_owned(),
+            reason: "причина".to_owned(),
+            expected_effect: "эффект".to_owned(),
+            risk: RiskLevel::Low,
+            reversible: true,
+            requires_confirm: false,
+            before: serde_json::json!({}),
+            action: perehod_common::OptimizeAction::SetQuicPolicy {
+                policy: QuicPolicy::BlockUdp443,
+            },
+        };
+        let record = |state: OptimizeState, outcome: Option<OptimizeOutcome>| OptimizeRecord {
+            id: "opt-1".to_owned(),
+            proposal: proposal.clone(),
+            before_run_id: "run-1".to_owned(),
+            after_run_id: None,
+            state,
+            outcome,
+            applied_at: "2026-12-31T10:00:00Z".to_owned(),
+            rollback_at: None,
+            finished_at: None,
+            error: None,
+            effect_confirmed: None,
+            effect_summary: None,
+        };
+        assert!(optimize_event_text(&record(OptimizeState::PendingKeep, None)).is_none());
+        let (level, text) = optimize_event_text(&record(OptimizeState::Kept, None)).unwrap();
+        assert_eq!(level, ToastLevel::Info);
+        assert!(text.contains("Оптимизация оставлена"));
+        let (_, text) = optimize_event_text(&record(
+            OptimizeState::RolledBack,
+            Some(OptimizeOutcome::RolledBackNoEffect),
+        ))
+        .unwrap();
+        assert!(text.contains("не дало подтверждённого эффекта"));
+        let (level, text) =
+            optimize_event_text(&record(OptimizeState::RollbackFailed, None)).unwrap();
+        assert_eq!(level, ToastLevel::Error);
+        assert!(text.contains("Не удалось вернуть изменение"));
     }
 }

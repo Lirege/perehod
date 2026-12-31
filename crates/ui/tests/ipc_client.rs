@@ -17,17 +17,19 @@ use perehod_common::{
     MeasurementRunSummary, MetricsCompareParams, MetricsErrorEvent, MetricsGetStateResult,
     MetricsHistoryParams, MetricsHistoryResult, MetricsJobState, MetricsJobView,
     MetricsProgressEvent, MetricsResultEvent, MetricsRunParams, MetricsRunResult, MetricsSuite,
-    Mode, OkResult, OptimizeAction, OptimizeApplyParams, OptimizeApplyResult, OptimizeOutcome,
-    OptimizePlanParams, OptimizePlanResult, OptimizeProposal, OptimizeProposalKind, OptimizeRecord,
-    OptimizeRecordParams, OptimizeRecordResult, OptimizeState, OptimizeStateEvent,
-    OptimizeStatusResult, PauseParams, PickCancelParams, PickCancelResult, PickProgress,
-    PickProgressState, PickStrategyParams, PickStrategyResult, PingRtt, PingSeries, ProbeFamily,
-    ProbeRecord, ProbeResult, ProbeResultEvent, ProbeServiceParams, ProbeServiceResult,
-    QualityScore, QuicPolicy, ResponseError, RiskLevel, RouteSnapshot, ServiceRoute,
-    ServiceRuntime, ServiceStateView, ServiceStatusEvent, SetModeParams, SetQuicPolicyParams,
-    SetQuicPolicyResult, SetServiceParams, SetServiceResult, StateEvent, StateResult,
-    StopDaemonParams, SubscribeParams, TelegramBridgeState, TelegramClientStats,
-    TelegramGetLinkResult, TelegramStateResult, TelegramStatusView, ToastEvent, ToastLevel,
+    MobileExportResult, Mode, NetworkProfilesResult, OkResult, OptimizeAction, OptimizeApplyParams,
+    OptimizeApplyResult, OptimizeOutcome, OptimizePlanParams, OptimizePlanResult, OptimizeProposal,
+    OptimizeProposalKind, OptimizeRecord, OptimizeRecordParams, OptimizeRecordResult,
+    OptimizeState, OptimizeStateEvent, OptimizeStatusResult, PauseParams, PickCancelParams,
+    PickCancelResult, PickProgress, PickProgressState, PickStrategyParams, PickStrategyResult,
+    PingRtt, PingSeries, ProbeFamily, ProbeRecord, ProbeResult, ProbeResultEvent,
+    ProbeServiceParams, ProbeServiceResult, QualityScore, QuicPolicy, ResponseError, RiskLevel,
+    RouteSnapshot, ScenarioApplyResult, ScenarioIdParams, ScenarioPreview, ScenarioPreviewResult,
+    ScenarioView, ScenariosListResult, ServiceRoute, ServiceRuntime, ServiceStateView,
+    ServiceStatusEvent, SetModeParams, SetQuicPolicyParams, SetQuicPolicyResult, SetServiceParams,
+    SetServiceResult, StateEvent, StateResult, StopDaemonParams, SubscribeParams,
+    TelegramBridgeState, TelegramClientStats, TelegramGetLinkResult, TelegramStateResult,
+    TelegramStatusView, ToastEvent, ToastLevel,
 };
 use perehod_win::{PipeEvent, PipeServer, PipeServerHandle};
 
@@ -64,6 +66,13 @@ struct MockState {
     optimize_record: Mutex<Option<OptimizeRecord>>,
     optimize_pending: Mutex<Option<OptimizeRecord>>,
     next_metrics_job: AtomicUsize,
+    scenarios: Mutex<Vec<ScenarioView>>,
+    scenario_current: Mutex<String>,
+    scenario_previous: Mutex<Option<String>>,
+    scenario_reject: AtomicBool,
+    mobile_export: Mutex<Option<MobileExportResult>>,
+    mobile_export_error: Mutex<Option<ErrorBody>>,
+    network_label: Mutex<Option<String>>,
 }
 
 impl MockState {
@@ -98,6 +107,18 @@ impl MockState {
             optimize_record: Mutex::new(None),
             optimize_pending: Mutex::new(None),
             next_metrics_job: AtomicUsize::new(1),
+            scenarios: Mutex::new(sample_scenarios()),
+            scenario_current: Mutex::new("auto".to_owned()),
+            scenario_previous: Mutex::new(None),
+            scenario_reject: AtomicBool::new(false),
+            mobile_export: Mutex::new(Some(MobileExportResult {
+                config_json: "{\"outbounds\":[{\"uuid\":\"fake-secret-uuid\"}]}".to_owned(),
+                filename: "perehod-mobile.json".to_owned(),
+                servers_count: 2,
+                proxy_domains_count: 5,
+            })),
+            mobile_export_error: Mutex::new(None),
+            network_label: Mutex::new(Some("Домашний Wi-Fi".to_owned())),
         }
     }
 
@@ -109,6 +130,29 @@ impl MockState {
             .map(|envelope| envelope.method.clone())
             .collect()
     }
+}
+
+fn sample_scenarios() -> Vec<ScenarioView> {
+    let scenario = |id: &str, name: &str, direct: bool, enabled: Vec<&str>| ScenarioView {
+        id: id.to_owned(),
+        name: name.to_owned(),
+        description: format!("Описание {name}"),
+        mode: if direct { Mode::Off } else { Mode::Auto },
+        enabled_services: enabled.into_iter().map(str::to_owned).collect(),
+        telegram_enabled: matches!(id, "auto" | "telegram"),
+        quic_policy: QuicPolicy::Fake,
+        is_direct: direct,
+        notes: vec!["Заметка".to_owned()],
+        recommendations: Vec::new(),
+    };
+    vec![
+        scenario("auto", "Авто", false, vec!["youtube", "discord"]),
+        scenario("games", "Игры", false, vec!["discord"]),
+        scenario("streaming", "Стриминг", false, vec!["youtube", "twitch"]),
+        scenario("telegram", "Telegram", false, vec!["telegram"]),
+        scenario("work", "Работа", false, vec!["openai"]),
+        scenario("direct", "Напрямую", true, Vec::new()),
+    ]
 }
 
 fn sample_state() -> GetStateResult {
@@ -725,12 +769,16 @@ fn build_reply(state: &MockState, envelope: &Envelope) -> Result<Envelope, serde
         methods::DIAGNOSE => {
             let params: DiagnoseParams =
                 serde_json::from_value(envelope.params.clone()).expect("diagnose params");
-            let url = params.url.unwrap_or_default();
+            let (target, target_kind) = if let Some(service) = params.service.clone() {
+                (format!("service:{service}"), "service".to_owned())
+            } else {
+                (params.url.unwrap_or_default(), "url".to_owned())
+            };
             let verdict = *state.diagnose_verdict.lock().unwrap();
             let report = DiagnosisReport::from_verdict(
                 "diag-mock",
-                url,
-                "url",
+                target,
+                &target_kind,
                 None,
                 "2026-01-01T00:00:00Z",
                 RouteSnapshot::default(),
@@ -741,6 +789,129 @@ fn build_reply(state: &MockState, envelope: &Envelope) -> Result<Envelope, serde
             );
             let result = serde_json::to_value(report)?;
             Envelope::response_ok(id, method, &result)
+        }
+        methods::SCENARIOS_LIST => {
+            let result = serde_json::to_value(ScenariosListResult {
+                scenarios: state.scenarios.lock().unwrap().clone(),
+                current: state.scenario_current.lock().unwrap().clone(),
+                previous: state.scenario_previous.lock().unwrap().clone(),
+            })?;
+            Envelope::response_ok(id, method, &result)
+        }
+        methods::SCENARIOS_PREVIEW => {
+            let params: ScenarioIdParams =
+                serde_json::from_value(envelope.params.clone()).expect("scenario preview params");
+            let scenarios = state.scenarios.lock().unwrap().clone();
+            let Some(scenario) = scenarios
+                .iter()
+                .find(|scenario| scenario.id == params.id)
+                .cloned()
+            else {
+                return Envelope::response_error(
+                    id,
+                    method,
+                    ResponseError::new(ErrorBody::new(
+                        ErrorCode::NotFound,
+                        format!("сценарий «{}» не найден", params.id),
+                    )),
+                );
+            };
+            let preview = ScenarioPreview {
+                scenario,
+                mode_change: None,
+                services_enable: vec!["discord".to_owned()],
+                services_disable: Vec::new(),
+                telegram_enabled_change: None,
+                quic_policy_change: None,
+                scenario_change: None,
+                preserved_note: perehod_common::SCENARIO_PRESERVED_NOTE.to_owned(),
+                notes: vec!["Заметка".to_owned()],
+                recommendations: vec!["Рекомендация".to_owned()],
+            };
+            let result = serde_json::to_value(ScenarioPreviewResult { preview })?;
+            Envelope::response_ok(id, method, &result)
+        }
+        methods::SCENARIOS_APPLY => {
+            let params: ScenarioIdParams =
+                serde_json::from_value(envelope.params.clone()).expect("scenario apply params");
+            if state.scenario_reject.load(Ordering::SeqCst) {
+                return Envelope::response_error(
+                    id,
+                    method,
+                    ResponseError::new(ErrorBody::new(ErrorCode::NotFound, "сценарий не найден")),
+                );
+            }
+            let scenarios = state.scenarios.lock().unwrap().clone();
+            let Some(scenario) = scenarios
+                .iter()
+                .find(|scenario| scenario.id == params.id)
+                .cloned()
+            else {
+                return Envelope::response_error(
+                    id,
+                    method,
+                    ResponseError::new(ErrorBody::new(ErrorCode::NotFound, "сценарий не найден")),
+                );
+            };
+            let mut current = state.scenario_current.lock().unwrap();
+            let mut previous = state.scenario_previous.lock().unwrap();
+            let changed = *current != scenario.id;
+            if scenario.is_direct {
+                if *current != "direct" {
+                    *previous = Some(current.clone());
+                }
+                *current = "direct".to_owned();
+            } else {
+                *current = scenario.id.clone();
+                *previous = None;
+            }
+            let preview = ScenarioPreview {
+                scenario,
+                mode_change: None,
+                services_enable: Vec::new(),
+                services_disable: Vec::new(),
+                telegram_enabled_change: None,
+                quic_policy_change: None,
+                scenario_change: None,
+                preserved_note: perehod_common::SCENARIO_PRESERVED_NOTE.to_owned(),
+                notes: Vec::new(),
+                recommendations: Vec::new(),
+            };
+            let result = serde_json::to_value(ScenarioApplyResult {
+                current: current.clone(),
+                previous: previous.clone(),
+                changed,
+                preview,
+            })?;
+            Envelope::response_ok(id, method, &result)
+        }
+        methods::NETWORK_PROFILES => {
+            let result = serde_json::to_value(NetworkProfilesResult {
+                profiles: Vec::new(),
+                current_id: Some("np-1".to_owned()),
+                current_label: state.network_label.lock().unwrap().clone(),
+            })?;
+            Envelope::response_ok(id, method, &result)
+        }
+        methods::MOBILE_EXPORT_PROFILE => {
+            if let Some(error) = state.mobile_export_error.lock().unwrap().clone() {
+                return Envelope::response_error(id, method, ResponseError::new(error));
+            }
+            let export = state.mobile_export.lock().unwrap().clone();
+            match export {
+                Some(export) => {
+                    let result = serde_json::to_value(export)?;
+                    Envelope::response_ok(id, method, &result)
+                }
+                None => Envelope::response_error(
+                    id,
+                    method,
+                    ResponseError::new(ErrorBody::new(
+                        ErrorCode::BadRequest,
+                        "подписка не настроена — импортируйте подписку в Настройках",
+                    )),
+                ),
+            }
         }
         methods::METRICS_GET_STATE => {
             let result = serde_json::to_value(MetricsGetStateResult {
@@ -1051,6 +1222,13 @@ fn with_model<R>(model: &Arc<Mutex<UiModel>>, f: impl FnOnce(&UiModel) -> R) -> 
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
     f(&guard)
+}
+
+fn with_model_mut<R>(model: &Arc<Mutex<UiModel>>, f: impl FnOnce(&mut UiModel) -> R) -> R {
+    let mut guard = model
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    f(&mut guard)
 }
 
 fn wait_for<F>(timeout: Duration, label: &str, mut condition: F)
@@ -3230,6 +3408,346 @@ fn optimize_get_state_syncs_metrics_job_and_optimization() {
             Some(None)
         );
         assert_eq!(m.optimize.header_pill().0, "Идёт измерение…");
+    });
+
+    drop(client);
+    drop(server);
+}
+
+#[test]
+fn scenarios_flow_list_preview_apply_return_and_errors() {
+    let pipe = unique_pipe("scenarios");
+    let state = Arc::new(MockState::new("0.4.0-scenarios"));
+    let server = spawn_mock_server(&pipe, state.clone());
+    let model = Arc::new(Mutex::new(UiModel::new()));
+    let client = IpcClient::start(fast_config(&pipe), model.clone(), None);
+    wait_for(Duration::from_secs(3), "Connected", || {
+        with_model(&model, |m| m.connection == ConnectionState::Connected)
+    });
+
+    client
+        .send(IpcCommand::ScenariosList)
+        .expect("scenarios.list");
+    wait_for(Duration::from_secs(3), "scenarios.list", || {
+        with_model(&model, |m| {
+            m.home.scenarios_loaded && m.home.scenarios.len() == 6
+        })
+    });
+    with_model(&model, |m| {
+        assert_eq!(m.home.current_scenario.as_deref(), Some("auto"));
+        assert!(m.home.previous_scenario.is_none());
+        assert!(m.snapshot.as_ref().unwrap().scenario == "auto");
+    });
+
+    // Предпросмотр.
+    client
+        .send(IpcCommand::ScenariosPreview {
+            id: "games".to_owned(),
+        })
+        .expect("scenarios.preview");
+    wait_for(Duration::from_secs(3), "scenarios.preview", || {
+        with_model(&model, |m| m.home.scenario_preview.is_some())
+    });
+    with_model(&model, |m| {
+        let preview = m.home.scenario_preview.as_ref().unwrap();
+        assert_eq!(preview.scenario.name, "Игры");
+        assert!(m.home.preview_loading_id.is_none());
+    });
+
+    // Применение: модалка закрывается, тост «применён», снимок обновлён.
+    client
+        .send(IpcCommand::ScenariosApply {
+            id: "games".to_owned(),
+        })
+        .expect("scenarios.apply");
+    wait_for(Duration::from_secs(3), "scenarios.apply", || {
+        with_model(&model, |m| {
+            m.home.current_scenario.as_deref() == Some("games")
+                && m.home.scenario_preview.is_none()
+                && m.home.apply_pending.is_none()
+        })
+    });
+    with_model(&model, |m| {
+        assert!(m
+            .toasts
+            .iter()
+            .any(|toast| toast.text == "Сценарий „Игры“ применён"));
+        assert_eq!(m.snapshot.as_ref().unwrap().scenario, "games");
+        assert!(m
+            .home
+            .events
+            .iter()
+            .any(|event| event.text.contains("Игры")));
+    });
+
+    // «Напрямую» → previous=games → «Вернуть» прямо применяет games.
+    client
+        .send(IpcCommand::ScenariosApply {
+            id: "direct".to_owned(),
+        })
+        .expect("apply direct");
+    wait_for(Duration::from_secs(3), "direct applied", || {
+        with_model(&model, |m| {
+            m.home.current_scenario.as_deref() == Some("direct")
+        })
+    });
+    with_model(&model, |m| {
+        assert_eq!(m.home.previous_scenario.as_deref(), Some("games"));
+    });
+    client
+        .send(IpcCommand::ScenariosApply {
+            id: "games".to_owned(),
+        })
+        .expect("return games");
+    wait_for(Duration::from_secs(3), "returned to games", || {
+        with_model(&model, |m| {
+            m.home.current_scenario.as_deref() == Some("games")
+                && m.home.previous_scenario.is_none()
+        })
+    });
+
+    // Ошибка предпросмотра (NotFound) → inline ошибка + тост.
+    client
+        .send(IpcCommand::ScenariosPreview {
+            id: "missing".to_owned(),
+        })
+        .expect("preview missing");
+    wait_for(Duration::from_secs(3), "preview error", || {
+        with_model(&model, |m| m.home.preview_error.is_some())
+    });
+    with_model(&model, |m| {
+        assert!(m
+            .toasts
+            .iter()
+            .any(|toast| toast.text.contains("Не удалось подготовить сценарий")));
+        assert!(m.home.scenario_preview.is_none());
+    });
+
+    // Ошибка применения → inline ошибка + тост, pending снят.
+    state.scenario_reject.store(true, Ordering::SeqCst);
+    client
+        .send(IpcCommand::ScenariosApply {
+            id: "streaming".to_owned(),
+        })
+        .expect("apply rejected");
+    wait_for(Duration::from_secs(3), "apply error", || {
+        with_model(&model, |m| {
+            m.home.apply_error.is_some() && m.home.apply_pending.is_none()
+        })
+    });
+    with_model(&model, |m| {
+        assert!(m
+            .toasts
+            .iter()
+            .any(|toast| toast.text.contains("Не удалось применить сценарий")));
+        assert_eq!(m.home.current_scenario.as_deref(), Some("games"));
+    });
+    state.scenario_reject.store(false, Ordering::SeqCst);
+
+    // Сетевые профили дают название текущей сети для Главной.
+    client
+        .send(IpcCommand::NetworkProfiles)
+        .expect("network_profiles");
+    wait_for(Duration::from_secs(3), "network_profiles", || {
+        with_model(&model, |m| m.home.network_profiles_loaded)
+    });
+    with_model(&model, |m| {
+        assert_eq!(m.home.network_label.as_deref(), Some("Домашний Wi-Fi"));
+    });
+
+    drop(client);
+    drop(server);
+}
+
+#[test]
+fn diagnose_service_flows_to_onboarding_and_service_card() {
+    let pipe = unique_pipe("diagnose-service");
+    let state = Arc::new(MockState::new("0.4.0-diag"));
+    let server = spawn_mock_server(&pipe, state.clone());
+    let model = Arc::new(Mutex::new(UiModel::new()));
+    let client = IpcClient::start(fast_config(&pipe), model.clone(), None);
+    wait_for(Duration::from_secs(3), "Connected", || {
+        with_model(&model, |m| m.connection == ConnectionState::Connected)
+    });
+
+    // Мастер: diagnose для youtube → проверка завершена отчётом.
+    with_model_mut(&model, |m| {
+        m.onboarding.open = true;
+        m.onboarding.start_checks();
+        assert_eq!(m.onboarding.take_next_check().as_deref(), Some("youtube"));
+    });
+    client
+        .send(IpcCommand::DiagnoseService {
+            service: "youtube".to_owned(),
+            onboarding: true,
+        })
+        .expect("diagnose onboarding");
+    wait_for(Duration::from_secs(3), "onboarding check", || {
+        with_model(&model, |m| {
+            m.onboarding.checks.iter().any(|(id, status)| {
+                id == "youtube" && matches!(status, perehod_ui::model::CheckStatus::Done(_))
+            })
+        })
+    });
+    with_model(&model, |m| {
+        assert!(m.onboarding.check_running.is_none());
+        // Для мастера ошибки/результаты не тостятся как ошибки.
+        assert!(m.toasts.is_empty());
+    });
+
+    // Карточка сервиса: diagnose для discord → вердикт в модели + тост.
+    state
+        .diagnose_verdict
+        .lock()
+        .unwrap()
+        .clone_from(&BlockerClass::SniReset);
+    client
+        .send(IpcCommand::DiagnoseService {
+            service: "discord".to_owned(),
+            onboarding: false,
+        })
+        .expect("diagnose service");
+    wait_for(Duration::from_secs(3), "service diagnose", || {
+        with_model(&model, |m| m.home.service_diagnoses.contains_key("discord"))
+    });
+    with_model(&model, |m| {
+        let diagnosis = m.home.service_diagnoses.get("discord").unwrap();
+        assert_eq!(diagnosis.verdict, BlockerClass::SniReset);
+        assert!(m.home.service_diagnose_pending.is_none());
+        assert!(m
+            .toasts
+            .iter()
+            .any(|toast| toast.text.starts_with("Discord: ")));
+    });
+
+    drop(client);
+    drop(server);
+}
+
+#[test]
+fn mobile_export_writes_file_to_temp_dir_and_keeps_only_metadata() {
+    let pipe = unique_pipe("mobile-export");
+    let state = Arc::new(MockState::new("0.4.0-mobile"));
+    let server = spawn_mock_server(&pipe, state.clone());
+    let dir = std::env::temp_dir().join(format!(
+        "perehod-ui-ipc-mobile-{}-{}",
+        std::process::id(),
+        unique_pipe("dir")
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    let mut config = fast_config(&pipe);
+    config.mobile_export_dir = Some(dir.clone());
+    let model = Arc::new(Mutex::new(UiModel::new()));
+    let client = IpcClient::start(config, model.clone(), None);
+    wait_for(Duration::from_secs(3), "Connected", || {
+        with_model(&model, |m| m.connection == ConnectionState::Connected)
+    });
+
+    with_model_mut(&model, |m| m.mobile_export.open_confirm());
+    client
+        .send(IpcCommand::MobileExportProfile)
+        .expect("mobile.export_profile");
+    wait_for(Duration::from_secs(3), "mobile export", || {
+        with_model(&model, |m| m.mobile_export.result.is_some())
+    });
+    let expected_file = dir.join("perehod-mobile.json");
+    let contents = std::fs::read_to_string(&expected_file).expect("файл профиля создан");
+    assert_eq!(
+        contents,
+        "{\"outbounds\":[{\"uuid\":\"fake-secret-uuid\"}]}\n"
+    );
+    with_model(&model, |m| {
+        assert!(!m.mobile_export.pending);
+        assert!(!m.mobile_export.confirm_open);
+        assert!(m.mobile_export.error.is_none());
+        let result = m.mobile_export.result.as_ref().unwrap();
+        assert_eq!(result.filename, "perehod-mobile.json");
+        assert_eq!(result.servers_count, 2);
+        assert_eq!(result.proxy_domains_count, 5);
+        assert!(result.path.ends_with("perehod-mobile.json"));
+        assert!(result.path.starts_with(&dir.display().to_string()));
+        assert!(m
+            .toasts
+            .iter()
+            .any(|toast| toast.text.contains("Профиль для телефона сохранён")));
+        let debug = format!("{:?}", m.mobile_export);
+        assert!(!debug.contains("fake-secret-uuid"));
+    });
+
+    // Ошибка BadRequest («подписка не настроена») → понятная ошибка inline + тост.
+    *state.mobile_export_error.lock().unwrap() = Some(ErrorBody::new(
+        ErrorCode::BadRequest,
+        "подписка не настроена — импортируйте подписку в Настройках",
+    ));
+    client
+        .send(IpcCommand::MobileExportProfile)
+        .expect("mobile export error");
+    wait_for(Duration::from_secs(3), "mobile export error", || {
+        with_model(&model, |m| m.mobile_export.error.is_some())
+    });
+    with_model(&model, |m| {
+        assert!(m
+            .mobile_export
+            .error
+            .as_deref()
+            .unwrap()
+            .contains("подписка не настроена"));
+        assert!(m
+            .toasts
+            .iter()
+            .any(|toast| toast.text.contains("Не удалось экспортировать профиль")));
+        assert!(!m.mobile_export.pending);
+    });
+
+    drop(client);
+    drop(server);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn probe_service_updates_site_check_and_toasts() {
+    let pipe = unique_pipe("site-check");
+    let state = Arc::new(MockState::new("0.4.0-site"));
+    let server = spawn_mock_server(&pipe, state.clone());
+    let model = Arc::new(Mutex::new(UiModel::new()));
+    let client = IpcClient::start(fast_config(&pipe), model.clone(), None);
+    wait_for(Duration::from_secs(3), "Connected", || {
+        with_model(&model, |m| m.connection == ConnectionState::Connected)
+    });
+    with_model_mut(&model, |m| {
+        m.home
+            .site_check
+            .start(vec![perehod_ui::model::SiteCheckTarget::Service(
+                "youtube".to_owned(),
+            )]);
+        assert_eq!(
+            m.home.site_check.take_next(),
+            Some(perehod_ui::model::SiteCheckTarget::Service(
+                "youtube".to_owned()
+            ))
+        );
+    });
+    client
+        .send(IpcCommand::ProbeService {
+            id: "youtube".to_owned(),
+        })
+        .expect("probe youtube");
+    wait_for(Duration::from_secs(3), "site check result", || {
+        with_model(&model, |m| !m.home.site_check.running)
+    });
+    with_model(&model, |m| {
+        let entry = m.home.site_check.entry("svc:youtube").unwrap();
+        assert!(matches!(
+            entry.state,
+            perehod_ui::model::SiteCheckState::Ok { latency_ms: 80, .. }
+        ));
+        assert!(entry.checked_at.is_some());
+        assert!(m
+            .toasts
+            .iter()
+            .any(|toast| toast.text.contains("Проверка YouTube")));
+        assert!(m.service_probing.is_none());
+        assert!(m.latest_probe_for("youtube").is_some());
     });
 
     drop(client);

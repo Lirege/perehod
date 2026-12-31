@@ -10,17 +10,21 @@ use eframe::egui::{self, Frame, Margin, ScrollArea};
 use perehod_common::{MetricsSuite, Mode, ToastLevel};
 
 use crate::actions::UiAction;
+use crate::home_model::{OnboardingCommand, OnboardingRunStage, OnboardingStep};
 use crate::ipc_client::{IpcClient, IpcClientConfig, IpcCommand};
 use crate::model::{AutoOptimizeRequest, MonitorTick, UiModel, OPTIMIZE_HISTORY_LIMIT};
+use crate::panels::compact::compact_view;
 use crate::panels::custom_sites::SiteFormState;
 use crate::panels::diagnostics::diagnostics_tab;
+use crate::panels::onboarding::onboarding_modal;
 use crate::panels::optimize::optimize_tab;
 use crate::panels::services::services_tab;
 use crate::panels::settings::{settings_tab, SettingsTabContext};
-use crate::panels::status::status_tab;
+use crate::panels::status::{mobile_export_modal, site_check_targets, status_tab};
 use crate::panels::telegram::telegram_tab;
 use crate::settings::{
-    self, AutostartStatus, ServiceAction, ThemeMode, UiSettings, UI_SETTINGS_SCHEMA_VERSION,
+    self, Accent, AutostartStatus, ServiceAction, ThemeMode, UiSettings, ONBOARDING_VERSION,
+    UI_SETTINGS_SCHEMA_VERSION,
 };
 use crate::single_instance::{ShowEvent, ShowWatcher, UI_SHOW_EVENT};
 use crate::telegram_open::open_telegram_link;
@@ -52,14 +56,20 @@ pub struct PerehodApp {
     pending_state_poll: Option<(u64, Instant)>,
     last_sites_poll_at: Option<Instant>,
     theme_mode: ThemeMode,
+    accent: Accent,
     system_is_light: bool,
+    onboarding_done: bool,
+    onboarding_version: u32,
+    /// Включён ли компактный вид окна (360×132).
+    compact: bool,
+    /// Размер полного окна до входа в компактный вид.
+    full_size: Option<[f32; 2]>,
     autostart_status: AutostartStatus,
     site_form: SiteFormState,
     /// Поле ввода своей цели пинга на вкладке «Оптимизация».
     optimize_target_input: String,
     confirm_delete_site: Option<String>,
     confirm_remove_subscription: bool,
-    confirm_stop_bypass: bool,
     /// Подтверждение действия со службой (Start/Stop/Restart).
     confirm_service_action: Option<ServiceAction>,
     /// Фоновый поток elevated-команды службе (UAC/ShellExecuteW) и его результат.
@@ -92,13 +102,19 @@ impl PerehodApp {
     ) -> Self {
         let ui_settings = settings::load_settings();
         let theme_mode = ui_settings.theme;
+        let accent = ui_settings.accent;
+        let onboarding_done = ui_settings.onboarding_done;
+        let onboarding_version = ui_settings.onboarding_version;
         let system_is_light = settings::system_theme() == ThemeMode::Light;
         let resolved_theme = Theme::resolve(theme_mode, system_is_light);
-        theme::setup_style(&cc.egui_ctx, resolved_theme);
+        theme::setup_style_with_accent(&cc.egui_ctx, resolved_theme, accent);
         sync_native_theme(&cc.egui_ctx, resolved_theme);
         let autostart_status = settings::autostart_status();
 
         let model = Arc::new(Mutex::new(UiModel::new()));
+        if !onboarding_done {
+            lock_model(&model).onboarding.open = true;
+        }
         let repaint_ctx = cc.egui_ctx.clone();
         let repaint: Arc<dyn Fn() + Send + Sync> = Arc::new(move || repaint_ctx.request_repaint());
         // Ссылка tg:// доставляется колбэком (показывается на экране Telegram
@@ -152,13 +168,17 @@ impl PerehodApp {
             pending_state_poll: None,
             last_sites_poll_at: Some(Instant::now()),
             theme_mode,
+            accent,
             system_is_light,
+            onboarding_done,
+            onboarding_version,
+            compact: false,
+            full_size: None,
             autostart_status,
             site_form: SiteFormState::default(),
             optimize_target_input: String::new(),
             confirm_delete_site: None,
             confirm_remove_subscription: false,
-            confirm_stop_bypass: false,
             confirm_service_action: None,
             service_action_rx: None,
             restart_waiting_for_disconnect: false,
@@ -177,6 +197,15 @@ impl PerehodApp {
         let now = Instant::now();
         let (connected, pick_running, optimize_busy, revision) = {
             let model = lock_model(&self.model);
+            let onboarding_busy = model.onboarding.open
+                && model.onboarding.step == OnboardingStep::FirstRun
+                && matches!(
+                    model.onboarding.run_stage,
+                    OnboardingRunStage::ApplyingScenario
+                        | OnboardingRunStage::EnablingMode
+                        | OnboardingRunStage::WaitingPick
+                        | OnboardingRunStage::Probing
+                );
             (
                 model.is_connected(),
                 model.pick_is_running(),
@@ -185,7 +214,8 @@ impl PerehodApp {
                     || model.optimize.pending.is_some()
                     || model.optimize.apply_pending.is_some()
                     || model.optimize.plan_loading
-                    || model.optimize.metrics_loading,
+                    || model.optimize.metrics_loading
+                    || onboarding_busy,
                 model.state_revision,
             )
         };
@@ -368,23 +398,200 @@ impl PerehodApp {
         ctx.request_repaint();
     }
 
-    fn apply_theme_mode(&mut self, ctx: &egui::Context, mode: ThemeMode) {
-        self.theme_mode = mode;
-        self.system_is_light = settings::system_theme() == ThemeMode::Light;
-        let resolved = Theme::resolve(mode, self.system_is_light);
-        theme::setup_style(ctx, resolved);
-        sync_native_theme(ctx, resolved);
+    fn save_ui_settings(&self, ctx: &egui::Context) {
         let payload = UiSettings {
             schema_version: UI_SETTINGS_SCHEMA_VERSION,
-            theme: mode,
+            theme: self.theme_mode,
+            accent: self.accent,
+            onboarding_version: self.onboarding_version,
+            onboarding_done: self.onboarding_done,
         };
         if let Err(err) = settings::save_settings(&payload) {
             lock_model(&self.model).push_notice(
                 ToastLevel::Error,
-                format!("Не удалось сохранить настройки темы: {err}"),
+                format!("Не удалось сохранить настройки: {err}"),
             );
+            ctx.request_repaint();
+        }
+    }
+
+    fn apply_theme_mode(&mut self, ctx: &egui::Context, mode: ThemeMode) {
+        self.theme_mode = mode;
+        self.system_is_light = settings::system_theme() == ThemeMode::Light;
+        let resolved = Theme::resolve(mode, self.system_is_light);
+        theme::setup_style_with_accent(ctx, resolved, self.accent);
+        sync_native_theme(ctx, resolved);
+        self.save_ui_settings(ctx);
+        ctx.request_repaint();
+    }
+
+    fn apply_accent(&mut self, ctx: &egui::Context, accent: Accent) {
+        self.accent = accent;
+        self.system_is_light = settings::system_theme() == ThemeMode::Light;
+        let resolved = Theme::resolve(self.theme_mode, self.system_is_light);
+        theme::setup_style_with_accent(ctx, resolved, self.accent);
+        sync_native_theme(ctx, resolved);
+        self.save_ui_settings(ctx);
+        ctx.request_repaint();
+    }
+
+    /// Завершает мастер настройки (успех или «Пропустить») и сохраняет `onboarding_done`.
+    fn complete_onboarding(&mut self, ctx: &egui::Context) {
+        lock_model(&self.model).onboarding_finish();
+        if !self.onboarding_done || self.onboarding_version != ONBOARDING_VERSION {
+            self.onboarding_done = true;
+            self.onboarding_version = ONBOARDING_VERSION;
+            self.save_ui_settings(ctx);
         }
         ctx.request_repaint();
+    }
+
+    /// Входит в компактный вид 360×132 поверх остальных окон (тот же процесс).
+    fn enter_compact(&mut self, ctx: &egui::Context) {
+        if self.compact {
+            return;
+        }
+        let current = ctx.input(|input| input.viewport().inner_rect.map(|rect| rect.size()));
+        self.full_size = current.map(|size| [size.x, size.y]);
+        let compact = view_model::COMPACT_SIZE;
+        ctx.send_viewport_cmd(egui::ViewportCommand::MinInnerSize(egui::vec2(
+            compact[0], compact[1],
+        )));
+        ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(egui::vec2(
+            compact[0], compact[1],
+        )));
+        ctx.send_viewport_cmd(egui::ViewportCommand::WindowLevel(
+            egui::WindowLevel::AlwaysOnTop,
+        ));
+        self.compact = true;
+        ctx.request_repaint();
+    }
+
+    /// Возвращает полное окно с прежним размером и обычным уровнем окна.
+    fn exit_compact(&mut self, ctx: &egui::Context) {
+        if !self.compact {
+            return;
+        }
+        let full_min = view_model::FULL_MIN_SIZE;
+        let full_default = view_model::FULL_DEFAULT_SIZE;
+        let restored = self
+            .full_size
+            .filter(|size| size[0] >= full_min[0] && size[1] >= full_min[1])
+            .unwrap_or(full_default);
+        ctx.send_viewport_cmd(egui::ViewportCommand::MinInnerSize(egui::vec2(
+            full_min[0],
+            full_min[1],
+        )));
+        ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(egui::vec2(
+            restored[0],
+            restored[1],
+        )));
+        ctx.send_viewport_cmd(egui::ViewportCommand::WindowLevel(
+            egui::WindowLevel::Normal,
+        ));
+        self.compact = false;
+        self.full_size = None;
+        ctx.request_repaint();
+    }
+
+    /// Загружает сценарии, сетевые профили и последний замер для Главной/мастера.
+    fn poll_home_requests(&mut self, ctx: &egui::Context) {
+        let (connected, need_scenarios, need_profiles, need_metrics) = {
+            let model = lock_model(&self.model);
+            let connected = model.is_connected();
+            let need_scenarios = connected
+                && !model.home.scenarios_loaded
+                && !model.home.scenarios_loading
+                && model.home.scenarios_error.is_none()
+                && (self.tab == Tab::Status || model.onboarding.open);
+            let need_profiles = connected
+                && self.tab == Tab::Status
+                && !model.home.network_profiles_loaded
+                && !model.home.network_profiles_loading;
+            let need_metrics = connected
+                && (self.tab == Tab::Status || model.onboarding.open)
+                && !model.optimize.metrics_loaded
+                && !model.optimize.metrics_loading
+                && model.optimize.metrics_error.is_none();
+            (connected, need_scenarios, need_profiles, need_metrics)
+        };
+        if !connected {
+            return;
+        }
+        if need_scenarios {
+            let _ = self.client.send(IpcCommand::ScenariosList);
+        }
+        if need_profiles {
+            let _ = self.client.send(IpcCommand::NetworkProfiles);
+        }
+        if need_metrics {
+            let _ = self.client.send(IpcCommand::MetricsGetState);
+        }
+        if need_scenarios || need_profiles || need_metrics {
+            ctx.request_repaint();
+        }
+    }
+
+    /// Последовательная «Проверка сайтов»: берёт следующую цель и отправляет IPC.
+    fn poll_site_check(&mut self, ctx: &egui::Context) {
+        let connected = lock_model(&self.model).is_connected();
+        if !connected {
+            return;
+        }
+        loop {
+            let next = lock_model(&self.model).home.site_check.take_next();
+            let Some(target) = next else {
+                return;
+            };
+            let command = match &target {
+                crate::home_model::SiteCheckTarget::Service(id) => {
+                    IpcCommand::ProbeService { id: id.clone() }
+                }
+                crate::home_model::SiteCheckTarget::CustomSite(id) => {
+                    IpcCommand::CustomSiteProbe { id: id.clone() }
+                }
+            };
+            if let Err(err) = self.client.send(command) {
+                lock_model(&self.model)
+                    .home
+                    .site_check
+                    .fail_pending(&err.to_string());
+                ctx.request_repaint();
+                return;
+            }
+            ctx.request_repaint();
+        }
+    }
+
+    /// Тик мастера настройки: проверки `diagnose`, сценарий, `set_mode auto`, пробы.
+    fn poll_onboarding(&mut self, ctx: &egui::Context) {
+        let connected = lock_model(&self.model).is_connected();
+        if !connected {
+            return;
+        }
+        for _ in 0..4 {
+            let command = lock_model(&self.model).onboarding_poll(Instant::now());
+            let Some(command) = command else {
+                break;
+            };
+            let ipc = match command {
+                OnboardingCommand::SendDiagnose(service) => IpcCommand::DiagnoseService {
+                    service,
+                    onboarding: true,
+                },
+                OnboardingCommand::SendApplyScenario(id) => IpcCommand::ScenariosApply { id },
+                OnboardingCommand::SendSetModeAuto => IpcCommand::SetMode(Mode::Auto),
+                OnboardingCommand::SendProbe(service) => IpcCommand::ProbeService { id: service },
+            };
+            if let Err(err) = self.client.send(ipc) {
+                lock_model(&self.model).push_notice(
+                    ToastLevel::Error,
+                    format!("Не удалось отправить команду мастеру: {err}"),
+                );
+                break;
+            }
+            ctx.request_repaint();
+        }
     }
 
     /// Запускает elevated-команду управления службой в фоне (UAC-диалог не блокирует UI).
@@ -481,13 +688,41 @@ impl PerehodApp {
                         self.system_is_light = settings::system_theme() == ThemeMode::Light;
                         if self.theme_mode == ThemeMode::System {
                             let resolved = Theme::resolve(self.theme_mode, self.system_is_light);
-                            theme::setup_style(ctx, resolved);
+                            theme::setup_style_with_accent(ctx, resolved, self.accent);
                             sync_native_theme(ctx, resolved);
                         }
                     }
                     if tab == Tab::Services {
                         // При входе на экран обновим список своих сайтов пораньше.
                         self.last_sites_poll_at = None;
+                    }
+                    if tab != Tab::Status {
+                        let mut model = lock_model(&self.model);
+                        model.home.service_popover = None;
+                    }
+                    if tab == Tab::Status {
+                        let connected = lock_model(&self.model).is_connected();
+                        if connected {
+                            let (need_scenarios, need_metrics, need_profiles) = {
+                                let model = lock_model(&self.model);
+                                (
+                                    !model.home.scenarios_loaded && !model.home.scenarios_loading,
+                                    !model.optimize.metrics_loaded
+                                        && !model.optimize.metrics_loading,
+                                    !model.home.network_profiles_loaded
+                                        && !model.home.network_profiles_loading,
+                                )
+                            };
+                            if need_scenarios {
+                                let _ = self.client.send(IpcCommand::ScenariosList);
+                            }
+                            if need_metrics {
+                                let _ = self.client.send(IpcCommand::MetricsGetState);
+                            }
+                            if need_profiles {
+                                let _ = self.client.send(IpcCommand::NetworkProfiles);
+                            }
+                        }
                     }
                     if self.tab == Tab::Optimize && tab != Tab::Optimize {
                         // Уход с вкладки останавливает живой монитор пинга.
@@ -510,14 +745,19 @@ impl PerehodApp {
                             }
                         }
                     }
-                    self.confirm_stop_bypass = false;
                     self.tab = tab;
                 }
                 UiAction::Send(command) => {
                     let is_cancel_pick = matches!(command, IpcCommand::CancelPick);
                     let is_proxy_import = matches!(command, IpcCommand::ProxyImport(_));
                     let is_telegram_disconnect = matches!(command, IpcCommand::TelegramDisconnect);
-                    let is_set_mode_off = matches!(command, IpcCommand::SetMode(Mode::Off));
+                    let wake_state_poll = matches!(
+                        command,
+                        IpcCommand::SetMode(_)
+                            | IpcCommand::PickStrategy { .. }
+                            | IpcCommand::ScenariosApply { .. }
+                            | IpcCommand::Pause { .. }
+                    );
                     if matches!(command, IpcCommand::MetricsRun { .. }) {
                         // Ручной замер останавливает живой монитор (тики идут мимо UiAction).
                         lock_model(&self.model)
@@ -526,8 +766,11 @@ impl PerehodApp {
                     }
                     match self.client.send(command) {
                         Ok(()) => {
-                            if is_set_mode_off {
-                                self.confirm_stop_bypass = false;
+                            if wake_state_poll {
+                                // Сразу опрашиваем состояние после смены режима/сценария,
+                                // чтобы не ждать 5 с до появления прогресса подбора.
+                                self.last_state_poll_at = None;
+                                self.pending_state_poll = None;
                             }
                             let mut model = lock_model(&self.model);
                             if is_proxy_import {
@@ -832,6 +1075,173 @@ impl PerehodApp {
                 UiAction::OptimizeClearCompareError => {
                     lock_model(&self.model).optimize.compare_error = None;
                 }
+                UiAction::SetAccent(accent) => self.apply_accent(ctx, accent),
+                UiAction::CompactToggle(enable) => {
+                    if enable {
+                        self.enter_compact(ctx);
+                    } else {
+                        self.exit_compact(ctx);
+                    }
+                }
+                UiAction::ScenarioPreview(id) => {
+                    let connected = lock_model(&self.model).is_connected();
+                    if !connected {
+                        lock_model(&self.model).push_notice(
+                            ToastLevel::Error,
+                            "Служба недоступна — предпросмотр сценария невозможен",
+                        );
+                    } else {
+                        lock_model(&self.model).home.mark_preview_sent(&id);
+                        if let Err(err) = self
+                            .client
+                            .send(IpcCommand::ScenariosPreview { id: id.clone() })
+                        {
+                            lock_model(&self.model).home.preview_loading_id = None;
+                            lock_model(&self.model).push_notice(
+                                ToastLevel::Error,
+                                format!("Не удалось запросить сценарий: {err}"),
+                            );
+                        }
+                    }
+                }
+                UiAction::ScenarioApply(id) => {
+                    lock_model(&self.model).home.mark_scenario_apply_sent(&id);
+                    if let Err(err) = self.client.send(IpcCommand::ScenariosApply { id }) {
+                        lock_model(&self.model).home.apply_pending = None;
+                        lock_model(&self.model).push_notice(
+                            ToastLevel::Error,
+                            format!("Не удалось применить сценарий: {err}"),
+                        );
+                    }
+                }
+                UiAction::ScenarioReturn(id) => {
+                    lock_model(&self.model).home.mark_scenario_apply_sent(&id);
+                    if let Err(err) = self.client.send(IpcCommand::ScenariosApply { id }) {
+                        lock_model(&self.model).home.apply_pending = None;
+                        lock_model(&self.model).push_notice(
+                            ToastLevel::Error,
+                            format!("Не удалось вернуть сценарий: {err}"),
+                        );
+                    }
+                }
+                UiAction::ScenarioClosePreview => {
+                    lock_model(&self.model).home.close_scenario_preview();
+                }
+                UiAction::ScenarioReload => {
+                    {
+                        let mut model = lock_model(&self.model);
+                        model.home.scenarios_loaded = false;
+                        model.home.scenarios_error = None;
+                        model.home.scenarios_loading = false;
+                    }
+                    if let Err(err) = self.client.send(IpcCommand::ScenariosList) {
+                        lock_model(&self.model).push_notice(
+                            ToastLevel::Error,
+                            format!("Не удалось загрузить сценарии: {err}"),
+                        );
+                    }
+                }
+                UiAction::ServiceChipOpen(id) => {
+                    lock_model(&self.model).home.service_popover = Some(id);
+                }
+                UiAction::ServiceChipClose => {
+                    lock_model(&self.model).home.service_popover = None;
+                }
+                UiAction::ServiceDiagnose(id) => {
+                    lock_model(&self.model).home.service_diagnose_pending = Some(id.clone());
+                    if let Err(err) = self.client.send(IpcCommand::DiagnoseService {
+                        service: id.clone(),
+                        onboarding: false,
+                    }) {
+                        let mut model = lock_model(&self.model);
+                        model.home.service_diagnose_pending = None;
+                        model.push_notice(
+                            ToastLevel::Error,
+                            format!("Не удалось запустить диагностику: {err}"),
+                        );
+                    }
+                }
+                UiAction::SiteCheckToggle => {
+                    let mut model = lock_model(&self.model);
+                    model.home.site_check_open = !model.home.site_check_open;
+                }
+                UiAction::SiteCheckStart => {
+                    let targets = {
+                        let model = lock_model(&self.model);
+                        site_check_targets(&model)
+                    };
+                    if targets.is_empty() {
+                        lock_model(&self.model).push_notice(
+                            ToastLevel::Info,
+                            "Нет включённых сервисов для проверки — включите их на вкладке «Сервисы»",
+                        );
+                    } else {
+                        lock_model(&self.model).home.site_check.start(targets);
+                        ctx.request_repaint();
+                    }
+                }
+                UiAction::OnboardingStart => {
+                    lock_model(&self.model).onboarding_begin();
+                }
+                UiAction::OnboardingSkip => {
+                    self.complete_onboarding(ctx);
+                }
+                UiAction::OnboardingRetryChecks => {
+                    lock_model(&self.model).onboarding_retry_checks();
+                }
+                UiAction::OnboardingNextStep => {
+                    lock_model(&self.model).onboarding_checks_next();
+                }
+                UiAction::OnboardingConfirmScenario => {
+                    lock_model(&self.model).onboarding_confirm_scenario();
+                }
+                UiAction::OnboardingSelectScenario(id) => {
+                    lock_model(&self.model).onboarding.select_scenario(&id);
+                }
+                UiAction::OnboardingBack => {
+                    lock_model(&self.model).onboarding_back();
+                }
+                UiAction::OnboardingStartRun => {
+                    lock_model(&self.model).onboarding_start_first_run();
+                }
+                UiAction::OnboardingRetryRun => {
+                    lock_model(&self.model).onboarding_retry_first_run();
+                }
+                UiAction::OnboardingGoTelegram => {
+                    lock_model(&self.model).onboarding_go_telegram();
+                }
+                UiAction::OnboardingOpenDiagnostics => {
+                    self.complete_onboarding(ctx);
+                    self.tab = Tab::Diagnostics;
+                    let _ = self.client.send(IpcCommand::GetDiagnostics);
+                }
+                UiAction::OnboardingConnectTelegram => {
+                    self.complete_onboarding(ctx);
+                    self.tab = Tab::Telegram;
+                }
+                UiAction::OnboardingFinishTelegramLater => {
+                    self.complete_onboarding(ctx);
+                }
+                UiAction::OnboardingReopen => {
+                    {
+                        let mut model = lock_model(&self.model);
+                        model.onboarding.reopen();
+                    }
+                    ctx.request_repaint();
+                }
+                UiAction::MobileExportOpenConfirm => {
+                    lock_model(&self.model).mobile_export.open_confirm();
+                }
+                UiAction::MobileExportCancel => {
+                    lock_model(&self.model).mobile_export.close_confirm();
+                }
+                UiAction::MobileExportConfirm => {
+                    lock_model(&self.model).mobile_export.mark_sent();
+                    if let Err(err) = self.client.send(IpcCommand::MobileExportProfile) {
+                        let message = format!("не удалось отправить команду: {err}");
+                        lock_model(&self.model).apply_mobile_export_error(&message);
+                    }
+                }
                 UiAction::ExitApp => {
                     self.exiting = true;
                     ctx.send_viewport_cmd(egui::ViewportCommand::Close);
@@ -850,8 +1260,8 @@ impl PerehodApp {
         let (color, tooltip) = {
             let model = lock_model(&self.model);
             let color = view_model::tray_status_color(&model.connection, model.snapshot.as_ref());
-            let headline = view_model::status_headline(&model.connection, model.snapshot.as_ref());
-            (color, format!("Perehod — {headline}"))
+            let tooltip = view_model::tray_tooltip(&model.connection, model.snapshot.as_ref());
+            (color, tooltip)
         };
         if self.tray_visual.as_ref() == Some(&(color, tooltip.clone())) {
             return;
@@ -873,9 +1283,19 @@ impl eframe::App for PerehodApp {
         self.poll_state(ctx);
         self.poll_custom_sites(ctx);
         self.poll_optimize_requests(ctx);
+        self.poll_home_requests(ctx);
         self.poll_monitor(ctx);
+        self.poll_site_check(ctx);
+        self.poll_onboarding(ctx);
         self.poll_service_action(ctx);
         self.track_service_restart(ctx);
+
+        // «Проверка сайтов» завершилась — один тост.
+        let site_check_done = lock_model(&self.model).home.site_check.take_just_finished();
+        if site_check_done {
+            lock_model(&self.model).push_notice(ToastLevel::Info, "Проверка сайтов завершена");
+            ctx.request_repaint();
+        }
 
         // Успешное добавление своего сайта: закрываем форму и показываем toast.
         let added = {
@@ -905,6 +1325,15 @@ impl eframe::App for PerehodApp {
         }
 
         let show_from_second_instance = self.show_requested.swap(false, Ordering::SeqCst);
+        let compact_from_tray = self.signals.take_compact();
+        if compact_from_tray {
+            if self.compact {
+                self.exit_compact(ctx);
+            } else {
+                self.show_window(ctx);
+                self.enter_compact(ctx);
+            }
+        }
         let mut show = show_from_second_instance || self.signals.take_open();
         if self.show_on_first_logic {
             self.show_on_first_logic = false;
@@ -932,7 +1361,7 @@ impl eframe::App for PerehodApp {
                 if is_light != self.system_is_light {
                     self.system_is_light = is_light;
                     let resolved = Theme::resolve(self.theme_mode, is_light);
-                    theme::setup_style(ctx, resolved);
+                    theme::setup_style_with_accent(ctx, resolved, self.accent);
                     sync_native_theme(ctx, resolved);
                     ctx.request_repaint();
                 }
@@ -986,7 +1415,7 @@ impl eframe::App for PerehodApp {
         let compact_nav = ui.available_width() < 900.0;
         let mut actions = Vec::new();
         if ui.ctx().input(|input| input.key_pressed(egui::Key::Escape)) {
-            // Esc закрывает открытую форму/подтверждение, ничего не меняя.
+            // Esc закрывает открытую форму/подтверждение/модалку, ничего не меняя.
             if self.site_form.open && !model.custom_site_add_pending {
                 self.site_form.reset();
                 actions.push(UiAction::ClearSiteFormError);
@@ -997,8 +1426,16 @@ impl eframe::App for PerehodApp {
             }
             self.confirm_delete_site = None;
             self.confirm_remove_subscription = false;
-            self.confirm_stop_bypass = false;
             self.confirm_service_action = None;
+            if model.home.scenario_preview.is_some() && model.home.apply_pending.is_none() {
+                actions.push(UiAction::ScenarioClosePreview);
+            }
+            if model.home.service_popover.is_some() {
+                actions.push(UiAction::ServiceChipClose);
+            }
+            if model.mobile_export.confirm_open && !model.mobile_export.pending {
+                actions.push(UiAction::MobileExportCancel);
+            }
             {
                 let mut model = lock_model(&self.model);
                 model.optimize.cancel_risk_confirm();
@@ -1007,6 +1444,23 @@ impl eframe::App for PerehodApp {
                 model.optimize.candidates_open = false;
             }
             ui.ctx().request_repaint();
+        }
+        if self.compact {
+            // Компактный вид 360×132: тот же процесс, только мини-панель.
+            egui::CentralPanel::default()
+                .frame(
+                    egui::Frame::new()
+                        .fill(palette.bg)
+                        .inner_margin(Margin::same(0)),
+                )
+                .show(ui, |ui| {
+                    compact_view(ui, &model, &mut actions);
+                });
+            self.apply_actions(ui.ctx(), actions);
+            if model.pick_is_running() {
+                ui.ctx().request_repaint_after(Duration::from_millis(120));
+            }
+            return;
         }
         egui::Panel::left("perehod_nav")
             .exact_size(if compact_nav { 68.0 } else { 232.0 })
@@ -1030,7 +1484,7 @@ impl eframe::App for PerehodApp {
                         bottom: 12,
                     })
                     .show(ui, |ui| {
-                        header_ui(ui, &model, self.tab);
+                        header_ui(ui, &model, self.tab, &mut actions);
                     });
                 ScrollArea::vertical()
                     .id_salt(match self.tab {
@@ -1054,7 +1508,6 @@ impl eframe::App for PerehodApp {
                                 Tab::Status => status_tab(
                                     ui,
                                     &model,
-                                    &mut self.confirm_stop_bypass,
                                     &mut self.confirm_service_action,
                                     &mut actions,
                                 ),
@@ -1083,6 +1536,7 @@ impl eframe::App for PerehodApp {
                                 Tab::Settings => {
                                     let mut ctx = SettingsTabContext {
                                         theme_mode: self.theme_mode,
+                                        accent: self.accent,
                                         system_is_light: self.system_is_light,
                                         autostart_status: &self.autostart_status,
                                         subscription_input: &mut self.subscription_input,
@@ -1095,6 +1549,12 @@ impl eframe::App for PerehodApp {
                             });
                     });
             });
+        if model.mobile_export.confirm_open {
+            mobile_export_modal(ui.ctx(), &model, &mut actions);
+        }
+        if model.onboarding.open {
+            onboarding_modal(ui.ctx(), &model, &mut actions);
+        }
         toasts_ui(ui.ctx(), &model, &mut actions);
         self.apply_actions(ui.ctx(), actions);
         if model.pick_is_running() {
@@ -1107,6 +1567,11 @@ impl eframe::App for PerehodApp {
         } else if model.optimize.pending.is_some() {
             // Обратный отсчёт «Оставить / Вернуть как было» — раз в ~0.5 с.
             ui.ctx().request_repaint_after(Duration::from_millis(500));
+        }
+        if model.home.site_check.running
+            || (model.onboarding.open && model.onboarding.step == OnboardingStep::Checking)
+        {
+            ui.ctx().request_repaint_after(Duration::from_millis(200));
         }
     }
 }

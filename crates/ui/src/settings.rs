@@ -26,8 +26,10 @@ use windows::Win32::System::Registry::{
 use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::SW_HIDE;
 
-/// Версия схемы файла локальных настроек UI.
-pub const UI_SETTINGS_SCHEMA_VERSION: u32 = 1;
+/// Версия схемы файла локальных настроек UI (v2: акцент и онбординг).
+pub const UI_SETTINGS_SCHEMA_VERSION: u32 = 2;
+/// Версия мастера настройки первого запуска.
+pub const ONBOARDING_VERSION: u32 = 1;
 /// Имя файла локальных настроек UI в `%LocalAppData%\Perehod`.
 pub const UI_SETTINGS_FILE_NAME: &str = "ui-settings.json";
 /// Раздел реестра с параметрами оформления Windows.
@@ -89,6 +91,57 @@ impl ThemeMode {
     }
 }
 
+/// Цветовой акцент интерфейса (M6.1, `ui-settings.json` schema 2).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Accent {
+    /// Бирюзовый (по умолчанию, как в M1–M6.0).
+    #[default]
+    Teal,
+    /// Фиолетовый.
+    Violet,
+    /// Синий.
+    Blue,
+    /// Янтарный.
+    Amber,
+}
+
+impl Accent {
+    /// Все акценты в порядке отображения в настройках.
+    pub const ALL: [Accent; 4] = [Accent::Teal, Accent::Violet, Accent::Blue, Accent::Amber];
+
+    /// Русская подпись для кнопок-чипов.
+    pub fn label_ru(self) -> &'static str {
+        match self {
+            Self::Teal => "Бирюзовый",
+            Self::Violet => "Фиолетовый",
+            Self::Blue => "Синий",
+            Self::Amber => "Янтарный",
+        }
+    }
+
+    /// Строковое значение для JSON (`teal` / `violet` / `blue` / `amber`).
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Teal => "teal",
+            Self::Violet => "violet",
+            Self::Blue => "blue",
+            Self::Amber => "amber",
+        }
+    }
+
+    /// Разбор строкового значения.
+    pub fn parse(value: &str) -> Option<Self> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "teal" => Some(Self::Teal),
+            "violet" => Some(Self::Violet),
+            "blue" => Some(Self::Blue),
+            "amber" => Some(Self::Amber),
+            _ => None,
+        }
+    }
+}
+
 /// Локальные настройки UI, хранящиеся в `ui-settings.json`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -97,6 +150,12 @@ pub struct UiSettings {
     pub schema_version: u32,
     /// Выбранный режим темы.
     pub theme: ThemeMode,
+    /// Выбранный цветовой акцент.
+    pub accent: Accent,
+    /// Версия пройденного мастера настройки ([`ONBOARDING_VERSION`]).
+    pub onboarding_version: u32,
+    /// Пройден ли мастер настройки (или пропущен).
+    pub onboarding_done: bool,
 }
 
 impl Default for UiSettings {
@@ -104,6 +163,9 @@ impl Default for UiSettings {
         Self {
             schema_version: UI_SETTINGS_SCHEMA_VERSION,
             theme: ThemeMode::Dark,
+            accent: Accent::Teal,
+            onboarding_version: ONBOARDING_VERSION,
+            onboarding_done: false,
         }
     }
 }
@@ -123,11 +185,32 @@ pub fn default_settings_path() -> PathBuf {
 }
 
 /// Разбирает JSON настроек; повреждённый или неполный JSON → `None`.
+///
+/// Миграция: файл schema 1 (или без версии/0) — это существующий пользователь:
+/// тема сохраняется, схема поднимается до 2, акцент — `teal` (если не задан),
+/// `onboarding_done = true`, `onboarding_version = 1` (мастер не показывается
+/// повторно). Новый файл schema 2 читается как есть (отсутствующие поля —
+/// значения по умолчанию, `onboarding_done = false`). Неизвестные поля
+/// игнорируются serde.
 pub fn parse_settings(text: &str) -> Option<UiSettings> {
-    let mut settings: UiSettings =
+    let value: serde_json::Value =
         serde_json::from_str(text.trim_start_matches('\u{feff}')).ok()?;
-    if settings.schema_version == 0 {
-        settings.schema_version = UI_SETTINGS_SCHEMA_VERSION;
+    if !value.is_object() {
+        return None;
+    }
+    let raw_schema = value
+        .get("schema_version")
+        .and_then(serde_json::Value::as_u64)
+        .unwrap_or(0);
+    let mut settings: UiSettings = serde_json::from_value(value).ok()?;
+    settings.schema_version = UI_SETTINGS_SCHEMA_VERSION;
+    if raw_schema < u64::from(UI_SETTINGS_SCHEMA_VERSION) {
+        // Существующие пользователи schema 1/0: мастер настройки уже не нужен.
+        settings.accent = Accent::default();
+        settings.onboarding_version = ONBOARDING_VERSION;
+        settings.onboarding_done = true;
+    } else if settings.onboarding_version == 0 {
+        settings.onboarding_version = ONBOARDING_VERSION;
     }
     Some(settings)
 }
@@ -706,25 +789,89 @@ mod tests {
     }
 
     #[test]
+    fn accent_serde_is_snake_case_and_default_teal() {
+        assert_eq!(Accent::default(), Accent::Teal);
+        for accent in Accent::ALL {
+            assert_eq!(serde_json::to_value(accent).unwrap(), accent.as_str());
+            assert_eq!(Accent::parse(accent.as_str()), Some(accent));
+            assert!(!accent.label_ru().is_empty());
+        }
+        assert_eq!(Accent::parse(" VIOLET "), Some(Accent::Violet));
+        assert_eq!(Accent::parse("pink"), None);
+        assert_eq!(
+            Accent::ALL.iter().map(|a| a.label_ru()).collect::<Vec<_>>(),
+            vec!["Бирюзовый", "Фиолетовый", "Синий", "Янтарный"]
+        );
+    }
+
+    #[test]
     fn settings_json_roundtrip_and_defaults() {
+        assert_eq!(UI_SETTINGS_SCHEMA_VERSION, 2);
         let settings = UiSettings {
-            schema_version: 1,
+            schema_version: 2,
             theme: ThemeMode::Light,
+            accent: Accent::Violet,
+            onboarding_version: 1,
+            onboarding_done: true,
         };
         let json = serde_json::to_string(&settings).unwrap();
-        assert_eq!(json, r#"{"schema_version":1,"theme":"light"}"#);
+        assert_eq!(
+            json,
+            r#"{"schema_version":2,"theme":"light","accent":"violet","onboarding_version":1,"onboarding_done":true}"#
+        );
         assert_eq!(parse_settings(&json), Some(settings));
 
-        // Пустой объект: недостающие поля берутся из Default (тёмная тема, schema 1).
-        assert_eq!(parse_settings("{}"), Some(UiSettings::default()));
+        // Пустой объект (нет версии) — старый/повреждённый файл: миграция как у существующего пользователя.
+        let migrated = parse_settings("{}").unwrap();
+        assert_eq!(migrated.schema_version, 2);
+        assert_eq!(migrated.theme, ThemeMode::Dark);
+        assert_eq!(migrated.accent, Accent::Teal);
+        assert_eq!(migrated.onboarding_version, 1);
+        assert!(migrated.onboarding_done);
         // BOM и мусорные поля не ломают разбор.
-        assert_eq!(
-            parse_settings("\u{feff}{\"unknown\":true}"),
-            Some(UiSettings::default())
-        );
-        // Неизвестная тема / битый JSON → None (загрузчик подставит дефолт).
+        assert_eq!(parse_settings("\u{feff}{\"unknown\":true}"), Some(migrated));
+        // Неизвестные поля игнорируются и в schema 2.
+        let with_unknown = parse_settings(
+            r#"{"schema_version":2,"theme":"dark","accent":"blue","onboarding_done":false,"future":123}"#,
+        )
+        .unwrap();
+        assert_eq!(with_unknown.accent, Accent::Blue);
+        assert!(!with_unknown.onboarding_done);
+        assert_eq!(with_unknown.onboarding_version, 1);
+        // Неизвестная тема/акцент / битый JSON → None (загрузчик подставит дефолт).
         assert_eq!(parse_settings(r#"{"theme":"neon"}"#), None);
+        assert_eq!(
+            parse_settings(r#"{"schema_version":2,"accent":"pink"}"#),
+            None
+        );
         assert_eq!(parse_settings("{not json"), None);
+        assert_eq!(parse_settings("[]"), None);
+    }
+
+    #[test]
+    fn schema1_settings_are_migrated_preserving_theme_and_skipping_onboarding() {
+        let migrated = parse_settings(r#"{"schema_version":1,"theme":"light"}"#).unwrap();
+        assert_eq!(migrated.schema_version, 2);
+        assert_eq!(migrated.theme, ThemeMode::Light);
+        assert_eq!(migrated.accent, Accent::Teal);
+        assert_eq!(migrated.onboarding_version, 1);
+        assert!(migrated.onboarding_done);
+
+        let from_zero = parse_settings(r#"{"schema_version":0,"theme":"system"}"#).unwrap();
+        assert_eq!(from_zero.schema_version, 2);
+        assert_eq!(from_zero.theme, ThemeMode::System);
+        assert_eq!(from_zero.accent, Accent::Teal);
+        assert!(from_zero.onboarding_done);
+
+        // Новый файл schema 2 без онбординга → мастер показывается.
+        let fresh = parse_settings(r#"{"schema_version":2,"theme":"dark"}"#).unwrap();
+        assert_eq!(fresh.schema_version, 2);
+        assert_eq!(fresh.accent, Accent::Teal);
+        assert_eq!(fresh.onboarding_version, 1);
+        assert!(!fresh.onboarding_done);
+        // default() тоже новый пользователь (мастер нужен).
+        assert!(!UiSettings::default().onboarding_done);
+        assert_eq!(UiSettings::default().accent, Accent::Teal);
     }
 
     #[test]
@@ -732,13 +879,17 @@ mod tests {
         let path = temp_path("missing");
         assert_eq!(load_settings_from(&path), UiSettings::default());
         assert_eq!(load_settings_from(&path).theme, ThemeMode::Dark);
+        assert!(!load_settings_from(&path).onboarding_done);
 
         let parent = path.parent().unwrap();
         fs::create_dir_all(parent).unwrap();
         fs::write(&path, "{broken").unwrap();
         assert_eq!(load_settings_from(&path), UiSettings::default());
         fs::write(&path, r#"{"schema_version":1,"theme":"light"}"#).unwrap();
-        assert_eq!(load_settings_from(&path).theme, ThemeMode::Light);
+        let loaded = load_settings_from(&path);
+        assert_eq!(loaded.theme, ThemeMode::Light);
+        assert!(loaded.onboarding_done);
+        assert_eq!(loaded.schema_version, 2);
         let _ = fs::remove_dir_all(parent);
     }
 
@@ -747,19 +898,28 @@ mod tests {
         let path = temp_path("roundtrip");
         let parent = path.parent().unwrap().to_path_buf();
         let settings = UiSettings {
-            schema_version: 1,
+            schema_version: UI_SETTINGS_SCHEMA_VERSION,
             theme: ThemeMode::System,
+            accent: Accent::Amber,
+            onboarding_version: ONBOARDING_VERSION,
+            onboarding_done: true,
         };
         save_settings_to(&path, &settings).expect("сохранение настроек");
         assert!(path.exists());
         let text = fs::read_to_string(&path).unwrap();
         assert!(text.contains("\"theme\": \"system\""));
+        assert!(text.contains("\"accent\": \"amber\""));
+        assert!(text.contains("\"schema_version\": 2"));
+        assert!(text.contains("\"onboarding_done\": true"));
         assert_eq!(load_settings_from(&path), settings);
 
         // Перезапись поверх существующего файла и отсутствие временных хвостов.
         let next = UiSettings {
-            schema_version: 1,
+            schema_version: UI_SETTINGS_SCHEMA_VERSION,
             theme: ThemeMode::Dark,
+            accent: Accent::Teal,
+            onboarding_version: ONBOARDING_VERSION,
+            onboarding_done: false,
         };
         save_settings_to(&path, &next).expect("перезапись настроек");
         assert_eq!(load_settings_from(&path), next);

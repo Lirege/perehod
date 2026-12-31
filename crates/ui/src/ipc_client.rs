@@ -8,6 +8,7 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::fmt;
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -24,18 +25,22 @@ use perehod_common::{
     EnvelopeKind, ErrorBody, ErrorCode, ExportReportResult, GetStateResult, HelloParams,
     HelloResult, MeasurementKind, MetricsCompareParams, MetricsErrorEvent, MetricsGetStateResult,
     MetricsHistoryParams, MetricsHistoryResult, MetricsProgressEvent, MetricsResultEvent,
-    MetricsRunParams, MetricsRunResult, MetricsSuite, Mode, OkResult, OptimizeApplyParams,
-    OptimizeApplyResult, OptimizePlanParams, OptimizePlanResult, OptimizeRecordParams,
-    OptimizeRecordResult, OptimizeStateEvent, OptimizeStatusResult, PauseParams, PickCancelParams,
-    PickCancelResult, PickStrategyParams, PickStrategyResult, ProbeRecord, ProbeResult,
-    ProbeResultEvent, ProbeServiceParams, ProbeServiceResult, QuicPolicy, ServiceRoute,
-    ServiceStatusEvent, SetModeParams, SetQuicPolicyParams, SetQuicPolicyResult, SetServiceParams,
-    SetServiceResult, StateEvent, StateResult, SubscribeParams, SubscribeTopic, SubscriptionInput,
-    TelegramGetLinkResult, TelegramStateResult, ToastEvent, ToastLevel, PIPE_NAME,
+    MetricsRunParams, MetricsRunResult, MetricsSuite, MobileExportResult, Mode,
+    NetworkProfilesResult, OkResult, OptimizeApplyParams, OptimizeApplyResult, OptimizePlanParams,
+    OptimizePlanResult, OptimizeRecordParams, OptimizeRecordResult, OptimizeStateEvent,
+    OptimizeStatusResult, PauseParams, PickCancelParams, PickCancelResult, PickStrategyParams,
+    PickStrategyResult, ProbeRecord, ProbeResult, ProbeResultEvent, ProbeServiceParams,
+    ProbeServiceResult, QuicPolicy, ScenarioApplyResult, ScenarioIdParams, ScenarioPreviewResult,
+    ScenariosListResult, ServiceRoute, ServiceStatusEvent, SetModeParams, SetQuicPolicyParams,
+    SetQuicPolicyResult, SetServiceParams, SetServiceResult, StateEvent, StateResult,
+    SubscribeParams, SubscribeTopic, SubscriptionInput, TelegramGetLinkResult, TelegramStateResult,
+    ToastEvent, ToastLevel, PIPE_NAME,
 };
 use perehod_win::{PipeClient, PipeError};
 
-use crate::model::{ConnectionState, UiModel, MANUAL_PROBE_NAME};
+use crate::model::{
+    ConnectionState, MobileExportInfo, SiteCheckTarget, UiModel, MANUAL_PROBE_NAME,
+};
 
 /// Команда UI к службе (сериализуется в вызов IPC-метода).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -196,6 +201,29 @@ pub enum IpcCommand {
     },
     /// `optimize.status {}` — последняя/ожидающая запись оптимизации.
     OptimizeStatus,
+    /// `scenarios.list {}` — список сценариев-пресетов, текущий и прошлый.
+    ScenariosList,
+    /// `scenarios.preview { id }` — предпросмотр изменений сценария.
+    ScenariosPreview {
+        /// Идентификатор сценария.
+        id: String,
+    },
+    /// `scenarios.apply { id }` — применить сценарий.
+    ScenariosApply {
+        /// Идентификатор сценария.
+        id: String,
+    },
+    /// `mobile.export_profile {}` — профиль для телефона (секреты не сохраняются в модели).
+    MobileExportProfile,
+    /// `network_profiles {}` — профили сетей (для Главной нужно название текущей).
+    NetworkProfiles,
+    /// `diagnose { service }` — диагностика встроенного сервиса (мастер/карточка чипа).
+    DiagnoseService {
+        /// Идентификатор сервиса.
+        service: String,
+        /// Запрос из мастера настройки (мягкие ошибки, без тоста).
+        onboarding: bool,
+    },
 }
 
 impl IpcCommand {
@@ -238,6 +266,12 @@ impl IpcCommand {
             Self::OptimizeKeep { .. } => methods::OPTIMIZE_KEEP,
             Self::OptimizeRollback { .. } => methods::OPTIMIZE_ROLLBACK,
             Self::OptimizeStatus => methods::OPTIMIZE_STATUS,
+            Self::ScenariosList => methods::SCENARIOS_LIST,
+            Self::ScenariosPreview { .. } => methods::SCENARIOS_PREVIEW,
+            Self::ScenariosApply { .. } => methods::SCENARIOS_APPLY,
+            Self::MobileExportProfile => methods::MOBILE_EXPORT_PROFILE,
+            Self::NetworkProfiles => methods::NETWORK_PROFILES,
+            Self::DiagnoseService { .. } => methods::DIAGNOSE,
         }
     }
 
@@ -280,6 +314,12 @@ impl IpcCommand {
             Self::OptimizeKeep { .. } => "подтверждение изменения",
             Self::OptimizeRollback { .. } => "отмена изменения",
             Self::OptimizeStatus => "запрос статуса оптимизации",
+            Self::ScenariosList => "загрузка сценариев",
+            Self::ScenariosPreview { .. } => "предпросмотр сценария",
+            Self::ScenariosApply { .. } => "применение сценария",
+            Self::MobileExportProfile => "экспорт профиля для телефона",
+            Self::NetworkProfiles => "загрузка сетевых профилей",
+            Self::DiagnoseService { .. } => "диагностика сервиса",
         }
     }
 
@@ -402,6 +442,16 @@ impl IpcCommand {
                 })
             }
             Self::OptimizeStatus => serde_json::to_value(EmptyParams {}),
+            Self::ScenariosList | Self::MobileExportProfile | Self::NetworkProfiles => {
+                serde_json::to_value(EmptyParams {})
+            }
+            Self::ScenariosPreview { id } | Self::ScenariosApply { id } => {
+                serde_json::to_value(ScenarioIdParams { id: id.clone() })
+            }
+            Self::DiagnoseService { service, .. } => serde_json::to_value(DiagnoseParams {
+                service: Some(service.clone()),
+                url: None,
+            }),
         }
     }
 }
@@ -479,6 +529,8 @@ pub struct IpcClientConfig {
     pub client_version: String,
     /// Колбэк для `telegram.get_link` (ссылка с секретом не хранится в модели).
     pub on_telegram_link: Option<TelegramLinkCallback>,
+    /// Каталог сохранения `perehod-mobile.json` (по умолчанию `%USERPROFILE%\Documents`).
+    pub mobile_export_dir: Option<PathBuf>,
 }
 
 impl Default for IpcClientConfig {
@@ -504,6 +556,7 @@ impl Default for IpcClientConfig {
             ],
             client_version: env!("CARGO_PKG_VERSION").to_owned(),
             on_telegram_link: None,
+            mobile_export_dir: None,
         }
     }
 }
@@ -522,6 +575,7 @@ impl fmt::Debug for IpcClientConfig {
                 "on_telegram_link",
                 &self.on_telegram_link.as_ref().map(|_| "callback"),
             )
+            .field("mobile_export_dir", &self.mobile_export_dir)
             .finish()
     }
 }
@@ -757,6 +811,20 @@ pub(crate) fn mark_command_sent(model: &mut UiModel, command: &IpcCommand) {
         IpcCommand::OptimizeKeep { .. } => model.optimize.mark_keep_sent(),
         IpcCommand::OptimizeRollback { .. } => model.optimize.mark_rollback_sent(),
         IpcCommand::OptimizeStatus => model.optimize.mark_status_sent(),
+        IpcCommand::ScenariosList => {
+            model.home.scenarios_loading = true;
+            model.home.scenarios_error = None;
+        }
+        IpcCommand::ScenariosPreview { id } => model.home.mark_preview_sent(id),
+        IpcCommand::ScenariosApply { id } => model.home.mark_scenario_apply_sent(id),
+        IpcCommand::MobileExportProfile => model.mobile_export.mark_sent(),
+        IpcCommand::NetworkProfiles => model.home.network_profiles_loading = true,
+        IpcCommand::DiagnoseService {
+            service,
+            onboarding: false,
+        } => {
+            model.home.service_diagnose_pending = Some(service.clone());
+        }
         _ => {}
     }
 }
@@ -795,6 +863,16 @@ pub(crate) fn clear_command_pending(model: &mut UiModel, command: &IpcCommand) {
         IpcCommand::OptimizeKeep { .. } => model.optimize.keep_pending = false,
         IpcCommand::OptimizeRollback { .. } => model.optimize.rollback_pending = false,
         IpcCommand::OptimizeStatus => model.optimize.optimize_loading = false,
+        IpcCommand::ScenariosList => model.home.scenarios_loading = false,
+        IpcCommand::ScenariosPreview { .. } => model.home.preview_loading_id = None,
+        IpcCommand::ScenariosApply { .. } => model.home.apply_pending = None,
+        IpcCommand::MobileExportProfile => model.mobile_export.pending = false,
+        IpcCommand::NetworkProfiles => model.home.network_profiles_loading = false,
+        IpcCommand::DiagnoseService { service, .. }
+            if model.home.service_diagnose_pending.as_deref() == Some(service.as_str()) =>
+        {
+            model.home.service_diagnose_pending = None;
+        }
         _ => {}
     }
 }
@@ -1143,12 +1221,22 @@ fn handle_command_failure(
             });
         }
         IpcCommand::MetricsRun { .. } => {
+            let conflict = code == Some(ErrorCode::Conflict);
             ctx.update(|state| {
                 let monitor_tick =
                     state.optimize.monitor.active && state.optimize.monitor.tick_in_flight;
                 state.optimize.apply_metrics_run_failure(message);
                 if !monitor_tick {
-                    state.push_command_error(command.label_ru(), message);
+                    if conflict {
+                        let text = if message.trim().is_empty() {
+                            "Замер уже идёт — дождитесь завершения".to_owned()
+                        } else {
+                            format!("Замер уже идёт — дождитесь завершения: {message}")
+                        };
+                        state.push_notice(ToastLevel::Info, text);
+                    } else {
+                        state.push_command_error(command.label_ru(), message);
+                    }
                 }
             });
         }
@@ -1182,6 +1270,63 @@ fn handle_command_failure(
                 if code != Some(ErrorCode::UnknownMethod) {
                     state.push_command_error(command.label_ru(), message);
                 }
+            });
+        }
+        IpcCommand::ScenariosList => {
+            // Старый демон без scenarios.* — мягко пустой список, без тоста.
+            let unsupported = code == Some(ErrorCode::UnknownMethod);
+            ctx.update(|state| {
+                clear_command_pending(state, command);
+                if unsupported {
+                    state.home.scenarios_loaded = true;
+                    state.home.scenarios_error = None;
+                } else {
+                    state.apply_scenarios_error(message.to_owned());
+                }
+            });
+        }
+        IpcCommand::ScenariosPreview { .. } => {
+            ctx.update(|state| state.apply_scenario_preview_error(message));
+        }
+        IpcCommand::ScenariosApply { .. } => {
+            ctx.update(|state| state.apply_scenario_apply_error(message));
+        }
+        IpcCommand::DiagnoseService {
+            service,
+            onboarding,
+        } => {
+            ctx.update(|state| {
+                state.apply_service_diagnose_error(service, *onboarding, message);
+            });
+        }
+        IpcCommand::NetworkProfiles => {
+            ctx.update(|state| state.apply_network_profiles_error());
+        }
+        IpcCommand::MobileExportProfile => {
+            ctx.update(|state| state.apply_mobile_export_error(message));
+        }
+        IpcCommand::ProbeService { id } => {
+            ctx.update(|state| {
+                clear_command_pending(state, command);
+                state.apply_service_probe_error(id, message);
+                state.push_command_error(command.label_ru(), message);
+            });
+        }
+        IpcCommand::CustomSiteProbe { id } => {
+            ctx.update(|state| {
+                clear_command_pending(state, command);
+                let target = SiteCheckTarget::CustomSite(id.clone());
+                if state.home.site_check.pending.as_ref() == Some(&target) {
+                    state.home.site_check.fail_pending(message);
+                }
+                state.push_command_error(command.label_ru(), message);
+            });
+        }
+        IpcCommand::SetMode(_) => {
+            ctx.update(|state| {
+                clear_command_pending(state, command);
+                state.onboarding_on_mode_error(message);
+                state.push_command_error(command.label_ru(), message);
             });
         }
         _ => {
@@ -1303,6 +1448,51 @@ fn handle_command_timeout(command: &IpcCommand, ctx: &SessionContext<'_>) {
         IpcCommand::OptimizeStatus => {
             ctx.update(|state| {
                 state.optimize.optimize_loading = false;
+                state.push_notice(ToastLevel::Error, text);
+            });
+        }
+        IpcCommand::ScenariosList => {
+            ctx.update(|state| state.apply_scenarios_error(text));
+        }
+        IpcCommand::ScenariosPreview { .. } => {
+            ctx.update(|state| state.apply_scenario_preview_error(&text));
+        }
+        IpcCommand::ScenariosApply { .. } => {
+            ctx.update(|state| state.apply_scenario_apply_error(&text));
+        }
+        IpcCommand::DiagnoseService {
+            service,
+            onboarding,
+        } => {
+            ctx.update(|state| state.apply_service_diagnose_error(service, *onboarding, &text));
+        }
+        IpcCommand::NetworkProfiles => {
+            ctx.update(|state| state.apply_network_profiles_error());
+        }
+        IpcCommand::MobileExportProfile => {
+            ctx.update(|state| state.apply_mobile_export_error(&text));
+        }
+        IpcCommand::ProbeService { id } => {
+            ctx.update(|state| {
+                clear_command_pending(state, command);
+                state.apply_service_probe_error(id, &text);
+                state.push_notice(ToastLevel::Error, text);
+            });
+        }
+        IpcCommand::CustomSiteProbe { id } => {
+            ctx.update(|state| {
+                clear_command_pending(state, command);
+                let target = SiteCheckTarget::CustomSite(id.clone());
+                if state.home.site_check.pending.as_ref() == Some(&target) {
+                    state.home.site_check.fail_pending(&text);
+                }
+                state.push_notice(ToastLevel::Error, text);
+            });
+        }
+        IpcCommand::SetMode(_) => {
+            ctx.update(|state| {
+                clear_command_pending(state, command);
+                state.onboarding_on_mode_error(&text);
                 state.push_notice(ToastLevel::Error, text);
             });
         }
@@ -1465,7 +1655,10 @@ fn run_session(
                         }
                     };
                     let method = command.method();
-                    let timeout = if matches!(command, IpcCommand::DiagnoseSite { .. }) {
+                    let timeout = if matches!(
+                        command,
+                        IpcCommand::DiagnoseSite { .. } | IpcCommand::DiagnoseService { .. }
+                    ) {
                         config.request_timeout.max(DIAGNOSE_SITE_TIMEOUT)
                     } else {
                         config.request_timeout
@@ -1819,21 +2012,14 @@ fn apply_command_result(
         },
         IpcCommand::ProbeService { id } => {
             match serde_json::from_value::<ProbeServiceResult>(result) {
-                Ok(response) => {
-                    let record = ProbeRecord {
-                        service_id: id,
-                        probe: MANUAL_PROBE_NAME.to_owned(),
-                        result: response.result,
-                        at: None,
-                    };
-                    ctx.update(|state| {
-                        state.service_probing = None;
-                        state.apply_probe_record(record);
-                    });
-                }
+                Ok(response) => ctx.update(|state| {
+                    state.apply_service_probe_result(&id, response.result);
+                }),
                 Err(err) => ctx.update(|state| {
-                    state.service_probing = None;
-                    state.push_command_error("проверка сервиса", &err.to_string());
+                    state.push_command_error(
+                        "проверка сервиса",
+                        &format!("некорректный ответ службы: {err}"),
+                    );
                 }),
             }
         }
@@ -2190,6 +2376,98 @@ fn apply_command_result(
                 Err(err) => ctx.update(|state| {
                     state.custom_site_probing = None;
                     state.push_command_error("проверка сайта", &err.to_string());
+                }),
+            }
+        }
+        IpcCommand::ScenariosList => match serde_json::from_value::<ScenariosListResult>(result) {
+            Ok(response) => ctx.update(|state| state.apply_scenarios_list(response)),
+            Err(err) => ctx.update(|state| {
+                state.apply_scenarios_error(format!("некорректный ответ службы: {err}"));
+            }),
+        },
+        IpcCommand::ScenariosPreview { .. } => {
+            match serde_json::from_value::<ScenarioPreviewResult>(result) {
+                Ok(response) => ctx.update(|state| state.apply_scenario_preview(response.preview)),
+                Err(err) => ctx.update(|state| {
+                    state
+                        .apply_scenario_preview_error(&format!("некорректный ответ службы: {err}"));
+                }),
+            }
+        }
+        IpcCommand::ScenariosApply { .. } => {
+            match serde_json::from_value::<ScenarioApplyResult>(result) {
+                Ok(response) => ctx.update(|state| state.apply_scenario_apply(response)),
+                Err(err) => ctx.update(|state| {
+                    state.apply_scenario_apply_error(&format!("некорректный ответ службы: {err}"));
+                }),
+            }
+        }
+        IpcCommand::DiagnoseService {
+            service,
+            onboarding,
+        } => match serde_json::from_value::<DiagnosisReport>(result) {
+            Ok(report) => ctx.update(|state| {
+                let verdict_text = report.verdict_text_ru.clone();
+                state.apply_service_diagnose(&service, report);
+                if !onboarding {
+                    state.push_notice(
+                        ToastLevel::Info,
+                        format!(
+                            "{}: {}",
+                            crate::view_model::service_title(&service),
+                            verdict_text
+                        ),
+                    );
+                }
+            }),
+            Err(err) => ctx.update(|state| {
+                state.apply_service_diagnose_error(
+                    &service,
+                    onboarding,
+                    &format!("некорректный ответ службы: {err}"),
+                );
+            }),
+        },
+        IpcCommand::NetworkProfiles => {
+            match serde_json::from_value::<NetworkProfilesResult>(result) {
+                Ok(response) => ctx.update(|state| state.apply_network_profiles(response)),
+                Err(_) => ctx.update(|state| state.apply_network_profiles_error()),
+            }
+        }
+        IpcCommand::MobileExportProfile => {
+            match serde_json::from_value::<MobileExportResult>(result) {
+                Ok(response) => {
+                    // config_json содержит секреты подписки: сразу пишем в файл и не
+                    // сохраняем в модели/логах; в модель попадают только путь и метаданные.
+                    let target_path = match &ctx.config.mobile_export_dir {
+                        Some(directory) => {
+                            Ok(crate::mobile_export::mobile_export_path_in(directory))
+                        }
+                        None => crate::mobile_export::default_mobile_export_path(),
+                    };
+                    let outcome = match target_path {
+                        Ok(path) => {
+                            crate::mobile_export::write_mobile_profile(&path, &response.config_json)
+                                .map(|()| path)
+                        }
+                        Err(message) => Err(message),
+                    };
+                    match outcome {
+                        Ok(path) => ctx.update(|state| {
+                            state.apply_mobile_export_success(MobileExportInfo {
+                                path: path.display().to_string(),
+                                filename: response.filename,
+                                servers_count: response.servers_count,
+                                proxy_domains_count: response.proxy_domains_count,
+                            });
+                        }),
+                        Err(message) => {
+                            ctx.update(|state| state.apply_mobile_export_error(&message));
+                        }
+                    }
+                }
+                Err(err) => ctx.update(|state| {
+                    state.apply_mobile_export_error(&format!("некорректный ответ службы: {err}"));
                 }),
             }
         }

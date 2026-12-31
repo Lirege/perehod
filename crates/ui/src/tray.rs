@@ -11,7 +11,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use image::{Rgba, RgbaImage};
-use perehod_common::Mode;
+use perehod_common::{MetricsSuite, Mode};
 use tray_icon::menu::{Menu, MenuEvent, MenuEventHandler, MenuId, MenuItem, PredefinedMenuItem};
 use tray_icon::{Icon, MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
 
@@ -20,6 +20,18 @@ use crate::view_model::StatusColor;
 
 /// Размер иконки трея в пикселях.
 pub const TRAY_ICON_SIZE: u32 = 32;
+/// Подписи пунктов меню трея (в порядке отображения; используются в тестах).
+pub const TRAY_MENU_LABELS: [&str; 9] = [
+    "Открыть",
+    "Пауза 30 мин",
+    "Пауза 60 мин",
+    "Снять паузу",
+    "Проверить YouTube",
+    "Проверить связь",
+    "Остановить защиту",
+    "Компактный вид",
+    "Выход",
+];
 
 /// Флаги запросов от трея к приложению (потокобезопасно).
 #[derive(Debug, Clone, Default)]
@@ -28,6 +40,8 @@ pub struct TraySignals {
     pub open_requested: Arc<AtomicBool>,
     /// Пользователь выбрал «Выход».
     pub exit_requested: Arc<AtomicBool>,
+    /// Пользователь выбрал «Компактный вид» (переключить компактный режим).
+    pub compact_requested: Arc<AtomicBool>,
 }
 
 impl TraySignals {
@@ -44,6 +58,11 @@ impl TraySignals {
     /// Атомарно забирает запрос «Выход» (возвращает `true`, если он был).
     pub fn take_exit(&self) -> bool {
         self.exit_requested.swap(false, Ordering::SeqCst)
+    }
+
+    /// Атомарно забирает запрос «Компактный вид».
+    pub fn take_compact(&self) -> bool {
+        self.compact_requested.swap(false, Ordering::SeqCst)
     }
 }
 
@@ -112,7 +131,11 @@ struct TrayMenuIds {
     open: MenuId,
     pause30: MenuId,
     pause60: MenuId,
+    resume: MenuId,
+    probe_youtube: MenuId,
+    check_connection: MenuId,
     off: MenuId,
+    compact: MenuId,
     exit: MenuId,
 }
 
@@ -133,25 +156,42 @@ impl TrayHandle {
         repaint: Arc<dyn Fn() + Send + Sync>,
     ) -> Result<Self, TrayError> {
         let menu = Menu::new();
-        let open = MenuItem::new("Открыть", true, None);
+        let labels = TRAY_MENU_LABELS;
+        let open = MenuItem::new(labels[0], true, None);
         let separator_one = PredefinedMenuItem::separator();
-        let pause30 = MenuItem::new("Пауза 30 мин", true, None);
-        let pause60 = MenuItem::new("Пауза 60 мин", true, None);
-        let off = MenuItem::new("Выкл", true, None);
+        let pause30 = MenuItem::new(labels[1], true, None);
+        let pause60 = MenuItem::new(labels[2], true, None);
+        let resume = MenuItem::new(labels[3], true, None);
         let separator_two = PredefinedMenuItem::separator();
-        let exit = MenuItem::new("Выход", true, None);
+        let probe_youtube = MenuItem::new(labels[4], true, None);
+        let check_connection = MenuItem::new(labels[5], true, None);
+        let separator_three = PredefinedMenuItem::separator();
+        let off = MenuItem::new(labels[6], true, None);
+        let compact = MenuItem::new(labels[7], true, None);
+        let separator_four = PredefinedMenuItem::separator();
+        let exit = MenuItem::new(labels[8], true, None);
 
         menu.append(&open)
             .map_err(|err| TrayError::new(format!("меню трея: {err}")))?;
         menu.append(&separator_one)
             .map_err(|err| TrayError::new(format!("меню трея: {err}")))?;
-        menu.append(&pause30)
-            .map_err(|err| TrayError::new(format!("меню трея: {err}")))?;
-        menu.append(&pause60)
-            .map_err(|err| TrayError::new(format!("меню трея: {err}")))?;
-        menu.append(&off)
-            .map_err(|err| TrayError::new(format!("меню трея: {err}")))?;
+        for item in [&pause30, &pause60, &resume] {
+            menu.append(item)
+                .map_err(|err| TrayError::new(format!("меню трея: {err}")))?;
+        }
         menu.append(&separator_two)
+            .map_err(|err| TrayError::new(format!("меню трея: {err}")))?;
+        for item in [&probe_youtube, &check_connection] {
+            menu.append(item)
+                .map_err(|err| TrayError::new(format!("меню трея: {err}")))?;
+        }
+        menu.append(&separator_three)
+            .map_err(|err| TrayError::new(format!("меню трея: {err}")))?;
+        for item in [&off, &compact] {
+            menu.append(item)
+                .map_err(|err| TrayError::new(format!("меню трея: {err}")))?;
+        }
+        menu.append(&separator_four)
             .map_err(|err| TrayError::new(format!("меню трея: {err}")))?;
         menu.append(&exit)
             .map_err(|err| TrayError::new(format!("меню трея: {err}")))?;
@@ -160,7 +200,11 @@ impl TrayHandle {
             open: open.id().clone(),
             pause30: pause30.id().clone(),
             pause60: pause60.id().clone(),
+            resume: resume.id().clone(),
+            probe_youtube: probe_youtube.id().clone(),
+            check_connection: check_connection.id().clone(),
             off: off.id().clone(),
+            compact: compact.id().clone(),
             exit: exit.id().clone(),
         });
 
@@ -176,8 +220,23 @@ impl TrayHandle {
                 let _ = menu_commands.send(IpcCommand::Pause { minutes: 30 });
             } else if *id == ids.pause60 {
                 let _ = menu_commands.send(IpcCommand::Pause { minutes: 60 });
+            } else if *id == ids.resume {
+                let _ = menu_commands.send(IpcCommand::Pause { minutes: 0 });
+            } else if *id == ids.probe_youtube {
+                let _ = menu_commands.send(IpcCommand::ProbeService {
+                    id: "youtube".to_owned(),
+                });
+            } else if *id == ids.check_connection {
+                let _ = menu_commands.send(IpcCommand::MetricsRun {
+                    suite: MetricsSuite::Quick,
+                    targets: None,
+                    samples: None,
+                });
             } else if *id == ids.off {
                 let _ = menu_commands.send(IpcCommand::SetMode(Mode::Off));
+            } else if *id == ids.compact {
+                menu_signals.compact_requested.store(true, Ordering::SeqCst);
+                (menu_repaint)();
             } else if *id == ids.exit {
                 menu_signals.exit_requested.store(true, Ordering::SeqCst);
                 (menu_repaint)();
@@ -209,7 +268,17 @@ impl TrayHandle {
 
         Ok(Self {
             icon,
-            _items: vec![open, pause30, pause60, off, exit],
+            _items: vec![
+                open,
+                pause30,
+                pause60,
+                resume,
+                probe_youtube,
+                check_connection,
+                off,
+                compact,
+                exit,
+            ],
         })
     }
 
@@ -288,11 +357,32 @@ mod tests {
         let signals = TraySignals::new();
         assert!(!signals.take_open());
         assert!(!signals.take_exit());
+        assert!(!signals.take_compact());
         signals.open_requested.store(true, Ordering::SeqCst);
         signals.exit_requested.store(true, Ordering::SeqCst);
+        signals.compact_requested.store(true, Ordering::SeqCst);
         assert!(signals.take_open());
         assert!(!signals.take_open());
         assert!(signals.take_exit());
         assert!(!signals.take_exit());
+        assert!(signals.take_compact());
+        assert!(!signals.take_compact());
+    }
+
+    #[test]
+    fn tray_menu_has_required_quick_actions() {
+        for label in [
+            "Открыть",
+            "Пауза 30 мин",
+            "Пауза 60 мин",
+            "Снять паузу",
+            "Проверить YouTube",
+            "Проверить связь",
+            "Остановить защиту",
+            "Компактный вид",
+            "Выход",
+        ] {
+            assert!(TRAY_MENU_LABELS.contains(&label), "нет пункта {label}");
+        }
     }
 }
