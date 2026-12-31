@@ -17,16 +17,20 @@ use std::time::{Duration, Instant};
 use crate::model::CustomSiteImportReport;
 use perehod_common::ipc::{events, methods};
 use perehod_common::{
-    ClientKind, CustomSiteAddParams, CustomSiteExportResult, CustomSiteImportParams,
+    ClientKind, CompareResult, CustomSiteAddParams, CustomSiteExportResult, CustomSiteImportParams,
     CustomSiteImportResult, CustomSiteKind, CustomSiteParams, CustomSitePresetsResult,
     CustomSiteResult, CustomSiteSetEnabledParams, CustomSiteUpdateParams, CustomSitesListResult,
     CustomSitesParams, DiagnoseParams, DiagnosisReport, DiagnosticsResult, EmptyParams, Envelope,
     EnvelopeKind, ErrorBody, ErrorCode, ExportReportResult, GetStateResult, HelloParams,
-    HelloResult, Mode, OkResult, PauseParams, PickCancelParams, PickCancelResult,
-    PickStrategyParams, PickStrategyResult, ProbeRecord, ProbeResult, ProbeResultEvent,
-    ProbeServiceParams, ProbeServiceResult, QuicPolicy, ServiceRoute, ServiceStatusEvent,
-    SetModeParams, SetQuicPolicyParams, SetQuicPolicyResult, SetServiceParams, SetServiceResult,
-    StateEvent, StateResult, SubscribeParams, SubscribeTopic, SubscriptionInput,
+    HelloResult, MeasurementKind, MetricsCompareParams, MetricsErrorEvent, MetricsGetStateResult,
+    MetricsHistoryParams, MetricsHistoryResult, MetricsProgressEvent, MetricsResultEvent,
+    MetricsRunParams, MetricsRunResult, MetricsSuite, Mode, OkResult, OptimizeApplyParams,
+    OptimizeApplyResult, OptimizePlanParams, OptimizePlanResult, OptimizeRecordParams,
+    OptimizeRecordResult, OptimizeStateEvent, OptimizeStatusResult, PauseParams, PickCancelParams,
+    PickCancelResult, PickStrategyParams, PickStrategyResult, ProbeRecord, ProbeResult,
+    ProbeResultEvent, ProbeServiceParams, ProbeServiceResult, QuicPolicy, ServiceRoute,
+    ServiceStatusEvent, SetModeParams, SetQuicPolicyParams, SetQuicPolicyResult, SetServiceParams,
+    SetServiceResult, StateEvent, StateResult, SubscribeParams, SubscribeTopic, SubscriptionInput,
     TelegramGetLinkResult, TelegramStateResult, ToastEvent, ToastLevel, PIPE_NAME,
 };
 use perehod_win::{PipeClient, PipeError};
@@ -143,6 +147,55 @@ pub enum IpcCommand {
         /// URL первого домена записи (`https://<домен>/`).
         url: String,
     },
+    /// `metrics.get_state {}` — последний замер и оценка качества.
+    MetricsGetState,
+    /// `metrics.history { kind?, limit? }` — история замеров.
+    MetricsHistory {
+        /// Фильтр по виду замера.
+        kind: Option<MeasurementKind>,
+        /// Сколько последних запусков вернуть.
+        limit: Option<u32>,
+    },
+    /// `metrics.compare { a, b }` — сравнение двух замеров.
+    MetricsCompare {
+        /// Первый замер (id или `latest`).
+        a: String,
+        /// Второй замер (id или `latest`).
+        b: String,
+    },
+    /// `metrics.run { suite, targets?, samples? }` — запуск замера в фоне.
+    MetricsRun {
+        /// Набор замера.
+        suite: MetricsSuite,
+        /// Пользовательские цели (только `ping`/`route`).
+        targets: Option<Vec<String>>,
+        /// Число замеров пинга (только `ping`).
+        samples: Option<u32>,
+    },
+    /// `optimize.plan { run_id? }` — предложения оптимизации.
+    OptimizePlan {
+        /// Идентификатор замера (по умолчанию последний).
+        run_id: Option<String>,
+    },
+    /// `optimize.apply { proposal_id, confirm: true }` — применить предложение.
+    OptimizeApply {
+        /// Идентификатор предложения из текущего плана.
+        proposal_id: String,
+        /// Явное подтверждение пользователя.
+        confirm: bool,
+    },
+    /// `optimize.keep { record_id }` — оставить применённое изменение.
+    OptimizeKeep {
+        /// Идентификатор записи оптимизации.
+        record_id: String,
+    },
+    /// `optimize.rollback { record_id }` — вернуть настройки как было.
+    OptimizeRollback {
+        /// Идентификатор записи оптимизации.
+        record_id: String,
+    },
+    /// `optimize.status {}` — последняя/ожидающая запись оптимизации.
+    OptimizeStatus,
 }
 
 impl IpcCommand {
@@ -176,6 +229,15 @@ impl IpcCommand {
             Self::CustomSiteImport { .. } => methods::CUSTOM_SITES_IMPORT,
             Self::CustomSitePresets => methods::CUSTOM_SITES_PRESETS,
             Self::DiagnoseSite { .. } => methods::DIAGNOSE,
+            Self::MetricsGetState => methods::METRICS_GET_STATE,
+            Self::MetricsHistory { .. } => methods::METRICS_HISTORY,
+            Self::MetricsCompare { .. } => methods::METRICS_COMPARE,
+            Self::MetricsRun { .. } => methods::METRICS_RUN,
+            Self::OptimizePlan { .. } => methods::OPTIMIZE_PLAN,
+            Self::OptimizeApply { .. } => methods::OPTIMIZE_APPLY,
+            Self::OptimizeKeep { .. } => methods::OPTIMIZE_KEEP,
+            Self::OptimizeRollback { .. } => methods::OPTIMIZE_ROLLBACK,
+            Self::OptimizeStatus => methods::OPTIMIZE_STATUS,
         }
     }
 
@@ -209,6 +271,15 @@ impl IpcCommand {
             Self::CustomSiteImport { .. } => "импорт своих сайтов",
             Self::CustomSitePresets => "загрузка пресетов",
             Self::DiagnoseSite { .. } => "уточнение причины блокировки",
+            Self::MetricsGetState => "загрузка последних замеров",
+            Self::MetricsHistory { .. } => "загрузка истории замеров",
+            Self::MetricsCompare { .. } => "сравнение замеров",
+            Self::MetricsRun { .. } => "запуск замера",
+            Self::OptimizePlan { .. } => "подбор рекомендаций",
+            Self::OptimizeApply { .. } => "применение оптимизации",
+            Self::OptimizeKeep { .. } => "подтверждение изменения",
+            Self::OptimizeRollback { .. } => "отмена изменения",
+            Self::OptimizeStatus => "запрос статуса оптимизации",
         }
     }
 
@@ -297,6 +368,40 @@ impl IpcCommand {
                 service: None,
                 url: Some(url.clone()),
             }),
+            Self::MetricsGetState => serde_json::to_value(EmptyParams {}),
+            Self::MetricsHistory { kind, limit } => serde_json::to_value(MetricsHistoryParams {
+                kind: *kind,
+                limit: *limit,
+            }),
+            Self::MetricsCompare { a, b } => serde_json::to_value(MetricsCompareParams {
+                a: a.clone(),
+                b: b.clone(),
+            }),
+            Self::MetricsRun {
+                suite,
+                targets,
+                samples,
+            } => serde_json::to_value(MetricsRunParams {
+                suite: *suite,
+                targets: targets.clone(),
+                samples: *samples,
+            }),
+            Self::OptimizePlan { run_id } => serde_json::to_value(OptimizePlanParams {
+                run_id: run_id.clone(),
+            }),
+            Self::OptimizeApply {
+                proposal_id,
+                confirm,
+            } => serde_json::to_value(OptimizeApplyParams {
+                proposal_id: proposal_id.clone(),
+                confirm: *confirm,
+            }),
+            Self::OptimizeKeep { record_id } | Self::OptimizeRollback { record_id } => {
+                serde_json::to_value(OptimizeRecordParams {
+                    record_id: record_id.clone(),
+                })
+            }
+            Self::OptimizeStatus => serde_json::to_value(EmptyParams {}),
         }
     }
 }
@@ -394,6 +499,8 @@ impl Default for IpcClientConfig {
                 SubscribeTopic::ProbeResult,
                 SubscribeTopic::Log,
                 SubscribeTopic::Toast,
+                SubscribeTopic::Metrics,
+                SubscribeTopic::Optimize,
             ],
             client_version: env!("CARGO_PKG_VERSION").to_owned(),
             on_telegram_link: None,
@@ -626,6 +733,30 @@ pub(crate) fn mark_command_sent(model: &mut UiModel, command: &IpcCommand) {
         IpcCommand::DiagnoseSite { site_id, .. } => {
             model.custom_site_diagnosing = Some(site_id.clone());
         }
+        IpcCommand::MetricsGetState => model.optimize.mark_metrics_get_state_sent(),
+        IpcCommand::MetricsHistory { .. } => model.optimize.mark_metrics_history_sent(),
+        IpcCommand::MetricsCompare { .. } => model.optimize.mark_metrics_compare_sent(),
+        IpcCommand::MetricsRun {
+            suite,
+            targets,
+            samples,
+        } => {
+            // Тик монитора не занимает hero-прогресс и не сбрасывает его ошибки.
+            if model.optimize.monitor.active && model.optimize.monitor.tick_in_flight {
+                // Отметка уже поставлена в monitor_tick; ничего не меняем.
+            } else {
+                model
+                    .optimize
+                    .mark_run_sent(*suite, targets.clone(), *samples);
+            }
+        }
+        IpcCommand::OptimizePlan { .. } => model.optimize.mark_plan_sent(),
+        IpcCommand::OptimizeApply { proposal_id, .. } => {
+            model.optimize.mark_apply_sent(proposal_id)
+        }
+        IpcCommand::OptimizeKeep { .. } => model.optimize.mark_keep_sent(),
+        IpcCommand::OptimizeRollback { .. } => model.optimize.mark_rollback_sent(),
+        IpcCommand::OptimizeStatus => model.optimize.mark_status_sent(),
         _ => {}
     }
 }
@@ -655,6 +786,15 @@ pub(crate) fn clear_command_pending(model: &mut UiModel, command: &IpcCommand) {
         IpcCommand::DiagnoseSite { site_id, .. } => {
             model.clear_custom_site_diagnosing(site_id);
         }
+        IpcCommand::MetricsGetState => model.optimize.metrics_loading = false,
+        IpcCommand::MetricsHistory { .. } => model.optimize.history_loading = false,
+        IpcCommand::MetricsCompare { .. } => model.optimize.compare_loading = false,
+        IpcCommand::MetricsRun { .. } => model.optimize.run_pending = false,
+        IpcCommand::OptimizePlan { .. } => model.optimize.plan_loading = false,
+        IpcCommand::OptimizeApply { .. } => model.optimize.apply_pending = None,
+        IpcCommand::OptimizeKeep { .. } => model.optimize.keep_pending = false,
+        IpcCommand::OptimizeRollback { .. } => model.optimize.rollback_pending = false,
+        IpcCommand::OptimizeStatus => model.optimize.optimize_loading = false,
         _ => {}
     }
 }
@@ -982,6 +1122,68 @@ fn handle_command_failure(
                 }
             });
         }
+        IpcCommand::MetricsGetState => {
+            ctx.update(|state| {
+                state.optimize.metrics_loading = false;
+                state.optimize.metrics_loaded = true;
+                state.optimize.metrics_error = Some(message.to_owned());
+            });
+        }
+        IpcCommand::MetricsHistory { .. } => {
+            ctx.update(|state| {
+                state.optimize.history_loading = false;
+                state.optimize.history_loaded = true;
+                state.optimize.history_error = Some(message.to_owned());
+            });
+        }
+        IpcCommand::MetricsCompare { .. } => {
+            ctx.update(|state| {
+                state.optimize.compare_loading = false;
+                state.optimize.compare_error = Some(message.to_owned());
+            });
+        }
+        IpcCommand::MetricsRun { .. } => {
+            ctx.update(|state| {
+                let monitor_tick =
+                    state.optimize.monitor.active && state.optimize.monitor.tick_in_flight;
+                state.optimize.apply_metrics_run_failure(message);
+                if !monitor_tick {
+                    state.push_command_error(command.label_ru(), message);
+                }
+            });
+        }
+        IpcCommand::OptimizePlan { .. } => {
+            ctx.update(|state| {
+                state.optimize.plan_loading = false;
+                state.optimize.plan_loaded = true;
+                state.optimize.auto_plan = false;
+                state.optimize.plan_error = Some(message.to_owned());
+                state.push_command_error(command.label_ru(), message);
+            });
+        }
+        IpcCommand::OptimizeApply { .. } => {
+            ctx.update(|state| {
+                state.optimize.apply_pending = None;
+                state.optimize.optimize_error = Some(message.to_owned());
+                state.push_command_error(command.label_ru(), message);
+            });
+        }
+        IpcCommand::OptimizeKeep { .. } | IpcCommand::OptimizeRollback { .. } => {
+            ctx.update(|state| {
+                state.optimize.keep_pending = false;
+                state.optimize.rollback_pending = false;
+                state.optimize.optimize_error = Some(message.to_owned());
+                state.push_command_error(command.label_ru(), message);
+            });
+        }
+        IpcCommand::OptimizeStatus => {
+            ctx.update(|state| {
+                state.optimize.optimize_loading = false;
+                if code != Some(ErrorCode::UnknownMethod) {
+                    state.push_command_error(command.label_ru(), message);
+                }
+            });
+        }
         _ => {
             ctx.update(|state| {
                 if is_cancel_pick {
@@ -1042,6 +1244,66 @@ fn handle_command_timeout(command: &IpcCommand, ctx: &SessionContext<'_>) {
                 clear_command_pending(state, command);
                 state.custom_sites_loaded = true;
                 state.custom_sites_error = Some(text);
+            });
+        }
+        IpcCommand::MetricsGetState => {
+            ctx.update(|state| {
+                state.optimize.metrics_loading = false;
+                state.optimize.metrics_loaded = true;
+                state.optimize.metrics_error = Some(text);
+            });
+        }
+        IpcCommand::MetricsHistory { .. } => {
+            ctx.update(|state| {
+                state.optimize.history_loading = false;
+                state.optimize.history_loaded = true;
+                state.optimize.history_error = Some(text);
+            });
+        }
+        IpcCommand::MetricsCompare { .. } => {
+            ctx.update(|state| {
+                state.optimize.compare_loading = false;
+                state.optimize.compare_error = Some(text);
+            });
+        }
+        IpcCommand::MetricsRun { .. } => {
+            ctx.update(|state| {
+                let monitor_tick =
+                    state.optimize.monitor.active && state.optimize.monitor.tick_in_flight;
+                state.optimize.apply_metrics_run_failure(&text);
+                if !monitor_tick {
+                    state.push_notice(ToastLevel::Error, text);
+                }
+            });
+        }
+        IpcCommand::OptimizePlan { .. } => {
+            ctx.update(|state| {
+                state.optimize.plan_loading = false;
+                state.optimize.plan_loaded = true;
+                state.optimize.auto_plan = false;
+                state.optimize.plan_error = Some(text.clone());
+                state.push_notice(ToastLevel::Error, text);
+            });
+        }
+        IpcCommand::OptimizeApply { .. } => {
+            ctx.update(|state| {
+                state.optimize.apply_pending = None;
+                state.optimize.optimize_error = Some(text.clone());
+                state.push_notice(ToastLevel::Error, text);
+            });
+        }
+        IpcCommand::OptimizeKeep { .. } | IpcCommand::OptimizeRollback { .. } => {
+            ctx.update(|state| {
+                state.optimize.keep_pending = false;
+                state.optimize.rollback_pending = false;
+                state.optimize.optimize_error = Some(text.clone());
+                state.push_notice(ToastLevel::Error, text);
+            });
+        }
+        IpcCommand::OptimizeStatus => {
+            ctx.update(|state| {
+                state.optimize.optimize_loading = false;
+                state.push_notice(ToastLevel::Error, text);
             });
         }
         _ => {
@@ -1323,6 +1585,31 @@ fn handle_event(envelope: &Envelope, ctx: &mut SessionContext<'_>) {
         events::TOAST => {
             if let Ok(event) = serde_json::from_value::<ToastEvent>(envelope.params.clone()) {
                 ctx.update(|state| state.push_toast(event));
+            }
+        }
+        events::METRICS_PROGRESS => {
+            if let Ok(event) =
+                serde_json::from_value::<MetricsProgressEvent>(envelope.params.clone())
+            {
+                ctx.update(|state| state.apply_metrics_progress(event));
+            }
+        }
+        events::METRICS_RESULT => {
+            if let Ok(event) = serde_json::from_value::<MetricsResultEvent>(envelope.params.clone())
+            {
+                ctx.update(|state| state.apply_metrics_result(event.run));
+            }
+        }
+        events::METRICS_ERROR => {
+            if let Ok(event) = serde_json::from_value::<MetricsErrorEvent>(envelope.params.clone())
+            {
+                ctx.update(|state| state.apply_metrics_error(&event));
+            }
+        }
+        events::OPTIMIZE_STATE => {
+            if let Ok(event) = serde_json::from_value::<OptimizeStateEvent>(envelope.params.clone())
+            {
+                ctx.update(|state| state.apply_optimize_state_event(event.record));
             }
         }
         _ => {}
@@ -1755,6 +2042,93 @@ fn apply_command_result(
                 Err(err) => ctx.update(|state| {
                     state.custom_site_diagnosing = None;
                     state.push_command_error("уточнение причины блокировки", &err.to_string());
+                }),
+            }
+        }
+        IpcCommand::MetricsGetState => {
+            match serde_json::from_value::<MetricsGetStateResult>(result) {
+                Ok(response) => ctx.update(|state| state.apply_metrics_get_state(response)),
+                Err(err) => ctx.update(|state| {
+                    state.optimize.metrics_loading = false;
+                    state.optimize.metrics_loaded = true;
+                    state.optimize.metrics_error =
+                        Some(format!("некорректный ответ службы: {err}"));
+                }),
+            }
+        }
+        IpcCommand::MetricsHistory { .. } => {
+            match serde_json::from_value::<MetricsHistoryResult>(result) {
+                Ok(response) => ctx.update(|state| state.apply_metrics_history(response)),
+                Err(err) => ctx.update(|state| {
+                    state.optimize.history_loading = false;
+                    state.optimize.history_loaded = true;
+                    state.optimize.history_error =
+                        Some(format!("некорректный ответ службы: {err}"));
+                }),
+            }
+        }
+        IpcCommand::MetricsCompare { a, b } => {
+            match serde_json::from_value::<CompareResult>(result) {
+                Ok(response) => {
+                    ctx.update(|state| state.apply_metrics_compare(response, (a, b)));
+                }
+                Err(err) => ctx.update(|state| {
+                    state.optimize.compare_loading = false;
+                    state.optimize.compare_error =
+                        Some(format!("некорректный ответ службы: {err}"));
+                }),
+            }
+        }
+        IpcCommand::MetricsRun { suite, .. } => {
+            match serde_json::from_value::<MetricsRunResult>(result) {
+                Ok(response) => {
+                    ctx.update(|state| state.apply_metrics_run_accepted(response.job_id, suite))
+                }
+                Err(err) => ctx.update(|state| {
+                    state
+                        .optimize
+                        .apply_metrics_run_failure(&format!("некорректный ответ службы: {err}"));
+                }),
+            }
+        }
+        IpcCommand::OptimizePlan { .. } => {
+            match serde_json::from_value::<OptimizePlanResult>(result) {
+                Ok(response) => ctx.update(|state| state.apply_optimize_plan(response)),
+                Err(err) => ctx.update(|state| {
+                    state.optimize.plan_loading = false;
+                    state.optimize.plan_loaded = true;
+                    state.optimize.auto_plan = false;
+                    state.optimize.plan_error = Some(format!("некорректный ответ службы: {err}"));
+                }),
+            }
+        }
+        IpcCommand::OptimizeApply { .. } => {
+            match serde_json::from_value::<OptimizeApplyResult>(result) {
+                Ok(response) => ctx.update(|state| state.apply_optimize_apply(response)),
+                Err(err) => ctx.update(|state| {
+                    state.optimize.apply_pending = None;
+                    state.optimize.optimize_error =
+                        Some(format!("некорректный ответ службы: {err}"));
+                }),
+            }
+        }
+        IpcCommand::OptimizeKeep { .. } | IpcCommand::OptimizeRollback { .. } => {
+            match serde_json::from_value::<OptimizeRecordResult>(result) {
+                Ok(response) => ctx.update(|state| state.apply_optimize_record(response.record)),
+                Err(err) => ctx.update(|state| {
+                    state.optimize.keep_pending = false;
+                    state.optimize.rollback_pending = false;
+                    state.optimize.optimize_error =
+                        Some(format!("некорректный ответ службы: {err}"));
+                }),
+            }
+        }
+        IpcCommand::OptimizeStatus => {
+            match serde_json::from_value::<OptimizeStatusResult>(result) {
+                Ok(response) => ctx.update(|state| state.apply_optimize_status(response)),
+                Err(err) => ctx.update(|state| {
+                    state.optimize.optimize_loading = false;
+                    state.push_command_error("запрос статуса оптимизации", &err.to_string());
                 }),
             }
         }

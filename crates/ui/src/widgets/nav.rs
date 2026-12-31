@@ -13,6 +13,7 @@ use crate::view_model::{self, Tab};
 fn tab_header(tab: Tab) -> (&'static str, &'static str) {
     match tab {
         Tab::Status => ("Статус", "Что сейчас происходит и что можно сделать"),
+        Tab::Optimize => (view_model::OPTIMIZE_TITLE, view_model::OPTIMIZE_SUBTITLE),
         Tab::Services => (
             "Сервисы",
             "Какие сайты и приложения обходить и каким маршрутом",
@@ -96,6 +97,21 @@ fn paint_nav_icon(
         Tab::Status => {
             painter.circle_stroke(center, 6.5, stroke);
             painter.circle_filled(center, 2.6, color);
+        }
+        Tab::Optimize => {
+            // Восходящий график со стрелкой — «замеры и улучшение».
+            let points = [
+                egui::pos2(center.x - 6.5, center.y + 5.0),
+                egui::pos2(center.x - 2.0, center.y - 0.5),
+                egui::pos2(center.x + 1.5, center.y + 2.5),
+                egui::pos2(center.x + 6.5, center.y - 5.0),
+            ];
+            for pair in points.windows(2) {
+                painter.line_segment([pair[0], pair[1]], stroke);
+            }
+            let tip = points[3];
+            painter.line_segment([tip, egui::pos2(tip.x - 4.5, tip.y)], stroke);
+            painter.line_segment([tip, egui::pos2(tip.x, tip.y + 4.5)], stroke);
         }
         Tab::Services => {
             for dx in [-4.5_f32, 1.5_f32] {
@@ -373,9 +389,16 @@ pub(crate) fn header_ui(ui: &mut Ui, model: &UiModel, tab: Tab) {
             },
         );
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            let status = view_model::tray_status_color(&model.connection, model.snapshot.as_ref());
-            let label = view_model::header_status_label(&model.connection, model.snapshot.as_ref());
-            theme::status_pill(ui, &label, status);
+            if tab == Tab::Optimize && model.connection.is_connected() {
+                let (label, status) = model.optimize.header_pill();
+                theme::status_pill(ui, &label, status);
+            } else {
+                let status =
+                    view_model::tray_status_color(&model.connection, model.snapshot.as_ref());
+                let label =
+                    view_model::header_status_label(&model.connection, model.snapshot.as_ref());
+                theme::status_pill(ui, &label, status);
+            }
         });
     });
 }

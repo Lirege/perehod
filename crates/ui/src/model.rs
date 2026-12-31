@@ -8,12 +8,16 @@ use std::collections::{HashMap, VecDeque};
 use std::time::{Duration, Instant};
 
 use perehod_common::{
-    BlockerClass, CoreState, CustomSiteExportResult, CustomSiteImportSkip, CustomSiteKind,
-    CustomSitePreset, CustomSiteView, DiagnosticsResult, EngineStatus, ExportReportResult,
-    GetStateResult, HealthSummary, HelloResult, LogEvent, LogLevel, Mode, PickCancelResult,
-    PickProgress, PickProgressState, ProbeRecord, ProbeResult, ProbeResultEvent, QuicPolicy,
-    ServiceRoute, ServiceRuntime, ServiceStateView, ServiceStatusEvent, StateEvent,
-    TelegramBridgeState, TelegramStatusView, ToastEvent, ToastLevel, DEFAULT_TELEGRAM_PORT,
+    BlockerClass, CompareResult, CoreState, CustomSiteExportResult, CustomSiteImportSkip,
+    CustomSiteKind, CustomSitePreset, CustomSiteView, DiagnosticsResult, EngineStatus,
+    ExportReportResult, GetStateOptimization, GetStateResult, HealthSummary, HelloResult, LogEvent,
+    LogLevel, MeasurementRunSummary, MetricsErrorEvent, MetricsGetStateResult,
+    MetricsHistoryResult, MetricsJobState, MetricsJobView, MetricsProgressEvent, MetricsSuite,
+    Mode, OptimizeApplyResult, OptimizePlanResult, OptimizeProposal, OptimizeRecord, OptimizeState,
+    OptimizeStatusResult, PickCancelResult, PickProgress, PickProgressState, ProbeRecord,
+    ProbeResult, ProbeResultEvent, QualityScore, QuicPolicy, RiskLevel, ServiceRoute,
+    ServiceRuntime, ServiceStateView, ServiceStatusEvent, StateEvent, TelegramBridgeState,
+    TelegramStatusView, ToastEvent, ToastLevel, DEFAULT_TELEGRAM_PORT,
 };
 
 /// Максимальное число записей журнала, хранимых в модели.
@@ -112,6 +116,1099 @@ pub struct CustomSiteImportReport {
     pub skipped: u32,
     /// Причины пропуска (в порядке исходных записей).
     pub reasons: Vec<CustomSiteImportSkip>,
+}
+
+// ---------------------------------------------------------------------------
+// Вкладка «Оптимизация» (M6.1): состояние замеров, монитора, рекомендаций,
+// записей оптимизатора, истории и подтверждений. Только данные без секретов.
+// ---------------------------------------------------------------------------
+
+/// Сколько последних замеров запрашивается/хранится во вкладке «Оптимизация».
+pub const OPTIMIZE_HISTORY_LIMIT: u32 = 30;
+/// Длительность монитора пинга, секунд.
+pub const MONITOR_DURATION_SECS: u64 = 60;
+/// Минимальный интервал между тиками монитора, мс.
+pub const MONITOR_TICK_INTERVAL_MS: u64 = 1_300;
+/// Сколько точек живого графика монитора хранится в модели.
+pub const MONITOR_MAX_POINTS: usize = 40;
+/// Если тик монитора не ответил дольше этого времени, он мягко пропускается.
+pub const MONITOR_TICK_STALE_MS: u64 = 6_000;
+
+/// Запрос на запуск замера (`metrics.run`) — сохраняется для кнопки «Повторить».
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MetricsRunRequest {
+    /// Набор замера.
+    pub suite: MetricsSuite,
+    /// Пользовательские цели (для `ping`/`route`).
+    pub targets: Option<Vec<String>>,
+    /// Число замеров пинга (только для `ping`).
+    pub samples: Option<u32>,
+}
+
+/// Состояние живого монитора пинга (60 секунд, серия одиночных замеров).
+#[derive(Debug, Clone, Default)]
+pub struct OptimizeMonitor {
+    /// Идёт ли мониторинг.
+    pub active: bool,
+    /// Хост/адрес цели для `metrics.run targets`.
+    pub host: String,
+    /// Человеческое имя цели для подписи.
+    pub label: String,
+    /// Момент старта монитора.
+    pub started_at: Option<Instant>,
+    /// Момент последнего отправленного тика.
+    pub last_tick_at: Option<Instant>,
+    /// Ожидается ли результат текущего тика.
+    pub tick_in_flight: bool,
+    /// Последние точки RTT (мс), не больше [`MONITOR_MAX_POINTS`].
+    pub points: VecDeque<f32>,
+    /// Последний полученный RTT, мс.
+    pub last_rtt_ms: Option<f32>,
+    /// Мягкая заметка (пропуск тика/нет ответа).
+    pub note: Option<String>,
+    /// Причина остановки монитора.
+    pub stop_reason: Option<String>,
+    /// Идентификатор последней задачи монитора (чтобы не путать её с ручным замером).
+    pub job_id: Option<String>,
+}
+
+impl OptimizeMonitor {
+    /// Сколько секунд мониторинга осталось (0, если не активен или истекло).
+    pub fn remaining_secs(&self, now: Instant) -> u64 {
+        if !self.active {
+            return 0;
+        }
+        let Some(started) = self.started_at else {
+            return MONITOR_DURATION_SECS;
+        };
+        MONITOR_DURATION_SECS.saturating_sub(now.saturating_duration_since(started).as_secs())
+    }
+}
+
+/// Решение тика монитора (принимает `app.rs` в `logic`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MonitorTick {
+    /// Ничего не делаем.
+    Idle,
+    /// Пора отправить `metrics.run { suite: "ping", targets: [host], samples: 1 }`.
+    Send(String),
+    /// Монитор завершён по таймеру 60 с.
+    Finished,
+}
+
+/// Запрос «Оптимизировать автоматически».
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AutoOptimizeRequest {
+    /// Замеров нет — сначала запустить быструю проверку (потом план).
+    StartQuick,
+    /// Запрос плана поставлен в очередь (`plan_request_pending`).
+    PlanQueued,
+    /// Уже идёт измерение/монитор — подождать.
+    Busy,
+}
+
+/// Выбор Low-risk предложения в модальном окне автооптимизации.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AutoOptimizeChoice {
+    /// Идентификаторы low-risk предложений (в порядке плана).
+    pub proposal_ids: Vec<String>,
+    /// Выбранное предложение.
+    pub selected: Option<String>,
+}
+
+/// Слот выбора замера для сравнения (A — «до», B — «после»).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CompareSlot {
+    /// Первый замер (обычно «до»).
+    A,
+    /// Второй замер (обычно «после»).
+    B,
+}
+
+/// Состояние вкладки «Оптимизация» в модели UI.
+#[derive(Debug, Clone, Default)]
+pub struct OptimizeUi {
+    /// Последний замер (`metrics.get_state`/`metrics.result`).
+    pub latest: Option<MeasurementRunSummary>,
+    /// Оценка качества последнего замера.
+    pub quality: Option<QualityScore>,
+    /// Оценка из `get_state.optimization.last_quality` (запасной источник).
+    pub last_quality_hint: Option<QualityScore>,
+    /// Загружено ли состояние метрик (`metrics.get_state`).
+    pub metrics_loaded: bool,
+    /// Идёт запрос `metrics.get_state`.
+    pub metrics_loading: bool,
+    /// Ошибка загрузки состояния метрик (карточка с «Повторить»).
+    pub metrics_error: Option<String>,
+    /// История замеров (свежие первыми, ≤ [`OPTIMIZE_HISTORY_LIMIT`]).
+    pub history: Vec<MeasurementRunSummary>,
+    /// Загружена ли история.
+    pub history_loaded: bool,
+    /// Идёт запрос `metrics.history`.
+    pub history_loading: bool,
+    /// Ошибка загрузки истории.
+    pub history_error: Option<String>,
+    /// Выбранный замер A (до).
+    pub compare_a: Option<String>,
+    /// Выбранный замер B (после).
+    pub compare_b: Option<String>,
+    /// Результат `metrics.compare`.
+    pub compare: Option<CompareResult>,
+    /// Пара id, для которой получен `compare`.
+    pub compare_pair: Option<(String, String)>,
+    /// Идёт сравнение.
+    pub compare_loading: bool,
+    /// Ошибка сравнения.
+    pub compare_error: Option<String>,
+    /// Открыта ли секция сравнения (кнопка «Сравнить с прошлым»).
+    pub compare_open: bool,
+    /// Предложения `optimize.plan`.
+    pub proposals: Vec<OptimizeProposal>,
+    /// Локально отклонённые id предложений.
+    pub dismissed: Vec<String>,
+    /// План хотя бы раз успешно загружен.
+    pub plan_loaded: bool,
+    /// Идёт запрос `optimize.plan`.
+    pub plan_loading: bool,
+    /// Ошибка плана (карточка с «Повторить»).
+    pub plan_error: Option<String>,
+    /// Текущий план запрошен кнопкой «Оптимизировать автоматически».
+    pub auto_plan: bool,
+    /// После завершения быстрого замера нужно запросить план (автооптимизация).
+    pub auto_plan_after_run: bool,
+    /// Сообщение автооптимизации (например, «безопасных улучшений не найдено»).
+    pub auto_note: Option<String>,
+    /// Модальное окно выбора Low-risk предложения.
+    pub auto_modal: Option<AutoOptimizeChoice>,
+    /// Запрос плана в очереди (отправляет `app.rs`).
+    pub plan_request_pending: bool,
+    /// Последняя задача замеров из `get_state.metrics_job`/`metrics.run`.
+    pub metrics_job: Option<MetricsJobView>,
+    /// Отправлен `metrics.run`, ждём `{job_id}`.
+    pub run_pending: bool,
+    /// Набор запущенного пользователем замера.
+    pub run_suite: Option<MetricsSuite>,
+    /// Идентификатор запущенной пользователем задачи.
+    pub run_job_id: Option<String>,
+    /// Последний прогресс (`metrics.progress`).
+    pub progress: Option<MetricsProgressEvent>,
+    /// Ошибка последнего замера (`metrics.error`/IPC).
+    pub run_error: Option<String>,
+    /// Последний запрос замера (для «Повторить»).
+    pub last_request: Option<MetricsRunRequest>,
+    /// Открыто модальное подтверждение трафика для замера скорости.
+    pub speed_confirm: bool,
+    /// Ошибка валидации/добавления своей цели.
+    pub target_error: Option<String>,
+    /// Свои цели пинга (до 10).
+    pub custom_targets: Vec<String>,
+    /// Показана ли секция трассировки.
+    pub trace_open: bool,
+    /// Выбранная цель монитора (id серии).
+    pub monitor_target: Option<String>,
+    /// Состояние монитора.
+    pub monitor: OptimizeMonitor,
+    /// Последняя/текущая запись оптимизации.
+    pub record: Option<OptimizeRecord>,
+    /// Ожидающая запись (`Applying`/`PendingKeep`).
+    pub pending: Option<OptimizeRecord>,
+    /// Id записи, скрытой пользователем (терминальная плашка).
+    pub record_dismissed: Option<String>,
+    /// Идёт `optimize.apply` для предложения.
+    pub apply_pending: Option<String>,
+    /// Идёт `optimize.keep`.
+    pub keep_pending: bool,
+    /// Идёт `optimize.rollback`.
+    pub rollback_pending: bool,
+    /// Предложение, для которого открыта модалка подтверждения риска.
+    pub confirm_apply: Option<String>,
+    /// Чекбокс «Понимаю риск» в модалке подтверждения.
+    pub confirm_risk_ack: bool,
+    /// Ошибка действия оптимизатора (apply/keep/rollback/plan).
+    pub optimize_error: Option<String>,
+    /// Идёт запрос `optimize.status`.
+    pub optimize_loading: bool,
+    /// Открыто ли окно сравнения кандидатов последнего подбора.
+    pub candidates_open: bool,
+}
+
+impl OptimizeUi {
+    /// Актуальная оценка качества для hero-блока.
+    pub fn effective_quality(&self) -> Option<&QualityScore> {
+        self.quality.as_ref().or(self.last_quality_hint.as_ref())
+    }
+
+    /// Идёт ли пользовательский (не мониторный) замер.
+    pub fn run_active(&self) -> bool {
+        if self.run_pending {
+            return true;
+        }
+        if self.monitor.active {
+            return false;
+        }
+        self.metrics_job.as_ref().is_some_and(|job| {
+            job.state == MetricsJobState::Running
+                && self.monitor.job_id.as_deref() != Some(job.job_id.as_str())
+        })
+    }
+
+    /// Видимые предложения (без локально отклонённых).
+    pub fn visible_proposals(&self) -> Vec<&OptimizeProposal> {
+        self.proposals
+            .iter()
+            .filter(|proposal| !self.dismissed.contains(&proposal.id))
+            .collect()
+    }
+
+    /// Число видимых предложений.
+    pub fn visible_proposal_count(&self) -> usize {
+        self.proposals
+            .iter()
+            .filter(|proposal| !self.dismissed.contains(&proposal.id))
+            .count()
+    }
+
+    /// Находит предложение по id.
+    pub fn proposal_by_id(&self, id: &str) -> Option<&OptimizeProposal> {
+        self.proposals.iter().find(|proposal| proposal.id == id)
+    }
+
+    /// Запись для плашки состояния: pending важнее record.
+    pub fn display_record(&self) -> Option<&OptimizeRecord> {
+        self.pending
+            .as_ref()
+            .or(self.record.as_ref())
+            .filter(|record| self.record_dismissed.as_deref() != Some(record.id.as_str()))
+    }
+
+    /// Пилюля статуса в шапке вкладки.
+    pub fn header_pill(&self) -> (String, crate::view_model::StatusColor) {
+        let running = self.run_active() || self.monitor.active;
+        let failure = self
+            .record
+            .as_ref()
+            .is_some_and(|record| record.state == OptimizeState::RollbackFailed)
+            || self.optimize_error.is_some()
+            || self.plan_error.is_some()
+            || self.run_error.is_some();
+        let pending = self.pending.is_some() || self.apply_pending.is_some();
+        crate::view_model::optimize_header_pill(
+            self.visible_proposal_count(),
+            running,
+            pending,
+            failure,
+        )
+    }
+
+    // --- отметки команд в пути -------------------------------------------
+
+    /// Команда `metrics.get_state` отправлена.
+    pub fn mark_metrics_get_state_sent(&mut self) {
+        self.metrics_loading = true;
+        self.metrics_error = None;
+    }
+
+    /// Команда `metrics.history` отправлена.
+    pub fn mark_metrics_history_sent(&mut self) {
+        self.history_loading = true;
+        self.history_error = None;
+    }
+
+    /// Команда `metrics.compare` отправлена.
+    pub fn mark_metrics_compare_sent(&mut self) {
+        self.compare_loading = true;
+        self.compare_error = None;
+        self.compare = None;
+    }
+
+    /// Команда `metrics.run` отправлена (пользовательский замер).
+    pub fn mark_run_sent(
+        &mut self,
+        suite: MetricsSuite,
+        targets: Option<Vec<String>>,
+        samples: Option<u32>,
+    ) {
+        self.run_pending = true;
+        self.run_error = None;
+        self.run_suite = Some(suite);
+        self.last_request = Some(MetricsRunRequest {
+            suite,
+            targets,
+            samples,
+        });
+        if suite == MetricsSuite::Route {
+            self.trace_open = true;
+        }
+        if suite == MetricsSuite::Speed {
+            self.speed_confirm = false;
+        }
+    }
+
+    /// Команда `optimize.plan` отправлена.
+    pub fn mark_plan_sent(&mut self) {
+        self.plan_loading = true;
+        self.plan_error = None;
+    }
+
+    /// Команда `optimize.apply` отправлена.
+    pub fn mark_apply_sent(&mut self, proposal_id: &str) {
+        self.apply_pending = Some(proposal_id.to_owned());
+        self.optimize_error = None;
+        self.confirm_apply = None;
+        self.confirm_risk_ack = false;
+    }
+
+    /// Команда `optimize.keep` отправлена.
+    pub fn mark_keep_sent(&mut self) {
+        self.keep_pending = true;
+        self.optimize_error = None;
+    }
+
+    /// Команда `optimize.rollback` отправлена.
+    pub fn mark_rollback_sent(&mut self) {
+        self.rollback_pending = true;
+        self.optimize_error = None;
+    }
+
+    /// Команда `optimize.status` отправлена.
+    pub fn mark_status_sent(&mut self) {
+        self.optimize_loading = true;
+    }
+
+    /// Сбрасывает признаки команд в пути (таймаут/обрыв/ошибка).
+    pub fn clear_pending_commands(&mut self) {
+        self.metrics_loading = false;
+        self.history_loading = false;
+        self.compare_loading = false;
+        self.plan_loading = false;
+        self.run_pending = false;
+        self.apply_pending = None;
+        self.keep_pending = false;
+        self.rollback_pending = false;
+        self.optimize_loading = false;
+    }
+
+    /// Сбрасывает незавершённые команды/монитор при потере связи.
+    pub fn reset_transient(&mut self) {
+        self.clear_pending_commands();
+        self.auto_plan = false;
+        self.auto_plan_after_run = false;
+        if self.monitor.active {
+            self.monitor.active = false;
+            self.monitor.tick_in_flight = false;
+            self.monitor.stop_reason = Some("Связь со службой потеряна".to_owned());
+        }
+    }
+
+    /// Сбрасывает состояние загрузки при разрыве связи (данные обновятся заново).
+    pub fn on_disconnected(&mut self) {
+        self.reset_transient();
+        self.metrics_loaded = false;
+        self.history_loaded = false;
+        self.metrics_error = None;
+        self.history_error = None;
+        self.plan_loaded = false;
+        self.plan_error = None;
+        self.plan_request_pending = false;
+        self.compare_loading = false;
+        self.compare_error = None;
+    }
+
+    // --- применение ответов и событий ------------------------------------
+
+    /// Ответ `metrics.get_state`.
+    pub fn apply_metrics_get_state(&mut self, result: MetricsGetStateResult) {
+        self.metrics_loading = false;
+        self.metrics_loaded = true;
+        self.metrics_error = None;
+        match result.latest {
+            Some(latest) => {
+                let replace = match &self.latest {
+                    Some(current) if !current.id.is_empty() && !latest.id.is_empty() => {
+                        latest.at >= current.at
+                    }
+                    _ => true,
+                };
+                if replace {
+                    if let Some(quality) = result.quality.or_else(|| latest.quality.clone()) {
+                        self.quality = Some(quality);
+                    }
+                    self.latest = Some(latest);
+                } else if self.quality.is_none() {
+                    self.quality = result
+                        .quality
+                        .or_else(|| self.latest.as_ref().and_then(|run| run.quality.clone()));
+                }
+                if !self.plan_loaded && !self.plan_loading && self.plan_error.is_none() {
+                    self.plan_request_pending = true;
+                }
+            }
+            None => {
+                if self.latest.is_none() {
+                    self.quality = None;
+                }
+            }
+        }
+    }
+
+    /// Ответ `metrics.history`.
+    pub fn apply_metrics_history(&mut self, result: MetricsHistoryResult) {
+        self.history = result.runs;
+        self.history.truncate(OPTIMIZE_HISTORY_LIMIT as usize);
+        self.history_loaded = true;
+        self.history_loading = false;
+        self.history_error = None;
+        let keep_a = self
+            .compare_a
+            .as_ref()
+            .is_some_and(|id| self.history.iter().any(|run| &run.id == id));
+        let keep_b = self
+            .compare_b
+            .as_ref()
+            .is_some_and(|id| self.history.iter().any(|run| &run.id == id));
+        if !keep_a {
+            self.compare_a = None;
+        }
+        if !keep_b {
+            self.compare_b = None;
+        }
+    }
+
+    /// Ответ `metrics.compare`.
+    pub fn apply_metrics_compare(&mut self, result: CompareResult, pair: (String, String)) {
+        self.compare = Some(result);
+        self.compare_pair = Some(pair);
+        self.compare_loading = false;
+        self.compare_error = None;
+        self.compare_open = true;
+    }
+
+    /// Ответ `metrics.run` (`{job_id}`) для пользовательского замера.
+    pub fn apply_metrics_run_accepted(&mut self, job_id: String, suite: MetricsSuite) {
+        if self.monitor.active && self.monitor.tick_in_flight {
+            // Тик монитора не занимает hero-прогресс, но запоминаем job_id.
+            self.monitor.job_id = Some(job_id);
+            return;
+        }
+        self.run_pending = false;
+        self.run_job_id = Some(job_id.clone());
+        self.run_suite = Some(suite);
+        self.metrics_job = Some(MetricsJobView {
+            job_id: job_id.clone(),
+            state: MetricsJobState::Running,
+            suite,
+            stage: None,
+            percent: 0,
+            started_at: String::new(),
+            finished_at: None,
+            message: None,
+        });
+        self.progress = Some(MetricsProgressEvent {
+            job_id,
+            stage: String::new(),
+            percent: 0,
+        });
+    }
+
+    /// Событие `metrics.progress`.
+    pub fn apply_metrics_progress(&mut self, event: MetricsProgressEvent) {
+        if self.monitor.active && self.run_job_id.is_none() && !self.run_pending {
+            // Прогресс тика монитора не показываем в hero-блоке.
+            return;
+        }
+        let percent = event.percent.min(100);
+        match &mut self.metrics_job {
+            Some(job) if job.job_id == event.job_id => {
+                job.state = MetricsJobState::Running;
+                job.stage = Some(event.stage.clone());
+                job.percent = percent;
+            }
+            Some(job) if job.state != MetricsJobState::Running => {
+                let suite = self.run_suite.unwrap_or(MetricsSuite::Quick);
+                *job = MetricsJobView {
+                    job_id: event.job_id.clone(),
+                    state: MetricsJobState::Running,
+                    suite,
+                    stage: Some(event.stage.clone()),
+                    percent,
+                    started_at: String::new(),
+                    finished_at: None,
+                    message: None,
+                };
+            }
+            Some(job) if job.job_id != event.job_id => {
+                // Идёт другая задача — не перетираем её прогресс.
+                return;
+            }
+            Some(_) => {}
+            None => {
+                let suite = self.run_suite.unwrap_or(MetricsSuite::Quick);
+                self.metrics_job = Some(MetricsJobView {
+                    job_id: event.job_id.clone(),
+                    state: MetricsJobState::Running,
+                    suite,
+                    stage: Some(event.stage.clone()),
+                    percent,
+                    started_at: String::new(),
+                    finished_at: None,
+                    message: None,
+                });
+            }
+        }
+        if self.run_job_id.is_none() && self.run_pending {
+            self.run_job_id = Some(event.job_id.clone());
+        }
+        self.progress = Some(MetricsProgressEvent {
+            job_id: event.job_id,
+            stage: event.stage,
+            percent,
+        });
+    }
+
+    /// Событие `metrics.result` (и сохранённый замер).
+    pub fn apply_metrics_result(&mut self, run: MeasurementRunSummary) {
+        let monitor_tick = self.monitor.active && self.monitor.tick_in_flight;
+        if let Some(job) = &mut self.metrics_job {
+            if job.state == MetricsJobState::Running || job.job_id.is_empty() {
+                job.state = MetricsJobState::Done;
+                job.stage = Some("done".to_owned());
+                job.percent = 100;
+                job.finished_at = Some(run.at.clone());
+            }
+        }
+        self.progress = None;
+        self.run_pending = false;
+        self.run_job_id = None;
+        self.run_error = None;
+        self.last_request = None;
+        if !monitor_tick {
+            if self.auto_plan_after_run {
+                self.auto_plan_after_run = false;
+                self.auto_plan = true;
+            }
+            self.plan_request_pending = true;
+        }
+        self.latest = Some(run.clone());
+        if let Some(quality) = run.quality.clone() {
+            self.quality = Some(quality);
+        } else if self.quality.is_none() {
+            self.quality = self.last_quality_hint.clone();
+        }
+        self.history.retain(|existing| existing.id != run.id);
+        self.history.insert(0, run.clone());
+        self.history.truncate(OPTIMIZE_HISTORY_LIMIT as usize);
+        self.history_loaded = true;
+        self.history_loading = false;
+        self.history_error = None;
+        if monitor_tick {
+            if let Some(rtt) = crate::view_model::monitor_rtt_from_run(&run) {
+                let value = (rtt as f32).clamp(0.0, f32::MAX);
+                self.monitor.points.push_back(value);
+                while self.monitor.points.len() > MONITOR_MAX_POINTS {
+                    self.monitor.points.pop_front();
+                }
+                self.monitor.last_rtt_ms = Some(value);
+                self.monitor.note = None;
+            } else {
+                self.monitor.note = Some("Цель не ответила — точка пропущена".to_owned());
+            }
+            self.monitor.tick_in_flight = false;
+        }
+    }
+
+    /// Событие `metrics.error`.
+    pub fn apply_metrics_error(&mut self, event: &MetricsErrorEvent) {
+        if self.monitor.active && self.monitor.tick_in_flight {
+            self.monitor.tick_in_flight = false;
+            self.monitor.note = Some(format!("Пропуск: {}", event.message));
+            if let Some(job) = &mut self.metrics_job {
+                if job.job_id == event.job_id {
+                    job.state = MetricsJobState::Failed;
+                    job.stage = Some("error".to_owned());
+                    job.message = Some(event.message.clone());
+                }
+            }
+            return;
+        }
+        if let Some(job) = &mut self.metrics_job {
+            if job.job_id == event.job_id || job.job_id.is_empty() {
+                job.state = MetricsJobState::Failed;
+                job.stage = Some("error".to_owned());
+                job.message = Some(event.message.clone());
+            }
+        }
+        self.run_pending = false;
+        self.run_job_id = None;
+        self.progress = None;
+        self.run_error = Some(event.message.clone());
+        self.auto_plan_after_run = false;
+        if self.last_request.is_none() {
+            if let Some(suite) = self.metrics_job.as_ref().map(|job| job.suite) {
+                self.last_request = Some(MetricsRunRequest {
+                    suite,
+                    targets: None,
+                    samples: None,
+                });
+            }
+        }
+    }
+
+    /// Ошибка IPC-команды `metrics.run` (Conflict/BadRequest/таймаут/обрыв).
+    pub fn apply_metrics_run_failure(&mut self, message: &str) {
+        if self.monitor.active && self.monitor.tick_in_flight {
+            self.monitor.tick_in_flight = false;
+            self.monitor.note = Some(format!("Пропуск: {message}"));
+            return;
+        }
+        self.run_pending = false;
+        self.progress = None;
+        self.run_error = Some(message.to_owned());
+        self.auto_plan_after_run = false;
+    }
+
+    /// Ответ `optimize.plan`.
+    pub fn apply_optimize_plan(&mut self, result: OptimizePlanResult) {
+        self.plan_loading = false;
+        self.plan_loaded = true;
+        self.plan_error = None;
+        self.proposals = result.proposals;
+        let proposals = self.proposals.clone();
+        self.dismissed
+            .retain(|id| proposals.iter().any(|proposal| &proposal.id == id));
+        self.auto_note = None;
+        if self.auto_plan {
+            self.auto_plan = false;
+            let low: Vec<String> = proposals
+                .iter()
+                .filter(|proposal| {
+                    !self.dismissed.contains(&proposal.id)
+                        && proposal.risk == RiskLevel::Low
+                        && crate::view_model::proposal_supported(proposal)
+                })
+                .map(|proposal| proposal.id.clone())
+                .collect();
+            if low.is_empty() {
+                self.auto_note =
+                    Some("Всё в порядке — безопасных улучшений не найдено.".to_owned());
+            } else {
+                self.auto_modal = Some(AutoOptimizeChoice {
+                    selected: low.first().cloned(),
+                    proposal_ids: low,
+                });
+            }
+        }
+        if let Some(choice) = &mut self.auto_modal {
+            choice
+                .proposal_ids
+                .retain(|id| proposals.iter().any(|proposal| &proposal.id == id));
+            if choice.proposal_ids.is_empty() {
+                self.auto_modal = None;
+            } else if !choice
+                .selected
+                .as_ref()
+                .is_some_and(|selected| choice.proposal_ids.contains(selected))
+            {
+                choice.selected = choice.proposal_ids.first().cloned();
+            }
+        }
+    }
+
+    /// Ответ `optimize.apply`.
+    pub fn apply_optimize_apply(&mut self, result: OptimizeApplyResult) {
+        self.apply_pending = None;
+        self.optimize_error = None;
+        self.confirm_apply = None;
+        self.confirm_risk_ack = false;
+        self.auto_modal = None;
+        let record = result.record;
+        self.apply_record(record);
+    }
+
+    /// Применяет запись (ответ `optimize.apply/keep/rollback` или событие).
+    pub fn apply_record(&mut self, record: OptimizeRecord) {
+        if !self.dismissed.contains(&record.proposal.id) {
+            self.dismissed.push(record.proposal.id.clone());
+        }
+        if self.record_dismissed.as_deref() == Some(record.id.as_str()) {
+            self.record_dismissed = None;
+        }
+        if record.state.is_pending() {
+            self.pending = Some(record.clone());
+        } else if self
+            .pending
+            .as_ref()
+            .is_some_and(|pending| pending.id == record.id)
+        {
+            self.pending = None;
+        }
+        self.record = Some(record);
+    }
+
+    /// Ответ `optimize.keep` / `optimize.rollback`.
+    pub fn apply_optimize_record(&mut self, record: OptimizeRecord) {
+        self.keep_pending = false;
+        self.rollback_pending = false;
+        self.optimize_error = None;
+        self.apply_record(record);
+    }
+
+    /// Событие `optimize.state`.
+    pub fn apply_optimize_state_event(&mut self, record: OptimizeRecord) {
+        self.apply_record(record);
+    }
+
+    /// Ответ `optimize.status`.
+    pub fn apply_optimize_status(&mut self, result: OptimizeStatusResult) {
+        self.optimize_loading = false;
+        self.pending = result.pending.clone();
+        self.record = result.record.or(result.pending);
+        if let Some(record) = &self.record {
+            if !self.dismissed.contains(&record.proposal.id) {
+                self.dismissed.push(record.proposal.id.clone());
+            }
+        }
+    }
+
+    /// Синхронизирует задачу замеров из `get_state.metrics_job`.
+    pub fn sync_metrics_job(&mut self, job: MetricsJobView) {
+        self.metrics_job = Some(job.clone());
+        if job.state == MetricsJobState::Running {
+            let need_progress = self
+                .progress
+                .as_ref()
+                .map(|progress| progress.job_id != job.job_id)
+                .unwrap_or(true);
+            if need_progress {
+                self.progress = Some(MetricsProgressEvent {
+                    job_id: job.job_id.clone(),
+                    stage: job.stage.clone().unwrap_or_default(),
+                    percent: job.percent.min(100),
+                });
+            }
+        } else {
+            if self
+                .progress
+                .as_ref()
+                .is_some_and(|progress| progress.job_id == job.job_id)
+            {
+                self.progress = None;
+            }
+            if self.run_job_id.as_deref() == Some(job.job_id.as_str()) {
+                self.run_job_id = None;
+                self.run_pending = false;
+            }
+            if job.state == MetricsJobState::Failed
+                && job.message.is_some()
+                && !self.monitor.active
+                && self.run_error.is_none()
+            {
+                self.run_error = job.message.clone();
+                self.auto_plan_after_run = false;
+                if self.last_request.is_none() {
+                    self.last_request = Some(MetricsRunRequest {
+                        suite: job.suite,
+                        targets: None,
+                        samples: None,
+                    });
+                }
+            }
+        }
+    }
+
+    /// Синхронизирует сводку оптимизатора из `get_state.optimization`.
+    pub fn sync_optimization(&mut self, optimization: GetStateOptimization) {
+        if let Some(quality) = optimization.last_quality {
+            self.last_quality_hint = Some(quality);
+        }
+        self.pending = optimization.pending.clone();
+        self.record = optimization.active_record.or(optimization.pending);
+        if let Some(record) = &self.record {
+            if !self.dismissed.contains(&record.proposal.id) {
+                self.dismissed.push(record.proposal.id.clone());
+            }
+        }
+    }
+
+    /// Забирает запрос `optimize.plan` в очередь для `app.rs`.
+    pub fn take_plan_request(&mut self) -> Option<Option<String>> {
+        if !self.plan_request_pending || self.plan_loading {
+            return None;
+        }
+        if !self.metrics_loaded && self.latest.is_none() {
+            return None;
+        }
+        self.plan_request_pending = false;
+        Some(
+            self.latest
+                .as_ref()
+                .map(|run| run.id.clone())
+                .filter(|id| !id.is_empty()),
+        )
+    }
+
+    // --- действия пользователя -------------------------------------------
+
+    /// «Оптимизировать автоматически».
+    pub fn auto_optimize_request(&mut self) -> AutoOptimizeRequest {
+        if self.run_active() || self.monitor.active || self.run_pending {
+            return AutoOptimizeRequest::Busy;
+        }
+        if self.latest.is_none() {
+            self.auto_plan_after_run = true;
+            self.auto_plan = false;
+            return AutoOptimizeRequest::StartQuick;
+        }
+        self.auto_plan = true;
+        self.plan_request_pending = true;
+        AutoOptimizeRequest::PlanQueued
+    }
+
+    /// Закрывает модалку автооптимизации.
+    pub fn cancel_auto_modal(&mut self) {
+        self.auto_modal = None;
+        self.auto_plan = false;
+    }
+
+    /// Выбирает предложение в модалке автооптимизации.
+    pub fn auto_modal_select(&mut self, proposal_id: &str) {
+        if let Some(choice) = &mut self.auto_modal {
+            if choice.proposal_ids.iter().any(|id| id == proposal_id) {
+                choice.selected = Some(proposal_id.to_owned());
+            }
+        }
+    }
+
+    /// Забирает выбранное предложение автооптимизации для `optimize.apply`.
+    pub fn take_auto_modal_selection(&mut self) -> Option<String> {
+        let choice = self.auto_modal.take()?;
+        let selected = choice.selected?;
+        if self.proposal_by_id(&selected).is_some() {
+            Some(selected)
+        } else {
+            None
+        }
+    }
+
+    /// «Применить» в карточке: Low — сразу, Medium/High — модалка.
+    pub fn open_risk_confirm(&mut self, proposal_id: &str) {
+        if self.proposal_by_id(proposal_id).is_some() {
+            self.confirm_apply = Some(proposal_id.to_owned());
+            self.confirm_risk_ack = false;
+            self.speed_confirm = false;
+        }
+    }
+
+    /// Чекбокс «Понимаю риск» в модалке подтверждения.
+    pub fn set_risk_ack(&mut self, acknowledged: bool) {
+        self.confirm_risk_ack = acknowledged;
+    }
+
+    /// Отмена модалки подтверждения риска.
+    pub fn cancel_risk_confirm(&mut self) {
+        self.confirm_apply = None;
+        self.confirm_risk_ack = false;
+    }
+
+    /// Модальное окно замера скорости.
+    pub fn set_speed_confirm(&mut self, open: bool) {
+        self.speed_confirm = open;
+        if open {
+            self.confirm_apply = None;
+            self.confirm_risk_ack = false;
+        }
+    }
+
+    /// Локально отклоняет предложение.
+    pub fn dismiss_proposal(&mut self, proposal_id: &str) {
+        if self.proposals.iter().any(|p| p.id == proposal_id)
+            && !self.dismissed.iter().any(|id| id == proposal_id)
+        {
+            self.dismissed.push(proposal_id.to_owned());
+        }
+        if self.confirm_apply.as_deref() == Some(proposal_id) {
+            self.cancel_risk_confirm();
+        }
+    }
+
+    /// Скрывает терминальную запись/ошибку.
+    pub fn dismiss_record(&mut self) {
+        if let Some(record) = &self.record {
+            self.record_dismissed = Some(record.id.clone());
+        }
+        self.optimize_error = None;
+    }
+
+    /// Добавляет свою цель пинга с валидацией и лимитом 10.
+    pub fn add_custom_target(&mut self, raw: &str) -> Result<(), String> {
+        let result = (|| {
+            let normalized = crate::view_model::validate_custom_target(raw)?;
+            if self.custom_targets.len() >= crate::view_model::OPTIMIZE_MAX_CUSTOM_TARGETS {
+                return Err(format!(
+                    "Можно добавить не больше {} своих целей",
+                    crate::view_model::OPTIMIZE_MAX_CUSTOM_TARGETS
+                ));
+            }
+            if self
+                .custom_targets
+                .iter()
+                .any(|target| target.eq_ignore_ascii_case(&normalized))
+            {
+                return Err("Такая цель уже добавлена".to_owned());
+            }
+            self.custom_targets.push(normalized);
+            Ok(())
+        })();
+        match &result {
+            Ok(()) => self.target_error = None,
+            Err(error) => self.target_error = Some(error.clone()),
+        }
+        result
+    }
+
+    /// Удаляет свою цель по индексу.
+    pub fn remove_custom_target(&mut self, index: usize) {
+        if index < self.custom_targets.len() {
+            self.custom_targets.remove(index);
+            self.target_error = None;
+        }
+    }
+
+    /// Выбирает/снимает выбор замера для сравнения.
+    pub fn select_compare(&mut self, slot: CompareSlot, run_id: &str) {
+        match slot {
+            CompareSlot::A => {
+                if self.compare_a.as_deref() == Some(run_id) {
+                    self.compare_a = None;
+                } else {
+                    if self.compare_b.as_deref() == Some(run_id) {
+                        self.compare_b = None;
+                    }
+                    self.compare_a = Some(run_id.to_owned());
+                }
+            }
+            CompareSlot::B => {
+                if self.compare_b.as_deref() == Some(run_id) {
+                    self.compare_b = None;
+                } else {
+                    if self.compare_a.as_deref() == Some(run_id) {
+                        self.compare_a = None;
+                    }
+                    self.compare_b = Some(run_id.to_owned());
+                }
+            }
+        }
+        self.compare = None;
+        self.compare_pair = None;
+        self.compare_error = None;
+    }
+
+    /// «Сравнить с прошлым»: открывает секцию и выбирает два последних замера.
+    ///
+    /// Возвращает `false`, если в истории меньше двух замеров.
+    pub fn compare_with_past(&mut self) -> bool {
+        self.compare_open = true;
+        if self.history.len() < 2 {
+            return false;
+        }
+        let needs_defaults = self.compare_a.is_none() || self.compare_b.is_none();
+        if needs_defaults {
+            let a = self.history[1].id.clone();
+            let b = self.history[0].id.clone();
+            if !a.is_empty() && !b.is_empty() && a != b {
+                self.compare_a = Some(a);
+                self.compare_b = Some(b);
+            }
+        }
+        if self.compare_a == self.compare_b {
+            self.compare_b = None;
+        }
+        self.compare_a.is_some() && self.compare_b.is_some()
+    }
+
+    /// Закрывает diff-карточку/секцию сравнения.
+    pub fn close_compare(&mut self) {
+        self.compare = None;
+        self.compare_pair = None;
+        self.compare_error = None;
+        self.compare_open = false;
+    }
+
+    /// Запрос «Повторить» для последнего неудачного замера.
+    pub fn retry_request(&self) -> Option<MetricsRunRequest> {
+        self.last_request.clone()
+    }
+
+    // --- монитор ---------------------------------------------------------
+
+    /// Запускает монитор 60 с для цели `host`.
+    pub fn start_monitor(&mut self, host: &str, label: &str, now: Instant) -> bool {
+        let host = host.trim();
+        if self.monitor.active || self.run_active() || self.run_pending || host.is_empty() {
+            return false;
+        }
+        self.monitor = OptimizeMonitor {
+            active: true,
+            host: host.to_owned(),
+            label: label.trim().to_owned(),
+            started_at: Some(now),
+            last_tick_at: None,
+            tick_in_flight: false,
+            points: VecDeque::new(),
+            last_rtt_ms: None,
+            note: None,
+            stop_reason: None,
+            job_id: None,
+        };
+        true
+    }
+
+    /// Останавливает монитор (вручную/при уходе с вкладки/ошибке).
+    pub fn stop_monitor(&mut self, reason: &str) {
+        if self.monitor.active {
+            self.monitor.active = false;
+            self.monitor.tick_in_flight = false;
+            self.monitor.stop_reason = Some(reason.to_owned());
+        }
+    }
+
+    /// Тик монитора: возвращает `Send(host)`, если пора отправлять замер.
+    pub fn monitor_tick(&mut self, now: Instant) -> MonitorTick {
+        if !self.monitor.active {
+            return MonitorTick::Idle;
+        }
+        let started = self.monitor.started_at.unwrap_or(now);
+        if now.saturating_duration_since(started) >= Duration::from_secs(MONITOR_DURATION_SECS) {
+            self.monitor.active = false;
+            self.monitor.tick_in_flight = false;
+            self.monitor.stop_reason = Some("Монитор остановлен: 60 секунд истекли".to_owned());
+            return MonitorTick::Finished;
+        }
+        if self.monitor.tick_in_flight {
+            if self.monitor.last_tick_at.is_some_and(|at| {
+                now.saturating_duration_since(at) >= Duration::from_millis(MONITOR_TICK_STALE_MS)
+            }) {
+                self.monitor.tick_in_flight = false;
+                self.monitor.note = Some("Нет ответа на тик — пропускаем".to_owned());
+            } else {
+                return MonitorTick::Idle;
+            }
+        }
+        if self.run_pending {
+            return MonitorTick::Idle;
+        }
+        let due = match self.monitor.last_tick_at {
+            None => true,
+            Some(at) => {
+                now.saturating_duration_since(at) >= Duration::from_millis(MONITOR_TICK_INTERVAL_MS)
+            }
+        };
+        if !due {
+            return MonitorTick::Idle;
+        }
+        self.monitor.tick_in_flight = true;
+        self.monitor.last_tick_at = Some(now);
+        MonitorTick::Send(self.monitor.host.clone())
+    }
 }
 
 /// Модель состояния приложения для отрисовки экранов и трея.
@@ -217,6 +1314,8 @@ pub struct UiModel {
     pub quic_pending: bool,
     /// Выполняется фоновая команда управления службой (UAC/ShellExecuteW).
     pub service_action_pending: bool,
+    /// Состояние вкладки «Оптимизация» (замеры, рекомендации, история, монитор).
+    pub optimize: OptimizeUi,
     next_toast_id: u64,
 }
 
@@ -272,6 +1371,7 @@ impl Default for UiModel {
             subscription_pending: false,
             quic_pending: false,
             service_action_pending: false,
+            optimize: OptimizeUi::default(),
             next_toast_id: 1,
         }
     }
@@ -305,6 +1405,7 @@ impl UiModel {
             self.custom_sites_error = None;
             self.custom_site_presets_loaded = false;
             self.custom_site_presets_error = None;
+            self.optimize.on_disconnected();
             if let Some(snapshot) = &mut self.snapshot {
                 snapshot.pick = None;
                 // Статистика клиента Telegram живёт только при связи со службой.
@@ -343,6 +1444,7 @@ impl UiModel {
         self.custom_site_removing = None;
         self.custom_site_toggling = None;
         self.quic_pending = false;
+        self.optimize.reset_transient();
     }
 
     /// Применяет результат `hello`.
@@ -359,11 +1461,82 @@ impl UiModel {
         self.state_revision = self.state_revision.wrapping_add(1);
         let progress = state.pick.clone();
         self.apply_pick(progress);
+        if let Some(job) = state.metrics_job.clone() {
+            self.optimize.sync_metrics_job(job);
+        }
+        if let Some(optimization) = state.optimization.clone() {
+            self.optimize.sync_optimization(optimization);
+        }
         // Актуальный прогресс всегда синхронизирован с полем `pick`.
         state.pick = self.pick.clone();
         self.snapshot = Some(state);
         self.normalize_telegram_client_stats();
         self.sync_telegram_link_with_state();
+    }
+
+    /// Применяет ответ `metrics.get_state`.
+    pub fn apply_metrics_get_state(&mut self, result: MetricsGetStateResult) {
+        self.optimize.apply_metrics_get_state(result);
+    }
+
+    /// Применяет ответ `metrics.history`.
+    pub fn apply_metrics_history(&mut self, result: MetricsHistoryResult) {
+        self.optimize.apply_metrics_history(result);
+    }
+
+    /// Применяет ответ `metrics.compare`.
+    pub fn apply_metrics_compare(&mut self, result: CompareResult, pair: (String, String)) {
+        self.optimize.apply_metrics_compare(result, pair);
+    }
+
+    /// Применяет ответ `metrics.run` (`{job_id}`).
+    pub fn apply_metrics_run_accepted(&mut self, job_id: String, suite: MetricsSuite) {
+        self.optimize.apply_metrics_run_accepted(job_id, suite);
+    }
+
+    /// Применяет событие `metrics.progress`.
+    pub fn apply_metrics_progress(&mut self, event: MetricsProgressEvent) {
+        self.optimize.apply_metrics_progress(event);
+    }
+
+    /// Применяет событие `metrics.result`.
+    pub fn apply_metrics_result(&mut self, run: MeasurementRunSummary) {
+        self.optimize.apply_metrics_result(run);
+    }
+
+    /// Применяет событие `metrics.error`.
+    pub fn apply_metrics_error(&mut self, event: &MetricsErrorEvent) {
+        self.optimize.apply_metrics_error(event);
+    }
+
+    /// Применяет ошибку IPC-команды `metrics.run`.
+    pub fn apply_metrics_run_failure(&mut self, message: &str) {
+        self.optimize.apply_metrics_run_failure(message);
+    }
+
+    /// Применяет ответ `optimize.plan`.
+    pub fn apply_optimize_plan(&mut self, result: OptimizePlanResult) {
+        self.optimize.apply_optimize_plan(result);
+    }
+
+    /// Применяет ответ `optimize.apply`.
+    pub fn apply_optimize_apply(&mut self, result: OptimizeApplyResult) {
+        self.optimize.apply_optimize_apply(result);
+    }
+
+    /// Применяет ответ `optimize.keep` / `optimize.rollback`.
+    pub fn apply_optimize_record(&mut self, record: OptimizeRecord) {
+        self.optimize.apply_optimize_record(record);
+    }
+
+    /// Применяет событие `optimize.state`.
+    pub fn apply_optimize_state_event(&mut self, record: OptimizeRecord) {
+        self.optimize.apply_optimize_state_event(record);
+    }
+
+    /// Применяет ответ `optimize.status`.
+    pub fn apply_optimize_status(&mut self, result: OptimizeStatusResult) {
+        self.optimize.apply_optimize_status(result);
     }
 
     /// Статистика клиента Telegram имеет смысл только при запущенном мосте;
@@ -1721,5 +2894,834 @@ mod tests {
         );
         model.service_action_pending = false;
         assert!(!model.service_action_pending);
+    }
+
+    fn optimize_sample_run(id: &str, at: &str, with_quality: bool) -> MeasurementRunSummary {
+        use perehod_common::{PingRtt, PingSeries, ProbeFamily, QualityScore, SpeedResult};
+        MeasurementRunSummary {
+            id: id.to_owned(),
+            kind: perehod_common::MeasurementKind::Full,
+            at: at.to_owned(),
+            network_profile_id: "np-1".to_owned(),
+            route_snapshot: Default::default(),
+            ping: vec![PingSeries {
+                target: "youtube".to_owned(),
+                kind: Some("tcp".to_owned()),
+                family: ProbeFamily::V4,
+                sent: 10,
+                recv: 10,
+                loss_pct: 0.0,
+                rtt_ms: PingRtt {
+                    min: 30.0,
+                    avg: 35.0,
+                    p50: 34.0,
+                    p95: 40.0,
+                    max: 45.0,
+                },
+                jitter_ms: 2.0,
+                buckets_ms: vec![1; perehod_common::PING_BUCKET_COUNT],
+            }],
+            speed: Some(SpeedResult {
+                down_mbps: 62.5,
+                ..SpeedResult::default()
+            }),
+            dns: Vec::new(),
+            mtu: None,
+            trace: None,
+            quality: with_quality.then(|| QualityScore {
+                total: 7.8,
+                components: Default::default(),
+            }),
+            notes: Vec::new(),
+        }
+    }
+
+    fn optimize_sample_proposal(id: &str, risk: RiskLevel) -> OptimizeProposal {
+        use perehod_common::{OptimizeAction, OptimizeProposalKind, QuicPolicy};
+        OptimizeProposal {
+            id: id.to_owned(),
+            kind: OptimizeProposalKind::QuicPolicy,
+            title: "Переключить QUIC на TCP".to_owned(),
+            reason: "YouTube p50 650 мс".to_owned(),
+            expected_effect: "YouTube откроется быстрее".to_owned(),
+            risk,
+            reversible: true,
+            requires_confirm: risk != RiskLevel::Low,
+            before: serde_json::json!({"quic_policy": "fake"}),
+            action: OptimizeAction::SetQuicPolicy {
+                policy: QuicPolicy::BlockUdp443,
+            },
+        }
+    }
+
+    fn optimize_sample_record(state: OptimizeState) -> OptimizeRecord {
+        OptimizeRecord {
+            id: "opt-1".to_owned(),
+            proposal: optimize_sample_proposal("prop-1", RiskLevel::Low),
+            before_run_id: "run-1".to_owned(),
+            after_run_id: None,
+            state,
+            outcome: None,
+            applied_at: "2026-12-31T10:00:00Z".to_owned(),
+            rollback_at: Some("2026-12-31T10:01:00Z".to_owned()),
+            finished_at: None,
+            error: None,
+            effect_confirmed: None,
+            effect_summary: None,
+        }
+    }
+
+    #[test]
+    fn optimize_metrics_load_and_result_flow() {
+        let mut model = UiModel::new();
+        model.optimize.mark_metrics_get_state_sent();
+        assert!(model.optimize.metrics_loading);
+        let run = optimize_sample_run("run-1", "2026-12-31T10:00:00Z", true);
+        model.apply_metrics_get_state(MetricsGetStateResult {
+            latest: Some(run.clone()),
+            quality: run.quality.clone(),
+        });
+        assert!(model.optimize.metrics_loaded);
+        assert!(!model.optimize.metrics_loading);
+        assert_eq!(
+            model.optimize.latest.as_ref().map(|r| r.id.as_str()),
+            Some("run-1")
+        );
+        assert_eq!(model.optimize.quality.as_ref().map(|q| q.total), Some(7.8));
+        assert!(model.optimize.plan_request_pending);
+        assert_eq!(
+            model.optimize.take_plan_request(),
+            Some(Some("run-1".to_owned()))
+        );
+        assert_eq!(model.optimize.take_plan_request(), None);
+
+        // История.
+        model.optimize.mark_metrics_history_sent();
+        let older = optimize_sample_run("run-0", "2026-12-31T09:00:00Z", true);
+        model.apply_metrics_history(MetricsHistoryResult {
+            runs: vec![run.clone(), older.clone()],
+        });
+        assert!(model.optimize.history_loaded);
+        assert_eq!(model.optimize.history.len(), 2);
+        assert!(!model.optimize.history_loading);
+
+        // Новый результат: дедуп, свежий сверху, обновление качества и плана.
+        model.optimize.plan_loaded = true;
+        let newer = optimize_sample_run("run-2", "2026-12-31T11:00:00Z", true);
+        model.apply_metrics_result(newer.clone());
+        assert_eq!(
+            model.optimize.latest.as_ref().map(|r| r.id.as_str()),
+            Some("run-2")
+        );
+        assert_eq!(model.optimize.history.len(), 3);
+        assert_eq!(model.optimize.history[0].id, "run-2");
+        assert!(model.optimize.plan_request_pending);
+        // Повторный тот же результат не дублируется.
+        model.apply_metrics_result(newer);
+        assert_eq!(model.optimize.history.len(), 3);
+
+        // Старый get_state не затирает более свежий latest.
+        model.apply_metrics_get_state(MetricsGetStateResult {
+            latest: Some(run),
+            quality: None,
+        });
+        assert_eq!(
+            model.optimize.latest.as_ref().map(|r| r.id.as_str()),
+            Some("run-2")
+        );
+
+        // История ограничена 30.
+        for index in 0..40 {
+            model.apply_metrics_result(optimize_sample_run(
+                &format!("run-x-{index}"),
+                &format!("2027-01-01T00:{index:02}:00Z"),
+                false,
+            ));
+        }
+        assert_eq!(
+            model.optimize.history.len(),
+            OPTIMIZE_HISTORY_LIMIT as usize
+        );
+        assert_eq!(model.optimize.history[0].id, "run-x-39");
+        // Качество сохраняется, если новый замер без quality.
+        assert_eq!(model.optimize.quality.as_ref().map(|q| q.total), Some(7.8));
+    }
+
+    #[test]
+    fn optimize_run_progress_and_error_flow() {
+        let mut model = UiModel::new();
+        model
+            .optimize
+            .mark_run_sent(MetricsSuite::Quick, None, None);
+        assert!(model.optimize.run_active());
+        model.apply_metrics_run_accepted("metrics-1".to_owned(), MetricsSuite::Quick);
+        assert!(model.optimize.run_active());
+        assert_eq!(
+            model.optimize.metrics_job.as_ref().map(|j| j.state),
+            Some(MetricsJobState::Running)
+        );
+        model.apply_metrics_progress(MetricsProgressEvent {
+            job_id: "metrics-1".to_owned(),
+            stage: "ping".to_owned(),
+            percent: 35,
+        });
+        assert_eq!(
+            model.optimize.progress.as_ref().map(|p| p.percent),
+            Some(35)
+        );
+        assert_eq!(
+            model
+                .optimize
+                .metrics_job
+                .as_ref()
+                .and_then(|j| j.stage.as_deref()),
+            Some("ping")
+        );
+        // Чужой прогресс не перетирает активную задачу.
+        model.apply_metrics_progress(MetricsProgressEvent {
+            job_id: "other".to_owned(),
+            stage: "dns".to_owned(),
+            percent: 90,
+        });
+        assert_eq!(
+            model.optimize.progress.as_ref().map(|p| p.job_id.as_str()),
+            Some("metrics-1")
+        );
+
+        let run = optimize_sample_run("run-1", "2026-12-31T10:00:00Z", true);
+        model.apply_metrics_result(run.clone());
+        assert!(!model.optimize.run_active());
+        assert!(model.optimize.progress.is_none());
+        assert_eq!(
+            model.optimize.metrics_job.as_ref().map(|j| j.state),
+            Some(MetricsJobState::Done)
+        );
+        assert!(model.optimize.run_error.is_none());
+        assert!(model.optimize.last_request.is_none());
+
+        // Ошибка события metrics.error.
+        model.optimize.mark_run_sent(
+            MetricsSuite::Ping,
+            Some(vec!["example.com".to_owned()]),
+            None,
+        );
+        model.apply_metrics_run_accepted("metrics-2".to_owned(), MetricsSuite::Ping);
+        model.apply_metrics_error(&MetricsErrorEvent {
+            job_id: "metrics-2".to_owned(),
+            message: "сеть недоступна".to_owned(),
+        });
+        assert_eq!(model.optimize.run_error.as_deref(), Some("сеть недоступна"));
+        assert!(!model.optimize.run_active());
+        let retry = model.optimize.retry_request().expect("запрос для повтора");
+        assert_eq!(retry.suite, MetricsSuite::Ping);
+        assert_eq!(retry.targets, Some(vec!["example.com".to_owned()]));
+
+        // Ошибка IPC (Conflict): последний запрос сохраняется для «Повторить».
+        model
+            .optimize
+            .mark_run_sent(MetricsSuite::Speed, None, None);
+        model.apply_metrics_run_failure("уже идёт измерение");
+        assert_eq!(
+            model.optimize.run_error.as_deref(),
+            Some("уже идёт измерение")
+        );
+        assert_eq!(
+            model.optimize.retry_request().map(|r| r.suite),
+            Some(MetricsSuite::Speed)
+        );
+        assert!(!model.optimize.run_active());
+
+        // Замещение старой задачи новой (get_state).
+        model.optimize.sync_metrics_job(MetricsJobView {
+            job_id: "metrics-3".to_owned(),
+            state: MetricsJobState::Running,
+            suite: MetricsSuite::Dns,
+            stage: Some("dns".to_owned()),
+            percent: 40,
+            started_at: String::new(),
+            finished_at: None,
+            message: None,
+        });
+        assert!(model.optimize.run_active());
+        assert_eq!(
+            model.optimize.progress.as_ref().map(|p| p.stage.as_str()),
+            Some("dns")
+        );
+        model
+            .optimize
+            .mark_run_sent(MetricsSuite::Route, None, None);
+        assert!(model.optimize.trace_open);
+    }
+
+    #[test]
+    fn optimize_get_state_syncs_job_and_optimization() {
+        let mut model = UiModel::new();
+        let mut snapshot = sample_snapshot();
+        snapshot.metrics_job = Some(MetricsJobView {
+            job_id: "metrics-9".to_owned(),
+            state: MetricsJobState::Running,
+            suite: MetricsSuite::Full,
+            stage: Some("speed".to_owned()),
+            percent: 55,
+            started_at: String::new(),
+            finished_at: None,
+            message: None,
+        });
+        let record = optimize_sample_record(OptimizeState::PendingKeep);
+        snapshot.optimization = Some(perehod_common::GetStateOptimization {
+            active_record: Some(record.clone()),
+            pending: Some(record.clone()),
+            last_quality: Some(QualityScore {
+                total: 6.5,
+                components: Default::default(),
+            }),
+        });
+        model.apply_state(snapshot);
+        assert!(model.optimize.run_active());
+        assert_eq!(
+            model.optimize.progress.as_ref().map(|p| p.percent),
+            Some(55)
+        );
+        assert_eq!(
+            model.optimize.effective_quality().map(|q| q.total),
+            Some(6.5)
+        );
+        assert_eq!(
+            model.optimize.record.as_ref().map(|r| r.id.as_str()),
+            Some("opt-1")
+        );
+        assert_eq!(
+            model.optimize.pending.as_ref().map(|r| r.id.as_str()),
+            Some("opt-1")
+        );
+        // Приоритет пилюли: идёт измерение → «Идёт измерение…».
+        assert_eq!(model.optimize.header_pill().0, "Идёт измерение…");
+
+        // Терминальная запись из get_state снимает pending.
+        let mut terminal = record.clone();
+        terminal.state = OptimizeState::Kept;
+        terminal.outcome = Some(perehod_common::OptimizeOutcome::Kept);
+        let mut snapshot = sample_snapshot();
+        snapshot.optimization = Some(perehod_common::GetStateOptimization {
+            active_record: Some(terminal),
+            pending: None,
+            last_quality: None,
+        });
+        model.optimize.metrics_job = None;
+        model.apply_state(snapshot);
+        assert!(model.optimize.pending.is_none());
+        assert_eq!(
+            model.optimize.record.as_ref().map(|r| r.state),
+            Some(OptimizeState::Kept)
+        );
+    }
+
+    #[test]
+    fn optimize_state_machine_apply_keep_rollback() {
+        let mut model = UiModel::new();
+        let low = optimize_sample_proposal("prop-1", RiskLevel::Low);
+        let medium = optimize_sample_proposal("prop-2", RiskLevel::Medium);
+        model.apply_optimize_plan(OptimizePlanResult {
+            proposals: vec![low.clone(), medium.clone()],
+        });
+        assert!(model.optimize.plan_loaded);
+        assert_eq!(model.optimize.visible_proposal_count(), 2);
+        // Локальное отклонение скрывает предложение, но не удаляет из плана.
+        model.optimize.dismiss_proposal("prop-2");
+        assert_eq!(model.optimize.visible_proposal_count(), 1);
+        assert!(model.optimize.proposal_by_id("prop-2").is_some());
+
+        // Применение Low: ответ PendingKeep.
+        model.optimize.mark_apply_sent("prop-1");
+        assert_eq!(model.optimize.apply_pending.as_deref(), Some("prop-1"));
+        let mut pending = optimize_sample_record(OptimizeState::PendingKeep);
+        pending.rollback_at = Some("2026-12-31T10:01:00Z".to_owned());
+        model.apply_optimize_apply(OptimizeApplyResult {
+            record: pending.clone(),
+            rollback_at: pending.rollback_at.clone(),
+        });
+        assert!(model.optimize.apply_pending.is_none());
+        assert_eq!(
+            model.optimize.pending.as_ref().map(|r| r.id.as_str()),
+            Some("opt-1")
+        );
+        // Применённое предложение скрыто из списка.
+        assert_eq!(model.optimize.visible_proposal_count(), 0);
+        assert!(model.optimize.dismissed.iter().any(|id| id == "prop-1"));
+
+        // Событие optimize.state: эффект подтверждён.
+        let mut confirmed = pending.clone();
+        confirmed.state = OptimizeState::PendingKeep;
+        confirmed.effect_confirmed = Some(true);
+        confirmed.effect_summary = Some("YouTube p50 650 → 300 мс".to_owned());
+        model.apply_optimize_state_event(confirmed.clone());
+        assert_eq!(
+            model
+                .optimize
+                .pending
+                .as_ref()
+                .and_then(|r| r.effect_confirmed),
+            Some(true)
+        );
+
+        // Keep.
+        model.optimize.mark_keep_sent();
+        let mut kept = confirmed.clone();
+        kept.state = OptimizeState::Kept;
+        kept.outcome = Some(perehod_common::OptimizeOutcome::Kept);
+        model.apply_optimize_record(kept.clone());
+        assert!(model.optimize.pending.is_none());
+        assert_eq!(
+            model.optimize.record.as_ref().map(|r| r.state),
+            Some(OptimizeState::Kept)
+        );
+        assert!(!model.optimize.keep_pending);
+
+        // Rollback вручную.
+        model.optimize.mark_rollback_sent();
+        let mut rolled = kept.clone();
+        rolled.state = OptimizeState::RolledBack;
+        rolled.outcome = Some(perehod_common::OptimizeOutcome::RolledBackByUser);
+        model.apply_optimize_record(rolled);
+        assert_eq!(
+            model.optimize.record.as_ref().and_then(|r| r.outcome),
+            Some(perehod_common::OptimizeOutcome::RolledBackByUser)
+        );
+        assert!(!model.optimize.rollback_pending);
+
+        // RollbackFailed.
+        let mut failed = kept;
+        failed.state = OptimizeState::RollbackFailed;
+        failed.outcome = Some(perehod_common::OptimizeOutcome::RollbackFailed);
+        failed.error = Some("netsh: отказ".to_owned());
+        model.apply_optimize_state_event(failed);
+        assert_eq!(
+            model.optimize.record.as_ref().map(|r| r.state),
+            Some(OptimizeState::RollbackFailed)
+        );
+        assert_eq!(model.optimize.header_pill().0, "Есть замечания");
+        assert_eq!(
+            model.optimize.header_pill().1,
+            crate::view_model::StatusColor::Red
+        );
+    }
+
+    #[test]
+    fn optimize_auto_optimize_flow() {
+        let mut model = UiModel::new();
+        // Нет замеров → сначала быстрая проверка.
+        assert_eq!(
+            model.optimize.auto_optimize_request(),
+            AutoOptimizeRequest::StartQuick
+        );
+        assert!(model.optimize.auto_plan_after_run);
+        model
+            .optimize
+            .mark_run_sent(MetricsSuite::Quick, None, None);
+        model.apply_metrics_run_accepted("metrics-1".to_owned(), MetricsSuite::Quick);
+        // Пока идёт замер — занято.
+        assert_eq!(
+            model.optimize.auto_optimize_request(),
+            AutoOptimizeRequest::Busy
+        );
+        model.apply_metrics_result(optimize_sample_run("run-1", "2026-12-31T10:00:00Z", true));
+        assert!(!model.optimize.auto_plan_after_run);
+        assert!(model.optimize.auto_plan);
+        assert!(model.optimize.plan_request_pending);
+        assert_eq!(
+            model.optimize.take_plan_request(),
+            Some(Some("run-1".to_owned()))
+        );
+        model.optimize.mark_plan_sent();
+        assert!(model.optimize.plan_loading);
+        // План: только Medium → авто-предложений нет.
+        model.apply_optimize_plan(OptimizePlanResult {
+            proposals: vec![optimize_sample_proposal("prop-m", RiskLevel::Medium)],
+        });
+        assert!(model.optimize.auto_modal.is_none());
+        assert!(model
+            .optimize
+            .auto_note
+            .as_deref()
+            .is_some_and(|note| note.contains("Всё в порядке")));
+
+        // Повторно с Low + Medium → модалка с Low.
+        assert_eq!(
+            model.optimize.auto_optimize_request(),
+            AutoOptimizeRequest::PlanQueued
+        );
+        model.optimize.take_plan_request();
+        model.apply_optimize_plan(OptimizePlanResult {
+            proposals: vec![
+                optimize_sample_proposal("prop-l", RiskLevel::Low),
+                optimize_sample_proposal("prop-m", RiskLevel::Medium),
+            ],
+        });
+        let choice = model.optimize.auto_modal.clone().expect("модалка авто");
+        assert_eq!(choice.proposal_ids, vec!["prop-l".to_owned()]);
+        assert_eq!(choice.selected.as_deref(), Some("prop-l"));
+        model.optimize.auto_modal_select("prop-m"); // не входит в Low — игнорируется
+        assert_eq!(
+            model
+                .optimize
+                .auto_modal
+                .as_ref()
+                .and_then(|c| c.selected.as_deref()),
+            Some("prop-l")
+        );
+        assert_eq!(
+            model.optimize.take_auto_modal_selection().as_deref(),
+            Some("prop-l")
+        );
+        assert!(model.optimize.auto_modal.is_none());
+
+        // Отмена модалки.
+        model.optimize.auto_plan = true;
+        model.optimize.auto_modal = Some(AutoOptimizeChoice {
+            proposal_ids: vec!["prop-l".to_owned()],
+            selected: Some("prop-l".to_owned()),
+        });
+        model.optimize.cancel_auto_modal();
+        assert!(model.optimize.auto_modal.is_none());
+        assert!(!model.optimize.auto_plan);
+    }
+
+    #[test]
+    fn optimize_confirm_modals_and_dismissals() {
+        let mut model = UiModel::new();
+        model.apply_optimize_plan(OptimizePlanResult {
+            proposals: vec![
+                optimize_sample_proposal("prop-l", RiskLevel::Low),
+                optimize_sample_proposal("prop-m", RiskLevel::Medium),
+            ],
+        });
+        model.optimize.open_risk_confirm("prop-m");
+        assert_eq!(model.optimize.confirm_apply.as_deref(), Some("prop-m"));
+        assert!(!model.optimize.confirm_risk_ack);
+        model.optimize.open_risk_confirm("missing");
+        assert_eq!(model.optimize.confirm_apply.as_deref(), Some("prop-m"));
+        model.optimize.set_risk_ack(true);
+        assert!(model.optimize.confirm_risk_ack);
+        model.optimize.set_speed_confirm(true);
+        assert!(model.optimize.speed_confirm);
+        assert!(model.optimize.confirm_apply.is_none());
+        model.optimize.set_speed_confirm(false);
+        assert!(!model.optimize.speed_confirm);
+        model.optimize.open_risk_confirm("prop-m");
+        model.optimize.cancel_risk_confirm();
+        assert!(model.optimize.confirm_apply.is_none());
+        assert!(!model.optimize.confirm_risk_ack);
+
+        // Ошибка optimize и её закрытие.
+        model.optimize.optimize_error = Some("уже идёт оптимизация".to_owned());
+        assert_eq!(model.optimize.header_pill().0, "Есть замечания");
+        model.optimize.dismiss_record();
+        assert!(model.optimize.optimize_error.is_none());
+        // Скрытие терминальной записи.
+        let kept = OptimizeRecord {
+            state: OptimizeState::Kept,
+            outcome: Some(perehod_common::OptimizeOutcome::Kept),
+            ..optimize_sample_record(OptimizeState::Kept)
+        };
+        model.optimize.apply_optimize_state_event(kept);
+        assert!(model.optimize.display_record().is_some());
+        model.optimize.dismiss_record();
+        assert!(model.optimize.display_record().is_none());
+        // Новая запись снова показывается.
+        model
+            .optimize
+            .apply_optimize_state_event(optimize_sample_record(OptimizeState::Applying));
+        assert!(model.optimize.display_record().is_some());
+    }
+
+    #[test]
+    fn optimize_custom_targets_validation_and_limit() {
+        let mut model = UiModel::new();
+        model.optimize.add_custom_target("  ").unwrap_err();
+        assert!(model.optimize.target_error.is_some());
+        model.optimize.add_custom_target("example.com:443").unwrap();
+        assert!(model.optimize.target_error.is_none());
+        let dup = model
+            .optimize
+            .add_custom_target("EXAMPLE.com:443")
+            .unwrap_err();
+        assert!(dup.contains("уже добавлена"));
+        assert_eq!(model.optimize.custom_targets.len(), 1);
+        for index in 0..9 {
+            model
+                .optimize
+                .add_custom_target(&format!("host{index}.example"))
+                .unwrap();
+        }
+        assert_eq!(model.optimize.custom_targets.len(), 10);
+        let over = model
+            .optimize
+            .add_custom_target("eleventh.example")
+            .unwrap_err();
+        assert!(over.contains("10"));
+        assert_eq!(model.optimize.custom_targets.len(), 10);
+        model.optimize.remove_custom_target(0);
+        assert_eq!(model.optimize.custom_targets.len(), 9);
+        assert_eq!(model.optimize.custom_targets[0], "host0.example");
+        model.optimize.remove_custom_target(999);
+        assert_eq!(model.optimize.custom_targets.len(), 9);
+    }
+
+    #[test]
+    fn optimize_compare_selection_and_history_refresh() {
+        let mut model = UiModel::new();
+        let old = optimize_sample_run("run-old", "2026-12-31T09:00:00Z", true);
+        let new = optimize_sample_run("run-new", "2026-12-31T10:00:00Z", true);
+        model.apply_metrics_history(MetricsHistoryResult {
+            runs: vec![new.clone(), old.clone()],
+        });
+        // «Сравнить с прошлым» выбирает A=старый, B=новый.
+        assert!(model.optimize.compare_with_past());
+        assert!(model.optimize.compare_open);
+        assert_eq!(model.optimize.compare_a.as_deref(), Some("run-old"));
+        assert_eq!(model.optimize.compare_b.as_deref(), Some("run-new"));
+
+        // Клик по A снимает выбор; выбор того же id в другой слот переносит его.
+        model.optimize.select_compare(CompareSlot::A, "run-old");
+        assert!(model.optimize.compare_a.is_none());
+        model.optimize.select_compare(CompareSlot::A, "run-new");
+        assert_eq!(model.optimize.compare_a.as_deref(), Some("run-new"));
+        assert!(model.optimize.compare_b.is_none());
+        model.optimize.select_compare(CompareSlot::B, "run-old");
+        assert_eq!(model.optimize.compare_b.as_deref(), Some("run-old"));
+
+        model.optimize.mark_metrics_compare_sent();
+        assert!(model.optimize.compare_loading);
+        let result = perehod_common::CompareResult {
+            delta: perehod_common::CompareDelta {
+                ping_p50_ms: Some(-5.0),
+                ..Default::default()
+            },
+            verdict: perehod_common::CompareVerdict::Better,
+            summary: "Стало лучше: пинг p50 -5.0 мс".to_owned(),
+        };
+        model.apply_metrics_compare(result.clone(), ("run-old".to_owned(), "run-new".to_owned()));
+        assert!(model.optimize.compare.is_some());
+        assert_eq!(
+            model.optimize.compare_pair,
+            Some(("run-old".to_owned(), "run-new".to_owned()))
+        );
+        assert!(!model.optimize.compare_loading);
+
+        // Обновление истории без выбранного id очищает ссылку только на исчезнувший замер.
+        model.apply_metrics_history(MetricsHistoryResult { runs: vec![new] });
+        assert_eq!(model.optimize.compare_a.as_deref(), Some("run-new"));
+        assert!(model.optimize.compare_b.is_none());
+        model.optimize.close_compare();
+        assert!(model.optimize.compare.is_none());
+        assert!(!model.optimize.compare_open);
+
+        // Меньше двух замеров — сравнение недоступно.
+        let mut empty = OptimizeUi::default();
+        assert!(!empty.compare_with_past());
+        assert!(empty.compare_open);
+    }
+
+    #[test]
+    fn optimize_monitor_ticks_points_stop_and_cap() {
+        use perehod_common::PingSeries;
+        let mut model = UiModel::new();
+        let t0 = Instant::now();
+        assert!(model
+            .optimize
+            .start_monitor("www.youtube.com:443", "YouTube", t0));
+        assert!(!model.optimize.start_monitor("x", "x", t0));
+        assert_eq!(model.optimize.monitor.remaining_secs(t0), 60);
+        assert_eq!(
+            model.optimize.monitor_tick(t0),
+            MonitorTick::Send("www.youtube.com:443".to_owned())
+        );
+        // Повторный тик до ответа — Idle.
+        assert_eq!(
+            model.optimize.monitor_tick(t0 + Duration::from_millis(200)),
+            MonitorTick::Idle
+        );
+
+        // Прогресс тика монитора не занимает hero-прогресс.
+        model.apply_metrics_progress(MetricsProgressEvent {
+            job_id: "mon-1".to_owned(),
+            stage: "ping".to_owned(),
+            percent: 50,
+        });
+        assert!(model.optimize.progress.is_none());
+        assert!(!model.optimize.run_active());
+
+        // Ответ metrics.run на тик монитора запоминает job_id и не занимает hero-прогресс.
+        model.apply_metrics_run_accepted("mon-job-1".to_owned(), MetricsSuite::Ping);
+        assert_eq!(model.optimize.monitor.job_id.as_deref(), Some("mon-job-1"));
+        assert!(model.optimize.progress.is_none());
+        assert!(!model.optimize.run_pending);
+        // Синхронизация get_state с Running-задачей монитора не включает «Идёт измерение».
+        model.optimize.sync_metrics_job(MetricsJobView {
+            job_id: "mon-job-1".to_owned(),
+            state: MetricsJobState::Running,
+            suite: MetricsSuite::Ping,
+            stage: Some("ping".to_owned()),
+            percent: 20,
+            started_at: String::new(),
+            finished_at: None,
+            message: None,
+        });
+        assert!(!model.optimize.run_active());
+        // После остановки монитора задача монитора всё ещё не считается ручным замером.
+        model.optimize.monitor.active = false;
+        assert!(!model.optimize.run_active());
+        model.optimize.monitor.active = true;
+        model.optimize.metrics_job = None;
+        model.optimize.progress = None;
+
+        // Результат тика: серия custom-1 → точка.
+        let mut run = optimize_sample_run("run-mon-1", "2026-12-31T10:00:01Z", true);
+        run.ping = vec![PingSeries {
+            target: "custom-1".to_owned(),
+            sent: 1,
+            recv: 1,
+            rtt_ms: perehod_common::PingRtt {
+                p50: 41.5,
+                ..Default::default()
+            },
+            ..PingSeries::default()
+        }];
+        model.apply_metrics_result(run);
+        assert_eq!(model.optimize.monitor.points.len(), 1);
+        assert_eq!(model.optimize.monitor.last_rtt_ms, Some(41.5));
+        assert!(!model.optimize.monitor.tick_in_flight);
+        // Раньше интервала — Idle, через 1.3 с — новый тик.
+        assert_eq!(
+            model.optimize.monitor_tick(t0 + Duration::from_millis(600)),
+            MonitorTick::Idle
+        );
+        assert_eq!(
+            model
+                .optimize
+                .monitor_tick(t0 + Duration::from_millis(MONITOR_TICK_INTERVAL_MS)),
+            MonitorTick::Send("www.youtube.com:443".to_owned())
+        );
+
+        // Мягкий пропуск при ошибке тика.
+        model.apply_metrics_error(&MetricsErrorEvent {
+            job_id: "mon-2".to_owned(),
+            message: "занято".to_owned(),
+        });
+        assert!(!model.optimize.monitor.tick_in_flight);
+        assert!(model
+            .optimize
+            .monitor
+            .note
+            .as_deref()
+            .is_some_and(|note| note.contains("Пропуск")));
+        assert!(model.optimize.run_error.is_none());
+
+        // Тик без ответа > 6 с пропускается.
+        let t_next = t0 + Duration::from_millis(MONITOR_TICK_INTERVAL_MS * 2);
+        assert_eq!(
+            model.optimize.monitor_tick(t_next),
+            MonitorTick::Send("www.youtube.com:443".to_owned())
+        );
+        assert_eq!(
+            model
+                .optimize
+                .monitor_tick(t_next + Duration::from_millis(MONITOR_TICK_STALE_MS)),
+            MonitorTick::Send("www.youtube.com:443".to_owned())
+        );
+
+        // Точки ограничены 40.
+        for index in 0..50 {
+            model.optimize.monitor.tick_in_flight = true;
+            let mut tick_run =
+                optimize_sample_run(&format!("run-mon-{index}"), "2026-12-31T10:00:02Z", true);
+            tick_run.ping = vec![PingSeries {
+                target: "custom-1".to_owned(),
+                sent: 1,
+                recv: 1,
+                rtt_ms: perehod_common::PingRtt {
+                    p50: 30.0 + index as f64,
+                    ..Default::default()
+                },
+                ..PingSeries::default()
+            }];
+            model.apply_metrics_result(tick_run);
+        }
+        assert_eq!(model.optimize.monitor.points.len(), MONITOR_MAX_POINTS);
+        assert_eq!(model.optimize.monitor.last_rtt_ms, Some(79.0));
+
+        // Таймер 60 с завершает монитор.
+        assert_eq!(
+            model
+                .optimize
+                .monitor_tick(t0 + Duration::from_secs(MONITOR_DURATION_SECS)),
+            MonitorTick::Finished
+        );
+        assert!(!model.optimize.monitor.active);
+        assert!(model
+            .optimize
+            .monitor
+            .stop_reason
+            .as_deref()
+            .is_some_and(|reason| reason.contains("60 секунд")));
+
+        // Ручной стоп.
+        assert!(model
+            .optimize
+            .start_monitor("discord.com:443", "Discord", t0));
+        model.optimize.stop_monitor("остановлено пользователем");
+        assert!(!model.optimize.monitor.active);
+        assert_eq!(
+            model.optimize.monitor.stop_reason.as_deref(),
+            Some("остановлено пользователем")
+        );
+
+        // Нельзя запустить при активном замере.
+        model.optimize.mark_run_sent(MetricsSuite::Full, None, None);
+        assert!(!model.optimize.start_monitor("youtube", "YouTube", t0));
+    }
+
+    #[test]
+    fn optimize_disconnect_resets_transient_and_monitor() {
+        let mut model = UiModel::new();
+        model.optimize.metrics_loaded = true;
+        model.optimize.plan_loaded = true;
+        let t0 = Instant::now();
+        assert!(model
+            .optimize
+            .start_monitor("discord.com:443", "Discord", t0));
+        model.optimize.monitor_tick(t0);
+        model.optimize.mark_run_sent(MetricsSuite::Ping, None, None);
+        model.optimize.mark_apply_sent("prop-1");
+        model.set_connection(ConnectionState::Disconnected {
+            reason: "служба остановлена".to_owned(),
+        });
+        assert!(!model.optimize.metrics_loaded);
+        assert!(!model.optimize.plan_loaded);
+        assert!(!model.optimize.run_pending);
+        assert!(model.optimize.apply_pending.is_none());
+        assert!(!model.optimize.monitor.active);
+        assert_eq!(
+            model.optimize.monitor.stop_reason.as_deref(),
+            Some("Связь со службой потеряна")
+        );
+    }
+
+    #[test]
+    fn optimize_header_pill_reflects_state() {
+        let mut optimize = OptimizeUi::default();
+        assert_eq!(optimize.header_pill().0, "Всё в порядке");
+        optimize.proposals = vec![
+            optimize_sample_proposal("prop-1", RiskLevel::Low),
+            optimize_sample_proposal("prop-2", RiskLevel::Medium),
+        ];
+        assert_eq!(optimize.header_pill().0, "Есть рекомендации 2");
+        optimize.dismissed.push("prop-2".to_owned());
+        assert_eq!(optimize.header_pill().0, "Есть рекомендации 1");
+        optimize.mark_run_sent(MetricsSuite::Quick, None, None);
+        assert_eq!(optimize.header_pill().0, "Идёт измерение…");
+        optimize.run_pending = false;
+        optimize.pending = Some(optimize_sample_record(OptimizeState::PendingKeep));
+        assert_eq!(optimize.header_pill().0, "Есть замечания");
     }
 }

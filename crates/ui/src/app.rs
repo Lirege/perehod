@@ -7,13 +7,14 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use eframe::egui::{self, Frame, Margin, ScrollArea};
-use perehod_common::{Mode, ToastLevel};
+use perehod_common::{MetricsSuite, Mode, ToastLevel};
 
 use crate::actions::UiAction;
 use crate::ipc_client::{IpcClient, IpcClientConfig, IpcCommand};
-use crate::model::UiModel;
+use crate::model::{AutoOptimizeRequest, MonitorTick, UiModel, OPTIMIZE_HISTORY_LIMIT};
 use crate::panels::custom_sites::SiteFormState;
 use crate::panels::diagnostics::diagnostics_tab;
+use crate::panels::optimize::optimize_tab;
 use crate::panels::services::services_tab;
 use crate::panels::settings::{settings_tab, SettingsTabContext};
 use crate::panels::status::status_tab;
@@ -54,6 +55,8 @@ pub struct PerehodApp {
     system_is_light: bool,
     autostart_status: AutostartStatus,
     site_form: SiteFormState,
+    /// Поле ввода своей цели пинга на вкладке «Оптимизация».
+    optimize_target_input: String,
     confirm_delete_site: Option<String>,
     confirm_remove_subscription: bool,
     confirm_stop_bypass: bool,
@@ -152,6 +155,7 @@ impl PerehodApp {
             system_is_light,
             autostart_status,
             site_form: SiteFormState::default(),
+            optimize_target_input: String::new(),
             confirm_delete_site: None,
             confirm_remove_subscription: false,
             confirm_stop_bypass: false,
@@ -171,11 +175,17 @@ impl PerehodApp {
     /// (или по таймауту ожидания). UI-поток не блокируется.
     fn poll_state(&mut self, ctx: &egui::Context) {
         let now = Instant::now();
-        let (connected, pick_running, revision) = {
+        let (connected, pick_running, optimize_busy, revision) = {
             let model = lock_model(&self.model);
             (
                 model.is_connected(),
                 model.pick_is_running(),
+                model.optimize.run_active()
+                    || model.optimize.monitor.active
+                    || model.optimize.pending.is_some()
+                    || model.optimize.apply_pending.is_some()
+                    || model.optimize.plan_loading
+                    || model.optimize.metrics_loading,
                 model.state_revision,
             )
         };
@@ -190,6 +200,8 @@ impl PerehodApp {
         }
         let interval = if pick_running {
             Duration::from_millis(400)
+        } else if optimize_busy {
+            Duration::from_millis(700)
         } else {
             Duration::from_secs(5)
         };
@@ -213,17 +225,100 @@ impl PerehodApp {
         let until_poll = next_poll
             .saturating_duration_since(now)
             .max(Duration::from_millis(50));
-        if pick_running {
+        if pick_running || optimize_busy {
             // Спиннер и прогресс-бар обновляются плавно, а к моменту следующего
-            // опроса (400 мс) будим logic точно в срок.
+            // опроса будим logic точно в срок (≤ 10 Гц).
+            let cap = if pick_running { 250 } else { 300 };
             let wait = if self.pending_state_poll.is_some() {
-                Duration::from_millis(250)
+                Duration::from_millis(cap)
             } else {
-                until_poll.min(Duration::from_millis(250))
+                until_poll.min(Duration::from_millis(cap))
             };
             ctx.request_repaint_after(wait);
         } else {
             ctx.request_repaint_after(until_poll);
+        }
+    }
+
+    /// Отправляет запросы данных вкладки «Оптимизация» (последний замер,
+    /// история, статус оптимизатора).
+    fn send_optimize_load(&self) {
+        let _ = self.client.send(IpcCommand::MetricsGetState);
+        let _ = self.client.send(IpcCommand::MetricsHistory {
+            kind: None,
+            limit: Some(OPTIMIZE_HISTORY_LIMIT),
+        });
+        let _ = self.client.send(IpcCommand::OptimizeStatus);
+    }
+
+    /// Тик живого монитора пинга: раз в ~1.3 с отправляет одиночный замер
+    /// `metrics.run { suite: "ping", targets: [host], samples: 1 }`.
+    fn poll_monitor(&mut self, ctx: &egui::Context) {
+        let now = Instant::now();
+        let tick = lock_model(&self.model).optimize.monitor_tick(now);
+        match tick {
+            MonitorTick::Idle => {}
+            MonitorTick::Finished => {
+                lock_model(&self.model).push_notice(ToastLevel::Info, "Монитор пинга завершён");
+                ctx.request_repaint();
+            }
+            MonitorTick::Send(host) => {
+                let result = self.client.send(IpcCommand::MetricsRun {
+                    suite: MetricsSuite::Ping,
+                    targets: Some(vec![host]),
+                    samples: Some(1),
+                });
+                if let Err(err) = result {
+                    let mut model = lock_model(&self.model);
+                    model
+                        .optimize
+                        .stop_monitor("Не удалось отправить тик монитора");
+                    model.push_notice(
+                        ToastLevel::Error,
+                        format!("Монитор пинга остановлен: {err}"),
+                    );
+                    ctx.request_repaint();
+                }
+            }
+        }
+        let active = lock_model(&self.model).optimize.monitor.active;
+        if active {
+            ctx.request_repaint_after(Duration::from_millis(200));
+        }
+    }
+
+    /// Догрузка данных вкладки при входе/переподключении и отправка
+    /// отложенного запроса `optimize.plan` (после замера/автооптимизации).
+    fn poll_optimize_requests(&mut self, ctx: &egui::Context) {
+        let (connected, need_load, need_plan) = {
+            let model = lock_model(&self.model);
+            let connected = model.is_connected();
+            let need_load = connected
+                && self.tab == Tab::Optimize
+                && !model.optimize.metrics_loaded
+                && !model.optimize.metrics_loading
+                && model.optimize.metrics_error.is_none();
+            let need_plan = connected
+                && model.optimize.plan_request_pending
+                && !model.optimize.plan_loading
+                && (model.optimize.metrics_loaded || model.optimize.latest.is_some());
+            (connected, need_load, need_plan)
+        };
+        if need_load {
+            self.send_optimize_load();
+            ctx.request_repaint();
+        }
+        if connected && need_plan {
+            if let Some(run_id) = lock_model(&self.model).optimize.take_plan_request() {
+                if let Err(err) = self.client.send(IpcCommand::OptimizePlan { run_id }) {
+                    lock_model(&self.model).push_notice(
+                        ToastLevel::Error,
+                        format!("Не удалось запросить рекомендации: {err}"),
+                    );
+                } else {
+                    ctx.request_repaint();
+                }
+            }
         }
     }
 
@@ -394,6 +489,27 @@ impl PerehodApp {
                         // При входе на экран обновим список своих сайтов пораньше.
                         self.last_sites_poll_at = None;
                     }
+                    if self.tab == Tab::Optimize && tab != Tab::Optimize {
+                        // Уход с вкладки останавливает живой монитор пинга.
+                        lock_model(&self.model)
+                            .optimize
+                            .stop_monitor("Монитор остановлен: вы ушли с вкладки");
+                    }
+                    if tab == Tab::Optimize {
+                        let connected = lock_model(&self.model).is_connected();
+                        if connected {
+                            // Освежим данные вкладки при входе (если ещё не грузятся).
+                            let can_load = {
+                                let model = lock_model(&self.model);
+                                !model.optimize.metrics_loading
+                                    && !model.optimize.history_loading
+                                    && !model.optimize.optimize_loading
+                            };
+                            if can_load {
+                                self.send_optimize_load();
+                            }
+                        }
+                    }
                     self.confirm_stop_bypass = false;
                     self.tab = tab;
                 }
@@ -402,6 +518,12 @@ impl PerehodApp {
                     let is_proxy_import = matches!(command, IpcCommand::ProxyImport(_));
                     let is_telegram_disconnect = matches!(command, IpcCommand::TelegramDisconnect);
                     let is_set_mode_off = matches!(command, IpcCommand::SetMode(Mode::Off));
+                    if matches!(command, IpcCommand::MetricsRun { .. }) {
+                        // Ручной замер останавливает живой монитор (тики идут мимо UiAction).
+                        lock_model(&self.model)
+                            .optimize
+                            .stop_monitor("Монитор остановлен: запущен новый замер");
+                    }
                     match self.client.send(command) {
                         Ok(()) => {
                             if is_set_mode_off {
@@ -502,6 +624,214 @@ impl PerehodApp {
                         ctx.request_repaint();
                     }
                 },
+                UiAction::OptimizeSetMonitorTarget(target) => {
+                    lock_model(&self.model).optimize.monitor_target = Some(target);
+                }
+                UiAction::OptimizeStartMonitor { host, label } => {
+                    let started = lock_model(&self.model).optimize.start_monitor(
+                        &host,
+                        &label,
+                        Instant::now(),
+                    );
+                    if started {
+                        ctx.request_repaint();
+                    } else {
+                        lock_model(&self.model).push_notice(
+                            ToastLevel::Info,
+                            "Монитор уже идёт или выполняется замер — дождитесь завершения",
+                        );
+                    }
+                }
+                UiAction::OptimizeStopMonitor => {
+                    lock_model(&self.model)
+                        .optimize
+                        .stop_monitor("Монитор остановлен");
+                    ctx.request_repaint();
+                }
+                UiAction::OptimizeHideTrace => {
+                    lock_model(&self.model).optimize.trace_open = false;
+                }
+                UiAction::OptimizeDismissProposal(id) => {
+                    lock_model(&self.model).optimize.dismiss_proposal(&id);
+                }
+                UiAction::OptimizeOpenRiskConfirm(id) => {
+                    lock_model(&self.model).optimize.open_risk_confirm(&id);
+                }
+                UiAction::OptimizeCancelRiskConfirm => {
+                    lock_model(&self.model).optimize.cancel_risk_confirm();
+                }
+                UiAction::OptimizeRiskAck(value) => {
+                    lock_model(&self.model).optimize.confirm_risk_ack = value;
+                }
+                UiAction::OptimizeSubmitRiskConfirm => {
+                    let proposal_id = {
+                        let model = lock_model(&self.model);
+                        if model.optimize.confirm_risk_ack {
+                            model
+                                .optimize
+                                .confirm_apply
+                                .clone()
+                                .filter(|id| model.optimize.proposal_by_id(id).is_some())
+                        } else {
+                            None
+                        }
+                    };
+                    if let Some(proposal_id) = proposal_id {
+                        lock_model(&self.model).optimize.cancel_risk_confirm();
+                        if let Err(err) = self.client.send(IpcCommand::OptimizeApply {
+                            proposal_id,
+                            confirm: true,
+                        }) {
+                            lock_model(&self.model).push_notice(
+                                ToastLevel::Error,
+                                format!("Не удалось отправить команду: {err}"),
+                            );
+                        }
+                    }
+                }
+                UiAction::OptimizeAutoRequest => {
+                    let request = lock_model(&self.model).optimize.auto_optimize_request();
+                    match request {
+                        AutoOptimizeRequest::StartQuick => {
+                            lock_model(&self.model).push_notice(
+                                ToastLevel::Info,
+                                "Сначала быстрая проверка, затем подберём безопасные улучшения",
+                            );
+                            if let Err(err) = self.client.send(IpcCommand::MetricsRun {
+                                suite: MetricsSuite::Quick,
+                                targets: None,
+                                samples: None,
+                            }) {
+                                lock_model(&self.model).push_notice(
+                                    ToastLevel::Error,
+                                    format!("Не удалось запустить замер: {err}"),
+                                );
+                            }
+                        }
+                        AutoOptimizeRequest::PlanQueued => {
+                            ctx.request_repaint();
+                        }
+                        AutoOptimizeRequest::Busy => {
+                            lock_model(&self.model).push_notice(
+                                ToastLevel::Info,
+                                "Идёт измерение или монитор — дождитесь завершения",
+                            );
+                        }
+                    }
+                }
+                UiAction::OptimizeAutoCancel => {
+                    lock_model(&self.model).optimize.cancel_auto_modal();
+                }
+                UiAction::OptimizeAutoSelect(id) => {
+                    lock_model(&self.model).optimize.auto_modal_select(&id);
+                }
+                UiAction::OptimizeAutoSubmit => {
+                    let selected = lock_model(&self.model).optimize.take_auto_modal_selection();
+                    if let Some(proposal_id) = selected {
+                        if let Err(err) = self.client.send(IpcCommand::OptimizeApply {
+                            proposal_id,
+                            confirm: true,
+                        }) {
+                            lock_model(&self.model).push_notice(
+                                ToastLevel::Error,
+                                format!("Не удалось отправить команду: {err}"),
+                            );
+                        }
+                    }
+                }
+                UiAction::OptimizeSpeedConfirm(open) => {
+                    lock_model(&self.model).optimize.set_speed_confirm(open);
+                }
+                UiAction::OptimizeSelectCompare(slot, run_id) => {
+                    lock_model(&self.model)
+                        .optimize
+                        .select_compare(slot, &run_id);
+                }
+                UiAction::OptimizeCompareWithPast => {
+                    let enough = lock_model(&self.model).optimize.compare_with_past();
+                    if !enough {
+                        lock_model(&self.model).push_notice(
+                            ToastLevel::Info,
+                            "Пока мало замеров для сравнения — нужно хотя бы два. Выполните ещё один замер.",
+                        );
+                    }
+                }
+                UiAction::OptimizeCloseCompare => {
+                    lock_model(&self.model).optimize.close_compare();
+                }
+                UiAction::OptimizeRemoveTarget(index) => {
+                    lock_model(&self.model).optimize.remove_custom_target(index);
+                }
+                UiAction::OptimizeAddTarget => {
+                    let text = self.optimize_target_input.clone();
+                    let result = lock_model(&self.model).optimize.add_custom_target(&text);
+                    if result.is_ok() {
+                        self.optimize_target_input.clear();
+                    }
+                }
+                UiAction::OptimizeDismissRecord => {
+                    let mut model = lock_model(&self.model);
+                    if model.optimize.optimize_error.is_some() {
+                        model.optimize.optimize_error = None;
+                    } else {
+                        model.optimize.dismiss_record();
+                    }
+                }
+                UiAction::OptimizeOpenCandidates => {
+                    lock_model(&self.model).optimize.candidates_open = true;
+                }
+                UiAction::OptimizeCloseCandidates => {
+                    lock_model(&self.model).optimize.candidates_open = false;
+                }
+                UiAction::OptimizeRetryLoad => {
+                    self.send_optimize_load();
+                }
+                UiAction::OptimizeRetryRun => {
+                    let request = lock_model(&self.model).optimize.retry_request();
+                    if let Some(request) = request {
+                        if let Err(err) = self.client.send(IpcCommand::MetricsRun {
+                            suite: request.suite,
+                            targets: request.targets,
+                            samples: request.samples,
+                        }) {
+                            lock_model(&self.model).push_notice(
+                                ToastLevel::Error,
+                                format!("Не удалось повторить замер: {err}"),
+                            );
+                        }
+                    }
+                }
+                UiAction::OptimizeRetryPlan => {
+                    let run_id = {
+                        let model = lock_model(&self.model);
+                        model
+                            .optimize
+                            .latest
+                            .as_ref()
+                            .map(|run| run.id.clone())
+                            .filter(|id| !id.is_empty())
+                    };
+                    if let Err(err) = self.client.send(IpcCommand::OptimizePlan { run_id }) {
+                        lock_model(&self.model).push_notice(
+                            ToastLevel::Error,
+                            format!("Не удалось запросить рекомендации: {err}"),
+                        );
+                    }
+                }
+                UiAction::OptimizeRetryHistory => {
+                    if let Err(err) = self.client.send(IpcCommand::MetricsHistory {
+                        kind: None,
+                        limit: Some(OPTIMIZE_HISTORY_LIMIT),
+                    }) {
+                        lock_model(&self.model).push_notice(
+                            ToastLevel::Error,
+                            format!("Не удалось запросить историю: {err}"),
+                        );
+                    }
+                }
+                UiAction::OptimizeClearCompareError => {
+                    lock_model(&self.model).optimize.compare_error = None;
+                }
                 UiAction::ExitApp => {
                     self.exiting = true;
                     ctx.send_viewport_cmd(egui::ViewportCommand::Close);
@@ -542,6 +872,8 @@ impl eframe::App for PerehodApp {
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.poll_state(ctx);
         self.poll_custom_sites(ctx);
+        self.poll_optimize_requests(ctx);
+        self.poll_monitor(ctx);
         self.poll_service_action(ctx);
         self.track_service_restart(ctx);
 
@@ -667,6 +999,13 @@ impl eframe::App for PerehodApp {
             self.confirm_remove_subscription = false;
             self.confirm_stop_bypass = false;
             self.confirm_service_action = None;
+            {
+                let mut model = lock_model(&self.model);
+                model.optimize.cancel_risk_confirm();
+                model.optimize.set_speed_confirm(false);
+                model.optimize.cancel_auto_modal();
+                model.optimize.candidates_open = false;
+            }
             ui.ctx().request_repaint();
         }
         egui::Panel::left("perehod_nav")
@@ -696,6 +1035,7 @@ impl eframe::App for PerehodApp {
                 ScrollArea::vertical()
                     .id_salt(match self.tab {
                         Tab::Status => "status_scroll",
+                        Tab::Optimize => "optimize_scroll",
                         Tab::Services => "services_scroll",
                         Tab::Telegram => "telegram_scroll",
                         Tab::Diagnostics => "diagnostics_scroll",
@@ -715,6 +1055,13 @@ impl eframe::App for PerehodApp {
                                     ui,
                                     &model,
                                     &mut self.confirm_stop_bypass,
+                                    &mut self.confirm_service_action,
+                                    &mut actions,
+                                ),
+                                Tab::Optimize => optimize_tab(
+                                    ui,
+                                    &model,
+                                    &mut self.optimize_target_input,
                                     &mut self.confirm_service_action,
                                     &mut actions,
                                 ),
@@ -753,6 +1100,13 @@ impl eframe::App for PerehodApp {
         if model.pick_is_running() {
             // Анимация спиннера и прогресс-бара во время подбора стратегии.
             ui.ctx().request_repaint_after(Duration::from_millis(120));
+        }
+        if model.optimize.run_active() || model.optimize.monitor.active {
+            // Прогресс замера/монитора: обновление UI не чаще 5 Гц.
+            ui.ctx().request_repaint_after(Duration::from_millis(200));
+        } else if model.optimize.pending.is_some() {
+            // Обратный отсчёт «Оставить / Вернуть как было» — раз в ~0.5 с.
+            ui.ctx().request_repaint_after(Duration::from_millis(500));
         }
     }
 }

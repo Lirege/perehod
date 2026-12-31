@@ -7,20 +7,27 @@ use std::time::{Duration, Instant};
 
 use perehod_common::ipc::{events, methods};
 use perehod_common::{
-    BlockerClass, CoreState, CustomSiteAddParams, CustomSiteExportResult, CustomSiteImportParams,
-    CustomSiteImportResult, CustomSiteImportSkip, CustomSiteKind, CustomSiteParams,
-    CustomSitePreset, CustomSitePresetsResult, CustomSiteResult, CustomSiteSetEnabledParams,
-    CustomSiteUpdateParams, CustomSiteView, CustomSitesListResult, DiagnoseParams, DiagnosisReport,
-    DiagnosticsResult, EngineProcessStatus, EngineStatus, Envelope, EnvelopeKind, ErrorBody,
-    ErrorCode, ExportReportResult, GetStateResult, HealthSummary, HelloResult, LogEvent, LogLevel,
-    Mode, OkResult, PauseParams, PickCancelParams, PickCancelResult, PickProgress,
-    PickProgressState, PickStrategyParams, PickStrategyResult, ProbeRecord, ProbeResult,
-    ProbeResultEvent, ProbeServiceParams, ProbeServiceResult, QuicPolicy, ResponseError,
-    RouteSnapshot, ServiceRoute, ServiceRuntime, ServiceStateView, ServiceStatusEvent,
-    SetModeParams, SetQuicPolicyParams, SetQuicPolicyResult, SetServiceParams, SetServiceResult,
-    StateEvent, StateResult, StopDaemonParams, SubscribeParams, TelegramBridgeState,
-    TelegramClientStats, TelegramGetLinkResult, TelegramStateResult, TelegramStatusView,
-    ToastEvent, ToastLevel,
+    BlockerClass, CompareDelta, CompareResult, CompareVerdict, CoreState, CustomSiteAddParams,
+    CustomSiteExportResult, CustomSiteImportParams, CustomSiteImportResult, CustomSiteImportSkip,
+    CustomSiteKind, CustomSiteParams, CustomSitePreset, CustomSitePresetsResult, CustomSiteResult,
+    CustomSiteSetEnabledParams, CustomSiteUpdateParams, CustomSiteView, CustomSitesListResult,
+    DiagnoseParams, DiagnosisReport, DiagnosticsResult, EngineProcessStatus, EngineStatus,
+    Envelope, EnvelopeKind, ErrorBody, ErrorCode, ExportReportResult, GetStateOptimization,
+    GetStateResult, HealthSummary, HelloResult, LogEvent, LogLevel, MeasurementKind,
+    MeasurementRunSummary, MetricsCompareParams, MetricsErrorEvent, MetricsGetStateResult,
+    MetricsHistoryParams, MetricsHistoryResult, MetricsJobState, MetricsJobView,
+    MetricsProgressEvent, MetricsResultEvent, MetricsRunParams, MetricsRunResult, MetricsSuite,
+    Mode, OkResult, OptimizeAction, OptimizeApplyParams, OptimizeApplyResult, OptimizeOutcome,
+    OptimizePlanParams, OptimizePlanResult, OptimizeProposal, OptimizeProposalKind, OptimizeRecord,
+    OptimizeRecordParams, OptimizeRecordResult, OptimizeState, OptimizeStateEvent,
+    OptimizeStatusResult, PauseParams, PickCancelParams, PickCancelResult, PickProgress,
+    PickProgressState, PickStrategyParams, PickStrategyResult, PingRtt, PingSeries, ProbeFamily,
+    ProbeRecord, ProbeResult, ProbeResultEvent, ProbeServiceParams, ProbeServiceResult,
+    QualityScore, QuicPolicy, ResponseError, RiskLevel, RouteSnapshot, ServiceRoute,
+    ServiceRuntime, ServiceStateView, ServiceStatusEvent, SetModeParams, SetQuicPolicyParams,
+    SetQuicPolicyResult, SetServiceParams, SetServiceResult, StateEvent, StateResult,
+    StopDaemonParams, SubscribeParams, TelegramBridgeState, TelegramClientStats,
+    TelegramGetLinkResult, TelegramStateResult, TelegramStatusView, ToastEvent, ToastLevel,
 };
 use perehod_win::{PipeEvent, PipeServer, PipeServerHandle};
 
@@ -45,6 +52,18 @@ struct MockState {
     quic_policy: Mutex<QuicPolicy>,
     quic_reject: AtomicBool,
     telegram_status: Mutex<Option<TelegramStatusView>>,
+    metrics_latest: Mutex<Option<MeasurementRunSummary>>,
+    metrics_quality: Mutex<Option<QualityScore>>,
+    metrics_history: Mutex<Vec<MeasurementRunSummary>>,
+    metrics_run_conflict: AtomicBool,
+    metrics_job: Mutex<Option<MetricsJobView>>,
+    optimization: Mutex<Option<GetStateOptimization>>,
+    optimize_proposals: Mutex<Vec<OptimizeProposal>>,
+    optimize_plan_missing: AtomicBool,
+    optimize_conflict: AtomicBool,
+    optimize_record: Mutex<Option<OptimizeRecord>>,
+    optimize_pending: Mutex<Option<OptimizeRecord>>,
+    next_metrics_job: AtomicUsize,
 }
 
 impl MockState {
@@ -67,6 +86,18 @@ impl MockState {
             quic_policy: Mutex::new(QuicPolicy::Fake),
             quic_reject: AtomicBool::new(false),
             telegram_status: Mutex::new(None),
+            metrics_latest: Mutex::new(None),
+            metrics_quality: Mutex::new(None),
+            metrics_history: Mutex::new(Vec::new()),
+            metrics_run_conflict: AtomicBool::new(false),
+            metrics_job: Mutex::new(None),
+            optimization: Mutex::new(None),
+            optimize_proposals: Mutex::new(Vec::new()),
+            optimize_plan_missing: AtomicBool::new(false),
+            optimize_conflict: AtomicBool::new(false),
+            optimize_record: Mutex::new(None),
+            optimize_pending: Mutex::new(None),
+            next_metrics_job: AtomicUsize::new(1),
         }
     }
 
@@ -121,6 +152,80 @@ fn sample_state() -> GetStateResult {
     }
 }
 
+fn sample_metrics_run(id: &str, at: &str) -> MeasurementRunSummary {
+    MeasurementRunSummary {
+        id: id.to_owned(),
+        kind: MeasurementKind::Quick,
+        at: at.to_owned(),
+        network_profile_id: "np-test".to_owned(),
+        route_snapshot: Default::default(),
+        ping: vec![PingSeries {
+            target: "youtube".to_owned(),
+            kind: Some("tcp".to_owned()),
+            family: ProbeFamily::V4,
+            sent: 10,
+            recv: 10,
+            loss_pct: 0.0,
+            rtt_ms: PingRtt {
+                min: 30.0,
+                avg: 38.0,
+                p50: 38.0,
+                p95: 45.0,
+                max: 50.0,
+            },
+            jitter_ms: 2.0,
+            buckets_ms: vec![1; perehod_common::PING_BUCKET_COUNT],
+        }],
+        speed: None,
+        dns: Vec::new(),
+        mtu: None,
+        trace: None,
+        quality: Some(QualityScore {
+            total: 7.8,
+            components: Default::default(),
+        }),
+        notes: Vec::new(),
+    }
+}
+
+fn sample_optimize_proposal(id: &str, risk: RiskLevel) -> OptimizeProposal {
+    OptimizeProposal {
+        id: id.to_owned(),
+        kind: OptimizeProposalKind::QuicPolicy,
+        title: "Переключить QUIC на TCP".to_owned(),
+        reason: "YouTube p50 выше 500 мс".to_owned(),
+        expected_effect: "YouTube откроется быстрее".to_owned(),
+        risk,
+        reversible: true,
+        requires_confirm: risk != RiskLevel::Low,
+        before: serde_json::json!({"quic_policy": "fake"}),
+        action: OptimizeAction::SetQuicPolicy {
+            policy: QuicPolicy::BlockUdp443,
+        },
+    }
+}
+
+fn sample_optimize_record(
+    id: &str,
+    proposal: OptimizeProposal,
+    state: OptimizeState,
+) -> OptimizeRecord {
+    OptimizeRecord {
+        id: id.to_owned(),
+        proposal,
+        before_run_id: "run-old".to_owned(),
+        after_run_id: None,
+        state,
+        outcome: None,
+        applied_at: "2026-12-31T10:00:00Z".to_owned(),
+        rollback_at: Some("2026-12-31T10:01:00Z".to_owned()),
+        finished_at: None,
+        error: None,
+        effect_confirmed: None,
+        effect_summary: None,
+    }
+}
+
 fn build_reply(state: &MockState, envelope: &Envelope) -> Result<Envelope, serde_json::Error> {
     let id = envelope.id.clone();
     let method = envelope.method.clone();
@@ -151,6 +256,8 @@ fn build_reply(state: &MockState, envelope: &Envelope) -> Result<Envelope, serde
             if let Some(telegram) = state.telegram_status.lock().unwrap().clone() {
                 snapshot.telegram = telegram;
             }
+            snapshot.metrics_job = state.metrics_job.lock().unwrap().clone();
+            snapshot.optimization = state.optimization.lock().unwrap().clone();
             let result = serde_json::to_value(snapshot)?;
             Envelope::response_ok(id, method, &result)
         }
@@ -633,6 +740,237 @@ fn build_reply(state: &MockState, envelope: &Envelope) -> Result<Envelope, serde
             let result = serde_json::to_value(report)?;
             Envelope::response_ok(id, method, &result)
         }
+        methods::METRICS_GET_STATE => {
+            let result = serde_json::to_value(MetricsGetStateResult {
+                latest: state.metrics_latest.lock().unwrap().clone(),
+                quality: state.metrics_quality.lock().unwrap().clone(),
+            })?;
+            Envelope::response_ok(id, method, &result)
+        }
+        methods::METRICS_HISTORY => {
+            let params: MetricsHistoryParams =
+                serde_json::from_value(envelope.params.clone()).expect("metrics.history params");
+            if params.limit == Some(0) {
+                return Envelope::response_error(
+                    id,
+                    method,
+                    ResponseError::new(ErrorBody::new(
+                        ErrorCode::BadRequest,
+                        "limit должен быть 1..=500",
+                    )),
+                );
+            }
+            let mut runs = state.metrics_history.lock().unwrap().clone();
+            if let Some(kind) = params.kind {
+                runs.retain(|run| run.kind == kind);
+            }
+            if let Some(limit) = params.limit {
+                runs.truncate(limit as usize);
+            }
+            let result = serde_json::to_value(MetricsHistoryResult { runs })?;
+            Envelope::response_ok(id, method, &result)
+        }
+        methods::METRICS_COMPARE => {
+            let params: MetricsCompareParams =
+                serde_json::from_value(envelope.params.clone()).expect("metrics.compare params");
+            if params.a.trim().is_empty() || params.b.trim().is_empty() {
+                return Envelope::response_error(
+                    id,
+                    method,
+                    ResponseError::new(ErrorBody::new(
+                        ErrorCode::BadRequest,
+                        "идентификаторы замеров не должны быть пустыми",
+                    )),
+                );
+            }
+            let known = {
+                let mut runs = state.metrics_history.lock().unwrap().clone();
+                if let Some(latest) = state.metrics_latest.lock().unwrap().clone() {
+                    if !runs.iter().any(|run| run.id == latest.id) {
+                        runs.push(latest);
+                    }
+                }
+                runs
+            };
+            let resolve = |raw: &str| -> Option<String> {
+                let raw = raw.trim();
+                if raw == "latest" {
+                    return Some("latest".to_owned());
+                }
+                known
+                    .iter()
+                    .find(|run| run.id == raw)
+                    .map(|run| run.id.clone())
+            };
+            let (Some(a), Some(b)) = (resolve(&params.a), resolve(&params.b)) else {
+                return Envelope::response_error(
+                    id,
+                    method,
+                    ResponseError::new(ErrorBody::new(ErrorCode::NotFound, "замер не найден")),
+                );
+            };
+            if a == b {
+                return Envelope::response_error(
+                    id,
+                    method,
+                    ResponseError::new(ErrorBody::new(
+                        ErrorCode::BadRequest,
+                        "выберите два разных замера",
+                    )),
+                );
+            }
+            let result = serde_json::to_value(CompareResult {
+                delta: CompareDelta {
+                    ping_p50_ms: Some(-5.0),
+                    down_mbps: Some(10.0),
+                    ..Default::default()
+                },
+                verdict: CompareVerdict::Better,
+                summary: "Стало лучше: пинг p50 -5.0 мс, скорость +10.0 Мбит/с".to_owned(),
+            })?;
+            Envelope::response_ok(id, method, &result)
+        }
+        methods::METRICS_RUN => {
+            let params: MetricsRunParams =
+                serde_json::from_value(envelope.params.clone()).expect("metrics.run params");
+            if state.metrics_run_conflict.load(Ordering::SeqCst) {
+                return Envelope::response_error(
+                    id,
+                    method,
+                    ResponseError::new(ErrorBody::new(
+                        ErrorCode::Conflict,
+                        "уже идёт измерение — дождитесь завершения",
+                    )),
+                );
+            }
+            if params.suite == MetricsSuite::Ping
+                && params
+                    .targets
+                    .as_ref()
+                    .is_some_and(|targets| targets.len() > 10)
+            {
+                return Envelope::response_error(
+                    id,
+                    method,
+                    ResponseError::new(ErrorBody::new(
+                        ErrorCode::BadRequest,
+                        "слишком много целей ping",
+                    )),
+                );
+            }
+            let number = state.next_metrics_job.fetch_add(1, Ordering::SeqCst);
+            let result = serde_json::to_value(MetricsRunResult {
+                job_id: format!("metrics-job-{number}"),
+            })?;
+            Envelope::response_ok(id, method, &result)
+        }
+        methods::OPTIMIZE_PLAN => {
+            let _: OptimizePlanParams =
+                serde_json::from_value(envelope.params.clone()).expect("optimize.plan params");
+            if state.optimize_plan_missing.load(Ordering::SeqCst)
+                || state.metrics_latest.lock().unwrap().is_none()
+            {
+                return Envelope::response_error(
+                    id,
+                    method,
+                    ResponseError::new(ErrorBody::new(
+                        ErrorCode::NotFound,
+                        "нет замеров — выполните metrics.run",
+                    )),
+                );
+            }
+            let proposals = state.optimize_proposals.lock().unwrap().clone();
+            let result = serde_json::to_value(OptimizePlanResult { proposals })?;
+            Envelope::response_ok(id, method, &result)
+        }
+        methods::OPTIMIZE_APPLY => {
+            let params: OptimizeApplyParams =
+                serde_json::from_value(envelope.params.clone()).expect("optimize.apply params");
+            if !params.confirm {
+                return Envelope::response_error(
+                    id,
+                    method,
+                    ResponseError::new(ErrorBody::new(
+                        ErrorCode::BadRequest,
+                        "требуется подтверждение действия (confirm=true)",
+                    )),
+                );
+            }
+            if state.optimize_conflict.load(Ordering::SeqCst) {
+                return Envelope::response_error(
+                    id,
+                    method,
+                    ResponseError::new(ErrorBody::new(
+                        ErrorCode::Conflict,
+                        "уже есть незавершённая оптимизация — дождитесь завершения",
+                    )),
+                );
+            }
+            let Some(proposal) = state
+                .optimize_proposals
+                .lock()
+                .unwrap()
+                .iter()
+                .find(|proposal| proposal.id == params.proposal_id)
+                .cloned()
+            else {
+                return Envelope::response_error(
+                    id,
+                    method,
+                    ResponseError::new(ErrorBody::new(
+                        ErrorCode::NotFound,
+                        "предложение не найдено в текущем плане",
+                    )),
+                );
+            };
+            let record = sample_optimize_record("opt-1", proposal, OptimizeState::PendingKeep);
+            *state.optimize_pending.lock().unwrap() = Some(record.clone());
+            *state.optimize_record.lock().unwrap() = Some(record.clone());
+            let result = serde_json::to_value(OptimizeApplyResult {
+                rollback_at: record.rollback_at.clone(),
+                record,
+            })?;
+            Envelope::response_ok(id, method, &result)
+        }
+        methods::OPTIMIZE_KEEP | methods::OPTIMIZE_ROLLBACK => {
+            let params: OptimizeRecordParams =
+                serde_json::from_value(envelope.params.clone()).expect("optimize record params");
+            let existing = state
+                .optimize_pending
+                .lock()
+                .unwrap()
+                .clone()
+                .or_else(|| state.optimize_record.lock().unwrap().clone());
+            let Some(mut record) = existing.filter(|record| record.id == params.record_id) else {
+                return Envelope::response_error(
+                    id,
+                    method,
+                    ResponseError::new(ErrorBody::new(
+                        ErrorCode::NotFound,
+                        "запись оптимизации не найдена",
+                    )),
+                );
+            };
+            if envelope.method == methods::OPTIMIZE_KEEP {
+                record.state = OptimizeState::Kept;
+                record.outcome = Some(perehod_common::OptimizeOutcome::Kept);
+            } else {
+                record.state = OptimizeState::RolledBack;
+                record.outcome = Some(perehod_common::OptimizeOutcome::RolledBackByUser);
+            }
+            record.finished_at = Some("2026-12-31T10:01:00Z".to_owned());
+            *state.optimize_pending.lock().unwrap() = None;
+            *state.optimize_record.lock().unwrap() = Some(record.clone());
+            let result = serde_json::to_value(OptimizeRecordResult { record })?;
+            Envelope::response_ok(id, method, &result)
+        }
+        methods::OPTIMIZE_STATUS => {
+            let result = serde_json::to_value(OptimizeStatusResult {
+                record: state.optimize_record.lock().unwrap().clone(),
+                pending: state.optimize_pending.lock().unwrap().clone(),
+            })?;
+            Envelope::response_ok(id, method, &result)
+        }
         other => Envelope::response_error(
             id,
             method,
@@ -749,6 +1087,18 @@ fn find_request(state: &MockState, method: &str) -> Envelope {
         .unwrap_or_else(|| panic!("запрос {method} не найден"))
 }
 
+fn find_last_request(state: &MockState, method: &str) -> Envelope {
+    state
+        .requests
+        .lock()
+        .unwrap()
+        .iter()
+        .rev()
+        .find(|envelope| envelope.method == method && envelope.kind == EnvelopeKind::Cmd)
+        .cloned()
+        .unwrap_or_else(|| panic!("запрос {method} не найден"))
+}
+
 #[test]
 fn connects_handshakes_and_applies_events() {
     let pipe = unique_pipe("connect");
@@ -788,7 +1138,15 @@ fn connects_handshakes_and_applies_events() {
     assert_eq!(
         subscribe.params,
         serde_json::json!({
-            "topics": ["state", "service_status", "probe_result", "log", "toast"]
+            "topics": [
+                "state",
+                "service_status",
+                "probe_result",
+                "log",
+                "toast",
+                "metrics",
+                "optimize"
+            ]
         })
     );
     let get_state = find_request(&state, "get_state");
@@ -2274,6 +2632,603 @@ fn telegram_client_stats_flow_through_state_and_reset() {
             })
         },
     );
+
+    drop(client);
+    drop(server);
+}
+
+#[test]
+fn metrics_flow_run_progress_result_history_compare_and_errors() {
+    let pipe = unique_pipe("metrics");
+    let state = Arc::new(MockState::new("0.3.0-metrics"));
+    let old = sample_metrics_run("run-old", "2026-12-31T09:00:00Z");
+    let latest = sample_metrics_run("run-latest", "2026-12-31T10:00:00Z");
+    *state.metrics_latest.lock().unwrap() = Some(latest.clone());
+    *state.metrics_quality.lock().unwrap() = latest.quality.clone();
+    *state.metrics_history.lock().unwrap() = vec![latest.clone(), old.clone()];
+    let server = spawn_mock_server(&pipe, state.clone());
+    let model = Arc::new(Mutex::new(UiModel::new()));
+    let client = IpcClient::start(fast_config(&pipe), model.clone(), None);
+    let handle = server.handle();
+    wait_for(Duration::from_secs(3), "подключение", || {
+        with_model(&model, |m| {
+            m.connection == ConnectionState::Connected && m.snapshot.is_some()
+        })
+    });
+
+    // metrics.get_state
+    client.send(IpcCommand::MetricsGetState).expect("get_state");
+    wait_for(Duration::from_secs(3), "metrics.get_state", || {
+        with_model(&model, |m| {
+            m.optimize.metrics_loaded && m.optimize.latest.is_some()
+        })
+    });
+    assert_eq!(
+        find_request(&state, "metrics.get_state").params,
+        serde_json::json!({})
+    );
+    with_model(&model, |m| {
+        assert_eq!(
+            m.optimize.latest.as_ref().map(|run| run.id.as_str()),
+            Some("run-latest")
+        );
+        assert_eq!(m.optimize.quality.as_ref().map(|q| q.total), Some(7.8));
+        assert!(m.optimize.plan_request_pending);
+    });
+    assert_eq!(
+        model.lock().unwrap().optimize.take_plan_request(),
+        Some(Some("run-latest".to_owned()))
+    );
+
+    // metrics.history
+    client
+        .send(IpcCommand::MetricsHistory {
+            kind: None,
+            limit: Some(30),
+        })
+        .expect("history");
+    wait_for(Duration::from_secs(3), "metrics.history", || {
+        with_model(&model, |m| {
+            m.optimize.history_loaded && m.optimize.history.len() == 2
+        })
+    });
+    assert_eq!(
+        find_request(&state, "metrics.history").params,
+        serde_json::json!({"limit": 30})
+    );
+
+    // metrics.run quick → job_id
+    client
+        .send(IpcCommand::MetricsRun {
+            suite: MetricsSuite::Quick,
+            targets: None,
+            samples: None,
+        })
+        .expect("metrics.run quick");
+    wait_for(Duration::from_secs(3), "metrics.run принят", || {
+        with_model(&model, |m| {
+            m.optimize.run_active() && m.optimize.run_job_id.as_deref() == Some("metrics-job-1")
+        })
+    });
+    assert_eq!(
+        find_last_request(&state, "metrics.run").params,
+        serde_json::json!({"suite": "quick"})
+    );
+
+    // metrics.progress
+    broadcast_event(
+        &handle,
+        events::METRICS_PROGRESS,
+        serde_json::to_value(MetricsProgressEvent {
+            job_id: "metrics-job-1".to_owned(),
+            stage: "ping".to_owned(),
+            percent: 35,
+        })
+        .unwrap(),
+    );
+    wait_for(Duration::from_secs(3), "metrics.progress", || {
+        with_model(&model, |m| {
+            m.optimize
+                .progress
+                .as_ref()
+                .is_some_and(|progress| progress.percent == 35 && progress.stage == "ping")
+        })
+    });
+    with_model(&model, |m| {
+        assert_eq!(
+            m.optimize.metrics_job.as_ref().map(|job| job.state),
+            Some(MetricsJobState::Running)
+        );
+    });
+
+    // metrics.result
+    let new_run = sample_metrics_run("run-new", "2026-12-31T11:00:00Z");
+    broadcast_event(
+        &handle,
+        events::METRICS_RESULT,
+        serde_json::to_value(MetricsResultEvent {
+            run: new_run.clone(),
+        })
+        .unwrap(),
+    );
+    wait_for(Duration::from_secs(3), "metrics.result", || {
+        with_model(&model, |m| {
+            m.optimize
+                .latest
+                .as_ref()
+                .is_some_and(|run| run.id == "run-new")
+                && !m.optimize.run_active()
+        })
+    });
+    with_model(&model, |m| {
+        assert!(m.optimize.progress.is_none());
+        assert_eq!(
+            m.optimize.history.first().map(|run| run.id.as_str()),
+            Some("run-new")
+        );
+        assert_eq!(m.optimize.history.len(), 3);
+        assert_eq!(
+            m.optimize.metrics_job.as_ref().map(|job| job.state),
+            Some(MetricsJobState::Done)
+        );
+        assert!(m.optimize.plan_request_pending);
+    });
+    state
+        .metrics_history
+        .lock()
+        .unwrap()
+        .insert(0, new_run.clone());
+
+    // metrics.run ping с целями и samples → metrics.error
+    client
+        .send(IpcCommand::MetricsRun {
+            suite: MetricsSuite::Ping,
+            targets: Some(vec!["example.com".to_owned()]),
+            samples: Some(1),
+        })
+        .expect("metrics.run ping");
+    wait_for(
+        Duration::from_secs(3),
+        "metrics.run ping принят",
+        || {
+            with_model(&model, |m| {
+                m.optimize.run_job_id.as_deref() == Some("metrics-job-2")
+            })
+        },
+    );
+    assert_eq!(
+        find_last_request(&state, "metrics.run").params,
+        serde_json::json!({"suite": "ping", "targets": ["example.com"], "samples": 1})
+    );
+    broadcast_event(
+        &handle,
+        events::METRICS_ERROR,
+        serde_json::to_value(MetricsErrorEvent {
+            job_id: "metrics-job-2".to_owned(),
+            message: "сбой бэкенда".to_owned(),
+        })
+        .unwrap(),
+    );
+    wait_for(Duration::from_secs(3), "metrics.error", || {
+        with_model(&model, |m| {
+            m.optimize.run_error.as_deref() == Some("сбой бэкенда") && !m.optimize.run_active()
+        })
+    });
+    with_model(&model, |m| {
+        let request = m.optimize.retry_request().expect("запрос для повтора");
+        assert_eq!(request.suite, MetricsSuite::Ping);
+        assert_eq!(request.targets, Some(vec!["example.com".to_owned()]));
+        assert_eq!(request.samples, Some(1));
+        assert_eq!(
+            m.optimize.metrics_job.as_ref().map(|job| job.state),
+            Some(MetricsJobState::Failed)
+        );
+    });
+
+    // Conflict metrics.run → мягкая ошибка/тост
+    state.metrics_run_conflict.store(true, Ordering::SeqCst);
+    client
+        .send(IpcCommand::MetricsRun {
+            suite: MetricsSuite::Dns,
+            targets: None,
+            samples: None,
+        })
+        .expect("metrics.run dns");
+    wait_for(
+        Duration::from_secs(3),
+        "конфликт metrics.run",
+        || {
+            with_model(&model, |m| {
+                m.optimize
+                    .run_error
+                    .as_deref()
+                    .is_some_and(|error| error.contains("уже идёт измерение"))
+                    && !m.optimize.run_pending
+            })
+        },
+    );
+    with_model(&model, |m| {
+        assert_eq!(
+            m.optimize.retry_request().map(|request| request.suite),
+            Some(MetricsSuite::Dns)
+        );
+        assert!(m
+            .toasts
+            .iter()
+            .any(|toast| toast.text.contains("уже идёт измерение")));
+    });
+    state.metrics_run_conflict.store(false, Ordering::SeqCst);
+
+    // metrics.history с limit=0 → BadRequest inline, без тоста
+    client
+        .send(IpcCommand::MetricsHistory {
+            kind: None,
+            limit: Some(0),
+        })
+        .expect("history limit 0");
+    wait_for(Duration::from_secs(3), "BadRequest истории", || {
+        with_model(&model, |m| {
+            m.optimize
+                .history_error
+                .as_deref()
+                .is_some_and(|error| error.contains("limit"))
+                && !m.optimize.history_loading
+        })
+    });
+
+    // metrics.compare успех
+    client
+        .send(IpcCommand::MetricsCompare {
+            a: "run-old".to_owned(),
+            b: "run-new".to_owned(),
+        })
+        .expect("compare");
+    wait_for(Duration::from_secs(3), "metrics.compare", || {
+        with_model(&model, |m| {
+            m.optimize.compare.is_some() && !m.optimize.compare_loading
+        })
+    });
+    assert_eq!(
+        find_last_request(&state, "metrics.compare").params,
+        serde_json::json!({"a": "run-old", "b": "run-new"})
+    );
+    with_model(&model, |m| {
+        let compare = m.optimize.compare.as_ref().expect("сравнение");
+        assert_eq!(compare.verdict, CompareVerdict::Better);
+        assert!(compare.summary.contains("Стало лучше"));
+        assert_eq!(
+            m.optimize.compare_pair,
+            Some(("run-old".to_owned(), "run-new".to_owned()))
+        );
+    });
+
+    // metrics.compare NotFound → inline ошибка
+    client
+        .send(IpcCommand::MetricsCompare {
+            a: "missing".to_owned(),
+            b: "run-new".to_owned(),
+        })
+        .expect("compare missing");
+    wait_for(
+        Duration::from_secs(3),
+        "NotFound сравнения",
+        || {
+            with_model(&model, |m| {
+                m.optimize
+                    .compare_error
+                    .as_deref()
+                    .is_some_and(|error| error.contains("не найден"))
+                    && !m.optimize.compare_loading
+            })
+        },
+    );
+
+    drop(client);
+    drop(server);
+}
+
+#[test]
+fn optimize_flow_plan_apply_events_keep_rollback_and_status() {
+    let pipe = unique_pipe("optimize");
+    let state = Arc::new(MockState::new("0.3.0-optimize"));
+    let run = sample_metrics_run("run-old", "2026-12-31T10:00:00Z");
+    *state.metrics_latest.lock().unwrap() = Some(run.clone());
+    *state.metrics_history.lock().unwrap() = vec![run];
+    let low = sample_optimize_proposal("prop-low", RiskLevel::Low);
+    let medium = sample_optimize_proposal("prop-medium", RiskLevel::Medium);
+    *state.optimize_proposals.lock().unwrap() = vec![low, medium.clone()];
+    let server = spawn_mock_server(&pipe, state.clone());
+    let model = Arc::new(Mutex::new(UiModel::new()));
+    let client = IpcClient::start(fast_config(&pipe), model.clone(), None);
+    let handle = server.handle();
+    wait_for(Duration::from_secs(3), "подключение", || {
+        with_model(&model, |m| {
+            m.connection == ConnectionState::Connected && m.snapshot.is_some()
+        })
+    });
+
+    // optimize.plan
+    client
+        .send(IpcCommand::OptimizePlan {
+            run_id: Some("run-old".to_owned()),
+        })
+        .expect("plan");
+    wait_for(Duration::from_secs(3), "optimize.plan", || {
+        with_model(&model, |m| {
+            m.optimize.plan_loaded && m.optimize.proposals.len() == 2
+        })
+    });
+    assert_eq!(
+        find_request(&state, "optimize.plan").params,
+        serde_json::json!({"run_id": "run-old"})
+    );
+    with_model(&model, |m| {
+        assert_eq!(m.optimize.visible_proposal_count(), 2);
+        assert!(m.optimize.auto_modal.is_none());
+        assert!(!m.optimize.plan_loading);
+    });
+
+    // optimize.apply (Low) → PendingKeep
+    client
+        .send(IpcCommand::OptimizeApply {
+            proposal_id: "prop-low".to_owned(),
+            confirm: true,
+        })
+        .expect("apply");
+    wait_for(Duration::from_secs(3), "optimize.apply", || {
+        with_model(&model, |m| {
+            m.optimize.pending.is_some() && m.optimize.apply_pending.is_none()
+        })
+    });
+    assert_eq!(
+        find_request(&state, "optimize.apply").params,
+        serde_json::json!({"proposal_id": "prop-low", "confirm": true})
+    );
+    with_model(&model, |m| {
+        assert_eq!(
+            m.optimize.record.as_ref().map(|record| record.state),
+            Some(OptimizeState::PendingKeep)
+        );
+        assert_eq!(
+            m.optimize
+                .pending
+                .as_ref()
+                .map(|record| record.effect_confirmed),
+            Some(None)
+        );
+        assert!(m.optimize.dismissed.contains(&"prop-low".to_owned()));
+        assert_eq!(m.optimize.visible_proposal_count(), 1);
+    });
+
+    // optimize.state: эффект подтверждён
+    let pending_record = state
+        .optimize_pending
+        .lock()
+        .unwrap()
+        .clone()
+        .expect("pending в моке");
+    let mut confirmed = pending_record.clone();
+    confirmed.effect_confirmed = Some(true);
+    confirmed.effect_summary = Some("YouTube p50 650 → 300 мс".to_owned());
+    broadcast_event(
+        &handle,
+        events::OPTIMIZE_STATE,
+        serde_json::to_value(OptimizeStateEvent {
+            record: confirmed.clone(),
+        })
+        .unwrap(),
+    );
+    wait_for(
+        Duration::from_secs(3),
+        "optimize.state подтверждён",
+        || {
+            with_model(&model, |m| {
+                m.optimize
+                    .pending
+                    .as_ref()
+                    .and_then(|record| record.effect_confirmed)
+                    == Some(true)
+            })
+        },
+    );
+
+    // optimize.keep
+    client
+        .send(IpcCommand::OptimizeKeep {
+            record_id: "opt-1".to_owned(),
+        })
+        .expect("keep");
+    wait_for(Duration::from_secs(3), "optimize.keep", || {
+        with_model(&model, |m| {
+            m.optimize
+                .record
+                .as_ref()
+                .is_some_and(|record| record.state == OptimizeState::Kept)
+                && m.optimize.pending.is_none()
+                && !m.optimize.keep_pending
+        })
+    });
+    assert_eq!(
+        find_request(&state, "optimize.keep").params,
+        serde_json::json!({"record_id": "opt-1"})
+    );
+
+    // Conflict optimize.apply → inline ошибка + тост
+    state.optimize_conflict.store(true, Ordering::SeqCst);
+    client
+        .send(IpcCommand::OptimizeApply {
+            proposal_id: "prop-medium".to_owned(),
+            confirm: true,
+        })
+        .expect("apply conflict");
+    wait_for(Duration::from_secs(3), "Conflict optimize.apply", || {
+        with_model(&model, |m| {
+            m.optimize
+                .optimize_error
+                .as_deref()
+                .is_some_and(|error| error.contains("незавершённая оптимизация"))
+                && m.optimize.apply_pending.is_none()
+        })
+    });
+    with_model(&model, |m| {
+        assert!(m
+            .toasts
+            .iter()
+            .any(|toast| toast.text.contains("оптимизации")));
+    });
+    state.optimize_conflict.store(false, Ordering::SeqCst);
+
+    // optimize.status подтягивает pending
+    let mut status_pending = sample_optimize_record("opt-2", medium, OptimizeState::PendingKeep);
+    status_pending.effect_confirmed = Some(true);
+    *state.optimize_pending.lock().unwrap() = Some(status_pending.clone());
+    *state.optimize_record.lock().unwrap() = Some(status_pending.clone());
+    client
+        .send(IpcCommand::OptimizeStatus)
+        .expect("optimize.status");
+    wait_for(Duration::from_secs(3), "optimize.status", || {
+        with_model(&model, |m| {
+            m.optimize
+                .pending
+                .as_ref()
+                .is_some_and(|record| record.id == "opt-2")
+                && !m.optimize.optimize_loading
+        })
+    });
+    assert_eq!(
+        find_request(&state, "optimize.status").params,
+        serde_json::json!({})
+    );
+
+    // optimize.rollback (ручной откат)
+    client
+        .send(IpcCommand::OptimizeRollback {
+            record_id: "opt-2".to_owned(),
+        })
+        .expect("rollback");
+    wait_for(Duration::from_secs(3), "optimize.rollback", || {
+        with_model(&model, |m| {
+            m.optimize.record.as_ref().is_some_and(|record| {
+                record.state == OptimizeState::RolledBack
+                    && record.outcome == Some(OptimizeOutcome::RolledBackByUser)
+            }) && m.optimize.pending.is_none()
+                && !m.optimize.rollback_pending
+        })
+    });
+    assert_eq!(
+        find_request(&state, "optimize.rollback").params,
+        serde_json::json!({"record_id": "opt-2"})
+    );
+
+    // optimize.state: RollbackFailed → «Есть замечания»
+    let mut failed = status_pending.clone();
+    failed.state = OptimizeState::RollbackFailed;
+    failed.outcome = Some(OptimizeOutcome::RollbackFailed);
+    failed.error = Some("netsh: отказ".to_owned());
+    broadcast_event(
+        &handle,
+        events::OPTIMIZE_STATE,
+        serde_json::to_value(OptimizeStateEvent { record: failed }).unwrap(),
+    );
+    wait_for(Duration::from_secs(3), "RollbackFailed", || {
+        with_model(&model, |m| {
+            m.optimize
+                .record
+                .as_ref()
+                .is_some_and(|record| record.state == OptimizeState::RollbackFailed)
+                && m.optimize.pending.is_none()
+        })
+    });
+    with_model(&model, |m| {
+        assert_eq!(m.optimize.header_pill().0, "Есть замечания");
+    });
+
+    // optimize.plan без замеров → ошибка плана
+    state.metrics_latest.lock().unwrap().take();
+    client
+        .send(IpcCommand::OptimizePlan { run_id: None })
+        .expect("plan missing");
+    wait_for(Duration::from_secs(3), "ошибка optimize.plan", || {
+        with_model(&model, |m| {
+            m.optimize
+                .plan_error
+                .as_deref()
+                .is_some_and(|error| error.contains("нет замеров"))
+                && !m.optimize.plan_loading
+        })
+    });
+    with_model(&model, |m| assert!(m.optimize.plan_loaded));
+
+    drop(client);
+    drop(server);
+}
+
+#[test]
+fn optimize_get_state_syncs_metrics_job_and_optimization() {
+    let pipe = unique_pipe("opt-state");
+    let state = Arc::new(MockState::new("0.3.0-state"));
+    let proposal = sample_optimize_proposal("prop-1", RiskLevel::Medium);
+    let mut pending = sample_optimize_record("opt-9", proposal, OptimizeState::PendingKeep);
+    pending.rollback_at = Some("2026-12-31T10:02:00Z".to_owned());
+    *state.optimization.lock().unwrap() = Some(GetStateOptimization {
+        active_record: Some(pending.clone()),
+        pending: Some(pending),
+        last_quality: Some(QualityScore {
+            total: 6.4,
+            components: Default::default(),
+        }),
+    });
+    *state.metrics_job.lock().unwrap() = Some(MetricsJobView {
+        job_id: "metrics-job-77".to_owned(),
+        state: MetricsJobState::Running,
+        suite: MetricsSuite::Full,
+        stage: Some("dns".to_owned()),
+        percent: 60,
+        started_at: "2026-12-31T10:00:00Z".to_owned(),
+        finished_at: None,
+        message: None,
+    });
+    let server = spawn_mock_server(&pipe, state.clone());
+    let model = Arc::new(Mutex::new(UiModel::new()));
+    let client = IpcClient::start(fast_config(&pipe), model.clone(), None);
+    wait_for(
+        Duration::from_secs(3),
+        "get_state синхронизирован",
+        || {
+            with_model(&model, |m| {
+                m.snapshot.is_some()
+                    && m.optimize.pending.is_some()
+                    && m.optimize.metrics_job.is_some()
+            })
+        },
+    );
+    with_model(&model, |m| {
+        assert!(m.optimize.run_active());
+        assert_eq!(
+            m.optimize.metrics_job.as_ref().map(|job| job.percent),
+            Some(60)
+        );
+        assert_eq!(
+            m.optimize
+                .progress
+                .as_ref()
+                .map(|progress| progress.stage.as_str()),
+            Some("dns")
+        );
+        assert_eq!(m.optimize.effective_quality().map(|q| q.total), Some(6.4));
+        assert_eq!(
+            m.optimize.pending.as_ref().map(|record| record.id.as_str()),
+            Some("opt-9")
+        );
+        assert_eq!(
+            m.optimize
+                .pending
+                .as_ref()
+                .map(|record| record.effect_confirmed),
+            Some(None)
+        );
+        assert_eq!(m.optimize.header_pill().0, "Идёт измерение…");
+    });
 
     drop(client);
     drop(server);

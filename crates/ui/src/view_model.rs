@@ -4,11 +4,15 @@
 //! подписи, строки и цвета статуса; тестируется без открытия окна.
 
 use perehod_common::{
-    BlockerClass, CoreState, CustomSiteKind, CustomSitePreset, EngineProcessStatus, EngineStatus,
-    GetStateResult, HealthSummary, LogLevel, Mode, PickProgress, PickProgressState, ProbeClass,
-    ProbeRecord, ProbeResult, QuicPolicy, ServiceRoute, ServiceRuntime, ServiceStateView,
+    BlockerClass, BufferbloatGrade, CompareDelta, CompareVerdict, CoreState, CustomSiteKind,
+    CustomSitePreset, DnsBenchEntry, DnsResolverKind, EngineProcessStatus, EngineStatus,
+    GetStateResult, HealthSummary, LogLevel, MeasurementKind, MeasurementRunSummary,
+    MetricsJobState, MetricsJobView, MetricsRouteSnapshot, MetricsSuite, Mode, OptimizeOutcome,
+    OptimizeProposal, OptimizeProposalKind, OptimizeRecord, OptimizeState, PickProgress,
+    PickProgressState, PingSeries, ProbeClass, ProbeFamily, ProbeRecord, ProbeResult, QualityScore,
+    QuicPolicy, RiskLevel, ServiceRoute, ServiceRuntime, ServiceStateView, SpeedResult,
     SubscriptionStatusView, TelegramBridgeState, TelegramClientStats, TelegramStatusView,
-    ToastLevel,
+    ToastLevel, TraceHop, MAX_METRICS_TARGETS, PING_BUCKET_COUNT, PING_BUCKET_UPPER_MS,
 };
 
 use crate::model::{ConnectionState, LogEntry};
@@ -91,6 +95,8 @@ pub enum Tab {
     /// Статус и основные действия.
     #[default]
     Status,
+    /// Оптимизация: замеры, рекомендации, история.
+    Optimize,
     /// Карточки сервисов.
     Services,
     /// Telegram-мост (заглушка M1, экран зарезервирован для M2).
@@ -103,8 +109,9 @@ pub enum Tab {
 
 impl Tab {
     /// Все вкладки в порядке отображения.
-    pub const ALL: [Tab; 5] = [
+    pub const ALL: [Tab; 6] = [
         Tab::Status,
+        Tab::Optimize,
         Tab::Services,
         Tab::Telegram,
         Tab::Diagnostics,
@@ -115,6 +122,7 @@ impl Tab {
     pub fn title(self) -> &'static str {
         match self {
             Self::Status => "Статус",
+            Self::Optimize => "Оптимизация",
             Self::Services => "Сервисы",
             Self::Telegram => "Telegram",
             Self::Diagnostics => "Диагностика",
@@ -1351,6 +1359,1275 @@ pub fn telegram_failure_help(reason: &str) -> String {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Вкладка «Оптимизация» (M6.1): чистые функции подписей, форматирования,
+// геометрии графиков и состояний записи оптимизации.
+// ---------------------------------------------------------------------------
+
+/// Максимум своих целей пинга (совпадает с `MAX_METRICS_TARGETS`).
+pub const OPTIMIZE_MAX_CUSTOM_TARGETS: usize = MAX_METRICS_TARGETS;
+/// Максимальная длина строки своей цели (как `MAX_TARGET_HOST_CHARS`).
+pub const OPTIMIZE_MAX_TARGET_CHARS: usize = 255;
+/// Заголовок вкладки «Оптимизация».
+pub const OPTIMIZE_TITLE: &str = "Оптимизация";
+/// Подзаголовок вкладки «Оптимизация».
+pub const OPTIMIZE_SUBTITLE: &str =
+    "Замеряем честно: пинг, скорость, DNS, маршрут. Меняем только то, что реально помогло";
+/// Подпись под кнопками hero-блока.
+pub const OPTIMIZE_HERO_CAPTION: &str = "Измерение идёт через текущий маршрут (обход/резерв). Ничего не меняем без вашего подтверждения";
+/// Сноска блока «Пинг и стабильность».
+pub const OPTIMIZE_PING_FOOTNOTE: &str = "ICMP может ограничиваться сетью; тогда показываем TCP/HTTP-задержку и помечаем транспорт. Потери при числе замеров меньше 4 не показательны.";
+/// Сноска блока «Скорость интернета».
+pub const OPTIMIZE_SPEED_FOOTNOTE: &str = "Результат зависит от сервера замера и загрузки канала; сравнивайте на одной сети и одном маршруте.";
+/// Честная оговорка про мини-визуализацию скорости.
+pub const OPTIMIZE_SPEED_CHART_NOTE: &str = "Backend хранит только итог замера, без точек по времени — показаны итоговые скорости и шкала bufferbloat.";
+/// Предупреждение перед замером скорости (подтверждение трафика).
+pub const OPTIMIZE_SPEED_WARNING: &str = "Замер скачает около 10 МБ и отправит около 2.5 МБ, затем измерит задержку под нагрузкой (обычно 10–15 секунд). На мобильной или лимитной сети расходуйте трафик осторожно.";
+/// Честный текст про нереализованный DNS-щит.
+pub const OPTIMIZE_DNS_GUARD_HINT: &str = "включение DNS-щита появится в следующем обновлении";
+/// Текст «всё в порядке» в блоке рекомендаций.
+pub const OPTIMIZE_ALL_GOOD: &str =
+    "Всё в порядке. Можно проверить снова после смены сети или настроек.";
+/// Текст-заглушка для WARP (M6.3).
+pub const OPTIMIZE_WARP_NOTE: &str = "WARP: появится позже (M6.3) — в этой версии недоступен.";
+/// Строка про IP-блокировки в блоке резервного туннеля.
+pub const OPTIMIZE_IP_BLOCK_NOTE: &str = "Instagram / Facebook: при блокировке по IP обход по имени не поможет — нужен резерв (WARP или подписка).";
+/// Текст, когда нет данных для сравнения кандидатов стратегии.
+pub const OPTIMIZE_NO_CANDIDATES: &str = "Пока нет данных для сравнения кандидатов.";
+/// Текст про score_v2, если подбора ещё не было.
+pub const OPTIMIZE_NO_SCORE_V2: &str = "score_v2 появится после подбора стратегии.";
+
+/// Абзац про автооптимизацию (честное описание поведения).
+pub const OPTIMIZE_AUTO_NOTE: &str = "Автооптимизация применяет одно безопасное изменение с низким риском за раз: после проверочного замера вы сможете оставить его или вернуть как было, затем применить следующее. Изменения со средним и высоким риском — только отдельным подтверждением в карточке.";
+
+/// Форматирует RTT/джиттер/задержку в миллисекундах (`38 мс`, `3.5 мс`, `—`).
+pub fn format_ms(ms: f64) -> String {
+    if !ms.is_finite() {
+        return "—".to_owned();
+    }
+    if ms.abs() < 10.0 {
+        format!("{ms:.1} мс")
+    } else {
+        format!("{ms:.0} мс")
+    }
+}
+
+/// Форматирует потери в процентах; при числе замеров меньше 4 помечает
+/// «мало данных» (процент не считается значимым, §5.3).
+pub fn format_loss(loss_pct: f64, sent: u32) -> String {
+    if sent == 0 || !loss_pct.is_finite() {
+        return "—".to_owned();
+    }
+    let clamped = loss_pct.clamp(0.0, 100.0);
+    let pct = if clamped == 0.0 || clamped >= 10.0 {
+        format!("{clamped:.0}%")
+    } else {
+        format!("{clamped:.1}%")
+    };
+    if sent < 4 {
+        format!("{pct} (мало данных)")
+    } else {
+        pct
+    }
+}
+
+/// Форматирует скорость в Мбит/с (`62.5 Мбит/с`, `120 Мбит/с`, `—`).
+pub fn format_speed_mbps(mbps: f64) -> String {
+    if !mbps.is_finite() || mbps < 0.0 {
+        return "—".to_owned();
+    }
+    if mbps >= 100.0 {
+        format!("{mbps:.0} Мбит/с")
+    } else {
+        format!("{mbps:.1} Мбит/с")
+    }
+}
+
+/// Буква оценки bufferbloat (`A`–`F`) или `—`.
+pub fn format_grade(grade: Option<BufferbloatGrade>) -> &'static str {
+    grade.map(|grade| grade.as_str()).unwrap_or("—")
+}
+
+/// Строка bufferbloat: «прибавка под нагрузкой +X мс (grade B)».
+pub fn bufferbloat_line(speed: &SpeedResult) -> String {
+    let Some(delta) = speed.bufferbloat_delta_ms.filter(|value| value.is_finite()) else {
+        return "прибавка задержки под нагрузкой не измерялась".to_owned();
+    };
+    let sign = if delta >= 0.0 { "+" } else { "" };
+    format!(
+        "прибавка под нагрузкой {sign}{delta:.0} мс (grade {})",
+        format_grade(speed.grade)
+    )
+}
+
+/// Длительность замера скорости в секундах/миллисекундах.
+pub fn format_speed_duration(duration_ms: u64) -> String {
+    if duration_ms == 0 {
+        "—".to_owned()
+    } else if duration_ms < 1000 {
+        format!("{duration_ms} мс")
+    } else {
+        format!("{:.1} с", duration_ms as f64 / 1000.0)
+    }
+}
+
+/// Оценка качества соединения `X.X / 10` или `—`.
+pub fn quality_score_label(quality: Option<&QualityScore>) -> String {
+    match quality.filter(|score| score.total.is_finite()) {
+        Some(score) => format!("{:.1} / 10", score.total.clamp(0.0, 10.0)),
+        None => "—".to_owned(),
+    }
+}
+
+/// Человеческое имя цели пинга.
+pub fn target_display_name(target: &str, custom_targets: &[String]) -> String {
+    match target {
+        "gateway" => "Шлюз".to_owned(),
+        "dns" => "DNS".to_owned(),
+        "youtube" => "YouTube".to_owned(),
+        "discord" => "Discord".to_owned(),
+        "twitch" => "Twitch".to_owned(),
+        "steam" => "Steam".to_owned(),
+        "google" => "Google".to_owned(),
+        "cloudflare" => "Cloudflare".to_owned(),
+        other => match custom_target_index(other) {
+            Some(index) => match custom_targets.get(index) {
+                Some(host) if !host.trim().is_empty() => {
+                    format!("Своя цель {} ({})", index + 1, host.trim())
+                }
+                _ => format!("Своя цель {}", index + 1),
+            },
+            None => other.to_owned(),
+        },
+    }
+}
+
+/// Индекс пользовательской цели `custom-N` (с нуля), если это она.
+pub fn custom_target_index(target: &str) -> Option<usize> {
+    let rest = target.strip_prefix("custom-")?;
+    let number: usize = rest.parse().ok()?;
+    if number == 0 {
+        None
+    } else {
+        Some(number - 1)
+    }
+}
+
+/// Хост для монитора/пинга по идентификатору цели (для `metrics.run targets`).
+///
+/// `gateway` не поддерживается: шлюз измеряется только seed-целью, а не
+/// пользовательской целью. Неизвестные цели без соответствия возвращают `None`.
+pub fn target_monitor_host(target: &str, custom_targets: &[String]) -> Option<String> {
+    match target {
+        "dns" => Some("1.1.1.1".to_owned()),
+        "youtube" => Some("www.youtube.com:443".to_owned()),
+        "discord" => Some("discord.com:443".to_owned()),
+        "twitch" => Some("www.twitch.tv:443".to_owned()),
+        "steam" => Some("store.steampowered.com:443".to_owned()),
+        "google" => Some("www.google.com:443".to_owned()),
+        "cloudflare" => Some("1.1.1.1:443".to_owned()),
+        other => custom_target_index(other).and_then(|index| custom_targets.get(index).cloned()),
+    }
+}
+
+/// Список целей для монитора: `(id, человеческое имя)` из последнего замера.
+///
+/// Если замеров нет или в них нет подходящих целей — предлагается YouTube.
+pub fn monitor_targets(
+    run: Option<&MeasurementRunSummary>,
+    custom_targets: &[String],
+) -> Vec<(String, String)> {
+    let mut items: Vec<(String, String)> = Vec::new();
+    if let Some(run) = run {
+        for series in &run.ping {
+            if target_monitor_host(&series.target, custom_targets).is_some()
+                && !items.iter().any(|(id, _)| id == &series.target)
+            {
+                items.push((
+                    series.target.clone(),
+                    target_display_name(&series.target, custom_targets),
+                ));
+            }
+        }
+    }
+    if items.is_empty() {
+        items.push(("youtube".to_owned(), "YouTube".to_owned()));
+    }
+    items
+}
+
+/// Человеческое имя DNS-резолвера.
+pub fn dns_resolver_name(resolver: &str) -> String {
+    let trimmed = resolver.trim();
+    let lower = trimmed.to_lowercase();
+    if lower == "system" || lower == "системный" {
+        "Системный".to_owned()
+    } else if lower.contains("google") || matches!(trimmed, "8.8.8.8" | "8.8.4.4" | "dns.google") {
+        "Google".to_owned()
+    } else if lower.contains("cloudflare")
+        || matches!(trimmed, "1.1.1.1" | "1.0.0.1" | "cloudflare-dns.com")
+    {
+        "Cloudflare".to_owned()
+    } else if lower.contains("quad9") || matches!(trimmed, "9.9.9.9" | "149.112.112.112") {
+        "Quad9".to_owned()
+    } else if trimmed.is_empty() {
+        "—".to_owned()
+    } else {
+        trimmed.to_owned()
+    }
+}
+
+/// Русская подпись типа DNS-резолвера.
+pub fn dns_kind_label(kind: DnsResolverKind) -> &'static str {
+    match kind {
+        DnsResolverKind::System => "Системный",
+        DnsResolverKind::Doh => "DoH",
+        DnsResolverKind::Dot => "DoT",
+    }
+}
+
+/// Подпись совпадения/подмены DNS-ответов.
+pub fn dns_match_label(entry: &DnsBenchEntry) -> &'static str {
+    if entry.spoof_suspect {
+        "подмена?"
+    } else if entry.mismatch {
+        "отличается"
+    } else if entry.ok {
+        "совпадает"
+    } else {
+        "—"
+    }
+}
+
+/// Цвет подписи совпадения/подмены DNS.
+pub fn dns_match_color(entry: &DnsBenchEntry) -> StatusColor {
+    if entry.spoof_suspect {
+        StatusColor::Red
+    } else if entry.mismatch {
+        StatusColor::Yellow
+    } else if entry.ok {
+        StatusColor::Green
+    } else {
+        StatusColor::Gray
+    }
+}
+
+/// Подпись успеха DNS-резолвера (`✓ успех` / `✗ ошибка`).
+pub fn dns_success_label(entry: &DnsBenchEntry) -> &'static str {
+    if entry.ok {
+        "✓ успех"
+    } else {
+        "✗ ошибка"
+    }
+}
+
+/// Медиана DNS-ответа или `—`.
+pub fn dns_p50_label(entry: &DnsBenchEntry) -> String {
+    entry
+        .p50_ms
+        .map(format_ms)
+        .unwrap_or_else(|| "—".to_owned())
+}
+
+/// Текст вердикта DNS-записи (ошибка, подмена, отличие или норма).
+pub fn dns_verdict_text(entry: &DnsBenchEntry) -> String {
+    if let Some(error) = entry
+        .error
+        .as_deref()
+        .map(str::trim)
+        .filter(|e| !e.is_empty())
+    {
+        return error.to_owned();
+    }
+    if entry.spoof_suspect {
+        "подозрение на подмену DNS".to_owned()
+    } else if entry.mismatch {
+        "ответы отличаются от эталона".to_owned()
+    } else if entry.ok {
+        "норма".to_owned()
+    } else {
+        "нет ответа".to_owned()
+    }
+}
+
+/// Цвет вердикта DNS-записи.
+pub fn dns_verdict_color(entry: &DnsBenchEntry) -> StatusColor {
+    let has_error = entry
+        .error
+        .as_deref()
+        .is_some_and(|error| !error.trim().is_empty());
+    if entry.spoof_suspect || has_error {
+        StatusColor::Red
+    } else if entry.mismatch || !entry.ok {
+        StatusColor::Yellow
+    } else {
+        StatusColor::Green
+    }
+}
+
+/// Лучший p50 DNS среди успешных резолверов; иначе p50 системного.
+pub fn best_dns_p50(entries: &[DnsBenchEntry]) -> Option<f64> {
+    let best_ok = entries
+        .iter()
+        .filter(|entry| entry.ok)
+        .filter_map(|entry| entry.p50_ms)
+        .filter(|value| value.is_finite() && *value >= 0.0)
+        .fold(None::<f64>, |acc, value| {
+            Some(acc.map_or(value, |cur| cur.min(value)))
+        });
+    if best_ok.is_some() {
+        return best_ok;
+    }
+    entries
+        .iter()
+        .find(|entry| entry.kind == DnsResolverKind::System)
+        .and_then(|entry| entry.p50_ms)
+        .filter(|value| value.is_finite() && *value >= 0.0)
+}
+
+/// Подсказка «Лучший: <имя>, <p50>; включение DNS-щита появится…».
+pub fn best_dns_hint(entries: &[DnsBenchEntry]) -> Option<String> {
+    let best = entries
+        .iter()
+        .filter(|entry| entry.kind != DnsResolverKind::System && entry.ok)
+        .filter_map(|entry| {
+            let p50 = entry.p50_ms.filter(|v| v.is_finite() && *v >= 0.0)?;
+            Some((entry, p50))
+        })
+        .min_by(|a, b| a.1.total_cmp(&b.1))?;
+    Some(format!(
+        "Лучший: {}, {}; {}.",
+        dns_resolver_name(&best.0.resolver),
+        format_ms(best.1),
+        OPTIMIZE_DNS_GUARD_HINT
+    ))
+}
+
+/// Итог проверки подмены DNS по данным бенчмарка.
+pub fn dns_spoof_verdict(entries: &[DnsBenchEntry]) -> Option<(String, StatusColor)> {
+    let system = entries.iter().find(|entry| {
+        entry.kind == DnsResolverKind::System || entry.resolver.eq_ignore_ascii_case("system")
+    });
+    let has_ok_doh = entries
+        .iter()
+        .any(|entry| entry.kind != DnsResolverKind::System && entry.ok);
+    match system {
+        Some(system) if system.spoof_suspect => Some((
+            "Подмена DNS обнаружена: системный DNS отвечает иначе, чем DoH.".to_owned(),
+            StatusColor::Red,
+        )),
+        Some(system) if system.ok && !system.mismatch && has_ok_doh => Some((
+            "Подмена DNS не обнаружена: ответы системного DNS совпадают с DoH.".to_owned(),
+            StatusColor::Green,
+        )),
+        Some(system) if system.mismatch => Some((
+            "Подмена DNS обнаружена: системный DNS отличается от большинства DoH.".to_owned(),
+            StatusColor::Red,
+        )),
+        Some(_) => None,
+        None if entries.iter().any(|entry| entry.spoof_suspect) => Some((
+            "Обнаружено подозрение на подмену DNS.".to_owned(),
+            StatusColor::Red,
+        )),
+        None => None,
+    }
+}
+
+/// Метка маршрута из снимка замера (`DPI` / `Резерв` / `Напрямую`).
+pub fn route_snapshot_label(route: &MetricsRouteSnapshot) -> &'static str {
+    if route.backup.is_some() {
+        "Резерв"
+    } else if route.dpi {
+        "DPI"
+    } else {
+        "Напрямую"
+    }
+}
+
+/// Семейство IP для чипа таблицы пинга.
+pub fn family_label(family: ProbeFamily) -> &'static str {
+    match family {
+        ProbeFamily::Any => "любой",
+        ProbeFamily::V4 => "IPv4",
+        ProbeFamily::V6 => "IPv6",
+    }
+}
+
+/// Транспорт пробы (`ICMP`/`TCP`/`HTTP`) или `—`.
+pub fn transport_label(kind: Option<&str>) -> String {
+    match kind.map(str::trim).filter(|value| !value.is_empty()) {
+        Some(value) => value.to_uppercase(),
+        None => "—".to_owned(),
+    }
+}
+
+/// Серия пинга до YouTube, если в ней есть ответы.
+pub fn youtube_ping_series(run: &MeasurementRunSummary) -> Option<&PingSeries> {
+    run.ping
+        .iter()
+        .find(|series| series.target == "youtube" && series.recv > 0)
+}
+
+/// p50 до YouTube из последнего замера (для hero-блока).
+pub fn hero_ping_p50(run: &MeasurementRunSummary) -> Option<f64> {
+    youtube_ping_series(run)
+        .map(|series| series.rtt_ms.p50)
+        .filter(|value| value.is_finite() && *value >= 0.0)
+}
+
+/// Скорость скачивания из последнего замера (для hero-блока).
+pub fn hero_speed_down(run: &MeasurementRunSummary) -> Option<f64> {
+    run.speed
+        .as_ref()
+        .map(|speed| speed.down_mbps)
+        .filter(|value| value.is_finite() && *value >= 0.0)
+}
+
+/// Лучший/системный p50 DNS из последнего замера (для hero-блока).
+pub fn hero_dns_p50(run: &MeasurementRunSummary) -> Option<f64> {
+    best_dns_p50(&run.dns)
+}
+
+/// Предупреждение о плохом качестве серии пинга (текст, не только цвет).
+pub fn ping_quality_flag(series: &PingSeries) -> Option<&'static str> {
+    if series.sent == 0 {
+        return None;
+    }
+    if series.recv == 0 {
+        return Some("нет ответа");
+    }
+    if series.sent >= 4 && series.loss_pct.is_finite() && series.loss_pct >= 5.0 {
+        return Some("потери");
+    }
+    if series.rtt_ms.p95.is_finite()
+        && series.rtt_ms.avg.is_finite()
+        && (series.rtt_ms.p95 >= 200.0 || series.rtt_ms.avg >= 150.0)
+    {
+        return Some("высокий пинг");
+    }
+    None
+}
+
+/// Подпись интервала 24-бакетной гистограммы RTT (`10–15 мс`, `≥1500 мс`).
+pub fn bucket_range_label(index: usize) -> String {
+    if index >= PING_BUCKET_COUNT {
+        return "—".to_owned();
+    }
+    if index == PING_BUCKET_COUNT - 1 {
+        return "≥1500 мс".to_owned();
+    }
+    let lower = if index == 0 {
+        0
+    } else {
+        PING_BUCKET_UPPER_MS[index - 1]
+    };
+    format!("{lower}–{} мс", PING_BUCKET_UPPER_MS[index])
+}
+
+/// Нормализует 24 бакета `buckets_ms` в высоты столбиков спарклайна `[0, height]`.
+///
+/// Пустой вход, `height ≤ 0` или нечисловой `height` → пустой вектор; все нули →
+/// нули; больше [`PING_BUCKET_COUNT`] значений обрезается до 24.
+pub fn sparkline_heights(buckets: &[u16], height: f32) -> Vec<f32> {
+    if buckets.is_empty() || !height.is_finite() || height <= 0.0 {
+        return Vec::new();
+    }
+    let count = buckets.len().min(PING_BUCKET_COUNT);
+    let height = height.min(1_000_000.0);
+    let max = buckets[..count].iter().copied().max().unwrap_or(0);
+    if max == 0 {
+        return vec![0.0; count];
+    }
+    buckets[..count]
+        .iter()
+        .map(|&value| (f32::from(value) / f32::from(max) * height).clamp(0.0, height))
+        .collect()
+}
+
+/// Текстовая альтернатива спарклайну (для AccessKit/подписи под графиком).
+pub fn sparkline_summary(buckets: &[u16]) -> String {
+    let count = buckets.len().min(PING_BUCKET_COUNT);
+    if count == 0 {
+        return "нет данных гистограммы".to_owned();
+    }
+    let mut peak = 0usize;
+    let mut peak_value = 0u16;
+    let mut non_zero = 0usize;
+    for (index, &value) in buckets[..count].iter().enumerate() {
+        if value > 0 {
+            non_zero += 1;
+            if value >= peak_value {
+                peak_value = value;
+                peak = index;
+            }
+        }
+    }
+    if peak_value == 0 {
+        return "нет данных гистограммы".to_owned();
+    }
+    format!(
+        "Гистограмма RTT: {non_zero} из {count} интервалов, пик — {} ({peak_value} замеров)",
+        bucket_range_label(peak)
+    )
+}
+
+/// Точки для линейного графика RTT в координатах `[0, width] × [0, height]`.
+///
+/// Нечисловые/отрицательные значения отбрасываются; при одном значении точка
+/// ставится по центру; при равных значениях линия идёт по середине высоты.
+pub fn line_chart_points(values: &[f32], width: f32, height: f32) -> Vec<(f32, f32)> {
+    if !width.is_finite() || !height.is_finite() || width <= 0.0 || height <= 0.0 {
+        return Vec::new();
+    }
+    let points: Vec<f32> = values
+        .iter()
+        .copied()
+        .filter(|value| value.is_finite())
+        .map(|value| value.max(0.0))
+        .collect();
+    if points.is_empty() {
+        return Vec::new();
+    }
+    let min = points.iter().copied().fold(f32::INFINITY, f32::min);
+    let max = points.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+    let span = max - min;
+    let count = points.len();
+    points
+        .iter()
+        .enumerate()
+        .map(|(index, &value)| {
+            let x = if count <= 1 {
+                width / 2.0
+            } else {
+                width * index as f32 / (count - 1) as f32
+            };
+            let y = if span <= f32::EPSILON {
+                height / 2.0
+            } else {
+                height * (1.0 - (value - min) / span)
+            };
+            (x.clamp(0.0, width), y.clamp(0.0, height))
+        })
+        .collect()
+}
+
+/// Доля шкалы `[0, 1]` для полосы скорости/нагрузки.
+pub fn bar_fraction(value: f64, max: f64) -> f32 {
+    if !value.is_finite() || !max.is_finite() || max <= 0.0 || value <= 0.0 {
+        return 0.0;
+    }
+    ((value / max) as f32).clamp(0.0, 1.0)
+}
+
+/// RTT из результата монитора (цель передаётся как одна пользовательская цель →
+/// серия `custom-1`; запасной вариант — последняя серия).
+pub fn monitor_rtt_from_run(run: &MeasurementRunSummary) -> Option<f64> {
+    let series = run
+        .ping
+        .iter()
+        .find(|series| series.target == "custom-1")
+        .or_else(|| run.ping.last())?;
+    if series.recv == 0 || !series.rtt_ms.p50.is_finite() {
+        return None;
+    }
+    Some(series.rtt_ms.p50.max(0.0))
+}
+
+/// Форматирует дату-время RFC3339 как `ДД.ММ.ГГГГ ЧЧ:ММ` (как хранит служба, UTC).
+pub fn format_rfc3339_datetime(value: &str) -> String {
+    let trimmed = value.trim();
+    let bytes = trimmed.as_bytes();
+    if bytes.len() >= 16
+        && bytes[0..4].iter().all(u8::is_ascii_digit)
+        && bytes[4] == b'-'
+        && bytes[5..7].iter().all(u8::is_ascii_digit)
+        && bytes[7] == b'-'
+        && bytes[8..10].iter().all(u8::is_ascii_digit)
+        && (bytes[10] == b'T' || bytes[10] == b't' || bytes[10] == b' ')
+        && bytes[11..13].iter().all(u8::is_ascii_digit)
+        && bytes[13] == b':'
+        && bytes[14..16].iter().all(u8::is_ascii_digit)
+    {
+        return format!(
+            "{}.{}.{} {}",
+            &trimmed[8..10],
+            &trimmed[5..7],
+            &trimmed[0..4],
+            &trimmed[11..16]
+        );
+    }
+    if trimmed.is_empty() {
+        "—".to_owned()
+    } else {
+        trimmed.to_owned()
+    }
+}
+
+/// Разбирает RFC3339 UTC (`YYYY-MM-DDTHH:MM:SSZ`) в секунды Unix.
+///
+/// Допускаются суффикс `Z`/`z` или его отсутствие; смещения часовых поясов и
+/// дробные секунды не поддерживаются (возвращается `None`).
+pub fn parse_rfc3339_utc_secs(value: &str) -> Option<i64> {
+    let trimmed = value.trim();
+    let core = trimmed
+        .strip_suffix('Z')
+        .or_else(|| trimmed.strip_suffix('z'))
+        .unwrap_or(trimmed);
+    let bytes = core.as_bytes();
+    if bytes.len() != 19 {
+        return None;
+    }
+    if bytes[4] != b'-'
+        || bytes[7] != b'-'
+        || !(bytes[10] == b'T' || bytes[10] == b't' || bytes[10] == b' ')
+        || bytes[13] != b':'
+        || bytes[16] != b':'
+    {
+        return None;
+    }
+    let digits = |range: std::ops::Range<usize>| -> Option<i64> {
+        let mut acc = 0i64;
+        for &byte in &bytes[range] {
+            if !byte.is_ascii_digit() {
+                return None;
+            }
+            acc = acc * 10 + i64::from(byte - b'0');
+        }
+        Some(acc)
+    };
+    let year = digits(0..4)?;
+    let month = digits(5..7)?;
+    let day = digits(8..10)?;
+    let hour = digits(11..13)?;
+    let minute = digits(14..16)?;
+    let second = digits(17..19)?;
+    if !(1..=12).contains(&month) || hour > 23 || minute > 59 || second > 60 {
+        return None;
+    }
+    let leap = (year % 4 == 0 && year % 100 != 0) || year % 400 == 0;
+    let max_day = match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 => {
+            if leap {
+                29
+            } else {
+                28
+            }
+        }
+        _ => return None,
+    };
+    if day < 1 || day > max_day {
+        return None;
+    }
+    let days = days_from_civil(year, month, day);
+    Some(days * 86_400 + hour * 3600 + minute * 60 + second)
+}
+
+fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
+    let year = if month <= 2 { year - 1 } else { year };
+    let era = if year >= 0 { year } else { year - 399 } / 400;
+    let yoe = year - era * 400;
+    let mp = (month + 9) % 12;
+    let doy = (153 * mp + 2) / 5 + day - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + doe - 719_468
+}
+
+/// Сколько секунд осталось до авто-отката (`rollback_at − now`); может быть ≤ 0.
+pub fn rollback_remaining_secs(rollback_at: &str, now_secs: i64) -> Option<i64> {
+    parse_rfc3339_utc_secs(rollback_at).map(|deadline| deadline - now_secs)
+}
+
+/// Формат обратного отсчёта `MM:SS` (отрицательное значение → `0:00`).
+pub fn format_countdown(seconds: i64) -> String {
+    let clamped = seconds.max(0);
+    format!("{}:{:02}", clamped / 60, clamped % 60)
+}
+
+/// Форматирует длительность в секундах (`9 с`, `1 мин 5 с`).
+pub fn format_duration_secs(seconds: i64) -> String {
+    if seconds < 0 {
+        return "—".to_owned();
+    }
+    if seconds < 60 {
+        format!("{seconds} с")
+    } else if seconds < 3600 {
+        format!("{} мин {} с", seconds / 60, seconds % 60)
+    } else {
+        format!("{} ч {} мин", seconds / 3600, (seconds % 3600) / 60)
+    }
+}
+
+/// Представление записи оптимизации для UI (плашка состояния/кнопки/отсчёт).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OptimizeRecordView {
+    /// Смысловой цвет плашки.
+    pub tone: StatusColor,
+    /// Заголовок состояния.
+    pub title: String,
+    /// Пояснение/причина (эффект, ошибка, что делаем).
+    pub detail: String,
+    /// Показывать ли спиннер (идёт применение/проверка).
+    pub spinner: bool,
+    /// Показывать ли кнопки «Оставить» / «Вернуть как было».
+    pub show_actions: bool,
+    /// Подпись кнопки отката с обратным отсчётом.
+    pub rollback_label: Option<String>,
+    /// Истекло ли время на «Оставить» (запись скоро откатится сама).
+    pub rollback_expired: bool,
+}
+
+/// Строит представление записи оптимизации для текущего времени (секунды Unix).
+pub fn optimize_record_view(record: &OptimizeRecord, now_secs: i64) -> OptimizeRecordView {
+    let effect_summary = record
+        .effect_summary
+        .as_deref()
+        .map(str::trim)
+        .filter(|text| !text.is_empty())
+        .map(str::to_owned);
+    let error_text = record
+        .error
+        .as_deref()
+        .map(str::trim)
+        .filter(|text| !text.is_empty())
+        .map(str::to_owned);
+    match record.state {
+        OptimizeState::Applying => OptimizeRecordView {
+            tone: StatusColor::Yellow,
+            title: "Проверяем эффект…".to_owned(),
+            detail: effect_summary.unwrap_or_else(|| {
+                "Применяем изменение и делаем контрольный замер — обычно это занимает до 15 секунд."
+                    .to_owned()
+            }),
+            spinner: true,
+            show_actions: false,
+            rollback_label: None,
+            rollback_expired: false,
+        },
+        OptimizeState::PendingKeep => match record.effect_confirmed {
+            Some(true) => {
+                let remaining = record
+                    .rollback_at
+                    .as_deref()
+                    .and_then(|at| rollback_remaining_secs(at, now_secs));
+                let (rollback_label, expired) = match remaining {
+                    Some(seconds) if seconds > 0 => (
+                        Some(format!(
+                            "Вернуть как было (осталось {})",
+                            format_countdown(seconds)
+                        )),
+                        false,
+                    ),
+                    Some(_) => (Some("Вернуть как было (время истекло)".to_owned()), true),
+                    None => (Some("Вернуть как было".to_owned()), false),
+                };
+                OptimizeRecordView {
+                    tone: StatusColor::Green,
+                    title: "Эффект подтверждён".to_owned(),
+                    detail: effect_summary.unwrap_or_else(|| {
+                        "Изменение улучшило целевую метрику. Оставьте его или верните как было."
+                            .to_owned()
+                    }),
+                    spinner: false,
+                    show_actions: true,
+                    rollback_label,
+                    rollback_expired: expired,
+                }
+            }
+            Some(false) => OptimizeRecordView {
+                tone: StatusColor::Yellow,
+                title: "Эффект не подтверждён".to_owned(),
+                detail: effect_summary.unwrap_or_else(|| {
+                    "Изменение не улучшило целевую метрику — настройки будут возвращены.".to_owned()
+                }),
+                spinner: false,
+                show_actions: false,
+                rollback_label: None,
+                rollback_expired: false,
+            },
+            None => OptimizeRecordView {
+                tone: StatusColor::Yellow,
+                title: "Проверяем эффект…".to_owned(),
+                detail: effect_summary.unwrap_or_else(|| {
+                    "Идёт контрольный замер: сравниваем метрики «до» и «после».".to_owned()
+                }),
+                spinner: true,
+                show_actions: false,
+                rollback_label: None,
+                rollback_expired: false,
+            },
+        },
+        OptimizeState::Kept => OptimizeRecordView {
+            tone: StatusColor::Green,
+            title: "Изменение оставлено".to_owned(),
+            detail: effect_summary
+                .unwrap_or_else(|| "Эффект подтверждён, настройки сохранены.".to_owned()),
+            spinner: false,
+            show_actions: false,
+            rollback_label: None,
+            rollback_expired: false,
+        },
+        OptimizeState::RolledBack => {
+            let (tone, title) = match record.outcome {
+                Some(OptimizeOutcome::RolledBackNoEffect) => (
+                    StatusColor::Yellow,
+                    "Эффект не подтверждён, настройки возвращены",
+                ),
+                Some(OptimizeOutcome::RolledBackTimeout) => (
+                    StatusColor::Yellow,
+                    "Время на подтверждение истекло — настройки возвращены",
+                ),
+                Some(OptimizeOutcome::RolledBackByUser) => {
+                    (StatusColor::Gray, "Настройки возвращены")
+                }
+                Some(OptimizeOutcome::RollbackFailed) => {
+                    (StatusColor::Red, "Не удалось вернуть настройки")
+                }
+                Some(OptimizeOutcome::RolledBackError) | Some(OptimizeOutcome::Kept) | None => (
+                    StatusColor::Yellow,
+                    "Не удалось применить изменение — настройки возвращены",
+                ),
+            };
+            let detail = match record.outcome {
+                Some(OptimizeOutcome::RolledBackByUser) => {
+                    "Вы вернули изменение вручную.".to_owned()
+                }
+                Some(OptimizeOutcome::RolledBackTimeout) => effect_summary.unwrap_or_else(|| {
+                    "Изменение не было оставлено вовремя — вернули как было.".to_owned()
+                }),
+                Some(OptimizeOutcome::RolledBackNoEffect) => effect_summary.unwrap_or_else(|| {
+                    "Изменение не дало подтверждённого эффекта — вернули как было.".to_owned()
+                }),
+                _ => error_text.or(effect_summary).unwrap_or_else(|| {
+                    "Применение не удалось, исходные настройки восстановлены.".to_owned()
+                }),
+            };
+            OptimizeRecordView {
+                tone,
+                title: title.to_owned(),
+                detail,
+                spinner: false,
+                show_actions: false,
+                rollback_label: None,
+                rollback_expired: false,
+            }
+        }
+        OptimizeState::RollbackFailed => OptimizeRecordView {
+            tone: StatusColor::Red,
+            title: "Не удалось вернуть настройки".to_owned(),
+            detail: error_text.unwrap_or_else(|| {
+                "Проверьте сеть и верните настройки вручную или повторите попытку.".to_owned()
+            }),
+            spinner: false,
+            show_actions: false,
+            rollback_label: None,
+            rollback_expired: false,
+        },
+    }
+}
+
+/// Пилюля статуса в шапке вкладки «Оптимизация».
+///
+/// Приоритет: идёт измерение → ошибка/провал отката → ожидает решения
+/// (pending/применение) → есть рекомендации → всё в порядке.
+pub fn optimize_header_pill(
+    proposals: usize,
+    metrics_running: bool,
+    optimize_pending: bool,
+    failure: bool,
+) -> (String, StatusColor) {
+    if metrics_running {
+        ("Идёт измерение…".to_owned(), StatusColor::Yellow)
+    } else if failure {
+        ("Есть замечания".to_owned(), StatusColor::Red)
+    } else if optimize_pending {
+        ("Есть замечания".to_owned(), StatusColor::Yellow)
+    } else if proposals > 0 {
+        (
+            format!("Есть рекомендации {proposals}"),
+            StatusColor::Yellow,
+        )
+    } else {
+        ("Всё в порядке".to_owned(), StatusColor::Green)
+    }
+}
+
+/// Подпись вида предложения оптимизации.
+pub fn proposal_kind_label(kind: OptimizeProposalKind) -> &'static str {
+    match kind {
+        OptimizeProposalKind::QuicPolicy => "QUIC",
+        OptimizeProposalKind::Strategy => "Стратегия",
+        OptimizeProposalKind::Mtu => "MTU",
+        OptimizeProposalKind::TcpDefaults => "TCP",
+        OptimizeProposalKind::DnsGuard => "DNS-щит",
+        OptimizeProposalKind::PreferIpv4 => "IPv4",
+        OptimizeProposalKind::Server => "Сервер",
+        OptimizeProposalKind::GameExclude => "Игры",
+        OptimizeProposalKind::QosGame => "QoS",
+    }
+}
+
+/// Цвет уровня риска предложения.
+pub fn proposal_risk_color(risk: RiskLevel) -> StatusColor {
+    match risk {
+        RiskLevel::Low => StatusColor::Green,
+        RiskLevel::Medium => StatusColor::Yellow,
+        RiskLevel::High => StatusColor::Red,
+    }
+}
+
+/// Требует ли предложение модального подтверждения с чекбоксом «Понимаю риск».
+pub fn proposal_needs_modal(proposal: &OptimizeProposal) -> bool {
+    proposal.risk != RiskLevel::Low || proposal.requires_confirm
+}
+
+/// Поддерживается ли действие предложения в M6.1 (иначе кнопка не работает).
+pub fn proposal_supported(proposal: &OptimizeProposal) -> bool {
+    proposal.action.is_supported_m61()
+}
+
+/// Подпись риска для карточки: «Риск: Низкий» + символ (не только цвет).
+pub fn proposal_risk_label(risk: RiskLevel) -> String {
+    let icon = match risk {
+        RiskLevel::Low => "●",
+        RiskLevel::Medium => "▲",
+        RiskLevel::High => "⚠",
+    };
+    format!("{icon} Риск: {}", risk.title_ru())
+}
+
+/// Подпись обратимости предложения.
+pub fn proposal_reversible_label(reversible: bool) -> &'static str {
+    if reversible {
+        "обратимо"
+    } else {
+        "необратимо"
+    }
+}
+
+/// Подпись вида замера для истории.
+pub fn history_kind_label(kind: MeasurementKind) -> &'static str {
+    match kind {
+        MeasurementKind::Quick => "Быстрая",
+        MeasurementKind::Full => "Полная",
+        MeasurementKind::PingOnly => "Пинг",
+        MeasurementKind::SpeedOnly => "Скорость",
+        MeasurementKind::DnsOnly => "DNS",
+        MeasurementKind::RouteOnly => "Маршрут",
+        MeasurementKind::AbCompare => "Сравнение",
+    }
+}
+
+/// p50 пинга для строки истории: YouTube, иначе первая серия с ответами.
+pub fn history_ping_label(run: &MeasurementRunSummary) -> String {
+    if let Some(series) = youtube_ping_series(run) {
+        return format_ms(series.rtt_ms.p50);
+    }
+    match run
+        .ping
+        .iter()
+        .find(|series| series.recv > 0 && series.rtt_ms.p50.is_finite())
+    {
+        Some(series) => format_ms(series.rtt_ms.p50),
+        None => "—".to_owned(),
+    }
+}
+
+/// Скорость скачивания для строки истории.
+pub fn history_speed_label(run: &MeasurementRunSummary) -> String {
+    match hero_speed_down(run) {
+        Some(mbps) => format_speed_mbps(mbps),
+        None => "—".to_owned(),
+    }
+}
+
+/// Оценка качества для строки истории (`7.8` или `—`).
+pub fn history_quality_label(run: &MeasurementRunSummary) -> String {
+    match run.quality.as_ref().filter(|score| score.total.is_finite()) {
+        Some(score) => format!("{:.1}", score.total.clamp(0.0, 10.0)),
+        None => "—".to_owned(),
+    }
+}
+
+/// Строка дельты сравнения замеров (подпись, значение, цвет).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CompareDeltaLine {
+    /// Подпись метрики.
+    pub label: String,
+    /// Форматированная разница со знаком.
+    pub value: String,
+    /// Цвет по направлению изменения (зелёный — лучше, красный — хуже).
+    pub color: StatusColor,
+}
+
+fn format_delta(delta: f64, decimals: usize, unit: &str) -> String {
+    if !delta.is_finite() {
+        return "—".to_owned();
+    }
+    let eps = 0.5 * 10f64.powi(-(decimals as i32));
+    if delta.abs() < eps {
+        return format!("0 {unit}");
+    }
+    let text = match decimals {
+        0 => format!("{delta:+.0}"),
+        1 => format!("{delta:+.1}"),
+        _ => format!("{delta:+.2}"),
+    };
+    format!("{text} {unit}")
+}
+
+fn delta_color(delta: f64, lower_is_better: bool) -> StatusColor {
+    if !delta.is_finite() || delta == 0.0 {
+        return StatusColor::Gray;
+    }
+    let better = if lower_is_better {
+        delta < 0.0
+    } else {
+        delta > 0.0
+    };
+    if better {
+        StatusColor::Green
+    } else {
+        StatusColor::Red
+    }
+}
+
+/// Строки diff-карточки сравнения двух замеров (`b − a`).
+pub fn compare_delta_lines(delta: &CompareDelta) -> Vec<CompareDeltaLine> {
+    let mut lines = Vec::new();
+    let mut push = |label: &str, value: Option<f64>, decimals: usize, unit: &str, lower: bool| {
+        if let Some(value) = value {
+            lines.push(CompareDeltaLine {
+                label: label.to_owned(),
+                value: format_delta(value, decimals, unit),
+                color: delta_color(value, lower),
+            });
+        }
+    };
+    push("Пинг p50", delta.ping_p50_ms, 1, "мс", true);
+    push("Пинг p95", delta.ping_p95_ms, 1, "мс", true);
+    push("Джиттер", delta.jitter_ms, 1, "мс", true);
+    push("Потери", delta.loss_pct, 1, "п.п.", true);
+    push("Скорость скачивания", delta.down_mbps, 1, "Мбит/с", false);
+    push("Скорость отдачи", delta.up_mbps, 1, "Мбит/с", false);
+    push(
+        "Прибавка под нагрузкой",
+        delta.bufferbloat_delta_ms,
+        0,
+        "мс",
+        true,
+    );
+    push("Оценка качества", delta.quality, 1, "балла", false);
+    lines
+}
+
+/// Цвет вердикта сравнения.
+pub fn compare_verdict_color(verdict: CompareVerdict) -> StatusColor {
+    match verdict {
+        CompareVerdict::Better => StatusColor::Green,
+        CompareVerdict::Worse => StatusColor::Red,
+        CompareVerdict::Same => StatusColor::Gray,
+    }
+}
+
+/// Заголовок вердикта сравнения.
+pub fn compare_verdict_title(verdict: CompareVerdict) -> &'static str {
+    match verdict {
+        CompareVerdict::Better => "Стало лучше",
+        CompareVerdict::Worse => "Стало хуже",
+        CompareVerdict::Same => "Без изменений",
+    }
+}
+
+/// Русская подпись этапа замера (`ping` → «Пинг»).
+pub fn metrics_stage_label(stage: &str) -> String {
+    match stage.trim().to_lowercase().as_str() {
+        "" => "Проверка".to_owned(),
+        "ping" => "Пинг".to_owned(),
+        "speed" => "Скорость".to_owned(),
+        "dns" => "DNS".to_owned(),
+        "mtu" => "MTU".to_owned(),
+        "route" => "Маршрут".to_owned(),
+        "quality" => "Оценка качества".to_owned(),
+        "done" => "Готово".to_owned(),
+        "error" => "Ошибка".to_owned(),
+        other => other.to_owned(),
+    }
+}
+
+/// Подпись набора замера.
+pub fn metrics_suite_label(suite: MetricsSuite) -> &'static str {
+    match suite {
+        MetricsSuite::Quick => "Быстрая проверка",
+        MetricsSuite::Full => "Полное измерение",
+        MetricsSuite::Ping => "Проверка пинга",
+        MetricsSuite::Speed => "Проверка скорости",
+        MetricsSuite::Dns => "Проверка DNS",
+        MetricsSuite::Route => "Трассировка маршрута",
+        MetricsSuite::Ab => "Сравнение с эталоном",
+    }
+}
+
+/// Строка прогресса замера: «Полное измерение: Пинг… 35%».
+pub fn metrics_progress_line(
+    suite: Option<MetricsSuite>,
+    stage: Option<&str>,
+    percent: u8,
+) -> String {
+    let stage_text = metrics_stage_label(stage.unwrap_or(""));
+    let percent = percent.min(100);
+    match suite {
+        Some(suite) => format!("{}: {stage_text}… {percent}%", metrics_suite_label(suite)),
+        None => format!("{stage_text}… {percent}%"),
+    }
+}
+
+/// Идёт ли фоновая задача замера.
+pub fn metrics_job_running(job: Option<&MetricsJobView>) -> bool {
+    job.is_some_and(|job| job.state == MetricsJobState::Running)
+}
+
+/// Сводка стратегии для блока «Стратегия обхода».
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct StrategySummary {
+    /// Активная стратегия DPI (первый включённый сервис с runtime `Dpi`).
+    pub strategy: Option<String>,
+    /// Сколько включённых сервисов идут через DPI.
+    pub dpi_services: usize,
+    /// Сколько сервисов включено.
+    pub enabled_services: usize,
+    /// `score_v2` последнего подбора (если есть).
+    pub score_v2: Option<f64>,
+    /// Длительность последнего завершённого подбора.
+    pub pick_duration: Option<String>,
+    /// Идёт ли подбор сейчас.
+    pub pick_running: bool,
+    /// Строка сравнения кандидатов последнего подбора (если есть данные).
+    pub candidates_line: Option<String>,
+}
+
+/// Собирает сводку стратегии из снимка состояния.
+pub fn strategy_summary(snapshot: Option<&GetStateResult>) -> StrategySummary {
+    let Some(snapshot) = snapshot else {
+        return StrategySummary::default();
+    };
+    let mut strategy: Option<String> = None;
+    let mut dpi_services = 0usize;
+    let mut enabled_services = 0usize;
+    for service in snapshot.services.iter().filter(|service| service.enabled) {
+        enabled_services += 1;
+        if let ServiceRuntime::Dpi { strategy_id } = &service.runtime {
+            dpi_services += 1;
+            if strategy.is_none() && !strategy_id.trim().is_empty() {
+                strategy = Some(strategy_id.trim().to_owned());
+            }
+        }
+    }
+    let pick = snapshot.pick.as_ref();
+    let pick_running = pick.is_some_and(|progress| progress.state == PickProgressState::Running);
+    let score_v2 = pick
+        .and_then(|progress| progress.score_v2)
+        .filter(|value| value.is_finite());
+    let pick_duration = pick.and_then(pick_duration_text);
+    let candidates_line = pick.and_then(candidate_comparison_line);
+    StrategySummary {
+        strategy,
+        dpi_services,
+        enabled_services,
+        score_v2,
+        pick_duration,
+        pick_running,
+        candidates_line,
+    }
+}
+
+/// Длительность последнего завершённого подбора по `started_at`/`finished_at`.
+pub fn pick_duration_text(pick: &PickProgress) -> Option<String> {
+    if pick.state == PickProgressState::Running {
+        return None;
+    }
+    let started = parse_rfc3339_utc_secs(&pick.started_at)?;
+    let finished = parse_rfc3339_utc_secs(pick.finished_at.as_deref()?)?;
+    Some(format_duration_secs((finished - started).max(0)))
+}
+
+/// Строка «Сравнить кандидатов» по последнему подбору (если есть `score_v2`).
+pub fn candidate_comparison_line(pick: &PickProgress) -> Option<String> {
+    let score_v2 = pick.score_v2.filter(|value| value.is_finite())?;
+    let mut line = format!(
+        "Последний подбор: кандидатов {} · score_v2 {:.2}",
+        pick.candidate_total, score_v2
+    );
+    if let Some(score) = pick.score.filter(|value| value.is_finite()) {
+        line.push_str(&format!(" · старая оценка {:.2}", score));
+    }
+    Some(line)
+}
+
+/// Статус подписки для блока «Резервный туннель и серверы».
+pub fn subscription_status_line(subscription: &SubscriptionStatusView) -> String {
+    if !subscription.configured {
+        return "Подписка не настроена — VPN-фолбэк недоступен.".to_owned();
+    }
+    let name = subscription
+        .display_name
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .or_else(|| {
+            subscription
+                .masked_source
+                .as_deref()
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+        })
+        .unwrap_or("подписка");
+    format!("Подписка настроена: {name}")
+}
+
+/// Строка хопа трассировки: `(TTL, адрес, RTT, потери)`.
+pub fn trace_row(hop: &TraceHop) -> (String, String, String, String) {
+    let ttl = hop.ttl.to_string();
+    let addr = hop
+        .addr
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_owned)
+        .unwrap_or_else(|| "*".to_owned());
+    let rtt = hop.rtt_ms.map(format_ms).unwrap_or_else(|| "—".to_owned());
+    let loss = hop
+        .loss_pct
+        .filter(|value| value.is_finite())
+        .map(|value| format!("{:.0}%", value.clamp(0.0, 100.0)))
+        .unwrap_or_else(|| "—".to_owned());
+    (ttl, addr, rtt, loss)
+}
+
+/// Проверяет и нормализует строку своей цели пинга.
+pub fn validate_custom_target(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(
+            "Введите адрес цели — например, example.com, example.com:443 или https://example.com/"
+                .to_owned(),
+        );
+    }
+    if trimmed.chars().count() > OPTIMIZE_MAX_TARGET_CHARS {
+        return Err(format!(
+            "Адрес цели длиннее {OPTIMIZE_MAX_TARGET_CHARS} символов"
+        ));
+    }
+    if trimmed
+        .chars()
+        .any(|ch| ch.is_whitespace() || ch.is_control())
+    {
+        return Err("Адрес цели не должен содержать пробелы или управляющие символы".to_owned());
+    }
+    Ok(trimmed.to_owned())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1418,8 +2695,17 @@ mod tests {
         let titles: Vec<&str> = Tab::ALL.iter().map(|tab| tab.title()).collect();
         assert_eq!(
             titles,
-            vec!["Статус", "Сервисы", "Telegram", "Диагностика", "Настройки"]
+            vec![
+                "Статус",
+                "Оптимизация",
+                "Сервисы",
+                "Telegram",
+                "Диагностика",
+                "Настройки"
+            ]
         );
+        assert_eq!(Tab::ALL.len(), 6);
+        assert_eq!(Tab::ALL[1], Tab::Optimize);
         assert_eq!(Tab::default(), Tab::Status);
     }
 
@@ -2694,5 +3980,838 @@ mod tests {
         let (text, color) = telegram_client_status(&degraded);
         assert_eq!(text, "Работает нестабильно");
         assert_eq!(color, StatusColor::Yellow);
+    }
+
+    fn opt_series(target: &str, sent: u32, recv: u32, p50: f64, loss: f64) -> PingSeries {
+        PingSeries {
+            target: target.to_owned(),
+            kind: Some("tcp".to_owned()),
+            family: ProbeFamily::V4,
+            sent,
+            recv,
+            loss_pct: loss,
+            rtt_ms: perehod_common::PingRtt {
+                min: p50 * 0.8,
+                avg: p50,
+                p50,
+                p95: p50 * 1.3,
+                max: p50 * 1.5,
+            },
+            jitter_ms: 2.5,
+            buckets_ms: vec![0; PING_BUCKET_COUNT],
+        }
+    }
+
+    fn opt_run() -> MeasurementRunSummary {
+        let mut youtube_buckets = vec![0u16; PING_BUCKET_COUNT];
+        youtube_buckets[5] = 4;
+        youtube_buckets[8] = 1;
+        let mut youtube = opt_series("youtube", 10, 9, 38.4, 10.0);
+        youtube.buckets_ms = youtube_buckets;
+        MeasurementRunSummary {
+            id: "run-1798711200000-1".to_owned(),
+            kind: MeasurementKind::Full,
+            at: "2026-12-31T10:00:00Z".to_owned(),
+            network_profile_id: "np-1".to_owned(),
+            route_snapshot: MetricsRouteSnapshot {
+                dpi: true,
+                ..MetricsRouteSnapshot::default()
+            },
+            ping: vec![
+                opt_series("gateway", 10, 10, 1.2, 0.0),
+                youtube,
+                opt_series("discord", 10, 10, 55.0, 0.0),
+            ],
+            speed: Some(SpeedResult {
+                down_mbps: 62.5,
+                up_mbps: Some(12.0),
+                idle_rtt_ms: Some(27.0),
+                loaded_rtt_ms: Some(32.0),
+                bufferbloat_delta_ms: Some(5.0),
+                grade: Some(BufferbloatGrade::B),
+                endpoint: "https://speed.cloudflare.com/__down".to_owned(),
+                bytes: 12_500_000,
+                duration_ms: 11_400,
+            }),
+            dns: vec![
+                DnsBenchEntry {
+                    resolver: "system".to_owned(),
+                    kind: DnsResolverKind::System,
+                    p50_ms: Some(45.0),
+                    p95_ms: Some(50.0),
+                    ok: true,
+                    mismatch: false,
+                    spoof_suspect: false,
+                    error: None,
+                },
+                DnsBenchEntry {
+                    resolver: "dns.google".to_owned(),
+                    kind: DnsResolverKind::Doh,
+                    p50_ms: Some(14.0),
+                    p95_ms: Some(20.0),
+                    ok: true,
+                    mismatch: false,
+                    spoof_suspect: false,
+                    error: None,
+                },
+            ],
+            mtu: None,
+            trace: Some(perehod_common::RouteResult {
+                target: "1.1.1.1".to_owned(),
+                hops: vec![TraceHop {
+                    ttl: 1,
+                    addr: Some("192.168.1.1".to_owned()),
+                    rtt_ms: Some(1.2),
+                    loss_pct: None,
+                }],
+                note: None,
+            }),
+            quality: Some(QualityScore {
+                total: 7.84,
+                components: Default::default(),
+            }),
+            notes: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn optimize_formatting_ms_loss_speed_and_bufferbloat() {
+        assert_eq!(format_ms(38.4), "38 мс");
+        assert_eq!(format_ms(3.55), "3.5 мс");
+        assert_eq!(format_ms(f64::NAN), "—");
+        assert_eq!(format_ms(f64::INFINITY), "—");
+        assert_eq!(format_loss(0.0, 10), "0%");
+        assert_eq!(format_loss(12.5, 10), "12%");
+        assert_eq!(format_loss(2.5, 10), "2.5%");
+        assert_eq!(format_loss(0.0, 1), "0% (мало данных)");
+        assert_eq!(format_loss(100.0, 0), "—");
+        assert_eq!(format_loss(f64::NAN, 10), "—");
+        assert_eq!(format_speed_mbps(62.5), "62.5 Мбит/с");
+        assert_eq!(format_speed_mbps(120.0), "120 Мбит/с");
+        assert_eq!(format_speed_mbps(-1.0), "—");
+        assert_eq!(format_speed_mbps(f64::NAN), "—");
+        assert_eq!(format_grade(Some(BufferbloatGrade::B)), "B");
+        assert_eq!(format_grade(None), "—");
+        let mut speed = opt_run().speed.expect("speed");
+        assert_eq!(
+            bufferbloat_line(&speed),
+            "прибавка под нагрузкой +5 мс (grade B)"
+        );
+        speed.bufferbloat_delta_ms = None;
+        assert!(bufferbloat_line(&speed).contains("не измерялась"));
+        assert_eq!(format_speed_duration(11_400), "11.4 с");
+        assert_eq!(format_speed_duration(400), "400 мс");
+        assert_eq!(format_speed_duration(0), "—");
+        assert_eq!(quality_score_label(opt_run().quality.as_ref()), "7.8 / 10");
+        assert_eq!(quality_score_label(None), "—");
+        let nan_quality = QualityScore {
+            total: f64::NAN,
+            components: Default::default(),
+        };
+        assert_eq!(quality_score_label(Some(&nan_quality)), "—");
+    }
+
+    #[test]
+    fn optimize_target_names_and_monitor_hosts() {
+        let custom = vec!["example.com:443".to_owned(), "https://ya.ru/".to_owned()];
+        assert_eq!(target_display_name("gateway", &custom), "Шлюз");
+        assert_eq!(target_display_name("dns", &custom), "DNS");
+        assert_eq!(target_display_name("youtube", &custom), "YouTube");
+        assert_eq!(target_display_name("discord", &custom), "Discord");
+        assert_eq!(target_display_name("twitch", &custom), "Twitch");
+        assert_eq!(target_display_name("steam", &custom), "Steam");
+        assert_eq!(
+            target_display_name("custom-1", &custom),
+            "Своя цель 1 (example.com:443)"
+        );
+        assert_eq!(target_display_name("custom-2", &[]), "Своя цель 2");
+        assert_eq!(target_display_name("custom-0", &custom), "custom-0");
+        assert_eq!(target_display_name("unknown", &custom), "unknown");
+        assert_eq!(custom_target_index("custom-3"), Some(2));
+        assert_eq!(custom_target_index("custom-x"), None);
+        assert_eq!(
+            target_monitor_host("youtube", &[]),
+            Some("www.youtube.com:443".to_owned())
+        );
+        assert_eq!(target_monitor_host("gateway", &[]), None);
+        assert_eq!(
+            target_monitor_host("custom-1", &custom),
+            Some("example.com:443".to_owned())
+        );
+        let run = opt_run();
+        let targets = monitor_targets(Some(&run), &custom);
+        assert!(targets
+            .iter()
+            .any(|(id, name)| id == "youtube" && name == "YouTube"));
+        assert!(targets.iter().all(|(id, _)| id != "gateway"));
+        assert_eq!(monitor_targets(None, &[])[0].0, "youtube");
+    }
+
+    #[test]
+    fn optimize_dns_labels_and_verdicts() {
+        assert_eq!(dns_resolver_name("system"), "Системный");
+        assert_eq!(dns_resolver_name("dns.google"), "Google");
+        assert_eq!(dns_resolver_name("cloudflare-dns.com"), "Cloudflare");
+        assert_eq!(dns_resolver_name("dns.quad9.net"), "Quad9");
+        assert_eq!(dns_resolver_name("192.168.1.1"), "192.168.1.1");
+        assert_eq!(dns_resolver_name(""), "—");
+        assert_eq!(dns_kind_label(DnsResolverKind::System), "Системный");
+        assert_eq!(dns_kind_label(DnsResolverKind::Doh), "DoH");
+        assert_eq!(dns_kind_label(DnsResolverKind::Dot), "DoT");
+
+        let mut entry = DnsBenchEntry {
+            resolver: "system".to_owned(),
+            kind: DnsResolverKind::System,
+            p50_ms: Some(45.0),
+            p95_ms: None,
+            ok: true,
+            mismatch: false,
+            spoof_suspect: false,
+            error: None,
+        };
+        assert_eq!(dns_match_label(&entry), "совпадает");
+        assert_eq!(dns_match_color(&entry), StatusColor::Green);
+        assert_eq!(dns_success_label(&entry), "✓ успех");
+        assert_eq!(dns_verdict_text(&entry), "норма");
+        assert_eq!(dns_p50_label(&entry), "45 мс");
+        entry.mismatch = true;
+        assert_eq!(dns_match_label(&entry), "отличается");
+        assert_eq!(dns_match_color(&entry), StatusColor::Yellow);
+        entry.spoof_suspect = true;
+        assert_eq!(dns_match_label(&entry), "подмена?");
+        assert_eq!(dns_match_color(&entry), StatusColor::Red);
+        assert!(dns_verdict_text(&entry).contains("подмену"));
+        entry.error = Some("таймаут".to_owned());
+        assert_eq!(dns_verdict_text(&entry), "таймаут");
+        entry.ok = false;
+        assert_eq!(dns_success_label(&entry), "✗ ошибка");
+        assert_eq!(dns_verdict_color(&entry), StatusColor::Red);
+        let mut bad = DnsBenchEntry {
+            resolver: "x".to_owned(),
+            kind: DnsResolverKind::Doh,
+            p50_ms: None,
+            p95_ms: None,
+            ok: false,
+            mismatch: false,
+            spoof_suspect: false,
+            error: None,
+        };
+        assert_eq!(dns_verdict_text(&bad), "нет ответа");
+        assert_eq!(dns_verdict_color(&bad), StatusColor::Yellow);
+        bad.ok = true;
+        assert_eq!(dns_p50_label(&bad), "—");
+
+        let mut run = opt_run();
+        assert_eq!(hero_dns_p50(&run), Some(14.0));
+        let hint = best_dns_hint(&run.dns).expect("подсказка DNS");
+        assert!(hint.contains("Google"), "{hint}");
+        assert!(hint.contains("14 мс"), "{hint}");
+        assert!(hint.contains("следующем обновлении"), "{hint}");
+        let (verdict, color) = dns_spoof_verdict(&run.dns).expect("вердикт DNS");
+        assert!(verdict.contains("не обнаружена"), "{verdict}");
+        assert_eq!(color, StatusColor::Green);
+        // Системный DNS подменён.
+        run.dns[0].spoof_suspect = true;
+        run.dns[0].mismatch = true;
+        let (verdict, color) = dns_spoof_verdict(&run.dns).expect("подмена");
+        assert!(verdict.contains("обнаружена"), "{verdict}");
+        assert_eq!(color, StatusColor::Red);
+        // Только системный без DoH — вердикта нет (если нет подозрения на подмену).
+        run.dns[0].spoof_suspect = false;
+        run.dns[0].mismatch = false;
+        run.dns.truncate(1);
+        assert_eq!(dns_spoof_verdict(&run.dns), None);
+        assert_eq!(best_dns_hint(&run.dns), None);
+        // Подозрение на подмену одного системного DNS показываем и без DoH.
+        run.dns[0].spoof_suspect = true;
+        assert_eq!(
+            dns_spoof_verdict(&run.dns).map(|(_, color)| color),
+            Some(StatusColor::Red)
+        );
+        run.dns[0].spoof_suspect = false;
+        // Нет успешных — hero берёт системный p50.
+        run.dns[0].ok = false;
+        assert_eq!(hero_dns_p50(&run), Some(45.0));
+    }
+
+    #[test]
+    fn optimize_hero_metrics_and_quality() {
+        let run = opt_run();
+        assert_eq!(hero_ping_p50(&run), Some(38.4));
+        assert_eq!(hero_speed_down(&run), Some(62.5));
+        assert_eq!(hero_dns_p50(&run), Some(14.0));
+        assert_eq!(route_snapshot_label(&run.route_snapshot), "DPI");
+        let mut backup = run.route_snapshot.clone();
+        backup.backup = Some(perehod_common::BackupKind::Vpn);
+        assert_eq!(route_snapshot_label(&backup), "Резерв");
+        assert_eq!(
+            route_snapshot_label(&MetricsRouteSnapshot::default()),
+            "Напрямую"
+        );
+
+        let mut empty = MeasurementRunSummary::default();
+        assert_eq!(hero_ping_p50(&empty), None);
+        assert_eq!(hero_speed_down(&empty), None);
+        assert_eq!(hero_dns_p50(&empty), None);
+        // Отрицательные/NaN значения не превращаются в мусор.
+        empty.speed = Some(SpeedResult {
+            down_mbps: f64::NAN,
+            ..SpeedResult::default()
+        });
+        assert_eq!(hero_speed_down(&empty), None);
+        let silent = opt_series("youtube", 4, 0, 0.0, 100.0);
+        empty.ping = vec![silent.clone()];
+        assert_eq!(hero_ping_p50(&empty), None);
+        assert_eq!(ping_quality_flag(&silent), Some("нет ответа"));
+    }
+
+    #[test]
+    fn optimize_ping_quality_flags_and_family_labels() {
+        assert_eq!(family_label(ProbeFamily::Any), "любой");
+        assert_eq!(family_label(ProbeFamily::V4), "IPv4");
+        assert_eq!(family_label(ProbeFamily::V6), "IPv6");
+        assert_eq!(transport_label(Some("icmp")), "ICMP");
+        assert_eq!(transport_label(Some("tcp")), "TCP");
+        assert_eq!(transport_label(None), "—");
+        assert_eq!(transport_label(Some("  ")), "—");
+
+        let good = opt_series("youtube", 10, 10, 38.0, 0.0);
+        assert_eq!(ping_quality_flag(&good), None);
+        let lossy = opt_series("youtube", 10, 8, 38.0, 20.0);
+        assert_eq!(ping_quality_flag(&lossy), Some("потери"));
+        // Малое число замеров: 100% потерь при 1 замере — «нет ответа», не «потери».
+        let one_lost = opt_series("youtube", 1, 0, 0.0, 100.0);
+        assert_eq!(ping_quality_flag(&one_lost), Some("нет ответа"));
+        let slow = opt_series("youtube", 10, 10, 220.0, 0.0);
+        assert_eq!(ping_quality_flag(&slow), Some("высокий пинг"));
+        let not_sent = opt_series("youtube", 0, 0, 0.0, 0.0);
+        assert_eq!(ping_quality_flag(&not_sent), None);
+    }
+
+    #[test]
+    fn optimize_sparkline_and_line_geometry() {
+        assert!(sparkline_heights(&[], 30.0).is_empty());
+        assert!(sparkline_heights(&[1, 2], 0.0).is_empty());
+        assert!(sparkline_heights(&[1, 2], -5.0).is_empty());
+        assert!(sparkline_heights(&[1, 2], f32::NAN).is_empty());
+        assert_eq!(sparkline_heights(&[0, 0, 0], 24.0), vec![0.0; 3]);
+        let heights = sparkline_heights(&[0, 4, 2], 30.0);
+        assert_eq!(heights.len(), 3);
+        assert_eq!(heights[0], 0.0);
+        assert!((heights[1] - 30.0).abs() < 1e-4);
+        assert!((heights[2] - 15.0).abs() < 1e-4);
+        assert!(heights.iter().all(|h| (0.0..=30.0).contains(h)));
+        let long = vec![1u16; 40];
+        assert_eq!(sparkline_heights(&long, 10.0).len(), PING_BUCKET_COUNT);
+
+        assert_eq!(bucket_range_label(0), "0–1 мс");
+        assert_eq!(bucket_range_label(23), "≥1500 мс");
+        assert_eq!(bucket_range_label(99), "—");
+        assert!(sparkline_summary(&[]).contains("нет данных"));
+        assert!(sparkline_summary(&[0; PING_BUCKET_COUNT]).contains("нет данных"));
+        let mut buckets = vec![0u16; PING_BUCKET_COUNT];
+        buckets[3] = 5;
+        buckets[6] = 9;
+        let summary = sparkline_summary(&buckets);
+        assert!(summary.contains("2 из 24"), "{summary}");
+        assert!(summary.contains("20–30 мс"), "{summary}");
+        assert!(summary.contains("9 замеров"), "{summary}");
+
+        assert!(line_chart_points(&[], 100.0, 50.0).is_empty());
+        assert!(line_chart_points(&[1.0], 0.0, 50.0).is_empty());
+        let flat = line_chart_points(&[10.0, 10.0], 100.0, 40.0);
+        assert_eq!(flat, vec![(0.0, 20.0), (100.0, 20.0)]);
+        let rising = line_chart_points(&[10.0, 20.0, 30.0], 100.0, 100.0);
+        assert_eq!(rising, vec![(0.0, 100.0), (50.0, 50.0), (100.0, 0.0)]);
+        let single = line_chart_points(&[5.0], 80.0, 40.0);
+        assert_eq!(single, vec![(40.0, 20.0)]);
+        let dirty = line_chart_points(&[f32::NAN, -5.0, 4.0], 60.0, 30.0);
+        assert_eq!(dirty.len(), 2);
+        assert!(dirty.iter().all(|(x, y)| x.is_finite()
+            && y.is_finite()
+            && (0.0..=60.0).contains(x)
+            && (0.0..=30.0).contains(y)));
+        assert_eq!(bar_fraction(50.0, 100.0), 0.5);
+        assert_eq!(bar_fraction(200.0, 100.0), 1.0);
+        assert_eq!(bar_fraction(-1.0, 100.0), 0.0);
+        assert_eq!(bar_fraction(1.0, 0.0), 0.0);
+        assert_eq!(bar_fraction(f64::NAN, 100.0), 0.0);
+    }
+
+    #[test]
+    fn optimize_monitor_rtt_extraction() {
+        let mut run = opt_run();
+        assert_eq!(monitor_rtt_from_run(&run), Some(55.0)); // fallback: последняя серия
+        run.ping.push(opt_series("custom-1", 1, 1, 42.0, 0.0));
+        assert_eq!(monitor_rtt_from_run(&run), Some(42.0));
+        run.ping.last_mut().expect("серия").recv = 0;
+        assert_eq!(monitor_rtt_from_run(&run), None);
+        assert_eq!(
+            monitor_rtt_from_run(&MeasurementRunSummary::default()),
+            None
+        );
+    }
+
+    #[test]
+    fn optimize_timestamps_and_countdown() {
+        assert_eq!(parse_rfc3339_utc_secs("1970-01-01T00:00:00Z"), Some(0));
+        assert_eq!(
+            parse_rfc3339_utc_secs("2024-01-01T00:00:00Z"),
+            Some(1_704_067_200)
+        );
+        assert_eq!(
+            parse_rfc3339_utc_secs("2026-12-31T10:00:00Z"),
+            Some(1_798_711_200)
+        );
+        assert_eq!(
+            parse_rfc3339_utc_secs("2026-12-31t10:00:00"),
+            Some(1_798_711_200)
+        );
+        assert_eq!(parse_rfc3339_utc_secs("2026-02-30T10:00:00Z"), None);
+        assert!(parse_rfc3339_utc_secs("2024-02-29T00:00:00Z").is_some());
+        assert_eq!(parse_rfc3339_utc_secs("2025-02-29T00:00:00Z"), None);
+        assert_eq!(parse_rfc3339_utc_secs(""), None);
+        assert_eq!(parse_rfc3339_utc_secs("2026-12-31T10:00:00+03:00"), None);
+        assert_eq!(parse_rfc3339_utc_secs("garbage-garbage"), None);
+
+        assert_eq!(
+            rollback_remaining_secs("2026-12-31T10:01:00Z", 1_798_711_200),
+            Some(60)
+        );
+        assert_eq!(rollback_remaining_secs("bad", 0), None);
+        assert_eq!(format_countdown(107), "1:47");
+        assert_eq!(format_countdown(5), "0:05");
+        assert_eq!(format_countdown(0), "0:00");
+        assert_eq!(format_countdown(-10), "0:00");
+        assert_eq!(format_duration_secs(9), "9 с");
+        assert_eq!(format_duration_secs(65), "1 мин 5 с");
+        assert_eq!(format_duration_secs(3_900), "1 ч 5 мин");
+        assert_eq!(format_duration_secs(-1), "—");
+        assert_eq!(
+            format_rfc3339_datetime("2026-12-31T10:00:00Z"),
+            "31.12.2026 10:00"
+        );
+        assert_eq!(
+            format_rfc3339_datetime("2026-12-31 10:05:59"),
+            "31.12.2026 10:05"
+        );
+        assert_eq!(format_rfc3339_datetime(""), "—");
+        assert_eq!(format_rfc3339_datetime("вчера"), "вчера");
+    }
+
+    fn sample_proposal(risk: RiskLevel) -> OptimizeProposal {
+        OptimizeProposal {
+            id: "prop-run-1-1".to_owned(),
+            kind: OptimizeProposalKind::QuicPolicy,
+            title: "Переключить QUIC на TCP".to_owned(),
+            reason: "YouTube p50 650 мс".to_owned(),
+            expected_effect: "YouTube откроется быстрее".to_owned(),
+            risk,
+            reversible: true,
+            requires_confirm: risk != RiskLevel::Low,
+            before: serde_json::json!({"quic_policy": "fake"}),
+            action: perehod_common::OptimizeAction::SetQuicPolicy {
+                policy: QuicPolicy::BlockUdp443,
+            },
+        }
+    }
+
+    fn sample_record(state: OptimizeState) -> OptimizeRecord {
+        OptimizeRecord {
+            id: "opt-1798711200000-1".to_owned(),
+            proposal: sample_proposal(RiskLevel::Low),
+            before_run_id: "run-1".to_owned(),
+            after_run_id: None,
+            state,
+            outcome: None,
+            applied_at: "2026-12-31T10:00:00Z".to_owned(),
+            rollback_at: Some("2026-12-31T10:01:00Z".to_owned()),
+            finished_at: None,
+            error: None,
+            effect_confirmed: None,
+            effect_summary: None,
+        }
+    }
+
+    #[test]
+    fn optimize_record_views_cover_all_states() {
+        let now = 1_798_711_200 + 13; // 10:00:13 → осталось 47 с
+        let applying = sample_record(OptimizeState::Applying);
+        let view = optimize_record_view(&applying, now);
+        assert_eq!(view.title, "Проверяем эффект…");
+        assert!(view.spinner);
+        assert!(!view.show_actions);
+        assert_eq!(view.tone, StatusColor::Yellow);
+
+        let mut pending = sample_record(OptimizeState::PendingKeep);
+        let view = optimize_record_view(&pending, now);
+        assert!(view.spinner);
+        assert!(!view.show_actions);
+
+        pending.effect_confirmed = Some(true);
+        pending.effect_summary = Some("YouTube p50 650 → 300 мс".to_owned());
+        let view = optimize_record_view(&pending, now);
+        assert_eq!(view.tone, StatusColor::Green);
+        assert_eq!(view.title, "Эффект подтверждён");
+        assert_eq!(view.detail, "YouTube p50 650 → 300 мс");
+        assert!(view.show_actions);
+        assert!(!view.spinner);
+        assert_eq!(
+            view.rollback_label.as_deref(),
+            Some("Вернуть как было (осталось 0:47)")
+        );
+        assert!(!view.rollback_expired);
+
+        let expired = optimize_record_view(&pending, 1_798_711_200 + 61);
+        assert!(expired.rollback_expired);
+        assert_eq!(
+            expired.rollback_label.as_deref(),
+            Some("Вернуть как было (время истекло)")
+        );
+        pending.rollback_at = None;
+        let no_deadline = optimize_record_view(&pending, now);
+        assert_eq!(
+            no_deadline.rollback_label.as_deref(),
+            Some("Вернуть как было")
+        );
+
+        pending.effect_confirmed = Some(false);
+        let view = optimize_record_view(&pending, now);
+        assert_eq!(view.title, "Эффект не подтверждён");
+        assert!(!view.show_actions);
+
+        let mut kept = sample_record(OptimizeState::Kept);
+        kept.effect_summary = Some("DNS 45 → 14 мс".to_owned());
+        let view = optimize_record_view(&kept, now);
+        assert_eq!(view.tone, StatusColor::Green);
+        assert_eq!(view.title, "Изменение оставлено");
+        assert!(!view.show_actions);
+
+        let mut rolled = sample_record(OptimizeState::RolledBack);
+        rolled.outcome = Some(OptimizeOutcome::RolledBackNoEffect);
+        rolled.effect_confirmed = Some(false);
+        rolled.effect_summary = Some("YouTube p50 650 → 640 мс".to_owned());
+        let view = optimize_record_view(&rolled, now);
+        assert_eq!(view.title, "Эффект не подтверждён, настройки возвращены");
+        assert!(view.detail.contains("650"));
+        assert_eq!(view.tone, StatusColor::Yellow);
+
+        rolled.outcome = Some(OptimizeOutcome::RolledBackByUser);
+        let view = optimize_record_view(&rolled, now);
+        assert_eq!(view.title, "Настройки возвращены");
+        assert_eq!(view.tone, StatusColor::Gray);
+
+        rolled.outcome = Some(OptimizeOutcome::RolledBackTimeout);
+        let view = optimize_record_view(&rolled, now);
+        assert!(view.title.contains("истекло"));
+
+        rolled.outcome = Some(OptimizeOutcome::RolledBackError);
+        rolled.error = Some("netsh: отказ".to_owned());
+        let view = optimize_record_view(&rolled, now);
+        assert!(view.title.contains("Не удалось применить"));
+        assert!(view.detail.contains("netsh"));
+
+        let mut failed = sample_record(OptimizeState::RollbackFailed);
+        failed.error = Some("сеть недоступна".to_owned());
+        failed.outcome = Some(OptimizeOutcome::RollbackFailed);
+        let view = optimize_record_view(&failed, now);
+        assert_eq!(view.tone, StatusColor::Red);
+        assert!(view.title.contains("Не удалось вернуть"));
+        assert!(view.detail.contains("сеть недоступна"));
+        failed.error = None;
+        let view = optimize_record_view(&failed, now);
+        assert!(!view.detail.is_empty());
+    }
+
+    #[test]
+    fn optimize_header_pill_priorities() {
+        assert_eq!(
+            optimize_header_pill(2, true, true, true),
+            ("Идёт измерение…".to_owned(), StatusColor::Yellow)
+        );
+        assert_eq!(
+            optimize_header_pill(2, false, true, true),
+            ("Есть замечания".to_owned(), StatusColor::Red)
+        );
+        assert_eq!(
+            optimize_header_pill(2, false, true, false),
+            ("Есть замечания".to_owned(), StatusColor::Yellow)
+        );
+        assert_eq!(
+            optimize_header_pill(3, false, false, false),
+            ("Есть рекомендации 3".to_owned(), StatusColor::Yellow)
+        );
+        assert_eq!(
+            optimize_header_pill(0, false, false, false),
+            ("Всё в порядке".to_owned(), StatusColor::Green)
+        );
+    }
+
+    #[test]
+    fn optimize_proposal_labels_and_risk() {
+        assert_eq!(
+            proposal_kind_label(OptimizeProposalKind::QuicPolicy),
+            "QUIC"
+        );
+        assert_eq!(proposal_kind_label(OptimizeProposalKind::Mtu), "MTU");
+        assert_eq!(proposal_risk_color(RiskLevel::Low), StatusColor::Green);
+        assert_eq!(proposal_risk_color(RiskLevel::Medium), StatusColor::Yellow);
+        assert_eq!(proposal_risk_color(RiskLevel::High), StatusColor::Red);
+        assert_eq!(proposal_risk_label(RiskLevel::Low), "● Риск: Низкий");
+        assert_eq!(proposal_risk_label(RiskLevel::Medium), "▲ Риск: Средний");
+        assert_eq!(proposal_risk_label(RiskLevel::High), "⚠ Риск: Высокий");
+        let low = sample_proposal(RiskLevel::Low);
+        assert!(!proposal_needs_modal(&low));
+        assert!(proposal_supported(&low));
+        let mut confirm_low = low.clone();
+        confirm_low.requires_confirm = true;
+        assert!(proposal_needs_modal(&confirm_low));
+        assert!(proposal_needs_modal(&sample_proposal(RiskLevel::Medium)));
+        assert!(proposal_needs_modal(&sample_proposal(RiskLevel::High)));
+        assert_eq!(proposal_reversible_label(true), "обратимо");
+        assert_eq!(proposal_reversible_label(false), "необратимо");
+        let mut unsupported = low.clone();
+        unsupported.kind = OptimizeProposalKind::DnsGuard;
+        unsupported.action = perehod_common::OptimizeAction::EnableDnsGuard {
+            upstreams: vec!["dns.google".to_owned()],
+            prefer_ipv4_domains: Vec::new(),
+        };
+        assert!(!proposal_supported(&unsupported));
+    }
+
+    #[test]
+    fn optimize_history_labels_and_compare_lines() {
+        let run = opt_run();
+        assert_eq!(history_kind_label(MeasurementKind::Quick), "Быстрая");
+        assert_eq!(history_kind_label(MeasurementKind::Full), "Полная");
+        assert_eq!(history_kind_label(MeasurementKind::PingOnly), "Пинг");
+        assert_eq!(history_ping_label(&run), "38 мс");
+        assert_eq!(history_speed_label(&run), "62.5 Мбит/с");
+        assert_eq!(history_quality_label(&run), "7.8");
+        let empty = MeasurementRunSummary::default();
+        assert_eq!(history_ping_label(&empty), "—");
+        assert_eq!(history_speed_label(&empty), "—");
+        assert_eq!(history_quality_label(&empty), "—");
+        let mut ping_only = run.clone();
+        ping_only.ping.retain(|s| s.target != "youtube");
+        assert_eq!(history_ping_label(&ping_only), "1.2 мс");
+
+        let delta = CompareDelta {
+            ping_p50_ms: Some(-8.0),
+            ping_p95_ms: Some(12.4),
+            jitter_ms: Some(0.0),
+            loss_pct: Some(-1.5),
+            down_mbps: Some(12.5),
+            up_mbps: Some(-2.0),
+            bufferbloat_delta_ms: Some(-25.0),
+            quality: Some(0.4),
+        };
+        let lines = compare_delta_lines(&delta);
+        assert_eq!(lines.len(), 8);
+        assert_eq!(lines[0].label, "Пинг p50");
+        assert_eq!(lines[0].value, "-8.0 мс");
+        assert_eq!(lines[0].color, StatusColor::Green);
+        assert_eq!(lines[1].value, "+12.4 мс");
+        assert_eq!(lines[1].color, StatusColor::Red);
+        assert_eq!(lines[2].value, "0 мс");
+        assert_eq!(lines[2].color, StatusColor::Gray);
+        assert_eq!(lines[3].value, "-1.5 п.п.");
+        assert_eq!(lines[3].color, StatusColor::Green);
+        assert_eq!(lines[4].value, "+12.5 Мбит/с");
+        assert_eq!(lines[4].color, StatusColor::Green);
+        assert_eq!(lines[5].value, "-2.0 Мбит/с");
+        assert_eq!(lines[5].color, StatusColor::Red);
+        assert_eq!(lines[6].value, "-25 мс");
+        assert_eq!(lines[6].color, StatusColor::Green);
+        assert_eq!(lines[7].value, "+0.4 балла");
+        assert_eq!(lines[7].color, StatusColor::Green);
+        assert!(compare_delta_lines(&CompareDelta::default()).is_empty());
+        let nan = CompareDelta {
+            ping_p50_ms: Some(f64::NAN),
+            ..CompareDelta::default()
+        };
+        assert_eq!(compare_delta_lines(&nan)[0].value, "—");
+        assert_eq!(
+            compare_verdict_color(CompareVerdict::Better),
+            StatusColor::Green
+        );
+        assert_eq!(
+            compare_verdict_color(CompareVerdict::Worse),
+            StatusColor::Red
+        );
+        assert_eq!(
+            compare_verdict_color(CompareVerdict::Same),
+            StatusColor::Gray
+        );
+        assert_eq!(compare_verdict_title(CompareVerdict::Better), "Стало лучше");
+        assert_eq!(compare_verdict_title(CompareVerdict::Worse), "Стало хуже");
+        assert_eq!(compare_verdict_title(CompareVerdict::Same), "Без изменений");
+    }
+
+    #[test]
+    fn optimize_metrics_progress_labels() {
+        assert_eq!(metrics_stage_label("ping"), "Пинг");
+        assert_eq!(metrics_stage_label("speed"), "Скорость");
+        assert_eq!(metrics_stage_label("dns"), "DNS");
+        assert_eq!(metrics_stage_label("done"), "Готово");
+        assert_eq!(metrics_stage_label(""), "Проверка");
+        assert_eq!(metrics_stage_label("custom"), "custom");
+        assert_eq!(metrics_suite_label(MetricsSuite::Full), "Полное измерение");
+        assert_eq!(
+            metrics_progress_line(Some(MetricsSuite::Full), Some("ping"), 35),
+            "Полное измерение: Пинг… 35%"
+        );
+        assert_eq!(metrics_progress_line(None, None, 250), "Проверка… 100%");
+        let running = MetricsJobView {
+            job_id: "j".to_owned(),
+            state: MetricsJobState::Running,
+            suite: MetricsSuite::Quick,
+            stage: None,
+            percent: 10,
+            started_at: String::new(),
+            finished_at: None,
+            message: None,
+        };
+        assert!(metrics_job_running(Some(&running)));
+        let mut done = running.clone();
+        done.state = MetricsJobState::Done;
+        assert!(!metrics_job_running(Some(&done)));
+        assert!(!metrics_job_running(None));
+    }
+
+    #[test]
+    fn optimize_strategy_summary_and_subscription() {
+        let mut snapshot = sample_snapshot(CoreState::Active, true);
+        snapshot.services = vec![
+            ServiceStateView {
+                id: "youtube".to_owned(),
+                enabled: true,
+                route: ServiceRoute::Auto,
+                runtime: ServiceRuntime::Dpi {
+                    strategy_id: "general-mixed".to_owned(),
+                },
+            },
+            ServiceStateView {
+                id: "discord".to_owned(),
+                enabled: true,
+                route: ServiceRoute::Auto,
+                runtime: ServiceRuntime::Dpi {
+                    strategy_id: "general-mixed".to_owned(),
+                },
+            },
+            ServiceStateView {
+                id: "steam".to_owned(),
+                enabled: true,
+                route: ServiceRoute::Direct,
+                runtime: ServiceRuntime::Direct,
+            },
+            ServiceStateView {
+                id: "twitch".to_owned(),
+                enabled: false,
+                route: ServiceRoute::Auto,
+                runtime: ServiceRuntime::Disabled,
+            },
+        ];
+        snapshot.pick = Some(PickProgress {
+            job_id: "pick-1".to_owned(),
+            state: PickProgressState::Done,
+            candidate_total: 3,
+            candidate_index: 3,
+            run: 2,
+            runs_total: 2,
+            started_at: "2026-12-31T10:00:00Z".to_owned(),
+            finished_at: Some("2026-12-31T10:00:09Z".to_owned()),
+            score: Some(0.9),
+            score_v2: Some(0.87),
+            ..PickProgress::default()
+        });
+        let summary = strategy_summary(Some(&snapshot));
+        assert_eq!(summary.strategy.as_deref(), Some("general-mixed"));
+        assert_eq!(summary.dpi_services, 2);
+        assert_eq!(summary.enabled_services, 3);
+        assert_eq!(summary.score_v2, Some(0.87));
+        assert_eq!(summary.pick_duration.as_deref(), Some("9 с"));
+        assert!(!summary.pick_running);
+        let line = summary.candidates_line.expect("строка кандидатов");
+        assert!(line.contains("кандидатов 3"), "{line}");
+        assert!(line.contains("score_v2 0.87"), "{line}");
+        assert!(line.contains("старая оценка 0.90"), "{line}");
+
+        let empty = strategy_summary(None);
+        assert!(empty.strategy.is_none());
+        assert!(empty.score_v2.is_none());
+        assert!(empty.candidates_line.is_none());
+        assert!(!empty.pick_running);
+
+        let sub = SubscriptionStatusView::default();
+        assert!(subscription_status_line(&sub).contains("не настроена"));
+        let configured = SubscriptionStatusView {
+            configured: true,
+            display_name: Some("INCY".to_owned()),
+            ..SubscriptionStatusView::default()
+        };
+        assert_eq!(
+            subscription_status_line(&configured),
+            "Подписка настроена: INCY"
+        );
+        let masked_only = SubscriptionStatusView {
+            configured: true,
+            masked_source: Some("https://sub/••••".to_owned()),
+            ..SubscriptionStatusView::default()
+        };
+        assert!(subscription_status_line(&masked_only).contains("https://sub/••••"));
+    }
+
+    #[test]
+    fn optimize_trace_rows_and_custom_target_validation() {
+        let hop = TraceHop {
+            ttl: 3,
+            addr: Some("203.0.113.1".to_owned()),
+            rtt_ms: Some(12.6),
+            loss_pct: Some(0.0),
+        };
+        assert_eq!(
+            trace_row(&hop),
+            (
+                "3".to_owned(),
+                "203.0.113.1".to_owned(),
+                "13 мс".to_owned(),
+                "0%".to_owned()
+            )
+        );
+        let lost = TraceHop {
+            ttl: 4,
+            addr: None,
+            rtt_ms: None,
+            loss_pct: Some(100.0),
+        };
+        assert_eq!(
+            trace_row(&lost),
+            (
+                "4".to_owned(),
+                "*".to_owned(),
+                "—".to_owned(),
+                "100%".to_owned()
+            )
+        );
+        let empty_hop = TraceHop::default();
+        assert_eq!(trace_row(&empty_hop).3, "—");
+
+        assert_eq!(
+            validate_custom_target("  example.com:443 ").unwrap(),
+            "example.com:443"
+        );
+        assert!(validate_custom_target("   ")
+            .unwrap_err()
+            .contains("Введите"));
+        assert!(validate_custom_target("a b")
+            .unwrap_err()
+            .contains("пробелы"));
+        let too_long = "a".repeat(OPTIMIZE_MAX_TARGET_CHARS + 1);
+        assert!(validate_custom_target(&too_long)
+            .unwrap_err()
+            .contains("длиннее"));
+        assert!(validate_custom_target("https://example.com/").is_ok());
+        assert_eq!(OPTIMIZE_MAX_CUSTOM_TARGETS, 10);
     }
 }
