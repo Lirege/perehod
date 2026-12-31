@@ -79,3 +79,19 @@
 | S5 | Спайк: MTU/TCP/QoS эффект (A/B, откат) | — | Готово | No-Go для оптимизаций (эффекта нет; autotune disabled −64.5%, timestamps=disabled ломает Discord); Go только диагностика/сброс (MTU при PMTU<MTU, autotune→normal); CF __down 429 Retry-After 3053 → Cachefly fallback; `docs/research/m6-spikes-s5.md` |
 | S6 | Спайк: новые профили Flowseal main + `hostlist-auto` | — | Готово | Go с ограничениями: новых профилей в main нет, ALT14/ALT4 ломают Discord (только фрагменты low-priority в T6.2.2), `hostlist-auto` No-Go для дефолта (ложно ломает сайты); `docs/research/m6-spikes-s6-profiles.md` |
 | S7 | Спайк: per-app фильтрация winws2 (`--applist`) | — | Готово | No-Go на 2.0.0 (v1.0.7); работает на Flowseal main v1.0.9 (exclude/only, CPU ~1%, +7–12 мс); `docs/research/m6-spikes-ipv6-applist.md` |
+## M6.1 «Оптимизация пинга и интернета + новая Главная» (0.4.0) — план `.director/M6_VISION.md` §8
+
+| ID | Задача | Зависит | Статус | Примечание |
+|---|---|---|---|---|
+| T6.1.1 | `core::metrics` + хранилище (JSONL/latest/baselines) + IPC `metrics.get_state/history/compare` | — | В работе | субагент backend |
+| T6.1.2 | Пинг-набор (ICMP/TCP/HTTP, 8–12 замеров, v4/v6, gateway, свои цели, job/прогресс) | T6.0.2, T6.1.1 | Todo | |
+| T6.1.3 | Скорость и bufferbloat (curl -w, Cloudflare 10MB + Cachefly fallback, 429/Retry-After, idle/loaded) | T6.1.1, S4 | Todo | |
+| T6.1.4 | Маршрут, PMTU, Wi‑Fi (traceroute, PMTU binary search, MTU, signal/band/channel, read-only) | T6.0.2 | Todo | |
+| T6.1.5 | DNS-бенчмарк (системный vs DoH на rustls+webpki-roots; p50, успех, подмена; без изменений системы) | T6.1.1, S3 | Todo | |
+| T6.1.6 | Качество стратегии v2 (pass + RTT/джиттер/throughput, 2-й кандидат в бюджете, score_v2, pick ≤ 20 с) | T6.1.2, T6.1.3 | Todo | |
+| T6.1.7 | Движок оптимизации (proposal/plan/apply/keep/rollback, 120 с авто-откат; S5: только диагностика/сброс, MTU при PMTU<MTU, QUIC/стратегия) | T6.0.6, T6.1.4, T6.1.6 | Todo | |
+| T6.1.8 | IPC/CLI оптимизации и метрик (`metrics.*`, `optimize.*`, события, `ctl ping/optimize/compare`) | T6.1.1–T6.1.7 | Todo | |
+| T6.1.9 | UI-вкладка «Оптимизация» (сводка, пинг/скорость/DNS/стратегия/серверы/рекомендации/история, Painter-графики) | T6.0.1, T6.1.8 | Todo | |
+| T6.1.10 | Новая Главная + сценарии v1 (`scenarios.json`, подтверждение, маппинг) + компакт 360×132 | T6.0.1, T6.1.8 | Todo | |
+| T6.1.11 | Онбординг + «Проверка сайтов» + `ui-settings` v2 (accent/onboarding/compact) | T6.1.10, T6.0.2 | Todo | |
+| T6.1.12 | QA и релиз 0.4.0 (A/B цифры, `docs/qa/M6-REPORT.md`, zip 0.4.0) | T6.1.1–T6.1.11 | Todo | |
