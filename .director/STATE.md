@@ -458,3 +458,8 @@ M6.2 → 0.5.0, M6.3 → 0.6.0 (условно, после S2 Go), M7.0 → 0.7.
 - **S4: Go с ограничениями** — Cloudflare speedtest (10 МБ фикс, без Range/перебора `bytes`) + Cachefly fallback (Range 206); bufferbloat-методика работает (idle/loaded ping); `ping -f -l` доступен без админа; `curl -w %{json}` поддерживается.
 - **Замечание:** во время спайка `curl https://www.youtube.com/` под `general-mixed` один раз дал таймаут TLS (ранее пробы/curl были OK) — проверить при live-приёмке 0.3.0 (возможна транзиентная деградация сети).
 - Отчёт: `docs/research/m6-spikes-short.md`.
+### M6.0 — прогресс (31.12.2026)
+- T6.0.1 UI-рефакторинг (`7f25e1f`), T6.0.3+T6.0.2 пробы v2/диагностика (`6da26f9`), спайки S3/S4/S8 (`5086cdf`, `docs/research/m6-spikes-short.md`).
+- Гейты после T6.0.3+T6.0.2: `scripts\check.ps1` → ALL CHECKS PASSED, **645 тестов** (было 597).
+- Запущены: T6.0.4 сетевые профили v2, T6.0.8 feed v2 (ключи + профильные паки), спайк S2 WARP.
+- Решение: для DNS-щита M6.2 одобрены `rustls 0.23.49` + `webpki-roots` (офлайн-кэш, S3 Go); speedtest — Cloudflare 10 МБ + Cachefly fallback.

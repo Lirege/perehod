@@ -64,18 +64,18 @@
 
 | ID | Задача | Зависит | Статус | Примечание |
 |---|---|---|---|---|
-| T6.0.1 | UI-рефакторинг: `app.rs` → `panels/*` + `widgets/*` без изменения поведения | — | В работе | субагент UI |
-| T6.0.2 | `win::netdiag` + `core::diagnose` + CLI `diagnose` | T6.0.3 | В работе | субагент backend |
-| T6.0.3 | Пробы v2: тайминги `curl -w`, `family`, `HttpResponse.timings` | — | В работе | субагент backend |
-| T6.0.4 | Сетевые профили v2 (SSID/шлюз/DNS/MTU/iface, watcher ≤ 5 с) | T6.0.2 | Todo | |
+| T6.0.1 | UI-рефакторинг: `app.rs` → `panels/*` + `widgets/*` без изменения поведения | — | Готово | `7f25e1f`: 4287 → 751 строка; 89 unit + 13 integration зелёные |
+| T6.0.2 | `win::netdiag` + `core::diagnose` + CLI `diagnose` | T6.0.3 | Готово | `6da26f9`: L0–L8, `BlockerClass`, IPC `diagnose`, `ctl diagnose`, 17 фикстур; live — в 0.3.0 |
+| T6.0.3 | Пробы v2: тайминги `curl -w`, `family`, `HttpResponse.timings` | — | Готово | `6da26f9`: `ProbeFamily`, `HttpTimings`, `ProbeResult::Ok.timings`; 645 тестов, `check.ps1` зелёный |
+| T6.0.4 | Сетевые профили v2 (SSID/шлюз/DNS/MTU/iface, watcher ≤ 5 с) | T6.0.2 | В работе | субагент backend |
 | T6.0.5 | Health 2.0, canary 15 с, warm standby, black box (`incidents/`) | T6.0.4 | Todo | |
 | T6.0.6 | NetGuard v2 + preflight-конфликты (чужие VPN/WinDivert) + защита опасных IPC | T6.0.2 | Todo | |
 | T6.0.7 | Очередь reapply + Custom Sites 2.0 (update/import/export, UI после T6.0.1) | — | Todo | |
-| T6.0.8 | Feed v2: Ed25519 ключи, профильные паки (фундамент) | — | Todo | |
+| T6.0.8 | Feed v2: Ed25519 ключи, профильные паки (фундамент) | — | В работе | субагент backend |
 | T6.0.9 | QA и релиз 0.3.0 | T6.0.1–T6.0.8 | Todo | |
 | S1 | Спайк: IPv6-обход winws2 | — | Todo | после Wave 1 |
 | S2 | Спайк: Cloudflare WARP (usque/WG) в сети владельца | — | Todo | после спайков S3/S8 или параллельно |
-| S3/S4/S8 | Спайки: rustls офлайн, speedtest-эндпоинты, curl-тайминги | — | В работе | субагент research |
+| S3/S4/S8 | Спайки: rustls офлайн, speedtest-эндпоинты, curl-тайминги | — | Готово | `docs/research/m6-spikes-short.md`: S3 Go (rustls 0.23.49+webpki-roots офлайн, DoH p50 34–119 мс), S4 Go с ограничениями (Cloudflare 10MB 39–56 Мбит/с + Cachefly fallback), S8 Go с ограничениями (reqwest офлайн нет) |
 | S5 | Спайк: MTU/TCP/QoS эффект (A/B, откат) | — | Todo | |
 | S6 | Спайк: новые профили Flowseal main + `hostlist-auto` | — | Todo | |
 | S7 | Спайк: per-app фильтрация winws2 (`--applist`) | — | Todo | |
