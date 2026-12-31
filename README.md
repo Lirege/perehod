@@ -120,6 +120,6 @@ YouTube/Discord/Twitch, самовосстановление истории ст
 
 **M6.0 (0.3.0)** — фундамент «в десятки раз лучше»: диагностика, сетевые профили v2, Health 2.0 (канарейка,
 warm standby, инциденты), NetGuard v2 + preflight + защита опасных IPC, очередь reapply, «Мои сайты 2.0»,
-feed v2. Гейты: `scripts\check.ps1` → `ALL CHECKS PASSED` (769 тестов, 0 failed, 37 наборов). Отчёт живой
+feed v2. Гейты: `scripts\check.ps1` → `ALL CHECKS PASSED` (771 тест, 0 failed, 37 наборов). Отчёт живой
 проверки — `docs/qa/M6-REPORT.md` (часть M6.0). Следующие этапы M6 (вкладка «Оптимизация», новая Главная,
 конструктор стратегий, DNS-щит, WARP, Центр диагностики) — в `.director/M6_VISION.md`.
