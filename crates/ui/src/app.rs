@@ -238,6 +238,9 @@ impl PerehodApp {
             model.is_connected()
                 && !model.custom_sites_loading
                 && !model.custom_site_add_pending
+                && model.custom_site_update_pending.is_none()
+                && !model.custom_site_import_pending
+                && !model.custom_site_export_pending
                 && model.custom_site_removing.is_none()
                 && model.custom_site_toggling.is_none()
         };
@@ -437,6 +440,12 @@ impl PerehodApp {
                 UiAction::ClearSiteFormError => {
                     lock_model(&self.model).custom_site_add_error = None;
                 }
+                UiAction::ClearSiteUpdateError => {
+                    lock_model(&self.model).custom_site_update_error = None;
+                }
+                UiAction::ClearSiteImportError => {
+                    lock_model(&self.model).custom_site_import_error = None;
+                }
                 UiAction::OpenTelegramLink(link) => match open_telegram_link(&link) {
                     Ok(()) => {}
                     Err(err) => lock_model(&self.model).push_notice(
@@ -550,6 +559,19 @@ impl eframe::App for PerehodApp {
             ctx.request_repaint();
         }
 
+        // Успешное изменение своей записи: закрываем форму редактирования и toast.
+        let updated = lock_model(&self.model).custom_site_updated.take();
+        if let Some(updated) = updated {
+            if self.site_form.is_editing(&updated.id) {
+                self.site_form.cancel_edit();
+            }
+            lock_model(&self.model).push_notice(
+                ToastLevel::Info,
+                view_model::custom_site_updated_notice(updated.kind, &updated.name),
+            );
+            ctx.request_repaint();
+        }
+
         let show_from_second_instance = self.show_requested.swap(false, Ordering::SeqCst);
         let mut show = show_from_second_instance || self.signals.take_open();
         if self.show_on_first_logic {
@@ -636,6 +658,10 @@ impl eframe::App for PerehodApp {
             if self.site_form.open && !model.custom_site_add_pending {
                 self.site_form.reset();
                 actions.push(UiAction::ClearSiteFormError);
+            }
+            if self.site_form.editing.is_some() && model.custom_site_update_pending.is_none() {
+                self.site_form.cancel_edit();
+                actions.push(UiAction::ClearSiteUpdateError);
             }
             self.confirm_delete_site = None;
             self.confirm_remove_subscription = false;

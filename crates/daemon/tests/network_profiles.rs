@@ -11,9 +11,9 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use perehod_common::{
-    seed_services, Config, CoreState, DaemonPaths, EngineProcessStatus, Mode, NetworkCapabilities,
-    NetworkKind, NetworkObservation, PickProgressState, ProbeDef, ProbeResult, ServiceHistory,
-    ServiceRuntime, State, StrategyProfile,
+    seed_services, Config, CoreState, CustomSiteKind, DaemonPaths, EngineProcessStatus, Mode,
+    NetworkCapabilities, NetworkKind, NetworkObservation, PickProgressState, ProbeDef, ProbeResult,
+    ServiceHistory, ServiceRuntime, State, StrategyProfile,
 };
 use perehod_core::orchestrator::{DpiEngine, EngineError, ProbeExecutor};
 use perehod_daemon::app::{DaemonInit, DaemonShared};
@@ -1059,6 +1059,166 @@ fn network_change_during_pick_in_auto_mode_cancels_and_applies_best_of_new_profi
         profile_b.history.best_strategy.as_deref(),
         Some("general-alt")
     );
+}
+
+#[test]
+fn network_change_takes_priority_over_reapply_queue() {
+    let obs_a = wifi_observation("HomeNet", "192.168.1.1");
+    let obs_b = ethernet_observation();
+    let id_b = obs_b.profile_id();
+    let dir = TempDir::new("auto-priority");
+    let paths = dir.paths();
+    fs::create_dir_all(paths.program_data()).unwrap();
+    // Профиль B с лучшей стратегией general-alt; текущая сеть A без истории.
+    {
+        let mut store = NetworkProfilesStore::open_at(paths.network_profiles_file());
+        store
+            .apply_observation(&obs_b, sample_now(0), None, &BTreeMap::new(), None)
+            .unwrap();
+        let mut history_b = BTreeMap::new();
+        history_b.insert(
+            "youtube".to_owned(),
+            ServiceHistory {
+                best_strategy: Some("general-alt".to_owned()),
+                bad_strategies: Vec::new(),
+            },
+        );
+        assert!(store.sync_history(&id_b, &history_b).unwrap());
+    }
+    let lists_dir = paths
+        .program_data()
+        .join("engines")
+        .join("zapret")
+        .join("2.0.0")
+        .join("lists");
+    fs::create_dir_all(&lists_dir).unwrap();
+    let list_path = lists_dir.join("list-general-user.txt");
+
+    let source = MockSource::new(obs_a.clone(), Some("legacy-priority"));
+    let gate = ProbeGate::new();
+    let engine = Arc::new(Mutex::new(EngineObserved::default()));
+    let probes = MockProbes::new().with_gate(Arc::clone(&gate));
+    let mut init = DaemonInit::new(paths.clone(), unique_pipe("auto-priority"), false);
+    init.network_source = Some(source.clone());
+    let shared = DaemonShared::new(
+        init,
+        Config {
+            mode: Mode::Auto,
+            ..Config::default()
+        },
+        State::default(),
+        seed_services(),
+        vec![load_profile("general"), load_profile("general-alt")],
+        MockEngine {
+            running: None,
+            observed: Arc::clone(&engine),
+        },
+        probes,
+        NoProxy,
+        Box::new(MockNetGuard {
+            counts: Arc::new(Mutex::new(NetGuardCounts::default())),
+        }),
+    );
+    shared.initialize_startup(Some("legacy-priority"));
+
+    // Ручной подбор на сети A зависает на первой пробе.
+    let pick = shared.op_pick_strategy(None).expect("подбор на сети A");
+    assert!(gate.wait_entered(WAIT), "подбор должен войти в пробу");
+    // Во время подбора меняем свои сайты — запрос уходит в очередь reapply.
+    let added = shared
+        .op_custom_sites_add("During", CustomSiteKind::Site, "during.example.com", None)
+        .expect("добавление во время pick");
+    assert_eq!(added.site.id, "custom-1");
+    assert!(shared.is_pick_running());
+    assert_eq!(shared.reapply_pending().len(), 1);
+
+    // Сеть меняется на B, пока подбор ещё висит на пробе.
+    let base = Instant::now();
+    assert!(shared.network_tick(base, sample_now(0)).is_none());
+    source.set_observation(obs_b.clone());
+    assert!(shared
+        .network_tick(base + Duration::from_secs(3), sample_now(3))
+        .is_none());
+    let shared_for_tick = Arc::clone(&shared);
+    let tick_thread = std::thread::spawn(move || {
+        shared_for_tick.network_tick(base + Duration::from_secs(4), sample_now(4))
+    });
+    let deadline = Instant::now() + WAIT;
+    while !shared.is_pick_cancel_requested() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(shared.is_pick_cancel_requested());
+    gate.release();
+    let outcome = tick_thread
+        .join()
+        .expect("поток network_tick")
+        .expect("профиль B должен примениться");
+    assert_eq!(outcome.profile_id, id_b);
+    assert!(outcome.switched);
+
+    // Приоритет: сначала auto_start_on_boot для сети B (best general-alt), затем
+    // после его завершения — отложенный reapply очереди (ещё один SingleCandidate
+    // general-alt). Итого: 1 старт general (отменённый pick) + 4 старта general-alt
+    // (network pick trial+commit и reapply trial+commit).
+    let deadline = Instant::now() + WAIT;
+    loop {
+        let starts = engine
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .starts
+            .clone();
+        let alt_count = starts
+            .iter()
+            .filter(|id| id.as_str() == "general-alt")
+            .count();
+        let state = shared.op_get_state();
+        let done = state
+            .pick
+            .as_ref()
+            .is_some_and(|p| p.job_id != pick.job_id && p.state == PickProgressState::Done);
+        if alt_count >= 4
+            && done
+            && !shared.is_pick_running()
+            && shared.reapply_pending().is_empty()
+        {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "network pick + reapply не завершились: starts={starts:?}, state={state:?}, pending={:?}",
+            shared.reapply_pending()
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let starts = engine
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .starts
+        .clone();
+    assert_eq!(
+        starts.iter().filter(|id| id.as_str() == "general").count(),
+        1,
+        "отменённый pick на A: {starts:?}"
+    );
+    assert_eq!(
+        starts
+            .iter()
+            .filter(|id| id.as_str() == "general-alt")
+            .count(),
+        4,
+        "network pick (2) + reapply (2): {starts:?}"
+    );
+    assert!(shared.reapply_pending().is_empty());
+    let state = shared.op_get_state();
+    assert_eq!(
+        runtime_of(&state, "youtube"),
+        ServiceRuntime::Dpi {
+            strategy_id: "general-alt".to_owned()
+        }
+    );
+    assert!(fs::read_to_string(&list_path)
+        .unwrap()
+        .contains("during.example.com"));
 }
 
 #[test]

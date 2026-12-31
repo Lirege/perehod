@@ -34,6 +34,8 @@ pub mod logging;
 /// Сетевые профили v2 (`network-profiles.json`), watcher и источник сети.
 pub mod network_profiles;
 pub mod proxy_runtime;
+/// Очередь отложенного пере-применения активной DPI-стратегии.
+pub mod reapply_queue;
 pub mod report;
 pub mod runtime;
 pub mod service;

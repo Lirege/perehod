@@ -8,11 +8,12 @@ use std::collections::{HashMap, VecDeque};
 use std::time::{Duration, Instant};
 
 use perehod_common::{
-    CoreState, CustomSiteKind, CustomSiteView, DiagnosticsResult, EngineStatus, ExportReportResult,
+    BlockerClass, CoreState, CustomSiteExportResult, CustomSiteImportSkip, CustomSiteKind,
+    CustomSitePreset, CustomSiteView, DiagnosticsResult, EngineStatus, ExportReportResult,
     GetStateResult, HealthSummary, HelloResult, LogEvent, LogLevel, Mode, PickCancelResult,
-    PickProgress, PickProgressState, ProbeRecord, ProbeResultEvent, QuicPolicy, ServiceRoute,
-    ServiceRuntime, ServiceStateView, ServiceStatusEvent, StateEvent, TelegramBridgeState,
-    TelegramStatusView, ToastEvent, ToastLevel, DEFAULT_TELEGRAM_PORT,
+    PickProgress, PickProgressState, ProbeRecord, ProbeResult, ProbeResultEvent, QuicPolicy,
+    ServiceRoute, ServiceRuntime, ServiceStateView, ServiceStatusEvent, StateEvent,
+    TelegramBridgeState, TelegramStatusView, ToastEvent, ToastLevel, DEFAULT_TELEGRAM_PORT,
 };
 
 /// Максимальное число записей журнала, хранимых в модели.
@@ -91,6 +92,28 @@ pub struct CustomSiteAdded {
     pub kind: CustomSiteKind,
 }
 
+/// Подтверждённое изменение своей записи (для закрытия формы редактирования и toast).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CustomSiteUpdated {
+    /// Идентификатор записи.
+    pub id: String,
+    /// Новое название.
+    pub name: String,
+    /// Тип записи (сайт/приложение).
+    pub kind: CustomSiteKind,
+}
+
+/// Отчёт последнего импорта «Моих сайтов и приложений» (для панели).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CustomSiteImportReport {
+    /// Сколько записей добавлено.
+    pub added: u32,
+    /// Сколько записей пропущено.
+    pub skipped: u32,
+    /// Причины пропуска (в порядке исходных записей).
+    pub reasons: Vec<CustomSiteImportSkip>,
+}
+
 /// Модель состояния приложения для отрисовки экранов и трея.
 #[derive(Debug, Clone)]
 pub struct UiModel {
@@ -141,8 +164,39 @@ pub struct UiModel {
     pub custom_site_add_error: Option<String>,
     /// Успешно добавленная запись, ожидающая обработки UI (закрыть форму + toast).
     pub custom_site_added: Option<CustomSiteAdded>,
+    /// Идёт сохранение изменения своей записи (`custom_sites.update`).
+    pub custom_site_update_pending: Option<String>,
+    /// Ошибка валидации/сохранения изменения (показывается в форме редактирования).
+    pub custom_site_update_error: Option<String>,
+    /// Успешно изменённая запись, ожидающая обработки UI (закрыть форму + toast).
+    pub custom_site_updated: Option<CustomSiteUpdated>,
+    /// Идёт импорт записей (`custom_sites.import`).
+    pub custom_site_import_pending: bool,
+    /// Ошибка импорта (показывается в секции импорта).
+    pub custom_site_import_error: Option<String>,
+    /// Отчёт последнего успешного импорта (added/skipped + причины).
+    pub custom_site_import_report: Option<CustomSiteImportReport>,
+    /// Идёт экспорт записей (`custom_sites.export`).
+    pub custom_site_export_pending: bool,
+    /// Ошибка экспорта.
+    pub custom_site_export_error: Option<String>,
+    /// Последний результат экспорта (JSON и текст).
+    pub custom_site_export: Option<CustomSiteExportResult>,
+    /// Статические пресеты из `custom_sites.presets`.
+    pub custom_site_presets: Vec<CustomSitePreset>,
+    /// Запрашивались ли пресеты в текущей сессии подключения.
+    pub custom_site_presets_loaded: bool,
+    /// Идёт запрос `custom_sites.presets`.
+    pub custom_site_presets_loading: bool,
+    /// Ошибка загрузки пресетов (показывается с кнопкой «Повторить»).
+    pub custom_site_presets_error: Option<String>,
     /// Идентификатор своего сайта, для которого сейчас идёт `custom_sites.probe`.
     pub custom_site_probing: Option<String>,
+    /// Идентификатор своего сайта, для которого идёт уточняющая диагностика
+    /// (`diagnose` после провала пробы).
+    pub custom_site_diagnosing: Option<String>,
+    /// Вердикты диагностики проблемных своих сайтов (ip_blocked/sni_reset/…).
+    pub custom_site_verdicts: HashMap<String, BlockerClass>,
     /// Идентификатор своего сайта, который сейчас удаляется.
     pub custom_site_removing: Option<String>,
     /// Идентификатор своего сайта, для которого меняется флажок включения.
@@ -192,7 +246,22 @@ impl Default for UiModel {
             custom_site_add_pending: false,
             custom_site_add_error: None,
             custom_site_added: None,
+            custom_site_update_pending: None,
+            custom_site_update_error: None,
+            custom_site_updated: None,
+            custom_site_import_pending: false,
+            custom_site_import_error: None,
+            custom_site_import_report: None,
+            custom_site_export_pending: false,
+            custom_site_export_error: None,
+            custom_site_export: None,
+            custom_site_presets: Vec::new(),
+            custom_site_presets_loaded: false,
+            custom_site_presets_loading: false,
+            custom_site_presets_error: None,
             custom_site_probing: None,
+            custom_site_diagnosing: None,
+            custom_site_verdicts: HashMap::new(),
             custom_site_removing: None,
             custom_site_toggling: None,
             custom_site_probes: HashMap::new(),
@@ -234,6 +303,8 @@ impl UiModel {
             self.reset_pending_commands();
             self.custom_sites_loaded = false;
             self.custom_sites_error = None;
+            self.custom_site_presets_loaded = false;
+            self.custom_site_presets_error = None;
             if let Some(snapshot) = &mut self.snapshot {
                 snapshot.pick = None;
                 // Статистика клиента Telegram живёт только при связи со службой.
@@ -250,6 +321,8 @@ impl UiModel {
         self.reset_pending_commands();
         self.custom_sites_loaded = false;
         self.custom_sites_error = None;
+        self.custom_site_presets_loaded = false;
+        self.custom_site_presets_error = None;
     }
 
     /// Сбрасывает признаки выполняющихся команд (таймаут/обрыв/ошибка).
@@ -261,7 +334,12 @@ impl UiModel {
         self.subscription_pending = false;
         self.custom_sites_loading = false;
         self.custom_site_add_pending = false;
+        self.custom_site_update_pending = None;
+        self.custom_site_import_pending = false;
+        self.custom_site_export_pending = false;
+        self.custom_site_presets_loading = false;
         self.custom_site_probing = None;
+        self.custom_site_diagnosing = None;
         self.custom_site_removing = None;
         self.custom_site_toggling = None;
         self.quic_pending = false;
@@ -586,6 +664,8 @@ impl UiModel {
     pub fn apply_custom_sites(&mut self, sites: Vec<CustomSiteView>) {
         self.custom_site_probes
             .retain(|id, _| sites.iter().any(|site| &site.id == id));
+        self.custom_site_verdicts
+            .retain(|id, _| sites.iter().any(|site| &site.id == id));
         self.custom_sites = sites;
         self.custom_sites_loaded = true;
         self.custom_sites_loading = false;
@@ -606,10 +686,101 @@ impl UiModel {
         self.custom_site_added = Some(CustomSiteAdded { name, kind });
     }
 
+    /// Отмечает успешное изменение своей записи (pending/ошибка снимаются).
+    pub fn apply_custom_site_updated(&mut self, id: String, name: String, kind: CustomSiteKind) {
+        self.custom_site_update_pending = None;
+        self.custom_site_update_error = None;
+        // Изменение записи делает прежнюю пробу/вердикт неактуальными.
+        self.custom_site_probes.remove(&id);
+        self.custom_site_verdicts.remove(&id);
+        if self.custom_site_diagnosing.as_deref() == Some(id.as_str()) {
+            self.custom_site_diagnosing = None;
+        }
+        self.custom_site_updated = Some(CustomSiteUpdated { id, name, kind });
+    }
+
+    /// Запоминает ошибку изменения своего сайта (показывается в форме).
+    pub fn apply_custom_site_update_error(&mut self, message: String) {
+        self.custom_site_update_pending = None;
+        self.custom_site_update_error = Some(message);
+    }
+
+    /// Применяет результат импорта: список, отчёт added/skipped и причины.
+    pub fn apply_custom_site_import(
+        &mut self,
+        sites: Vec<CustomSiteView>,
+        report: CustomSiteImportReport,
+    ) {
+        self.custom_sites_loaded = true;
+        self.custom_site_import_pending = false;
+        self.custom_site_import_error = None;
+        self.apply_custom_sites(sites);
+        self.custom_site_import_report = Some(report);
+    }
+
+    /// Запоминает ошибку импорта (показывается в секции импорта).
+    pub fn apply_custom_site_import_error(&mut self, message: String) {
+        self.custom_site_import_pending = false;
+        self.custom_site_import_error = Some(message);
+    }
+
+    /// Применяет результат экспорта (JSON и текст).
+    pub fn apply_custom_site_export(&mut self, export: CustomSiteExportResult) {
+        self.custom_site_export_pending = false;
+        self.custom_site_export_error = None;
+        self.custom_site_export = Some(export);
+    }
+
+    /// Запоминает ошибку экспорта.
+    pub fn apply_custom_site_export_error(&mut self, message: String) {
+        self.custom_site_export_pending = false;
+        self.custom_site_export_error = Some(message);
+    }
+
+    /// Применяет список статических пресетов.
+    pub fn apply_custom_site_presets(&mut self, presets: Vec<CustomSitePreset>) {
+        self.custom_site_presets = presets;
+        self.custom_site_presets_loaded = true;
+        self.custom_site_presets_loading = false;
+        self.custom_site_presets_error = None;
+    }
+
+    /// Запоминает ошибку загрузки пресетов (старый демон без метода — тихо пусто).
+    pub fn apply_custom_site_presets_error(&mut self, message: String) {
+        self.custom_site_presets_loaded = true;
+        self.custom_site_presets_loading = false;
+        self.custom_site_presets_error = Some(message);
+    }
+
     /// Запоминает результат ручной пробы своего сайта/приложения.
     pub fn apply_custom_site_probe(&mut self, site_id: String, record: ProbeRecord) {
-        self.custom_site_probes.insert(site_id, record);
+        let failed = matches!(record.result, ProbeResult::Fail { .. });
+        self.custom_site_probes.insert(site_id.clone(), record);
         self.custom_site_probing = None;
+        // Новая проба: старый вердикт больше не актуален; при провале его
+        // уточнит follow-up `diagnose` (вердикт придёт позже).
+        self.custom_site_verdicts.remove(&site_id);
+        if !failed && self.custom_site_diagnosing.as_deref() == Some(site_id.as_str()) {
+            self.custom_site_diagnosing = None;
+        }
+    }
+
+    /// Применяет вердикт диагностики проблемного своего сайта.
+    pub fn apply_custom_site_verdict(&mut self, site_id: String, verdict: BlockerClass) {
+        self.custom_site_diagnosing = None;
+        self.custom_site_verdicts.insert(site_id, verdict);
+    }
+
+    /// Сбрасывает признак уточняющей диагностики (ошибка/таймаут `diagnose`).
+    pub fn clear_custom_site_diagnosing(&mut self, site_id: &str) {
+        if self.custom_site_diagnosing.as_deref() == Some(site_id) {
+            self.custom_site_diagnosing = None;
+        }
+    }
+
+    /// Вердикт диагностики своего сайта, если он есть.
+    pub fn custom_site_verdict(&self, site_id: &str) -> Option<BlockerClass> {
+        self.custom_site_verdicts.get(site_id).copied()
     }
 
     /// Последняя ручная проба своего сайта/приложения, если она была.
@@ -1248,6 +1419,139 @@ mod tests {
                 kind: CustomSiteKind::App,
             })
         );
+    }
+
+    #[test]
+    fn custom_site_update_import_export_presets_and_verdict_state() {
+        let mut model = UiModel::new();
+        model.apply_custom_sites(vec![sample_custom_site(
+            "custom-1",
+            CustomSiteKind::Site,
+            true,
+        )]);
+        model.custom_site_probing = Some("custom-1".to_owned());
+        model.apply_custom_site_probe(
+            "custom-1".to_owned(),
+            ProbeRecord {
+                service_id: "custom-1".to_owned(),
+                probe: MANUAL_PROBE_NAME.to_owned(),
+                result: ProbeResult::Fail {
+                    class: perehod_common::ProbeClass::TcpReset,
+                    latency_ms: 0,
+                },
+                at: None,
+            },
+        );
+        model.custom_site_diagnosing = Some("custom-1".to_owned());
+        model.apply_custom_site_verdict("custom-1".to_owned(), BlockerClass::IpBlocked);
+        assert_eq!(
+            model.custom_site_verdict("custom-1"),
+            Some(BlockerClass::IpBlocked)
+        );
+        assert!(model.custom_site_diagnosing.is_none());
+
+        // Успешное изменение: pending/ошибка снимаются, проба/вердикт устаревают.
+        model.custom_site_update_pending = Some("custom-1".to_owned());
+        model.custom_site_update_error = Some("old".to_owned());
+        model.apply_custom_site_updated(
+            "custom-1".to_owned(),
+            "New".to_owned(),
+            CustomSiteKind::App,
+        );
+        assert!(model.custom_site_update_pending.is_none());
+        assert!(model.custom_site_update_error.is_none());
+        assert_eq!(
+            model.custom_site_updated,
+            Some(CustomSiteUpdated {
+                id: "custom-1".to_owned(),
+                name: "New".to_owned(),
+                kind: CustomSiteKind::App,
+            })
+        );
+        assert!(model.latest_custom_site_probe("custom-1").is_none());
+        assert_eq!(model.custom_site_verdict("custom-1"), None);
+        model.apply_custom_site_update_error("плохо".to_owned());
+        assert_eq!(model.custom_site_update_error.as_deref(), Some("плохо"));
+
+        // Импорт: список + отчёт added/skipped/причины.
+        model.custom_site_import_pending = true;
+        model.custom_site_import_error = Some("old".to_owned());
+        model.apply_custom_site_import(
+            vec![
+                sample_custom_site("custom-1", CustomSiteKind::Site, true),
+                sample_custom_site("custom-2", CustomSiteKind::App, false),
+            ],
+            CustomSiteImportReport {
+                added: 1,
+                skipped: 1,
+                reasons: vec![CustomSiteImportSkip {
+                    entry: "Dup".to_owned(),
+                    reason: "уже используется".to_owned(),
+                }],
+            },
+        );
+        assert!(!model.custom_site_import_pending);
+        assert!(model.custom_site_import_error.is_none());
+        let report = model
+            .custom_site_import_report
+            .as_ref()
+            .expect("отчёт импорта");
+        assert_eq!((report.added, report.skipped), (1, 1));
+        assert_eq!(report.reasons.len(), 1);
+        assert_eq!(model.custom_sites.len(), 2);
+        model.apply_custom_site_import_error("битый".to_owned());
+        assert_eq!(model.custom_site_import_error.as_deref(), Some("битый"));
+
+        // Экспорт: pending/ошибка/результат.
+        model.custom_site_export_pending = true;
+        model.apply_custom_site_export(CustomSiteExportResult {
+            json: "{}".to_owned(),
+            text: "T: a.com\n".to_owned(),
+            count: 1,
+        });
+        assert!(!model.custom_site_export_pending);
+        assert_eq!(model.custom_site_export.as_ref().map(|e| e.count), Some(1));
+        model.apply_custom_site_export_error("нет".to_owned());
+        assert_eq!(model.custom_site_export_error.as_deref(), Some("нет"));
+
+        // Пресеты: загрузка/ошибка/список с предупреждением.
+        model.custom_site_presets_loading = true;
+        model.apply_custom_site_presets(vec![CustomSitePreset {
+            id: "p".to_owned(),
+            name: "P".to_owned(),
+            description: "D".to_owned(),
+            kind: CustomSiteKind::Site,
+            domains: vec!["p.example.com".to_owned()],
+            warning: Some("warn".to_owned()),
+        }]);
+        assert!(model.custom_site_presets_loaded);
+        assert!(!model.custom_site_presets_loading);
+        assert_eq!(model.custom_site_presets.len(), 1);
+        assert_eq!(
+            model.custom_site_presets[0].warning.as_deref(),
+            Some("warn")
+        );
+        model.apply_custom_site_presets_error("ошибка".to_owned());
+        assert_eq!(model.custom_site_presets_error.as_deref(), Some("ошибка"));
+
+        // Сброс pending при отключении/переподключении.
+        model.custom_site_update_pending = Some("custom-1".to_owned());
+        model.custom_site_import_pending = true;
+        model.custom_site_export_pending = true;
+        model.custom_site_presets_loading = true;
+        model.custom_site_diagnosing = Some("custom-1".to_owned());
+        model.reset_pending_commands();
+        assert!(model.custom_site_update_pending.is_none());
+        assert!(!model.custom_site_import_pending);
+        assert!(!model.custom_site_export_pending);
+        assert!(!model.custom_site_presets_loading);
+        assert!(model.custom_site_diagnosing.is_none());
+        model.custom_site_presets_loaded = true;
+        model.set_connection(ConnectionState::Disconnected {
+            reason: "нет".to_owned(),
+        });
+        assert!(!model.custom_site_presets_loaded);
+        assert!(model.custom_site_presets_error.is_none());
     }
 
     #[test]

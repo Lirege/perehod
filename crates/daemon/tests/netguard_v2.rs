@@ -606,9 +606,13 @@ fn trusted_dev_client_passes_guard_and_reaches_normal_dispatch() {
     harness.start_server();
     let mut client = TestClient::connect(&harness.pipe);
 
-    // Доверенный dev-клиент не получает Forbidden: неизвестный метод → unknown_method.
-    let import = client.request("s1", "custom_sites.import", json!({}));
-    assert_eq!(error_code(&import), "unknown_method");
+    // Доверенный dev-клиент не получает Forbidden: custom_sites.import доходит до
+    // диспетчера (неизвестный/пустой params → bad_request, валидные данные — импорт).
+    let bad_import = client.request("s1a", "custom_sites.import", json!({}));
+    assert_eq!(error_code(&bad_import), "bad_request");
+    let import = client.request("s1b", "custom_sites.import", json!({"data": "example.com"}));
+    let body = ok_result(&import);
+    assert_eq!(body["added"], json!(1), "{body:?}");
     let optimize = client.request("s2", "optimize.apply", json!({}));
     assert_eq!(error_code(&optimize), "unknown_method");
     // updates.apply реализован как NotAvailable — доверенный клиент получает его, не Forbidden.

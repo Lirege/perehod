@@ -4,10 +4,11 @@
 //! подписи, строки и цвета статуса; тестируется без открытия окна.
 
 use perehod_common::{
-    CoreState, CustomSiteKind, EngineProcessStatus, EngineStatus, GetStateResult, HealthSummary,
-    LogLevel, Mode, PickProgress, PickProgressState, ProbeClass, ProbeRecord, ProbeResult,
-    QuicPolicy, ServiceRoute, ServiceRuntime, ServiceStateView, SubscriptionStatusView,
-    TelegramBridgeState, TelegramClientStats, TelegramStatusView, ToastLevel,
+    BlockerClass, CoreState, CustomSiteKind, CustomSitePreset, EngineProcessStatus, EngineStatus,
+    GetStateResult, HealthSummary, LogLevel, Mode, PickProgress, PickProgressState, ProbeClass,
+    ProbeRecord, ProbeResult, QuicPolicy, ServiceRoute, ServiceRuntime, ServiceStateView,
+    SubscriptionStatusView, TelegramBridgeState, TelegramClientStats, TelegramStatusView,
+    ToastLevel,
 };
 
 use crate::model::{ConnectionState, LogEntry};
@@ -1097,6 +1098,85 @@ pub fn custom_site_added_notice(kind: CustomSiteKind, name: &str) -> String {
         CustomSiteKind::Site => format!("Сайт «{name}» добавлен — применяется к DPI"),
         CustomSiteKind::App => format!("Приложение «{name}» добавлено — применяется к DPI"),
     }
+}
+
+/// Текст toast об успешном изменении своей записи.
+pub fn custom_site_updated_notice(kind: CustomSiteKind, name: &str) -> String {
+    let name = name.trim();
+    match kind {
+        CustomSiteKind::Site => format!("Сайт «{name}» изменён — применяется к DPI"),
+        CustomSiteKind::App => format!("Приложение «{name}» изменено — применяется к DPI"),
+    }
+}
+
+/// Сводка отчёта импорта своих сайтов: «Добавлено N, пропущено M».
+pub fn custom_site_import_report_summary(added: u32, skipped: u32) -> String {
+    format!("Добавлено {added}, пропущено {skipped}")
+}
+
+/// Подсказка пользователю по вердикту диагностики после провала пробы своего
+/// сайта/приложения. `None` — вердикт не требует отдельной подсказки.
+pub fn custom_site_block_hint(class: BlockerClass) -> Option<String> {
+    match class {
+        BlockerClass::IpBlocked => Some(
+            "Домен добавлен, но сервер заблокирован по IP — DPI по имени не поможет; нужен резервный туннель (WARP/VPN)"
+                .to_owned(),
+        ),
+        BlockerClass::SniReset | BlockerClass::SniTimeout => Some(
+            "Похоже на блокировку по имени (SNI): Perehod обходит через DPI — проверьте, что обход включён"
+                .to_owned(),
+        ),
+        BlockerClass::DnsFailure | BlockerClass::DnsSpoofed => Some(
+            "Проблема с DNS: проверьте DNS-серверы или включите DNS-щит".to_owned(),
+        ),
+        BlockerClass::GeoOrAuth => Some(
+            "Сайт сам ограничивает доступ (гео/авторизация) — это не блокировка DPI".to_owned(),
+        ),
+        BlockerClass::NoInternet => {
+            Some("Нет связи с интернетом — проверьте Wi-Fi/кабель".to_owned())
+        }
+        BlockerClass::EngineFailed => {
+            Some("Движок обхода не запущен — включите обход и повторите проверку".to_owned())
+        }
+        BlockerClass::CaptivePortal => {
+            Some("Похоже, Wi-Fi требует входа через страницу портала".to_owned())
+        }
+        BlockerClass::TlsBlocked => Some(
+            "TLS-соединение не устанавливается (сертификат/перехват) — проверьте антивирус/прокси"
+                .to_owned(),
+        ),
+        BlockerClass::QuicBlocked => Some(
+            "TCP работает, но QUIC блокируется — включите политику QUIC «block_udp443»".to_owned(),
+        ),
+        BlockerClass::Ipv6Broken => Some("IPv6 в этой сети не работает, IPv4 работает".to_owned()),
+        BlockerClass::Throttled => {
+            Some("Соединение работает, но скорость ниже порога".to_owned())
+        }
+        BlockerClass::OkDirect => None,
+        BlockerClass::Unknown => {
+            Some("Не удалось однозначно определить причину — откройте «Диагностику»".to_owned())
+        }
+    }
+}
+
+/// JSON-данные пресета в формате `custom_sites.import`
+/// (`{"schema_version":1,"sites":[{name,kind,domains,enabled}]}`).
+pub fn custom_site_preset_import_json(preset: &CustomSitePreset) -> String {
+    let kind = match preset.kind {
+        CustomSiteKind::Site => "site",
+        CustomSiteKind::App => "app",
+    };
+    let payload = serde_json::json!({
+        "schema_version": 1,
+        "sites": [{
+            "name": preset.name,
+            "kind": kind,
+            "domains": preset.domains,
+            "enabled": true
+        }]
+    });
+    serde_json::to_string(&payload)
+        .unwrap_or_else(|_| "{\"schema_version\":1,\"sites\":[]}".to_owned())
 }
 
 /// Короткая сводка последней ручной пробы своего сайта/приложения.
@@ -2350,6 +2430,59 @@ mod tests {
             custom_site_probe_summary(&fail),
             "Сбой: таймаут · 4000 мс · только что"
         );
+    }
+
+    #[test]
+    fn custom_site_hints_notices_and_preset_payload() {
+        let ip = custom_site_block_hint(BlockerClass::IpBlocked).expect("подсказка IP-блока");
+        assert!(ip.contains("заблокирован по IP"), "{ip}");
+        assert!(ip.contains("резервный туннель"), "{ip}");
+        let sni = custom_site_block_hint(BlockerClass::SniReset).expect("подсказка SNI");
+        assert!(sni.contains("SNI"), "{sni}");
+        assert!(custom_site_block_hint(BlockerClass::SniTimeout)
+            .expect("подсказка SNI-таймаута")
+            .contains("SNI"));
+        assert!(custom_site_block_hint(BlockerClass::Unknown).is_some());
+        assert_eq!(custom_site_block_hint(BlockerClass::OkDirect), None);
+
+        assert_eq!(
+            custom_site_updated_notice(CustomSiteKind::Site, " Patreon "),
+            "Сайт «Patreon» изменён — применяется к DPI"
+        );
+        assert_eq!(
+            custom_site_updated_notice(CustomSiteKind::App, "Notion"),
+            "Приложение «Notion» изменено — применяется к DPI"
+        );
+        assert_eq!(
+            custom_site_import_report_summary(2, 3),
+            "Добавлено 2, пропущено 3"
+        );
+
+        let preset = CustomSitePreset {
+            id: "instagram-facebook".to_owned(),
+            name: "Instagram / Facebook".to_owned(),
+            description: "Соцсети".to_owned(),
+            kind: CustomSiteKind::Site,
+            domains: vec!["instagram.com".to_owned(), "facebook.com".to_owned()],
+            warning: Some("нужен резервный туннель".to_owned()),
+        };
+        let payload = custom_site_preset_import_json(&preset);
+        let parsed: serde_json::Value = serde_json::from_str(&payload).unwrap();
+        assert_eq!(parsed["schema_version"], 1);
+        assert_eq!(parsed["sites"][0]["name"], "Instagram / Facebook");
+        assert_eq!(parsed["sites"][0]["kind"], "site");
+        assert_eq!(parsed["sites"][0]["enabled"], true);
+        assert_eq!(
+            parsed["sites"][0]["domains"],
+            serde_json::json!(["instagram.com", "facebook.com"])
+        );
+        let app_preset = CustomSitePreset {
+            kind: CustomSiteKind::App,
+            ..preset
+        };
+        let app_payload: serde_json::Value =
+            serde_json::from_str(&custom_site_preset_import_json(&app_preset)).unwrap();
+        assert_eq!(app_payload["sites"][0]["kind"], "app");
     }
 
     #[test]

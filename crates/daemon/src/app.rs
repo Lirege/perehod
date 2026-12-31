@@ -30,16 +30,17 @@ use std::time::{Duration, Instant, SystemTime};
 
 use perehod_common::redact::redact_text;
 use perehod_common::{
-    Config, CoreState, CustomSiteKind, CustomSiteResult, CustomSitesListResult, DaemonPaths,
-    DiagnosisReport, DiagnosticsResult, EngineManifest, EngineProcessStatus, EngineStatus,
-    Envelope, ErrorBody, ErrorCode, ExportReportResult, GetStateResult, LogEvent, LogLevel, Mode,
-    NetworkObservation, NetworkProfilesResult, NetworkRenameProfileResult, PickCancelResult,
-    PickProgress, PickProgressState, PickStrategyResult, ProbeDef, ProbeKind, ProbeRecord,
-    ProbeResult, ProbeResultEvent, ProbeServiceResult, ProxySubscriptionResult, QuicPolicy,
-    RouteSnapshot, ServiceDef, ServiceRoute, SetQuicPolicyResult, SetServiceResult, State,
-    StateEvent, StateResult, StrategyProfile, SubscribeTopic, SubscriptionInput,
-    SubscriptionStatusView, TelegramBridgeState, TelegramGetLinkResult, TelegramStateResult,
-    TelegramStatusView, ToastEvent, ToastLevel,
+    Config, CoreState, CustomSiteExportResult, CustomSiteImportResult, CustomSiteKind,
+    CustomSitePresetsResult, CustomSiteResult, CustomSitesListResult, DaemonPaths, DiagnosisReport,
+    DiagnosticsResult, EngineManifest, EngineProcessStatus, EngineStatus, Envelope, ErrorBody,
+    ErrorCode, ExportReportResult, GetStateResult, LogEvent, LogLevel, Mode, NetworkObservation,
+    NetworkProfilesResult, NetworkRenameProfileResult, PickCancelResult, PickProgress,
+    PickProgressState, PickStrategyResult, ProbeDef, ProbeKind, ProbeRecord, ProbeResult,
+    ProbeResultEvent, ProbeServiceResult, ProxySubscriptionResult, QuicPolicy, RouteSnapshot,
+    ServiceDef, ServiceRoute, SetQuicPolicyResult, SetServiceResult, State, StateEvent,
+    StateResult, StrategyProfile, SubscribeTopic, SubscriptionInput, SubscriptionStatusView,
+    TelegramBridgeState, TelegramGetLinkResult, TelegramStateResult, TelegramStatusView,
+    ToastEvent, ToastLevel,
 };
 use perehod_core::orchestrator::{
     CanaryTickResult, CoreEvent, DpiEngine, HealthTickResult, NetGuardAction, Orchestrator,
@@ -62,7 +63,7 @@ use tracing_subscriber::filter::LevelFilter;
 
 use crate::cli::RunOptions;
 use crate::config::{resolve_paths, ConfigStore};
-use crate::custom_sites::{CustomSitesStore, UserListSyncOutcome};
+use crate::custom_sites::{custom_site_presets_result, CustomSitesStore, UserListSyncOutcome};
 use crate::diagnose_runtime::{DiagnoseRunner, SystemDiagnoseRunner};
 use crate::incidents::{count_incidents_24h, recent_incident_summaries, write_incident};
 use crate::logging::{init_logging, parse_log_level, read_log_tail, LOG_LEVEL_ENV};
@@ -70,6 +71,7 @@ use crate::network_profiles::{
     NetworkProfilesStore, NetworkSource, NetworkWatch, SystemNetworkSource, WatchOutcome,
 };
 use crate::proxy_runtime::{ProxyAdmin, ProxyAdminError, RuntimeProxy};
+use crate::reapply_queue::{ReapplyKind, ReapplyQueue, ReapplyRequest};
 use crate::report::{engine_report_entries, write_report, ReportData, REPORT_LOG_TAIL_BYTES};
 use crate::runtime::{load_seed, CoreDpiEngine, DpiEngineDiagnostics};
 use crate::telegram_runtime::{TelegramAdmin, TelegramRuntime};
@@ -742,6 +744,10 @@ where
     network_source: Arc<dyn NetworkSource>,
     network_watch: Mutex<NetworkWatch>,
     pending_network_pick: AtomicBool,
+    /// Подтверждённая смена сети применяется/запускает автоподбор (защита очереди
+    /// reapply от преждевременной очистки в гонке с завершением отменённого pick).
+    network_apply_in_progress: AtomicBool,
+    reapply_queue: Mutex<ReapplyQueue>,
     startup_notices: Mutex<Vec<String>>,
     standby_job: AtomicBool,
     log_ring: Mutex<VecDeque<String>>,
@@ -761,6 +767,19 @@ struct ProxyProbeHealth {
 struct AntiCheatState {
     last_check: Option<Instant>,
     paused_for: Option<String>,
+}
+
+/// Итог попытки выполнить отложенную очередь пере-применения после подбора.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ReapplyDrain {
+    /// Очередь пуста.
+    Empty,
+    /// Запущен `SingleCandidate` (job id).
+    Started(String),
+    /// Запуск не удался, запросы возвращены в очередь.
+    Deferred,
+    /// Ядро не `Active`/нет активной стратегии — очередь очищена.
+    Cleared,
 }
 
 #[derive(Clone, Debug)]
@@ -916,6 +935,8 @@ where
                 .unwrap_or_else(|| Arc::new(SystemNetworkSource::new())),
             network_watch: Mutex::new(NetworkWatch::default()),
             pending_network_pick: AtomicBool::new(false),
+            network_apply_in_progress: AtomicBool::new(false),
+            reapply_queue: Mutex::new(ReapplyQueue::new()),
             startup_notices: Mutex::new(startup_notices),
             standby_job: AtomicBool::new(false),
             log_ring: Mutex::new(VecDeque::new()),
@@ -1295,7 +1316,7 @@ where
             QuicPolicy::BlockUdp443 => "block_udp443",
         };
         tracing::info!("политика QUIC: {label}");
-        self.reapply_active_dpi_if_needed("set_quic_policy");
+        self.reapply_active_dpi_if_needed("set_quic_policy", ReapplyKind::QuicPolicy);
         Ok(SetQuicPolicyResult { policy })
     }
 
@@ -1327,8 +1348,75 @@ where
             result.site.id,
             result.site.domains.len()
         );
-        self.reapply_active_dpi_if_needed("custom_sites.add");
+        self.reapply_active_dpi_if_needed("custom_sites.add", ReapplyKind::CustomSites);
         Ok(result)
+    }
+
+    /// `custom_sites.update`: частично обновляет запись (`name?`, `kind?`,
+    /// `domains?`, `enabled?`), сохраняет JSON и синхронизирует hostlist.
+    ///
+    /// Если значения не изменились, файлы не переписываются и пере-применение
+    /// не запускается. Иначе — persist + sync + фоновое пере-применение через
+    /// очередь (`ReapplyQueue`).
+    pub fn op_custom_sites_update(
+        self: &Arc<Self>,
+        id: &str,
+        name: Option<&str>,
+        kind: Option<CustomSiteKind>,
+        domains: Option<&str>,
+        enabled: Option<bool>,
+    ) -> Result<CustomSiteResult, ErrorBody> {
+        let outcome = {
+            let mut store = lock_unpoisoned(&self.custom_sites);
+            store
+                .update(id, name, kind, domains, enabled)
+                .map_err(|error| error.to_error_body())?
+        };
+        if outcome.changed {
+            tracing::info!(
+                "custom_sites: изменена запись «{}» ({}, доменов: {})",
+                outcome.result.site.name,
+                outcome.result.site.id,
+                outcome.result.site.domains.len()
+            );
+            self.reapply_active_dpi_if_needed("custom_sites.update", ReapplyKind::CustomSites);
+        } else {
+            tracing::debug!("custom_sites: update {id} без изменений");
+        }
+        Ok(outcome.result)
+    }
+
+    /// `custom_sites.export`: экспорт всех записей в JSON и текст (без секретов).
+    pub fn op_custom_sites_export(&self) -> CustomSiteExportResult {
+        lock_unpoisoned(&self.custom_sites).export()
+    }
+
+    /// `custom_sites.import`: импорт записей из JSON/текста с отчётом о пропусках.
+    ///
+    /// Валидные новые записи добавляются одной мутацией; при `added > 0`
+    /// запускается фоновое пере-применение через очередь.
+    pub fn op_custom_sites_import(
+        self: &Arc<Self>,
+        data: &str,
+    ) -> Result<CustomSiteImportResult, ErrorBody> {
+        let result = {
+            let mut store = lock_unpoisoned(&self.custom_sites);
+            store.import(data).map_err(|error| error.to_error_body())?
+        };
+        if result.added > 0 {
+            tracing::info!(
+                "custom_sites: импорт добавлен {}/{} записей",
+                result.added,
+                result.added + result.skipped
+            );
+            self.reapply_active_dpi_if_needed("custom_sites.import", ReapplyKind::CustomSites);
+        }
+        Ok(result)
+    }
+
+    /// `custom_sites.presets`: статические пресеты (только домены, без секретов).
+    pub fn op_custom_sites_presets(&self) -> CustomSitePresetsResult {
+        custom_site_presets_result()
     }
 
     /// `custom_sites.remove`: удаляет запись, сохраняет JSON и синхронизирует hostlist.
@@ -1341,7 +1429,7 @@ where
             store.remove(id).map_err(|error| error.to_error_body())?
         };
         tracing::info!("custom_sites: удалена запись «{id}»");
-        self.reapply_active_dpi_if_needed("custom_sites.remove");
+        self.reapply_active_dpi_if_needed("custom_sites.remove", ReapplyKind::CustomSites);
         Ok(result)
     }
 
@@ -1365,7 +1453,7 @@ where
                 "выключена"
             }
         );
-        self.reapply_active_dpi_if_needed("custom_sites.set_enabled");
+        self.reapply_active_dpi_if_needed("custom_sites.set_enabled", ReapplyKind::CustomSites);
         Ok(result)
     }
 
@@ -1450,33 +1538,58 @@ where
         Ok(ProbeServiceResult { result })
     }
 
+    /// Снимок очереди отложенного пере-применения (для тестов/диагностики).
+    pub fn reapply_pending(&self) -> Vec<ReapplyRequest> {
+        lock_unpoisoned(&self.reapply_queue).pending().to_vec()
+    }
+
     /// Перезапускает активную DPI-стратегию после изменения пользовательского
-    /// hostlist (winws2 перечитывает `list-general-user.txt` только при старте).
+    /// hostlist/политики (winws2 перечитывает `list-general-user.txt` только при старте).
     ///
     /// Использует существующий механизм одиночного кандидата (`pick_job` + прогресс):
-    /// полный перебор не запускается. Если ядро не `Active`, активной стратегии нет
-    /// или подбор уже идёт — ничего не делает (следующий подбор/рестарт подхватит файл).
-    pub fn reapply_active_dpi_if_needed(self: &Arc<Self>, reason: &str) {
-        let active = {
+    /// полный перебор не запускается.
+    ///
+    /// - Если подбор уже идёт (`pick_job` занят), запрос **не теряется**: кладётся
+    ///   в [`ReapplyQueue`] с ключом `kind` (last wins) и выполнится после завершения
+    ///   подбора (см. [`DaemonShared::run_pending_reapply`]).
+    /// - Если ядро не `Active` или активной стратегии нет — очередь очищается
+    ///   (следующий подбор/рестарт подхватит файл).
+    /// - Если `pick_job` свободен — сразу запускается `SingleCandidate`.
+    pub fn reapply_active_dpi_if_needed(self: &Arc<Self>, reason: &str, kind: ReapplyKind) {
+        // Проверяем занятость подбора ДО захвата мьютекса ядра: во время pick поток
+        // подбора держит core-мьютекс, а IPC-команда custom_sites.* должна отвечать сразу.
+        if lock_unpoisoned(&self.pick_job).is_some() {
+            let mut queue = lock_unpoisoned(&self.reapply_queue);
+            let outcome = queue.enqueue(kind.clone(), reason);
+            tracing::info!(
+                "DPI: подбор уже выполняется — переприменение после {reason} отложено (ключ {}: {outcome:?}, в очереди: {})",
+                kind.as_str(),
+                queue.len()
+            );
+            return;
+        }
+        let candidate_id = {
             let core = lock_unpoisoned(&self.core);
             if !matches!(core.orchestrator.core_state(), CoreState::Active) {
+                let cleared = lock_unpoisoned(&self.reapply_queue).clear();
+                if !cleared.is_empty() {
+                    tracing::debug!(
+                        "DPI: ядро не активно — очередь переприменения очищена ({} запрос(ов))",
+                        cleared.len()
+                    );
+                }
                 return;
             }
             core.orchestrator.active_strategy().map(str::to_owned)
         };
-        let Some(candidate_id) = active else {
+        let Some(candidate_id) = candidate_id else {
+            let cleared = lock_unpoisoned(&self.reapply_queue).clear();
             tracing::debug!(
-                "DPI: активной стратегии нет — перезапуск движка после {reason} не требуется"
+                "DPI: активной стратегии нет — перезапуск движка после {reason} не требуется (очередь очищена: {})",
+                cleared.len()
             );
             return;
         };
-        let pick_busy = lock_unpoisoned(&self.pick_job).is_some();
-        if pick_busy {
-            tracing::info!(
-                "DPI: подбор уже выполняется — переприменение стратегии «{candidate_id}» после {reason} отложено"
-            );
-            return;
-        }
         match self.launch_pick_job(PickRequest::SingleCandidate {
             targets: Vec::new(),
             candidate_id: candidate_id.clone(),
@@ -1488,8 +1601,11 @@ where
             ),
             Err(error) => {
                 if error.code == ErrorCode::Conflict {
+                    let mut queue = lock_unpoisoned(&self.reapply_queue);
+                    queue.enqueue(kind.clone(), reason);
                     tracing::info!(
-                        "DPI: подбор уже выполняется — переприменение стратегии «{candidate_id}» пропущено"
+                        "DPI: подбор уже выполняется — переприменение стратегии «{candidate_id}» после {reason} отложено (ключ {})",
+                        kind.as_str()
                     );
                 } else {
                     tracing::warn!(
@@ -1497,6 +1613,74 @@ where
                         redact_text(&error.message)
                     );
                 }
+            }
+        }
+    }
+
+    /// Извлекает накопленную очередь пере-применения и, если ядро `Active` и есть
+    /// активная стратегия, запускает один `SingleCandidate` (`fallback_full: false`).
+    /// При `Conflict`/ошибке запуска запросы возвращаются в очередь.
+    fn run_pending_reapply(self: &Arc<Self>, context: &str) -> ReapplyDrain {
+        let requests = lock_unpoisoned(&self.reapply_queue).take_all();
+        if requests.is_empty() {
+            return ReapplyDrain::Empty;
+        }
+        let reasons = requests
+            .iter()
+            .map(|request| request.reason.as_str())
+            .collect::<Vec<_>>()
+            .join(", ");
+        let candidate_id = {
+            let core = lock_unpoisoned(&self.core);
+            if !matches!(core.orchestrator.core_state(), CoreState::Active) {
+                None
+            } else {
+                core.orchestrator.active_strategy().map(str::to_owned)
+            }
+        };
+        let Some(candidate_id) = candidate_id else {
+            // Если параллельно идёт другой подбор или применяется смена сети —
+            // не теряем очередь: вернём её, следующий pick/сеть её подхватит.
+            let deferred = self.is_pick_running()
+                || self.pending_network_pick.load(Ordering::SeqCst)
+                || self.network_apply_in_progress.load(Ordering::SeqCst);
+            if deferred {
+                tracing::debug!(
+                    "DPI: отложенное переприменение ({reasons}) возвращено в очередь — идёт подбор/смена сети ({context})"
+                );
+                lock_unpoisoned(&self.reapply_queue).restore(requests);
+                return ReapplyDrain::Deferred;
+            }
+            tracing::debug!(
+                "DPI: отложенное переприменение ({reasons}) сброшено: ядро не активно или нет активной стратегии ({context})"
+            );
+            return ReapplyDrain::Cleared;
+        };
+        match self.launch_pick_job(PickRequest::SingleCandidate {
+            targets: Vec::new(),
+            candidate_id: candidate_id.clone(),
+            fallback_full: false,
+        }) {
+            Ok(result) => {
+                tracing::info!(
+                    "DPI: выполнено отложенное переприменение стратегии «{candidate_id}» после {reasons} (job {}, {context})",
+                    result.job_id
+                );
+                ReapplyDrain::Started(result.job_id)
+            }
+            Err(error) => {
+                if error.code == ErrorCode::Conflict {
+                    tracing::info!(
+                        "DPI: отложенное переприменение возвращено в очередь (конфликт запуска, {context})"
+                    );
+                } else {
+                    tracing::warn!(
+                        "DPI: отложенное переприменение возвращено в очередь (ошибка запуска: {})",
+                        redact_text(&error.message)
+                    );
+                }
+                lock_unpoisoned(&self.reapply_queue).restore(requests);
+                ReapplyDrain::Deferred
             }
         }
     }
@@ -1702,30 +1886,53 @@ where
                 }
                 shared.pick_cancel.store(false, Ordering::SeqCst);
                 *lock_unpoisoned(&shared.pick_job) = None;
+                // Приоритет 1: смена сети (pending_network_pick) — запускаем
+                // auto_start_on_boot; очередь reapply не трогаем, она выполнится
+                // после завершения его подбора.
                 let pending_network = shared.pending_network_pick.swap(false, Ordering::SeqCst);
+                let mut network_pick_started = false;
                 if pending_network {
                     match shared.auto_start_on_boot() {
-                        Some(pick) => tracing::info!(
-                            "сеть: запущен отложенный автоподбор после смены сети ({})",
-                            pick.job_id
-                        ),
+                        Some(pick) => {
+                            network_pick_started = true;
+                            tracing::info!(
+                                "сеть: запущен отложенный автоподбор после смены сети ({})",
+                                pick.job_id
+                            );
+                        }
                         None => tracing::debug!("сеть: отложенный автоподбор не требуется"),
                     }
-                } else if fallback_full {
-                    tracing::info!(
-                        "авто-старт: лучшая стратегия из истории не прошла проверку — запускаю полный подбор"
+                }
+                // Если автоподбор сети запущен — ждём его завершения, очередь
+                // reapply выполнится после него (не трогаем её сейчас).
+                if !network_pick_started {
+                    // Приоритет 2: накопленные запросы пере-применения (last wins).
+                    let drain = shared.run_pending_reapply("после завершения подбора");
+                    let reapply_handled = matches!(
+                        drain,
+                        ReapplyDrain::Started(_) | ReapplyDrain::Deferred
                     );
-                    match shared.launch_pick_job(PickRequest::All {
-                        targets: Vec::new(),
-                    }) {
-                        Ok(result) => {
-                            tracing::info!("авто-старт: запущен полный подбор ({})", result.job_id);
-                        }
-                        Err(error) => {
-                            tracing::warn!(
-                                "авто-старт: полный подбор не запущен: {}",
-                                redact_text(&error.message)
-                            );
+                    // Приоритет 3: прежнее поведение — полный подбор, если очередь
+                    // пуста/сброшена и это был авто-старт с провалом «лучшей» стратегии.
+                    if !reapply_handled && fallback_full {
+                        tracing::info!(
+                            "авто-старт: лучшая стратегия из истории не прошла проверку — запускаю полный подбор"
+                        );
+                        match shared.launch_pick_job(PickRequest::All {
+                            targets: Vec::new(),
+                        }) {
+                            Ok(result) => {
+                                tracing::info!(
+                                    "авто-старт: запущен полный подбор ({})",
+                                    result.job_id
+                                );
+                            }
+                            Err(error) => {
+                                tracing::warn!(
+                                    "авто-старт: полный подбор не запущен: {}",
+                                    redact_text(&error.message)
+                                );
+                            }
                         }
                     }
                 }
@@ -2211,6 +2418,7 @@ where
             WatchOutcome::Unchanged | WatchOutcome::Pending => return None,
             WatchOutcome::Stable => {}
         }
+        self.network_apply_in_progress.store(true, Ordering::SeqCst);
         // Смена подтверждена: активный подбор относится к старой сети —
         // запрашиваем его отмену до захвата мьютекса ядра.
         if self.is_pick_running() {
@@ -2243,9 +2451,18 @@ where
                 if outcome.switched {
                     self.trigger_network_auto_pick();
                 }
+                // Если автоподбор сети не запущен (например, режим Dpi или нет
+                // кандидатов), отложенная очередь reapply выполнится здесь же.
+                if !self.is_pick_running() {
+                    self.run_pending_reapply("после смены сети");
+                }
+                self.network_apply_in_progress
+                    .store(false, Ordering::SeqCst);
                 Some(outcome)
             }
             Err(error) => {
+                self.network_apply_in_progress
+                    .store(false, Ordering::SeqCst);
                 tracing::warn!("сеть: не удалось сохранить профиль сети: {error}");
                 None
             }

@@ -16,13 +16,14 @@ use std::time::Duration;
 use perehod_common::ipc::{methods, ExportReportParams};
 use perehod_common::redact::redact_text;
 use perehod_common::{
-    validate_envelope, CustomSiteAddParams, CustomSiteParams, CustomSiteSetEnabledParams,
-    CustomSitesParams, DiagnoseParams, EmptyParams, Envelope, EnvelopeKind, ErrorBody, ErrorCode,
-    GetDiagnosticsParams, HelloParams, HelloResult, OkResult, PauseParams, PickCancelParams,
-    PickStrategyParams, ProbeServiceParams, ProxyImportSubscriptionParams,
-    ProxyRefreshSubscriptionParams, ProxyRemoveSubscriptionParams, ResponseError, SetModeParams,
-    SetQuicPolicyParams, SetServiceParams, StopDaemonParams, SubscribeParams, SubscribeTopic,
-    TelegramConnectParams, TelegramDisconnectParams, TelegramGetLinkParams, TelegramStatusParams,
+    validate_envelope, CustomSiteAddParams, CustomSiteImportParams, CustomSiteParams,
+    CustomSiteSetEnabledParams, CustomSiteUpdateParams, CustomSitesParams, DiagnoseParams,
+    EmptyParams, Envelope, EnvelopeKind, ErrorBody, ErrorCode, GetDiagnosticsParams, HelloParams,
+    HelloResult, OkResult, PauseParams, PickCancelParams, PickStrategyParams, ProbeServiceParams,
+    ProxyImportSubscriptionParams, ProxyRefreshSubscriptionParams, ProxyRemoveSubscriptionParams,
+    ResponseError, SetModeParams, SetQuicPolicyParams, SetServiceParams, StopDaemonParams,
+    SubscribeParams, SubscribeTopic, TelegramConnectParams, TelegramDisconnectParams,
+    TelegramGetLinkParams, TelegramStatusParams,
 };
 use perehod_core::orchestrator::{DpiEngine, ProbeExecutor, ProxyStub};
 use perehod_win::pipe::{
@@ -460,6 +461,30 @@ where
         methods::CUSTOM_SITES_PROBE => with_params::<CustomSiteParams, _, _>(params, |parsed| {
             shared.op_custom_sites_probe(&parsed.id)
         }),
+        methods::CUSTOM_SITES_UPDATE => {
+            with_params::<CustomSiteUpdateParams, _, _>(params, |parsed| {
+                shared.op_custom_sites_update(
+                    &parsed.id,
+                    parsed.name.as_deref(),
+                    parsed.kind,
+                    parsed.domains.as_deref(),
+                    parsed.enabled,
+                )
+            })
+        }
+        methods::CUSTOM_SITES_EXPORT => with_params::<CustomSitesParams, _, _>(params, |_parsed| {
+            Ok(shared.op_custom_sites_export())
+        }),
+        methods::CUSTOM_SITES_IMPORT => {
+            with_params::<CustomSiteImportParams, _, _>(params, |parsed| {
+                shared.op_custom_sites_import(&parsed.data)
+            })
+        }
+        methods::CUSTOM_SITES_PRESETS => {
+            with_params::<CustomSitesParams, _, _>(params, |_parsed| {
+                Ok(shared.op_custom_sites_presets())
+            })
+        }
         methods::NETWORK_PROFILES => {
             with_params::<perehod_common::NetworkProfilesParams, _, _>(params, |_parsed| {
                 Ok(shared.op_network_profiles())

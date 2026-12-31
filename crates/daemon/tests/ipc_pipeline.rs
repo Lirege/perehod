@@ -10,7 +10,8 @@ use std::time::{Duration, Instant};
 
 use perehod_common::ipc::methods;
 use perehod_common::{
-    seed_services, BlockerClass, ClientKind, Config, CoreState, CustomSiteKind, CustomSiteResult,
+    seed_services, BlockerClass, ClientKind, Config, CoreState, CustomSiteExportResult,
+    CustomSiteImportResult, CustomSiteKind, CustomSitePresetsResult, CustomSiteResult,
     CustomSitesListResult, DaemonPaths, DiagnosisReport, DiagnosisStep, DiagnosticsResult,
     EngineProcessStatus, Envelope, EnvelopeKind, ExportReportResult, GetStateResult, HelloParams,
     HelloResult, HttpTimings, Mode, NetworkCapabilities, NetworkKind, NetworkObservation,
@@ -27,9 +28,10 @@ use perehod_daemon::app::{DaemonInit, DaemonShared, NetGuardBackend};
 use perehod_daemon::diagnose_runtime::DiagnoseRunner;
 use perehod_daemon::ipc_handler::start_ipc_server;
 use perehod_daemon::network_profiles::{NetworkProfilesStore, NetworkSource};
+use perehod_daemon::reapply_queue::ReapplyKind;
 use perehod_daemon::runtime::{DpiEngineDiagnostics, NoProxy};
 use perehod_win::netguard::{NetSnapshot, ScState, ServiceSnapshot};
-use perehod_win::pipe::{PipeClient, PipeError, PipeServer};
+use perehod_win::pipe::{ClientIdentity, PipeClient, PipeError, PipeServer};
 use serde_json::{json, Value};
 
 const WAIT: Duration = Duration::from_secs(5);
@@ -184,6 +186,14 @@ impl ProbeGate {
     fn release(&self) {
         let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
         state.released = true;
+        self.condvar.notify_all();
+    }
+
+    /// Снова включает блокировку (для повторного подбора в том же тесте).
+    fn rearm(&self) {
+        let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        state.entered = false;
+        state.released = false;
         self.condvar.notify_all();
     }
 }
@@ -379,6 +389,17 @@ impl TestEnv {
         Self::start_with_network(tag, mode, profiles, probes, is_service, None, None)
     }
 
+    /// Доверенный dev-клиент (как в тестах опасных IPC-методов): идентичность
+    /// указывает на текущий тестовый exe и сессию процесса; канал не production.
+    fn start_trusted(
+        tag: &str,
+        mode: Mode,
+        profiles: Vec<StrategyProfile>,
+        probes: MockProbes,
+    ) -> Self {
+        Self::start_with_network_impl(tag, mode, profiles, probes, false, None, None, true)
+    }
+
     fn start_with_network(
         tag: &str,
         mode: Mode,
@@ -387,6 +408,29 @@ impl TestEnv {
         is_service: bool,
         network_source: Option<Arc<dyn NetworkSource>>,
         legacy_fingerprint: Option<&str>,
+    ) -> Self {
+        Self::start_with_network_impl(
+            tag,
+            mode,
+            profiles,
+            probes,
+            is_service,
+            network_source,
+            legacy_fingerprint,
+            false,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn start_with_network_impl(
+        tag: &str,
+        mode: Mode,
+        profiles: Vec<StrategyProfile>,
+        probes: MockProbes,
+        is_service: bool,
+        network_source: Option<Arc<dyn NetworkSource>>,
+        legacy_fingerprint: Option<&str>,
+        trusted: bool,
     ) -> Self {
         let dir = TempDir::new(tag);
         let paths = dir.paths();
@@ -401,6 +445,17 @@ impl TestEnv {
         };
         let mut init = DaemonInit::new(paths, pipe.clone(), is_service);
         init.network_source = network_source;
+        if trusted {
+            let identity = ClientIdentity {
+                pid: std::process::id(),
+                session_id: perehod_win::session::current_session_id().unwrap_or(1),
+                image_path: std::env::current_exe()
+                    .ok()
+                    .map(|path| path.to_string_lossy().into_owned()),
+            };
+            init.client_identity_provider =
+                Some(Arc::new(move |_client, _handle| Some(identity.clone())));
+        }
         let shared = DaemonShared::new(
             init,
             config,
@@ -2339,6 +2394,688 @@ fn custom_sites_change_reapplies_active_strategy_only_when_active() {
             strategy_id: "general".to_owned()
         }
     );
+    env.shared.shutdown();
+}
+
+fn custom_sites_list_path(env: &TestEnv) -> PathBuf {
+    let lists_dir = env
+        .shared
+        .paths()
+        .program_data()
+        .join("engines")
+        .join("zapret")
+        .join("2.0.0")
+        .join("lists");
+    fs::create_dir_all(&lists_dir).expect("lists dir");
+    lists_dir.join("list-general-user.txt")
+}
+
+fn wait_for_reapply_job(env: &TestEnv, previous_job_id: &str) -> (String, GetStateResult) {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let state = env.shared.op_get_state();
+        if !env.shared.is_pick_running() {
+            if let Some(progress) = state.pick.as_ref() {
+                if progress.job_id != previous_job_id && progress.state == PickProgressState::Done {
+                    return (progress.job_id.clone(), state);
+                }
+            }
+        }
+        assert!(
+            Instant::now() < deadline,
+            "отложенный reapply не завершился (previous job {previous_job_id}): {state:?}"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+#[test]
+fn custom_sites_change_during_pick_reapplies_after_pick() {
+    let gate = ProbeGate::new(true);
+    let probes = MockProbes::new(ProbeResult::Ok {
+        latency_ms: 10,
+        mbps: None,
+        timings: None,
+    })
+    .with_gate(Arc::clone(&gate));
+    let env = TestEnv::start(
+        "reapply-during-pick",
+        Mode::Dpi,
+        vec![load_general_profile()],
+        probes,
+        false,
+    );
+    let list_path = custom_sites_list_path(&env);
+    let mut client = env.client();
+    let pick = env.shared.op_pick_strategy(None).expect("запуск подбора");
+    assert!(gate.wait_entered(WAIT), "подбор должен войти в пробу");
+
+    // Изменение списка во время активного подбора не теряется и не блокирует IPC
+    // (несмотря на занятый core-мьютекс потока подбора).
+    let added: CustomSiteResult = serde_json::from_value(ok_result(&client.request(
+        "a1",
+        methods::CUSTOM_SITES_ADD,
+        json!({"name": "During", "domains": "during.example.com"}),
+    )))
+    .unwrap();
+    assert_eq!(added.site.id, "custom-1");
+    assert!(env.shared.is_pick_running(), "исходный подбор ещё идёт");
+    let pending = env.shared.reapply_pending();
+    assert_eq!(pending.len(), 1);
+    assert_eq!(pending[0].kind, ReapplyKind::CustomSites);
+    assert_eq!(pending[0].reason, "custom_sites.add");
+    assert_eq!(pending[0].coalesced, 1);
+    assert!(fs::read_to_string(&list_path)
+        .unwrap()
+        .contains("during.example.com"));
+
+    gate.release();
+    let (_, state) = wait_for_reapply_job(&env, &pick.job_id);
+    assert!(env.shared.reapply_pending().is_empty());
+    let starts = env
+        .engine_observed
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .starts
+        .clone();
+    // Полный подбор (trial + commit) и один отложенный SingleCandidate (trial + commit).
+    assert_eq!(starts.len(), 4, "ожидались два запуска подбора: {starts:?}");
+    assert!(starts.iter().all(|id| id == "general"), "{starts:?}");
+    let youtube = state
+        .services
+        .iter()
+        .find(|service| service.id == "youtube")
+        .expect("youtube");
+    assert_eq!(
+        youtube.runtime,
+        ServiceRuntime::Dpi {
+            strategy_id: "general".to_owned()
+        }
+    );
+    env.shared.shutdown();
+}
+
+#[test]
+fn multiple_changes_during_pick_coalesce_into_single_reapply() {
+    let gate = ProbeGate::new(true);
+    let probes = MockProbes::new(ProbeResult::Ok {
+        latency_ms: 10,
+        mbps: None,
+        timings: None,
+    })
+    .with_gate(Arc::clone(&gate));
+    let env = TestEnv::start(
+        "reapply-coalesce",
+        Mode::Dpi,
+        vec![load_general_profile()],
+        probes,
+        false,
+    );
+    let list_path = custom_sites_list_path(&env);
+    let mut client = env.client();
+    let pick = env.shared.op_pick_strategy(None).expect("запуск подбора");
+    assert!(gate.wait_entered(WAIT), "подбор должен войти в пробу");
+
+    let added: CustomSiteResult = serde_json::from_value(ok_result(&client.request(
+        "a1",
+        methods::CUSTOM_SITES_ADD,
+        json!({"name": "First", "domains": "first.example.com"}),
+    )))
+    .unwrap();
+    let updated: CustomSiteResult = serde_json::from_value(ok_result(&client.request(
+        "u1",
+        methods::CUSTOM_SITES_UPDATE,
+        json!({"id": "custom-1", "name": "Second", "domains": "second.example.com"}),
+    )))
+    .unwrap();
+    assert_eq!(updated.site.name, "Second");
+    let third: CustomSiteResult = serde_json::from_value(ok_result(&client.request(
+        "a2",
+        methods::CUSTOM_SITES_ADD,
+        json!({"name": "Third", "domains": "third.example.com"}),
+    )))
+    .unwrap();
+    assert_eq!(third.site.id, "custom-2");
+    let _: CustomSitesListResult = serde_json::from_value(ok_result(&client.request(
+        "r1",
+        methods::CUSTOM_SITES_REMOVE,
+        json!({"id": "custom-2"}),
+    )))
+    .unwrap();
+    // Вызовы пере-применения из set_quic_policy (тот же вызов, что в op_set_quic_policy)
+    // во время занятого pick тоже схлопываются по ключу QuicPolicy.
+    env.shared
+        .reapply_active_dpi_if_needed("set_quic_policy", ReapplyKind::QuicPolicy);
+    env.shared
+        .reapply_active_dpi_if_needed("set_quic_policy", ReapplyKind::QuicPolicy);
+
+    let pending = env.shared.reapply_pending();
+    assert_eq!(pending.len(), 2, "last wins по ключу: {pending:?}");
+    assert_eq!(pending[0].kind, ReapplyKind::CustomSites);
+    assert_eq!(pending[0].reason, "custom_sites.remove");
+    assert_eq!(pending[0].coalesced, 4);
+    assert_eq!(pending[1].kind, ReapplyKind::QuicPolicy);
+    assert_eq!(pending[1].reason, "set_quic_policy");
+    assert_eq!(pending[1].coalesced, 2);
+    let _ = added;
+
+    gate.release();
+    let (reapply_job, state) = wait_for_reapply_job(&env, &pick.job_id);
+    // Убеждаемся, что после reapply не запустился ещё один (busy-loop отсутствует).
+    std::thread::sleep(Duration::from_millis(150));
+    let state_after = env.shared.op_get_state();
+    assert!(!env.shared.is_pick_running());
+    assert_eq!(
+        state_after.pick.as_ref().map(|p| p.job_id.as_str()),
+        Some(reapply_job.as_str()),
+        "должен быть ровно один reapply-job"
+    );
+    assert!(env.shared.reapply_pending().is_empty());
+    let starts = env
+        .engine_observed
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .starts
+        .clone();
+    assert_eq!(starts.len(), 4, "один reapply (trial+commit): {starts:?}");
+    assert!(starts.iter().all(|id| id == "general"));
+    let content = fs::read_to_string(&list_path).unwrap();
+    assert!(content.contains("second.example.com"));
+    assert!(!content.contains("first.example.com"));
+    assert!(!content.contains("third.example.com"));
+    assert_eq!(
+        state
+            .services
+            .iter()
+            .find(|service| service.id == "youtube")
+            .map(|service| service.runtime.clone()),
+        Some(ServiceRuntime::Dpi {
+            strategy_id: "general".to_owned()
+        })
+    );
+    env.shared.shutdown();
+}
+
+#[test]
+fn cancelled_pick_without_active_strategy_clears_reapply_queue() {
+    let gate = ProbeGate::new(true);
+    let probes = MockProbes::new(ProbeResult::Ok {
+        latency_ms: 10,
+        mbps: None,
+        timings: None,
+    })
+    .with_gate(Arc::clone(&gate));
+    let env = TestEnv::start(
+        "reapply-cancel-empty",
+        Mode::Dpi,
+        vec![load_general_profile()],
+        probes,
+        false,
+    );
+    let _ = custom_sites_list_path(&env);
+    let mut client = env.client();
+    let pick = env.shared.op_pick_strategy(None).expect("запуск подбора");
+    assert!(gate.wait_entered(WAIT));
+    let _: CustomSiteResult = serde_json::from_value(ok_result(&client.request(
+        "a1",
+        methods::CUSTOM_SITES_ADD,
+        json!({"name": "During", "domains": "during.example.com"}),
+    )))
+    .unwrap();
+    assert_eq!(env.shared.reapply_pending().len(), 1);
+    assert!(env.shared.op_cancel_pick().cancelled);
+    gate.release();
+    let deadline = Instant::now() + WAIT;
+    loop {
+        let state = env.shared.op_get_state();
+        let finished = !env.shared.is_pick_running()
+            && state.pick.as_ref().is_some_and(|p| {
+                p.job_id == pick.job_id && p.state == PickProgressState::Cancelled
+            });
+        if finished {
+            break;
+        }
+        assert!(Instant::now() < deadline, "отмена подбора не завершилась");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    // Стратегии не было → очередь очищена, reapply не запускался.
+    std::thread::sleep(Duration::from_millis(150));
+    let state = env.shared.op_get_state();
+    assert!(env.shared.reapply_pending().is_empty());
+    assert!(!env.shared.is_pick_running());
+    assert_eq!(
+        state.pick.as_ref().map(|p| p.job_id.as_str()),
+        Some(pick.job_id.as_str()),
+        "нового reapply-job быть не должно"
+    );
+    let starts = env
+        .engine_observed
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .starts
+        .clone();
+    assert_eq!(
+        starts.len(),
+        1,
+        "только trial-старт отменённого pick: {starts:?}"
+    );
+    env.shared.shutdown();
+}
+
+#[test]
+fn cancelled_pick_with_active_strategy_applies_reapply_queue() {
+    let gate = ProbeGate::new(true);
+    let probes = MockProbes::new(ProbeResult::Ok {
+        latency_ms: 10,
+        mbps: None,
+        timings: None,
+    })
+    .with_gate(Arc::clone(&gate));
+    let env = TestEnv::start(
+        "reapply-cancel-active",
+        Mode::Dpi,
+        vec![load_general_profile()],
+        probes,
+        false,
+    );
+    let list_path = custom_sites_list_path(&env);
+    let mut client = env.client();
+
+    // Первый подбор успешно применяет general — появляется активная стратегия.
+    let first = env.shared.op_pick_strategy(None).expect("первый подбор");
+    assert!(gate.wait_entered(WAIT));
+    gate.release();
+    let deadline = Instant::now() + WAIT;
+    loop {
+        let state = env.shared.op_get_state();
+        if !env.shared.is_pick_running()
+            && state
+                .pick
+                .as_ref()
+                .is_some_and(|p| p.job_id == first.job_id && p.state == PickProgressState::Done)
+        {
+            break;
+        }
+        assert!(Instant::now() < deadline, "первый подбор не завершился");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let starts_after_first = env
+        .engine_observed
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .starts
+        .len();
+    assert_eq!(starts_after_first, 2);
+
+    // Второй подбор блокируем на пробе: копим изменение, затем отменяем.
+    gate.rearm();
+    let second = env.shared.op_pick_strategy(None).expect("второй подбор");
+    assert!(gate.wait_entered(WAIT));
+    let _: CustomSiteResult = serde_json::from_value(ok_result(&client.request(
+        "a2",
+        methods::CUSTOM_SITES_ADD,
+        json!({"name": "During", "domains": "during.example.com"}),
+    )))
+    .unwrap();
+    assert_eq!(env.shared.reapply_pending().len(), 1);
+    assert!(env.shared.op_cancel_pick().cancelled);
+    gate.release();
+    // Отмена вернула прежнюю активную стратегию general → очередь применяется.
+    let (reapply_job, state) = wait_for_reapply_job(&env, &second.job_id);
+    assert_ne!(reapply_job, first.job_id);
+    assert_ne!(reapply_job, second.job_id);
+    assert!(env.shared.reapply_pending().is_empty());
+    let starts = env
+        .engine_observed
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .starts
+        .clone();
+    assert!(
+        starts.len() >= starts_after_first + 3,
+        "ожидались trial отменённого pick, восстановление general и reapply: {starts:?}"
+    );
+    assert!(starts.iter().all(|id| id == "general"), "{starts:?}");
+    assert!(fs::read_to_string(&list_path)
+        .unwrap()
+        .contains("during.example.com"));
+    assert_eq!(
+        state
+            .services
+            .iter()
+            .find(|service| service.id == "youtube")
+            .map(|service| service.runtime.clone()),
+        Some(ServiceRuntime::Dpi {
+            strategy_id: "general".to_owned()
+        })
+    );
+    env.shared.shutdown();
+}
+
+#[test]
+fn custom_site_update_noop_does_not_trigger_reapply() {
+    let probes = MockProbes::new(ProbeResult::Ok {
+        latency_ms: 10,
+        mbps: None,
+        timings: None,
+    });
+    let env = TestEnv::start(
+        "update-noop",
+        Mode::Dpi,
+        vec![load_general_profile()],
+        probes,
+        false,
+    );
+    let _ = custom_sites_list_path(&env);
+    let mut client = env.client();
+    let pick = env.shared.op_pick_strategy(None).expect("подбор");
+    let deadline = Instant::now() + WAIT;
+    loop {
+        let state = env.shared.op_get_state();
+        if !env.shared.is_pick_running()
+            && state
+                .pick
+                .as_ref()
+                .is_some_and(|p| p.job_id == pick.job_id && p.state == PickProgressState::Done)
+        {
+            break;
+        }
+        assert!(Instant::now() < deadline, "подбор не завершился");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let started: CustomSiteResult = serde_json::from_value(ok_result(&client.request(
+        "a1",
+        methods::CUSTOM_SITES_ADD,
+        json!({"name": "Same", "domains": "same.example.com"}),
+    )))
+    .unwrap();
+    let (reapply_job, _) = wait_for_reapply_job(&env, &pick.job_id);
+    let starts_before = env
+        .engine_observed
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .starts
+        .len();
+
+    // Идемпотентный update: те же значения → без пере-применения.
+    let noop: CustomSiteResult = serde_json::from_value(ok_result(&client.request(
+        "u1",
+        methods::CUSTOM_SITES_UPDATE,
+        json!({"id": started.site.id, "name": "Same", "domains": "same.example.com"}),
+    )))
+    .unwrap();
+    assert_eq!(noop.site, started.site);
+    std::thread::sleep(Duration::from_millis(120));
+    let state = env.shared.op_get_state();
+    assert!(!env.shared.is_pick_running());
+    assert_eq!(
+        state.pick.as_ref().map(|p| p.job_id.as_str()),
+        Some(reapply_job.as_str()),
+        "no-op update не должен запускать reapply"
+    );
+    assert_eq!(
+        env.engine_observed
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .starts
+            .len(),
+        starts_before
+    );
+
+    // Реальное изменение — запускает reapply.
+    let changed: CustomSiteResult = serde_json::from_value(ok_result(&client.request(
+        "u2",
+        methods::CUSTOM_SITES_UPDATE,
+        json!({"id": started.site.id, "name": "Changed"}),
+    )))
+    .unwrap();
+    assert_eq!(changed.site.name, "Changed");
+    let (new_job, _) = wait_for_reapply_job(&env, &reapply_job);
+    assert_ne!(new_job, reapply_job);
+    assert!(
+        env.engine_observed
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .starts
+            .len()
+            > starts_before
+    );
+    env.shared.shutdown();
+}
+
+#[test]
+fn custom_sites_update_import_export_presets_ipc() {
+    let probes = MockProbes::new(ProbeResult::Ok {
+        latency_ms: 20,
+        mbps: None,
+        timings: None,
+    });
+    let env = TestEnv::start_trusted("custom-sites-2", Mode::Off, Vec::new(), probes);
+    let list_path = custom_sites_list_path(&env);
+    let store_path = env.shared.paths().program_data().join("custom-sites.json");
+    let mut client = env.client();
+
+    // Пресеты: статические, с валидными доменами и предупреждением Instagram/Facebook.
+    let presets: CustomSitePresetsResult = serde_json::from_value(ok_result(&client.request(
+        "p1",
+        methods::CUSTOM_SITES_PRESETS,
+        json!({}),
+    )))
+    .unwrap();
+    let ids: Vec<&str> = presets.presets.iter().map(|p| p.id.as_str()).collect();
+    for required in ["rutracker", "instagram-facebook", "spotify", "patreon"] {
+        assert!(ids.contains(&required), "нет пресета {required}: {ids:?}");
+    }
+    let instagram = presets
+        .presets
+        .iter()
+        .find(|p| p.id == "instagram-facebook")
+        .unwrap();
+    assert!(instagram
+        .warning
+        .as_deref()
+        .unwrap_or_default()
+        .contains("резервный туннель"));
+    assert!(instagram.domains.iter().any(|d| d == "instagram.com"));
+    assert!(instagram.domains.iter().any(|d| d == "whatsapp.net"));
+
+    // add + partial update + идемпотентность.
+    let added: CustomSiteResult = serde_json::from_value(ok_result(&client.request(
+        "a1",
+        methods::CUSTOM_SITES_ADD,
+        json!({"name": "Patreon", "domains": "patreon.com"}),
+    )))
+    .unwrap();
+    assert_eq!(added.site.id, "custom-1");
+    let renamed: CustomSiteResult = serde_json::from_value(ok_result(&client.request(
+        "u1",
+        methods::CUSTOM_SITES_UPDATE,
+        json!({"id": "custom-1", "name": "Patreon RU"}),
+    )))
+    .unwrap();
+    assert_eq!(renamed.site.name, "Patreon RU");
+    assert_eq!(renamed.site.domains, vec!["patreon.com"]);
+    assert_eq!(renamed.site.kind, CustomSiteKind::Site);
+    let same: CustomSiteResult = serde_json::from_value(ok_result(&client.request(
+        "u2",
+        methods::CUSTOM_SITES_UPDATE,
+        json!({"id": "custom-1", "name": "Patreon RU"}),
+    )))
+    .unwrap();
+    assert_eq!(same.site, renamed.site);
+    let domains_updated: CustomSiteResult = serde_json::from_value(ok_result(&client.request(
+        "u3",
+        methods::CUSTOM_SITES_UPDATE,
+        json!({
+            "id": "custom-1",
+            "kind": "app",
+            "domains": "https://www.patreon.com/, patreonusercontent.com"
+        }),
+    )))
+    .unwrap();
+    assert_eq!(domains_updated.site.kind, CustomSiteKind::App);
+    assert_eq!(
+        domains_updated.site.domains,
+        vec!["patreon.com", "patreonusercontent.com"]
+    );
+    let content = fs::read_to_string(&list_path).unwrap();
+    assert!(content.contains("patreon.com\npatreonusercontent.com"));
+
+    // Выключение через update убирает домены из hostlist; включение возвращает.
+    let disabled: CustomSiteResult = serde_json::from_value(ok_result(&client.request(
+        "u4",
+        methods::CUSTOM_SITES_UPDATE,
+        json!({"id": "custom-1", "enabled": false}),
+    )))
+    .unwrap();
+    assert!(!disabled.site.enabled);
+    assert!(!fs::read_to_string(&list_path)
+        .unwrap()
+        .contains("patreon.com"));
+    let _: CustomSiteResult = serde_json::from_value(ok_result(&client.request(
+        "u5",
+        methods::CUSTOM_SITES_UPDATE,
+        json!({"id": "custom-1", "enabled": true}),
+    )))
+    .unwrap();
+    assert!(fs::read_to_string(&list_path)
+        .unwrap()
+        .contains("patreon.com"));
+
+    // Ошибки update: NotFound, валидация, дубликат с другой записью.
+    let missing = client.request(
+        "u6",
+        methods::CUSTOM_SITES_UPDATE,
+        json!({"id": "custom-999", "name": "X"}),
+    );
+    assert_eq!(err_code(&missing), "not_found");
+    let bad_name = client.request(
+        "u7",
+        methods::CUSTOM_SITES_UPDATE,
+        json!({"id": "custom-1", "name": "   "}),
+    );
+    assert_eq!(err_code(&bad_name), "bad_request");
+    let protected = client.request(
+        "u8",
+        methods::CUSTOM_SITES_UPDATE,
+        json!({"id": "custom-1", "domains": "api.github.com"}),
+    );
+    assert_eq!(err_code(&protected), "bad_request");
+    let _second: CustomSiteResult = serde_json::from_value(ok_result(&client.request(
+        "a2",
+        methods::CUSTOM_SITES_ADD,
+        json!({"name": "Second", "domains": "second.example.com"}),
+    )))
+    .unwrap();
+    let duplicate = client.request(
+        "u9",
+        methods::CUSTOM_SITES_UPDATE,
+        json!({"id": "custom-2", "domains": "patreon.com"}),
+    );
+    assert_eq!(err_code(&duplicate), "bad_request");
+    assert!(error_body(&duplicate)["message"]
+        .as_str()
+        .unwrap_or_default()
+        .contains("уже используется в записи «Patreon RU»"));
+
+    // Экспорт JSON/текст (без секретов, count = число записей).
+    let exported: CustomSiteExportResult = serde_json::from_value(ok_result(&client.request(
+        "e1",
+        methods::CUSTOM_SITES_EXPORT,
+        json!({}),
+    )))
+    .unwrap();
+    assert_eq!(exported.count, 2);
+    let exported_json: Value = serde_json::from_str(&exported.json).unwrap();
+    assert_eq!(exported_json["schema_version"], 1);
+    assert_eq!(exported_json["sites"].as_array().unwrap().len(), 2);
+    assert_eq!(exported_json["sites"][0]["name"], "Patreon RU");
+    assert!(exported
+        .text
+        .contains("Patreon RU: patreon.com, patreonusercontent.com"));
+    assert!(exported.text.contains("Second: second.example.com"));
+
+    // Импорт JSON доверенным dev-клиентом: 1 добавлена, 2 пропущены с причинами.
+    let import_data = json!({
+        "schema_version": 1,
+        "sites": [
+            {"name": "Imported", "kind": "app", "domains": ["imported.example.com", "www.imported.example.com"], "enabled": true},
+            {"name": "Dup", "kind": "site", "domains": ["patreon.com"]},
+            {"name": "Bad", "kind": "site", "domains": ["api.github.com"]}
+        ]
+    })
+    .to_string();
+    let imported: CustomSiteImportResult = serde_json::from_value(ok_result(&client.request(
+        "i1",
+        methods::CUSTOM_SITES_IMPORT,
+        json!({"data": import_data}),
+    )))
+    .unwrap();
+    assert_eq!(imported.added, 1);
+    assert_eq!(imported.skipped, 2);
+    assert_eq!(imported.reasons.len(), 2);
+    assert!(imported.reasons[0].reason.contains("уже используется"));
+    assert!(imported.reasons[1].reason.contains("контрольным сервисам"));
+    assert_eq!(imported.sites.len(), 3);
+    let new_site = imported
+        .sites
+        .iter()
+        .find(|site| site.name == "Imported")
+        .unwrap();
+    assert_eq!(new_site.id, "custom-3");
+    assert_eq!(new_site.kind, CustomSiteKind::App);
+    assert_eq!(new_site.domains, vec!["imported.example.com"]);
+    assert!(fs::read_to_string(&list_path)
+        .unwrap()
+        .contains("imported.example.com"));
+
+    // Повторный импорт того же экспорта: все записи — дубликаты, файлы не меняются.
+    let store_before = fs::read_to_string(&store_path).unwrap();
+    let duplicate_import: CustomSiteImportResult =
+        serde_json::from_value(ok_result(&client.request(
+            "i2",
+            methods::CUSTOM_SITES_IMPORT,
+            json!({"data": exported.json}),
+        )))
+        .unwrap();
+    assert_eq!(duplicate_import.added, 0);
+    assert_eq!(duplicate_import.skipped, 2);
+    assert!(duplicate_import
+        .reasons
+        .iter()
+        .all(|r| r.reason.contains("уже используется")));
+    assert_eq!(fs::read_to_string(&store_path).unwrap(), store_before);
+
+    // Импорт простого текста (доверенный клиент).
+    let text_imported: CustomSiteImportResult =
+        serde_json::from_value(ok_result(&client.request(
+            "i3",
+            methods::CUSTOM_SITES_IMPORT,
+            json!({"data": "TextSite: text.example.com, www.text.example.org\n# comment\nbare.example.net\n"}),
+        )))
+        .unwrap();
+    assert_eq!(text_imported.added, 2);
+    assert_eq!(text_imported.skipped, 0);
+    assert_eq!(text_imported.sites.len(), 5);
+    assert!(
+        text_imported
+            .sites
+            .iter()
+            .any(|s| s.name == "TextSite"
+                && s.domains == vec!["text.example.com", "text.example.org"])
+    );
+    assert!(text_imported
+        .sites
+        .iter()
+        .any(|s| s.name == "bare.example.net"));
+
+    // Битый JSON/чужая schema_version → BadRequest с русским текстом, без изменений.
+    let store_before_bad = fs::read_to_string(&store_path).unwrap();
+    for bad in ["{oops", "[]", r#"{"schema_version":2,"sites":[]}"#] {
+        let response = client.request("i4", methods::CUSTOM_SITES_IMPORT, json!({"data": bad}));
+        assert_eq!(err_code(&response), "bad_request", "{bad}: {response:?}");
+    }
+    assert_eq!(fs::read_to_string(&store_path).unwrap(), store_before_bad);
     env.shared.shutdown();
 }
 

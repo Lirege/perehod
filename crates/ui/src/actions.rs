@@ -19,5 +19,7 @@ pub(crate) enum UiAction {
     SetAutostart(bool),
     ControlService(ServiceAction),
     ClearSiteFormError,
+    ClearSiteUpdateError,
+    ClearSiteImportError,
     ExitApp,
 }

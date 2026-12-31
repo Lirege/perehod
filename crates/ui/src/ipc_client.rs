@@ -6,7 +6,7 @@
 //! UI-поток не блокируется: команды отправляются через канал
 //! [`IpcCommandSender`], ответы обрабатываются в фоновом потоке.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::fmt;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
@@ -14,17 +14,20 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
+use crate::model::CustomSiteImportReport;
 use perehod_common::ipc::{events, methods};
 use perehod_common::{
-    ClientKind, CustomSiteAddParams, CustomSiteKind, CustomSiteParams, CustomSiteResult,
-    CustomSiteSetEnabledParams, CustomSitesListResult, CustomSitesParams, DiagnosticsResult,
-    EmptyParams, Envelope, EnvelopeKind, ErrorBody, ErrorCode, ExportReportResult, GetStateResult,
-    HelloParams, HelloResult, Mode, OkResult, PauseParams, PickCancelParams, PickCancelResult,
-    PickStrategyParams, PickStrategyResult, ProbeRecord, ProbeResultEvent, ProbeServiceParams,
-    ProbeServiceResult, QuicPolicy, ServiceRoute, ServiceStatusEvent, SetModeParams,
-    SetQuicPolicyParams, SetQuicPolicyResult, SetServiceParams, SetServiceResult, StateEvent,
-    StateResult, SubscribeParams, SubscribeTopic, SubscriptionInput, TelegramGetLinkResult,
-    TelegramStateResult, ToastEvent, ToastLevel, PIPE_NAME,
+    ClientKind, CustomSiteAddParams, CustomSiteExportResult, CustomSiteImportParams,
+    CustomSiteImportResult, CustomSiteKind, CustomSiteParams, CustomSitePresetsResult,
+    CustomSiteResult, CustomSiteSetEnabledParams, CustomSiteUpdateParams, CustomSitesListResult,
+    CustomSitesParams, DiagnoseParams, DiagnosisReport, DiagnosticsResult, EmptyParams, Envelope,
+    EnvelopeKind, ErrorBody, ErrorCode, ExportReportResult, GetStateResult, HelloParams,
+    HelloResult, Mode, OkResult, PauseParams, PickCancelParams, PickCancelResult,
+    PickStrategyParams, PickStrategyResult, ProbeRecord, ProbeResult, ProbeResultEvent,
+    ProbeServiceParams, ProbeServiceResult, QuicPolicy, ServiceRoute, ServiceStatusEvent,
+    SetModeParams, SetQuicPolicyParams, SetQuicPolicyResult, SetServiceParams, SetServiceResult,
+    StateEvent, StateResult, SubscribeParams, SubscribeTopic, SubscriptionInput,
+    TelegramGetLinkResult, TelegramStateResult, ToastEvent, ToastLevel, PIPE_NAME,
 };
 use perehod_win::{PipeClient, PipeError};
 
@@ -111,6 +114,35 @@ pub enum IpcCommand {
         /// Идентификатор записи.
         id: String,
     },
+    /// `custom_sites.update { id, name?, kind?, domains?, enabled? }`.
+    CustomSiteUpdate {
+        /// Идентификатор записи.
+        id: String,
+        /// Новое название (если меняется).
+        name: Option<String>,
+        /// Новый вид записи (если меняется).
+        kind: Option<CustomSiteKind>,
+        /// Новые домены строкой (если меняются).
+        domains: Option<String>,
+        /// Новое состояние включённости (если меняется).
+        enabled: Option<bool>,
+    },
+    /// `custom_sites.export {}` — экспорт записей (JSON и текст).
+    CustomSitesExport,
+    /// `custom_sites.import { data }` — импорт JSON/текста (опасный метод).
+    CustomSiteImport {
+        /// Данные импорта (JSON или текст).
+        data: String,
+    },
+    /// `custom_sites.presets {}` — статические пресеты.
+    CustomSitePresets,
+    /// `diagnose { url }` — классификация проблемы своего сайта после провала пробы.
+    DiagnoseSite {
+        /// Идентификатор проверяемой записи.
+        site_id: String,
+        /// URL первого домена записи (`https://<домен>/`).
+        url: String,
+    },
 }
 
 impl IpcCommand {
@@ -139,6 +171,11 @@ impl IpcCommand {
             Self::CustomSiteRemove { .. } => methods::CUSTOM_SITES_REMOVE,
             Self::CustomSiteSetEnabled { .. } => methods::CUSTOM_SITES_SET_ENABLED,
             Self::CustomSiteProbe { .. } => methods::CUSTOM_SITES_PROBE,
+            Self::CustomSiteUpdate { .. } => methods::CUSTOM_SITES_UPDATE,
+            Self::CustomSitesExport => methods::CUSTOM_SITES_EXPORT,
+            Self::CustomSiteImport { .. } => methods::CUSTOM_SITES_IMPORT,
+            Self::CustomSitePresets => methods::CUSTOM_SITES_PRESETS,
+            Self::DiagnoseSite { .. } => methods::DIAGNOSE,
         }
     }
 
@@ -167,6 +204,11 @@ impl IpcCommand {
             Self::CustomSiteRemove { .. } => "удаление сайта",
             Self::CustomSiteSetEnabled { .. } => "переключение сайта",
             Self::CustomSiteProbe { .. } => "проверка сайта",
+            Self::CustomSiteUpdate { .. } => "изменение сайта",
+            Self::CustomSitesExport => "экспорт своих сайтов",
+            Self::CustomSiteImport { .. } => "импорт своих сайтов",
+            Self::CustomSitePresets => "загрузка пресетов",
+            Self::DiagnoseSite { .. } => "уточнение причины блокировки",
         }
     }
 
@@ -233,6 +275,28 @@ impl IpcCommand {
             Self::CustomSiteProbe { id } => {
                 serde_json::to_value(CustomSiteParams { id: id.clone() })
             }
+            Self::CustomSiteUpdate {
+                id,
+                name,
+                kind,
+                domains,
+                enabled,
+            } => serde_json::to_value(CustomSiteUpdateParams {
+                id: id.clone(),
+                name: name.clone(),
+                kind: *kind,
+                domains: domains.clone(),
+                enabled: *enabled,
+            }),
+            Self::CustomSitesExport => serde_json::to_value(CustomSitesParams::default()),
+            Self::CustomSiteImport { data } => {
+                serde_json::to_value(CustomSiteImportParams { data: data.clone() })
+            }
+            Self::CustomSitePresets => serde_json::to_value(CustomSitesParams::default()),
+            Self::DiagnoseSite { url, .. } => serde_json::to_value(DiagnoseParams {
+                service: None,
+                url: Some(url.clone()),
+            }),
         }
     }
 }
@@ -543,6 +607,25 @@ pub(crate) fn mark_command_sent(model: &mut UiModel, command: &IpcCommand) {
             model.custom_site_toggling = Some(id.clone());
         }
         IpcCommand::CustomSiteProbe { id } => model.custom_site_probing = Some(id.clone()),
+        IpcCommand::CustomSiteUpdate { id, .. } => {
+            model.custom_site_update_pending = Some(id.clone());
+            model.custom_site_update_error = None;
+        }
+        IpcCommand::CustomSiteImport { .. } => {
+            model.custom_site_import_pending = true;
+            model.custom_site_import_error = None;
+        }
+        IpcCommand::CustomSitesExport => {
+            model.custom_site_export_pending = true;
+            model.custom_site_export_error = None;
+        }
+        IpcCommand::CustomSitePresets => {
+            model.custom_site_presets_loading = true;
+            model.custom_site_presets_error = None;
+        }
+        IpcCommand::DiagnoseSite { site_id, .. } => {
+            model.custom_site_diagnosing = Some(site_id.clone());
+        }
         _ => {}
     }
 }
@@ -565,6 +648,13 @@ pub(crate) fn clear_command_pending(model: &mut UiModel, command: &IpcCommand) {
         IpcCommand::CustomSiteRemove { .. } => model.custom_site_removing = None,
         IpcCommand::CustomSiteSetEnabled { .. } => model.custom_site_toggling = None,
         IpcCommand::CustomSiteProbe { .. } => model.custom_site_probing = None,
+        IpcCommand::CustomSiteUpdate { .. } => model.custom_site_update_pending = None,
+        IpcCommand::CustomSiteImport { .. } => model.custom_site_import_pending = false,
+        IpcCommand::CustomSitesExport => model.custom_site_export_pending = false,
+        IpcCommand::CustomSitePresets => model.custom_site_presets_loading = false,
+        IpcCommand::DiagnoseSite { site_id, .. } => {
+            model.clear_custom_site_diagnosing(site_id);
+        }
         _ => {}
     }
 }
@@ -690,6 +780,19 @@ fn wait_before_reconnect(
                         IpcCommand::CustomSiteAdd { .. } => {
                             state.custom_site_add_error = Some(text);
                         }
+                        IpcCommand::CustomSiteUpdate { .. } => {
+                            state.custom_site_update_error = Some(text);
+                        }
+                        IpcCommand::CustomSiteImport { .. } => {
+                            state.custom_site_import_error = Some(text);
+                        }
+                        IpcCommand::CustomSitesExport => {
+                            state.custom_site_export_error = Some(text);
+                        }
+                        IpcCommand::CustomSitePresets => {
+                            state.custom_site_presets_error = Some(text);
+                        }
+                        IpcCommand::DiagnoseSite { .. } => {}
                         IpcCommand::CustomSitesList => {
                             state.custom_sites_error = Some(text);
                         }
@@ -791,6 +894,19 @@ fn fail_pending(pending: &mut HashMap<String, PendingRequest>, ctx: &SessionCont
                     IpcCommand::CustomSiteAdd { .. } => {
                         state.custom_site_add_error = Some(text);
                     }
+                    IpcCommand::CustomSiteUpdate { .. } => {
+                        state.custom_site_update_error = Some(text);
+                    }
+                    IpcCommand::CustomSiteImport { .. } => {
+                        state.custom_site_import_error = Some(text);
+                    }
+                    IpcCommand::CustomSitesExport => {
+                        state.custom_site_export_error = Some(text);
+                    }
+                    IpcCommand::CustomSitePresets => {
+                        state.custom_site_presets_error = Some(text);
+                    }
+                    IpcCommand::DiagnoseSite { .. } => {}
                     IpcCommand::CustomSitesList => {
                         state.custom_sites_error = Some(text);
                     }
@@ -814,6 +930,43 @@ fn handle_command_failure(
             ctx.update(|state| {
                 clear_command_pending(state, command);
                 state.custom_site_add_error = Some(message.to_owned());
+            });
+        }
+        IpcCommand::CustomSiteUpdate { .. } => {
+            ctx.update(|state| {
+                clear_command_pending(state, command);
+                state.custom_site_update_error = Some(message.to_owned());
+            });
+        }
+        IpcCommand::CustomSiteImport { .. } => {
+            ctx.update(|state| {
+                clear_command_pending(state, command);
+                state.custom_site_import_error = Some(message.to_owned());
+            });
+        }
+        IpcCommand::CustomSitesExport => {
+            ctx.update(|state| {
+                clear_command_pending(state, command);
+                state.custom_site_export_error = Some(message.to_owned());
+            });
+        }
+        IpcCommand::CustomSitePresets => {
+            // Старый демон без custom_sites.presets — тихо пустой список.
+            let unsupported = code == Some(ErrorCode::UnknownMethod);
+            ctx.update(|state| {
+                clear_command_pending(state, command);
+                if unsupported {
+                    state.apply_custom_site_presets(Vec::new());
+                } else {
+                    state.apply_custom_site_presets_error(message.to_owned());
+                }
+            });
+        }
+        IpcCommand::DiagnoseSite { site_id, .. } => {
+            // Диагностика после провала пробы — вспомогательная: ошибку не тостим.
+            ctx.update(|state| {
+                clear_command_pending(state, command);
+                state.clear_custom_site_diagnosing(site_id);
             });
         }
         IpcCommand::CustomSitesList => {
@@ -854,6 +1007,36 @@ fn handle_command_timeout(command: &IpcCommand, ctx: &SessionContext<'_>) {
                 state.custom_site_add_error = Some(text);
             });
         }
+        IpcCommand::CustomSiteUpdate { .. } => {
+            ctx.update(|state| {
+                clear_command_pending(state, command);
+                state.custom_site_update_error = Some(text);
+            });
+        }
+        IpcCommand::CustomSiteImport { .. } => {
+            ctx.update(|state| {
+                clear_command_pending(state, command);
+                state.custom_site_import_error = Some(text);
+            });
+        }
+        IpcCommand::CustomSitesExport => {
+            ctx.update(|state| {
+                clear_command_pending(state, command);
+                state.custom_site_export_error = Some(text);
+            });
+        }
+        IpcCommand::CustomSitePresets => {
+            ctx.update(|state| {
+                clear_command_pending(state, command);
+                state.custom_site_presets_error = Some(text);
+            });
+        }
+        IpcCommand::DiagnoseSite { site_id, .. } => {
+            ctx.update(|state| {
+                clear_command_pending(state, command);
+                state.clear_custom_site_diagnosing(site_id);
+            });
+        }
         IpcCommand::CustomSitesList => {
             ctx.update(|state| {
                 clear_command_pending(state, command);
@@ -892,6 +1075,7 @@ fn run_session(
         connected: false,
     };
     let mut pending: HashMap<String, PendingRequest> = HashMap::new();
+    let mut deferred: VecDeque<IpcCommand> = VecDeque::new();
     let mut sites_requested_in_session = false;
 
     let hello_params = match serde_json::to_value(HelloParams {
@@ -989,7 +1173,13 @@ fn run_session(
                 ctx.update(|state| state.custom_sites_loading = true);
                 break;
             }
-            match commands.try_recv() {
+            // Внутренние follow-up команды (авто-проба после add/update/import,
+            // диагностика после провала пробы) выполняются раньше команд UI.
+            let next_command = match deferred.pop_front() {
+                Some(command) => Ok(command),
+                None => commands.try_recv(),
+            };
+            match next_command {
                 Ok(command) => {
                     if !ctx.connected {
                         ctx.update(|state| {
@@ -1013,6 +1203,11 @@ fn run_session(
                         }
                     };
                     let method = command.method();
+                    let timeout = if matches!(command, IpcCommand::DiagnoseSite { .. }) {
+                        config.request_timeout.max(DIAGNOSE_SITE_TIMEOUT)
+                    } else {
+                        config.request_timeout
+                    };
                     let label_kind = PendingKind::Command(command);
                     if let Err(reason) = send_request(
                         ctx.client,
@@ -1021,7 +1216,7 @@ fn run_session(
                         method,
                         params,
                         label_kind,
-                        config.request_timeout,
+                        timeout,
                     ) {
                         fail_pending(&mut pending, &ctx);
                         return SessionEnd::Disconnected {
@@ -1053,7 +1248,7 @@ fn run_session(
 
         match ctx.client.recv_line(wait) {
             Ok(Some(line)) => {
-                if let Some(end) = handle_line(&line, &mut pending, &mut ctx) {
+                if let Some(end) = handle_line(&line, &mut pending, &mut deferred, &mut ctx) {
                     fail_pending(&mut pending, &ctx);
                     return end;
                 }
@@ -1080,6 +1275,7 @@ fn run_session(
 fn handle_line(
     line: &str,
     pending: &mut HashMap<String, PendingRequest>,
+    deferred: &mut VecDeque<IpcCommand>,
     ctx: &mut SessionContext<'_>,
 ) -> Option<SessionEnd> {
     let envelope: Envelope = match serde_json::from_str(line) {
@@ -1090,7 +1286,7 @@ fn handle_line(
         return None;
     }
     match envelope.kind {
-        EnvelopeKind::Resp => handle_response(envelope, pending, ctx),
+        EnvelopeKind::Resp => handle_response(envelope, pending, deferred, ctx),
         EnvelopeKind::Evt => {
             handle_event(&envelope, ctx);
             None
@@ -1159,6 +1355,7 @@ fn response_error_code(params: &serde_json::Value) -> Option<ErrorCode> {
 fn handle_response(
     envelope: Envelope,
     pending: &mut HashMap<String, PendingRequest>,
+    deferred: &mut VecDeque<IpcCommand>,
     ctx: &mut SessionContext<'_>,
 ) -> Option<SessionEnd> {
     let request = pending.remove(&envelope.id)?;
@@ -1259,7 +1456,11 @@ fn handle_response(
             }
         }
         PendingKind::Command(command) => {
-            apply_command_result(command, result, ctx);
+            let mut follow_up = None;
+            apply_command_result(command, result, ctx, &mut follow_up);
+            if let Some(follow_up) = follow_up {
+                deferred.push_back(follow_up);
+            }
         }
     }
     None
@@ -1269,7 +1470,12 @@ fn empty_params() -> serde_json::Value {
     serde_json::to_value(EmptyParams {}).unwrap_or(serde_json::Value::Null)
 }
 
-fn apply_command_result(command: IpcCommand, result: serde_json::Value, ctx: &SessionContext<'_>) {
+fn apply_command_result(
+    command: IpcCommand,
+    result: serde_json::Value,
+    ctx: &SessionContext<'_>,
+    follow_up: &mut Option<IpcCommand>,
+) {
     match command {
         IpcCommand::SetMode(mode) => match serde_json::from_value::<StateResult>(result) {
             Ok(response) => ctx.update(|state| {
@@ -1448,13 +1654,107 @@ fn apply_command_result(command: IpcCommand, result: serde_json::Value, ctx: &Se
         }
         IpcCommand::CustomSiteAdd { name, kind, .. } => {
             match serde_json::from_value::<CustomSiteResult>(result) {
-                Ok(response) => ctx.update(|state| {
-                    state.apply_custom_sites(response.sites);
-                    state.apply_custom_site_added(name, kind);
-                }),
+                Ok(response) => {
+                    let probe_id = response.site.id.clone();
+                    ctx.update(|state| {
+                        state.custom_site_probing = Some(probe_id.clone());
+                        state.apply_custom_sites(response.sites);
+                        state.apply_custom_site_added(name, kind);
+                    });
+                    // Авто-проба добавленной записи (классификация проблемы ниже).
+                    *follow_up = Some(IpcCommand::CustomSiteProbe { id: probe_id });
+                }
                 Err(err) => ctx.update(|state| {
                     state.custom_site_add_pending = false;
                     state.custom_site_add_error = Some(format!("некорректный ответ службы: {err}"));
+                }),
+            }
+        }
+        IpcCommand::CustomSiteUpdate { .. } => {
+            match serde_json::from_value::<CustomSiteResult>(result) {
+                Ok(response) => {
+                    let updated = response.site.clone();
+                    let probe_id = updated.id.clone();
+                    ctx.update(|state| {
+                        state.apply_custom_sites(response.sites);
+                        state.apply_custom_site_updated(updated.id, updated.name, updated.kind);
+                        state.custom_site_probing = Some(probe_id.clone());
+                    });
+                    *follow_up = Some(IpcCommand::CustomSiteProbe { id: probe_id });
+                }
+                Err(err) => ctx.update(|state| {
+                    state.custom_site_update_pending = None;
+                    state.custom_site_update_error =
+                        Some(format!("некорректный ответ службы: {err}"));
+                }),
+            }
+        }
+        IpcCommand::CustomSitesExport => {
+            match serde_json::from_value::<CustomSiteExportResult>(result) {
+                Ok(response) => ctx.update(|state| state.apply_custom_site_export(response)),
+                Err(err) => ctx.update(|state| {
+                    state.custom_site_export_pending = false;
+                    state.custom_site_export_error =
+                        Some(format!("некорректный ответ службы: {err}"));
+                }),
+            }
+        }
+        IpcCommand::CustomSiteImport { .. } => {
+            match serde_json::from_value::<CustomSiteImportResult>(result) {
+                Ok(response) => {
+                    let mut first_new = None;
+                    ctx.update(|state| {
+                        let old_ids: std::collections::HashSet<String> = state
+                            .custom_sites
+                            .iter()
+                            .map(|site| site.id.clone())
+                            .collect();
+                        first_new = response
+                            .sites
+                            .iter()
+                            .find(|site| !old_ids.contains(&site.id))
+                            .map(|site| site.id.clone());
+                        if let Some(id) = &first_new {
+                            state.custom_site_probing = Some(id.clone());
+                        }
+                        let report = CustomSiteImportReport {
+                            added: response.added,
+                            skipped: response.skipped,
+                            reasons: response.reasons,
+                        };
+                        state.apply_custom_site_import(response.sites, report);
+                    });
+                    if let Some(id) = first_new {
+                        *follow_up = Some(IpcCommand::CustomSiteProbe { id });
+                    }
+                }
+                Err(err) => ctx.update(|state| {
+                    state.custom_site_import_pending = false;
+                    state.custom_site_import_error =
+                        Some(format!("некорректный ответ службы: {err}"));
+                }),
+            }
+        }
+        IpcCommand::CustomSitePresets => {
+            match serde_json::from_value::<CustomSitePresetsResult>(result) {
+                Ok(response) => {
+                    ctx.update(|state| state.apply_custom_site_presets(response.presets))
+                }
+                Err(err) => ctx.update(|state| {
+                    state.custom_site_presets_loading = false;
+                    state.custom_site_presets_error =
+                        Some(format!("некорректный ответ службы: {err}"));
+                }),
+            }
+        }
+        IpcCommand::DiagnoseSite { site_id, .. } => {
+            match serde_json::from_value::<DiagnosisReport>(result) {
+                Ok(report) => {
+                    ctx.update(|state| state.apply_custom_site_verdict(site_id, report.verdict))
+                }
+                Err(err) => ctx.update(|state| {
+                    state.custom_site_diagnosing = None;
+                    state.push_command_error("уточнение причины блокировки", &err.to_string());
                 }),
             }
         }
@@ -1485,13 +1785,33 @@ fn apply_command_result(command: IpcCommand, result: serde_json::Value, ctx: &Se
         IpcCommand::CustomSiteProbe { id } => {
             match serde_json::from_value::<ProbeServiceResult>(result) {
                 Ok(response) => {
+                    let failed = matches!(response.result, ProbeResult::Fail { .. });
                     let record = ProbeRecord {
                         service_id: id.clone(),
                         probe: MANUAL_PROBE_NAME.to_owned(),
                         result: response.result,
                         at: None,
                     };
-                    ctx.update(|state| state.apply_custom_site_probe(id, record));
+                    let mut diagnose_url = None;
+                    let site_id = id.clone();
+                    ctx.update(|state| {
+                        state.apply_custom_site_probe(site_id.clone(), record);
+                        if failed {
+                            if let Some(domain) = state
+                                .custom_site(&site_id)
+                                .and_then(|site| site.domains.first())
+                                .cloned()
+                            {
+                                state.custom_site_diagnosing = Some(site_id.clone());
+                                diagnose_url = Some(format!("https://{domain}/"));
+                            }
+                        }
+                    });
+                    // После провала пробы уточняем причину (IP-блок/SNI/…) через
+                    // `diagnose` по URL первого домена; вердикт покажет подсказку.
+                    if let Some(url) = diagnose_url {
+                        *follow_up = Some(IpcCommand::DiagnoseSite { site_id: id, url });
+                    }
                 }
                 Err(err) => ctx.update(|state| {
                     state.custom_site_probing = None;
@@ -1501,3 +1821,6 @@ fn apply_command_result(command: IpcCommand, result: serde_json::Value, ctx: &Se
         }
     }
 }
+
+/// Таймаут IPC-запроса `diagnose` для классификации проблемного своего сайта.
+const DIAGNOSE_SITE_TIMEOUT: Duration = Duration::from_secs(20);

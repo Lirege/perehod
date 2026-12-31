@@ -7,17 +7,20 @@ use std::time::{Duration, Instant};
 
 use perehod_common::ipc::{events, methods};
 use perehod_common::{
-    CoreState, CustomSiteAddParams, CustomSiteKind, CustomSiteParams, CustomSiteResult,
-    CustomSiteSetEnabledParams, CustomSiteView, CustomSitesListResult, DiagnosticsResult,
-    EngineProcessStatus, EngineStatus, Envelope, EnvelopeKind, ErrorBody, ErrorCode,
-    ExportReportResult, GetStateResult, HealthSummary, HelloResult, LogEvent, LogLevel, Mode,
-    OkResult, PauseParams, PickCancelParams, PickCancelResult, PickProgress, PickProgressState,
-    PickStrategyParams, PickStrategyResult, ProbeRecord, ProbeResult, ProbeResultEvent,
-    ProbeServiceParams, ProbeServiceResult, QuicPolicy, ResponseError, ServiceRoute,
-    ServiceRuntime, ServiceStateView, ServiceStatusEvent, SetModeParams, SetQuicPolicyParams,
-    SetQuicPolicyResult, SetServiceParams, SetServiceResult, StateEvent, StateResult,
-    StopDaemonParams, SubscribeParams, TelegramBridgeState, TelegramClientStats,
-    TelegramGetLinkResult, TelegramStateResult, TelegramStatusView, ToastEvent, ToastLevel,
+    BlockerClass, CoreState, CustomSiteAddParams, CustomSiteExportResult, CustomSiteImportParams,
+    CustomSiteImportResult, CustomSiteImportSkip, CustomSiteKind, CustomSiteParams,
+    CustomSitePreset, CustomSitePresetsResult, CustomSiteResult, CustomSiteSetEnabledParams,
+    CustomSiteUpdateParams, CustomSiteView, CustomSitesListResult, DiagnoseParams, DiagnosisReport,
+    DiagnosticsResult, EngineProcessStatus, EngineStatus, Envelope, EnvelopeKind, ErrorBody,
+    ErrorCode, ExportReportResult, GetStateResult, HealthSummary, HelloResult, LogEvent, LogLevel,
+    Mode, OkResult, PauseParams, PickCancelParams, PickCancelResult, PickProgress,
+    PickProgressState, PickStrategyParams, PickStrategyResult, ProbeRecord, ProbeResult,
+    ProbeResultEvent, ProbeServiceParams, ProbeServiceResult, QuicPolicy, ResponseError,
+    RouteSnapshot, ServiceRoute, ServiceRuntime, ServiceStateView, ServiceStatusEvent,
+    SetModeParams, SetQuicPolicyParams, SetQuicPolicyResult, SetServiceParams, SetServiceResult,
+    StateEvent, StateResult, StopDaemonParams, SubscribeParams, TelegramBridgeState,
+    TelegramClientStats, TelegramGetLinkResult, TelegramStateResult, TelegramStatusView,
+    ToastEvent, ToastLevel,
 };
 use perehod_win::{PipeEvent, PipeServer, PipeServerHandle};
 
@@ -37,6 +40,8 @@ struct MockState {
     pick: Mutex<Option<PickProgress>>,
     custom_sites: Mutex<Vec<CustomSiteView>>,
     next_custom_site_id: AtomicUsize,
+    custom_site_probe_result: Mutex<ProbeResult>,
+    diagnose_verdict: Mutex<BlockerClass>,
     quic_policy: Mutex<QuicPolicy>,
     quic_reject: AtomicBool,
     telegram_status: Mutex<Option<TelegramStatusView>>,
@@ -53,6 +58,12 @@ impl MockState {
             pick: Mutex::new(None),
             custom_sites: Mutex::new(Vec::new()),
             next_custom_site_id: AtomicUsize::new(1),
+            custom_site_probe_result: Mutex::new(ProbeResult::Ok {
+                latency_ms: 42,
+                mbps: None,
+                timings: None,
+            }),
+            diagnose_verdict: Mutex::new(BlockerClass::IpBlocked),
             quic_policy: Mutex::new(QuicPolicy::Fake),
             quic_reject: AtomicBool::new(false),
             telegram_status: Mutex::new(None),
@@ -394,12 +405,230 @@ fn build_reply(state: &MockState, envelope: &Envelope) -> Result<Envelope, serde
                 );
             }
             let result = serde_json::to_value(ProbeServiceResult {
-                result: ProbeResult::Ok {
-                    latency_ms: 42,
-                    mbps: None,
-                    timings: None,
-                },
+                result: state.custom_site_probe_result.lock().unwrap().clone(),
             })?;
+            Envelope::response_ok(id, method, &result)
+        }
+        methods::CUSTOM_SITES_UPDATE => {
+            let params: CustomSiteUpdateParams = serde_json::from_value(envelope.params.clone())
+                .expect("custom_sites.update params");
+            let mut sites = state.custom_sites.lock().unwrap();
+            let Some(site) = sites.iter_mut().find(|site| site.id == params.id) else {
+                return Envelope::response_error(
+                    id,
+                    method,
+                    ResponseError::new(ErrorBody::new(ErrorCode::NotFound, "Сайт не найден")),
+                );
+            };
+            if let Some(name) = params.name.as_deref() {
+                if name.trim().is_empty() {
+                    return Envelope::response_error(
+                        id,
+                        method,
+                        ResponseError::new(ErrorBody::new(
+                            ErrorCode::BadRequest,
+                            "Название не может быть пустым",
+                        )),
+                    );
+                }
+                site.name = name.trim().to_owned();
+            }
+            if let Some(kind) = params.kind {
+                site.kind = kind;
+            }
+            if let Some(domains) = params.domains.as_deref() {
+                let parsed: Vec<String> = domains
+                    .split([',', ';', '\n'])
+                    .map(str::trim)
+                    .filter(|part| !part.is_empty())
+                    .map(str::to_owned)
+                    .collect();
+                if parsed.is_empty() {
+                    return Envelope::response_error(
+                        id,
+                        method,
+                        ResponseError::new(ErrorBody::new(
+                            ErrorCode::BadRequest,
+                            "Укажите хотя бы один домен",
+                        )),
+                    );
+                }
+                site.domains = parsed;
+            }
+            if let Some(enabled) = params.enabled {
+                site.enabled = enabled;
+            }
+            let site = site.clone();
+            let result = serde_json::to_value(CustomSiteResult {
+                site,
+                sites: sites.clone(),
+            })?;
+            Envelope::response_ok(id, method, &result)
+        }
+        methods::CUSTOM_SITES_EXPORT => {
+            let sites = state.custom_sites.lock().unwrap().clone();
+            let json = serde_json::to_string_pretty(&serde_json::json!({
+                "schema_version": 1,
+                "sites": sites
+            }))?;
+            let text = sites
+                .iter()
+                .map(|site| format!("{}: {}\n", site.name, site.domains.join(", ")))
+                .collect::<String>();
+            let result = serde_json::to_value(CustomSiteExportResult {
+                json,
+                text,
+                count: sites.len() as u32,
+            })?;
+            Envelope::response_ok(id, method, &result)
+        }
+        methods::CUSTOM_SITES_IMPORT => {
+            let params: CustomSiteImportParams = serde_json::from_value(envelope.params.clone())
+                .expect("custom_sites.import params");
+            let trimmed = params.data.trim();
+            if trimmed.starts_with('{') || trimmed.starts_with('[') {
+                let Ok(value) = serde_json::from_str::<serde_json::Value>(trimmed) else {
+                    return Envelope::response_error(
+                        id,
+                        method,
+                        ResponseError::new(ErrorBody::new(
+                            ErrorCode::BadRequest,
+                            "некорректный JSON: ошибка разбора",
+                        )),
+                    );
+                };
+                let Some(list) = value.get("sites").and_then(serde_json::Value::as_array) else {
+                    return Envelope::response_error(
+                        id,
+                        method,
+                        ResponseError::new(ErrorBody::new(
+                            ErrorCode::BadRequest,
+                            "в JSON нет массива sites",
+                        )),
+                    );
+                };
+                let mut sites = state.custom_sites.lock().unwrap();
+                let mut added = 0u32;
+                let mut reasons: Vec<CustomSiteImportSkip> = Vec::new();
+                for item in list {
+                    let name = item
+                        .get("name")
+                        .and_then(serde_json::Value::as_str)
+                        .unwrap_or("")
+                        .trim()
+                        .to_owned();
+                    let kind = match item.get("kind").and_then(serde_json::Value::as_str) {
+                        Some("app") => CustomSiteKind::App,
+                        _ => CustomSiteKind::Site,
+                    };
+                    let domains: Vec<String> = item
+                        .get("domains")
+                        .and_then(serde_json::Value::as_array)
+                        .map(|items| {
+                            items
+                                .iter()
+                                .filter_map(serde_json::Value::as_str)
+                                .map(str::to_owned)
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    if name.is_empty() || domains.is_empty() {
+                        reasons.push(CustomSiteImportSkip {
+                            entry: name,
+                            reason: "Укажите название и хотя бы один домен".to_owned(),
+                        });
+                        continue;
+                    }
+                    if let Some(existing) = sites
+                        .iter()
+                        .find(|site| domains.iter().any(|domain| site.domains.contains(domain)))
+                    {
+                        reasons.push(CustomSiteImportSkip {
+                            entry: name,
+                            reason: format!(
+                                "Домен «{}» уже используется в записи «{}»",
+                                domains[0], existing.name
+                            ),
+                        });
+                        continue;
+                    }
+                    let id_suffix = state.next_custom_site_id.fetch_add(1, Ordering::SeqCst);
+                    let enabled = item
+                        .get("enabled")
+                        .and_then(serde_json::Value::as_bool)
+                        .unwrap_or(true);
+                    sites.push(CustomSiteView {
+                        id: format!("custom-{id_suffix}"),
+                        name,
+                        kind,
+                        domains,
+                        enabled,
+                    });
+                    added += 1;
+                }
+                let skipped = reasons.len() as u32;
+                let result = serde_json::to_value(CustomSiteImportResult {
+                    added,
+                    skipped,
+                    reasons,
+                    sites: sites.clone(),
+                })?;
+                Envelope::response_ok(id, method, &result)
+            } else {
+                Envelope::response_error(
+                    id,
+                    method,
+                    ResponseError::new(ErrorBody::new(
+                        ErrorCode::BadRequest,
+                        "некорректный формат импорта",
+                    )),
+                )
+            }
+        }
+        methods::CUSTOM_SITES_PRESETS => {
+            let result = serde_json::to_value(CustomSitePresetsResult {
+                presets: vec![
+                    CustomSitePreset {
+                        id: "instagram-facebook".to_owned(),
+                        name: "Instagram / Facebook".to_owned(),
+                        description: "Instagram, Facebook и WhatsApp".to_owned(),
+                        kind: CustomSiteKind::Site,
+                        domains: vec!["instagram.com".to_owned(), "facebook.com".to_owned()],
+                        warning: Some(
+                            "Серверы могут быть заблокированы по IP — нужен резервный туннель (WARP/VPN)"
+                                .to_owned(),
+                        ),
+                    },
+                    CustomSitePreset {
+                        id: "patreon".to_owned(),
+                        name: "Patreon".to_owned(),
+                        description: "Платформа Patreon".to_owned(),
+                        kind: CustomSiteKind::Site,
+                        domains: vec!["patreon.com".to_owned()],
+                        warning: None,
+                    },
+                ],
+            })?;
+            Envelope::response_ok(id, method, &result)
+        }
+        methods::DIAGNOSE => {
+            let params: DiagnoseParams =
+                serde_json::from_value(envelope.params.clone()).expect("diagnose params");
+            let url = params.url.unwrap_or_default();
+            let verdict = *state.diagnose_verdict.lock().unwrap();
+            let report = DiagnosisReport::from_verdict(
+                "diag-mock",
+                url,
+                "url",
+                None,
+                "2026-01-01T00:00:00Z",
+                RouteSnapshot::default(),
+                Vec::new(),
+                verdict,
+                Vec::new(),
+                None,
+            );
+            let result = serde_json::to_value(report)?;
             Envelope::response_ok(id, method, &result)
         }
         other => Envelope::response_error(
@@ -1501,6 +1730,314 @@ fn custom_sites_flow_through_client_and_model() {
     assert_eq!(
         find_request(&state, "custom_sites.remove").params,
         serde_json::json!({"id": "custom-1"})
+    );
+
+    drop(client);
+    drop(server);
+}
+
+#[test]
+fn custom_sites_edit_import_export_presets_and_probe_hint() {
+    let pipe = unique_pipe("custom-sites-2");
+    let state = Arc::new(MockState::new("0.3.0-sites2"));
+    let server = spawn_mock_server(&pipe, state.clone());
+    let model = Arc::new(Mutex::new(UiModel::new()));
+    let client = IpcClient::start(fast_config(&pipe), model.clone(), None);
+    wait_for(
+        Duration::from_secs(3),
+        "подключение и список своих сайтов",
+        || {
+            with_model(&model, |m| {
+                m.connection == ConnectionState::Connected && m.custom_sites_loaded
+            })
+        },
+    );
+
+    // Добавление: после add клиент автоматически запускает пробу новой записи.
+    client
+        .send(IpcCommand::CustomSiteAdd {
+            name: "Patreon".to_owned(),
+            kind: CustomSiteKind::Site,
+            domains: "patreon.com, patreonusercontent.com".to_owned(),
+        })
+        .expect("custom_sites.add");
+    wait_for(
+        Duration::from_secs(3),
+        "сайт добавлен и проверен",
+        || {
+            with_model(&model, |m| {
+                m.custom_sites.len() == 1
+                    && m.custom_site_added.is_some()
+                    && !m.custom_site_add_pending
+                    && m.custom_site_probing.is_none()
+                    && m.latest_custom_site_probe("custom-1").is_some()
+            })
+        },
+    );
+    model.lock().unwrap().custom_site_added = None;
+    assert_eq!(
+        find_request(&state, "custom_sites.probe").params,
+        serde_json::json!({"id": "custom-1"})
+    );
+
+    // Провал пробы → follow-up `diagnose` по URL первого домена → вердикт IpBlocked.
+    *state.custom_site_probe_result.lock().unwrap() = ProbeResult::Fail {
+        class: perehod_common::ProbeClass::TcpReset,
+        latency_ms: 10,
+    };
+    *state.diagnose_verdict.lock().unwrap() = BlockerClass::IpBlocked;
+    client
+        .send(IpcCommand::CustomSiteProbe {
+            id: "custom-1".to_owned(),
+        })
+        .expect("custom_sites.probe fail");
+    wait_for(Duration::from_secs(3), "вердикт ip_blocked", || {
+        with_model(&model, |m| {
+            m.custom_site_verdict("custom-1") == Some(BlockerClass::IpBlocked)
+                && m.custom_site_diagnosing.is_none()
+                && m.custom_site_probing.is_none()
+        })
+    });
+    let diagnose = find_request(&state, methods::DIAGNOSE);
+    assert_eq!(
+        diagnose.params,
+        serde_json::json!({"url": "https://patreon.com/"})
+    );
+    let hint = perehod_ui::view_model::custom_site_block_hint(BlockerClass::IpBlocked)
+        .expect("подсказка IP-блока");
+    assert!(hint.contains("заблокирован по IP") && hint.contains("резервный туннель"));
+
+    // Редактирование: частичное обновление + автопроба; старый вердикт сбрасывается.
+    *state.custom_site_probe_result.lock().unwrap() = ProbeResult::Ok {
+        latency_ms: 33,
+        mbps: None,
+        timings: None,
+    };
+    client
+        .send(IpcCommand::CustomSiteUpdate {
+            id: "custom-1".to_owned(),
+            name: Some("Patreon RU".to_owned()),
+            kind: Some(CustomSiteKind::App),
+            domains: Some("patreon.com, patreonusercontent.com, patreon.net".to_owned()),
+            enabled: None,
+        })
+        .expect("custom_sites.update");
+    wait_for(
+        Duration::from_secs(3),
+        "сайт изменён и перепроверен",
+        || {
+            with_model(&model, |m| {
+                m.custom_site_update_pending.is_none()
+                    && m.custom_site_update_error.is_none()
+                    && m.custom_site_probing.is_none()
+                    && m.custom_site("custom-1").is_some_and(|site| {
+                        site.name == "Patreon RU"
+                            && site.kind == CustomSiteKind::App
+                            && site.domains.len() == 3
+                    })
+                    && m.custom_site_verdict("custom-1").is_none()
+                    && m.latest_custom_site_probe("custom-1")
+                        .is_some_and(|record| {
+                            record.result
+                                == (ProbeResult::Ok {
+                                    latency_ms: 33,
+                                    mbps: None,
+                                    timings: None,
+                                })
+                        })
+            })
+        },
+    );
+    with_model(&model, |m| {
+        let updated = m
+            .custom_site_updated
+            .clone()
+            .expect("подтверждение изменения");
+        assert_eq!(updated.id, "custom-1");
+        assert_eq!(updated.name, "Patreon RU");
+        assert_eq!(updated.kind, CustomSiteKind::App);
+    });
+    model.lock().unwrap().custom_site_updated = None;
+    assert_eq!(
+        find_request(&state, "custom_sites.update").params,
+        serde_json::json!({
+            "id": "custom-1",
+            "name": "Patreon RU",
+            "kind": "app",
+            "domains": "patreon.com, patreonusercontent.com, patreon.net"
+        })
+    );
+    let probe_calls = state
+        .requests
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|envelope| envelope.method == "custom_sites.probe")
+        .count();
+    assert!(
+        probe_calls >= 3,
+        "add + manual + update автопробы: {probe_calls}"
+    );
+
+    // Ошибка update показывается inline (без тоста) и не меняет запись.
+    client
+        .send(IpcCommand::CustomSiteUpdate {
+            id: "custom-1".to_owned(),
+            name: Some("   ".to_owned()),
+            kind: None,
+            domains: None,
+            enabled: None,
+        })
+        .expect("custom_sites.update invalid");
+    wait_for(
+        Duration::from_secs(3),
+        "ошибка изменения",
+        || {
+            with_model(&model, |m| {
+                m.custom_site_update_pending.is_none()
+                    && m.custom_site_update_error
+                        .as_deref()
+                        .is_some_and(|error| error.contains("Название не может быть пустым"))
+            })
+        },
+    );
+    with_model(&model, |m| {
+        assert_eq!(m.custom_site("custom-1").unwrap().name, "Patreon RU");
+        assert!(
+            m.toasts
+                .iter()
+                .all(|toast| !toast.text.contains("изменение сайта")),
+            "ошибка изменения inline, не тостом: {:?}",
+            m.toasts
+        );
+    });
+
+    // Пресеты.
+    client
+        .send(IpcCommand::CustomSitePresets)
+        .expect("custom_sites.presets");
+    wait_for(
+        Duration::from_secs(3),
+        "пресеты загружены",
+        || {
+            with_model(&model, |m| {
+                m.custom_site_presets_loaded
+                    && !m.custom_site_presets_loading
+                    && m.custom_site_presets.len() == 2
+            })
+        },
+    );
+    let instagram = with_model(&model, |m| {
+        m.custom_site_presets
+            .iter()
+            .find(|preset| preset.id == "instagram-facebook")
+            .cloned()
+            .expect("пресет Instagram/Facebook")
+    });
+    assert!(instagram
+        .warning
+        .as_deref()
+        .unwrap_or_default()
+        .contains("резервный туннель"));
+
+    // Экспорт JSON/текст.
+    client
+        .send(IpcCommand::CustomSitesExport)
+        .expect("custom_sites.export");
+    wait_for(Duration::from_secs(3), "экспорт готов", || {
+        with_model(&model, |m| {
+            !m.custom_site_export_pending
+                && m.custom_site_export_error.is_none()
+                && m.custom_site_export
+                    .as_ref()
+                    .is_some_and(|export| export.count == 1)
+        })
+    });
+    with_model(&model, |m| {
+        let export = m.custom_site_export.as_ref().unwrap();
+        let parsed: serde_json::Value = serde_json::from_str(&export.json).unwrap();
+        assert_eq!(parsed["schema_version"], 1);
+        assert_eq!(parsed["sites"][0]["name"], "Patreon RU");
+        assert!(export
+            .text
+            .contains("Patreon RU: patreon.com, patreonusercontent.com, patreon.net"));
+    });
+    assert_eq!(
+        find_request(&state, "custom_sites.export").params,
+        serde_json::json!({})
+    );
+
+    // Импорт пресета (JSON) → отчёт added/skipped, автопроба новой записи.
+    let preset_json = perehod_ui::view_model::custom_site_preset_import_json(&instagram);
+    client
+        .send(IpcCommand::CustomSiteImport {
+            data: preset_json.clone(),
+        })
+        .expect("custom_sites.import");
+    wait_for(
+        Duration::from_secs(3),
+        "импорт выполнен",
+        || {
+            with_model(&model, |m| {
+                !m.custom_site_import_pending
+                    && m.custom_site_import_error.is_none()
+                    && m.custom_site_import_report
+                        .as_ref()
+                        .is_some_and(|report| report.added == 1 && report.skipped == 0)
+                    && m.custom_sites.len() == 2
+                    && m.custom_site_probing.is_none()
+                    && m.latest_custom_site_probe("custom-2").is_some()
+            })
+        },
+    );
+    assert_eq!(
+        find_request(&state, "custom_sites.import").params,
+        serde_json::json!({"data": preset_json})
+    );
+
+    // Повторный импорт того же пресета → дубликат пропущен с причиной.
+    client
+        .send(IpcCommand::CustomSiteImport {
+            data: preset_json.clone(),
+        })
+        .expect("custom_sites.import duplicate");
+    wait_for(
+        Duration::from_secs(3),
+        "дубликат импорта пропущен",
+        || {
+            with_model(&model, |m| {
+                !m.custom_site_import_pending
+                    && m.custom_site_import_report.as_ref().is_some_and(|report| {
+                        report.added == 0
+                            && report.skipped == 1
+                            && report
+                                .reasons
+                                .first()
+                                .is_some_and(|skip| skip.reason.contains("уже используется"))
+                    })
+                    && m.custom_sites.len() == 2
+            })
+        },
+    );
+
+    // Битый JSON импорта → inline-ошибка, список не меняется.
+    client
+        .send(IpcCommand::CustomSiteImport {
+            data: "{broken".to_owned(),
+        })
+        .expect("custom_sites.import invalid");
+    wait_for(
+        Duration::from_secs(3),
+        "ошибка импорта",
+        || {
+            with_model(&model, |m| {
+                !m.custom_site_import_pending
+                    && m.custom_site_import_error
+                        .as_deref()
+                        .is_some_and(|error| error.contains("некорректный JSON"))
+                    && m.custom_sites.len() == 2
+            })
+        },
     );
 
     drop(client);

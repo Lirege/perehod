@@ -585,6 +585,93 @@ pub struct CustomSiteResult {
     pub sites: Vec<CustomSiteView>,
 }
 
+/// Параметры `custom_sites.update` (частичное обновление: все поля, кроме `id`,
+/// опциональны; переданное поле валидируется и заменяется, отсутствующее — остаётся).
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct CustomSiteUpdateParams {
+    /// Идентификатор изменяемой записи.
+    pub id: String,
+    /// Новое название записи (алиас `label` принимается для совместимости).
+    #[serde(default, alias = "label", skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    /// Новый вид записи.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<CustomSiteKind>,
+    /// Новый список доменов свободным текстом (как в `custom_sites.add`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub domains: Option<String>,
+    /// Новое состояние включённости.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enabled: Option<bool>,
+}
+
+/// Результат `custom_sites.export`: JSON для импорта и человекочитаемый текст.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CustomSiteExportResult {
+    /// Pretty JSON вида `{"schema_version":1,"sites":[CustomSiteView...]}` (без секретов).
+    pub json: String,
+    /// Текст по строке на запись `Название: domain1, domain2` (импортируется обратно).
+    pub text: String,
+    /// Количество экспортированных записей.
+    pub count: u32,
+}
+
+/// Параметры `custom_sites.import`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CustomSiteImportParams {
+    /// JSON (`{"schema_version":1,"sites":[...]}` / `{"sites":[...]}`) или текст.
+    pub data: String,
+}
+
+/// Пропущенная при импорте запись с причиной.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CustomSiteImportSkip {
+    /// Краткое описание записи (имя, строка или домен, ≤ 120 символов).
+    pub entry: String,
+    /// Причина пропуска по-русски.
+    pub reason: String,
+}
+
+/// Результат `custom_sites.import`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CustomSiteImportResult {
+    /// Сколько записей добавлено.
+    pub added: u32,
+    /// Сколько записей пропущено.
+    pub skipped: u32,
+    /// Причины пропуска (в порядке исходных записей).
+    #[serde(default)]
+    pub reasons: Vec<CustomSiteImportSkip>,
+    /// Полный список записей после импорта.
+    pub sites: Vec<CustomSiteView>,
+}
+
+/// Статический пресет для «Моих сайтов и приложений».
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CustomSitePreset {
+    /// Идентификатор пресета (`rutracker`, `instagram-facebook`, …).
+    pub id: String,
+    /// Название для кнопки.
+    pub name: String,
+    /// Короткое описание.
+    pub description: String,
+    /// Вид записи (сайт/приложение).
+    #[serde(default)]
+    pub kind: CustomSiteKind,
+    /// Нормализованные домены пресета.
+    pub domains: Vec<String>,
+    /// Предупреждение (например, о возможном IP-блоке), если есть.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub warning: Option<String>,
+}
+
+/// Результат `custom_sites.presets`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CustomSitePresetsResult {
+    /// Доступные статические пресеты.
+    pub presets: Vec<CustomSitePreset>,
+}
+
 /// Параметры `pause` (`minutes = 0` — снять паузу).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PauseParams {
@@ -1015,6 +1102,14 @@ pub mod methods {
     pub const CUSTOM_SITES_SET_ENABLED: &str = "custom_sites.set_enabled";
     /// `custom_sites.probe`.
     pub const CUSTOM_SITES_PROBE: &str = "custom_sites.probe";
+    /// `custom_sites.update` — частичное изменение записи.
+    pub const CUSTOM_SITES_UPDATE: &str = "custom_sites.update";
+    /// `custom_sites.export` — экспорт записей (JSON и текст).
+    pub const CUSTOM_SITES_EXPORT: &str = "custom_sites.export";
+    /// `custom_sites.import` — импорт записей из JSON/текста (опасный метод).
+    pub const CUSTOM_SITES_IMPORT: &str = "custom_sites.import";
+    /// `custom_sites.presets` — статические пресеты.
+    pub const CUSTOM_SITES_PRESETS: &str = "custom_sites.presets";
     /// `stop_daemon`.
     pub const STOP_DAEMON: &str = "stop_daemon";
     /// `network_profiles` — список сетевых профилей и текущая сеть.
@@ -1973,5 +2068,98 @@ mod tests {
             "custom_sites.set_enabled"
         );
         assert_eq!(methods::CUSTOM_SITES_PROBE, "custom_sites.probe");
+        assert_eq!(methods::CUSTOM_SITES_UPDATE, "custom_sites.update");
+        assert_eq!(methods::CUSTOM_SITES_EXPORT, "custom_sites.export");
+        assert_eq!(methods::CUSTOM_SITES_IMPORT, "custom_sites.import");
+        assert_eq!(methods::CUSTOM_SITES_PRESETS, "custom_sites.presets");
+
+        // custom_sites.update: все поля кроме id опциональны; алиас label → name.
+        let update: CustomSiteUpdateParams =
+            serde_json::from_value(json!({"id": "custom-1"})).expect("минимальный update");
+        assert_eq!(
+            update,
+            CustomSiteUpdateParams {
+                id: "custom-1".to_owned(),
+                ..Default::default()
+            }
+        );
+        let update: CustomSiteUpdateParams =
+            serde_json::from_value(json!({"id": "custom-1", "label": "New", "enabled": false}))
+                .expect("update с алиасом label");
+        assert_eq!(update.name.as_deref(), Some("New"));
+        assert_eq!(update.enabled, Some(false));
+        let update = CustomSiteUpdateParams {
+            id: "custom-1".to_owned(),
+            name: Some("New".to_owned()),
+            kind: Some(CustomSiteKind::App),
+            domains: Some("example.com".to_owned()),
+            enabled: Some(true),
+        };
+        let value = serde_json::to_value(&update).unwrap();
+        assert_eq!(
+            value,
+            json!({
+                "id": "custom-1",
+                "name": "New",
+                "kind": "app",
+                "domains": "example.com",
+                "enabled": true
+            })
+        );
+        let back: CustomSiteUpdateParams = serde_json::from_value(value).unwrap();
+        assert_eq!(back, update);
+
+        // export/import/presets: сериализация и дефолты аддитивных полей.
+        let export = CustomSiteExportResult {
+            json: "{\"schema_version\":1,\"sites\":[]}".to_owned(),
+            text: String::new(),
+            count: 0,
+        };
+        let back: CustomSiteExportResult =
+            serde_json::from_value(serde_json::to_value(&export).unwrap()).unwrap();
+        assert_eq!(back, export);
+        let import_params = CustomSiteImportParams {
+            data: "example.com".to_owned(),
+        };
+        assert_eq!(
+            serde_json::to_value(&import_params).unwrap(),
+            json!({"data": "example.com"})
+        );
+        let import_result = CustomSiteImportResult {
+            added: 1,
+            skipped: 1,
+            reasons: vec![CustomSiteImportSkip {
+                entry: "bad".to_owned(),
+                reason: "причина".to_owned(),
+            }],
+            sites: vec![],
+        };
+        let value = serde_json::to_value(&import_result).unwrap();
+        assert_eq!(value["added"], json!(1));
+        assert_eq!(value["skipped"], json!(1));
+        assert_eq!(value["reasons"][0]["entry"], json!("bad"));
+        let back: CustomSiteImportResult = serde_json::from_value(value).unwrap();
+        assert_eq!(back, import_result);
+        let minimal_import: CustomSiteImportResult =
+            serde_json::from_value(json!({"added": 0, "skipped": 0, "sites": []})).unwrap();
+        assert!(minimal_import.reasons.is_empty());
+        let preset = CustomSitePreset {
+            id: "p".to_owned(),
+            name: "Пресет".to_owned(),
+            description: "Описание".to_owned(),
+            kind: CustomSiteKind::Site,
+            domains: vec!["example.com".to_owned()],
+            warning: None,
+        };
+        let value = serde_json::to_value(&preset).unwrap();
+        assert!(value.get("warning").is_none());
+        let back: CustomSitePreset = serde_json::from_value(value).unwrap();
+        assert_eq!(back, preset);
+        let presets = CustomSitePresetsResult {
+            presets: vec![preset],
+        };
+        let back: CustomSitePresetsResult =
+            serde_json::from_value(serde_json::to_value(&presets).unwrap()).unwrap();
+        assert_eq!(back, presets);
     }
 }

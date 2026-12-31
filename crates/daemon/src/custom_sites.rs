@@ -15,15 +15,16 @@
 //! `# >>> Perehod custom domains ... # <<< Perehod custom domains` содержит домены
 //! всех включённых записей в порядке записей и идемпотентно заменяется/удаляется.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use perehod_common::{
-    CustomSiteKind, CustomSiteResult, CustomSiteView, CustomSitesListResult, DaemonPaths,
-    EngineManifest, ErrorBody, ErrorCode,
+    CustomSiteExportResult, CustomSiteImportResult, CustomSiteImportSkip, CustomSiteKind,
+    CustomSitePreset, CustomSitePresetsResult, CustomSiteResult, CustomSiteView,
+    CustomSitesListResult, DaemonPaths, EngineManifest, ErrorBody, ErrorCode,
 };
 use perehod_core::dpi::PROTECTED_DOMAINS;
 use serde::{Deserialize, Serialize};
@@ -49,6 +50,8 @@ pub const MAX_NAME_CHARS: usize = 80;
 pub const MAX_DOMAINS_PER_SITE: usize = 50;
 /// Максимальное число записей.
 pub const MAX_SITES: usize = 100;
+/// Максимальное суммарное число доменов во всех записях.
+pub const MAX_TOTAL_DOMAINS: usize = 2000;
 
 static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -76,6 +79,23 @@ pub enum CustomSitesError {
         /// Максимальное число записей.
         max: usize,
     },
+    /// Превышен суммарный лимит доменов во всех записях.
+    #[error("Превышен суммарный лимит доменов (максимум {max})")]
+    TooManyTotalDomains {
+        /// Максимальное суммарное число доменов.
+        max: usize,
+    },
+    /// Домен уже используется в другой записи (включая выключенные).
+    #[error("Домен «{domain}» уже используется в записи «{site_name}»")]
+    DuplicateDomain {
+        /// Дублирующийся домен.
+        domain: String,
+        /// Название записи, где домен уже используется.
+        site_name: String,
+    },
+    /// Некорректные данные импорта (битый JSON, чужая версия схемы, не объект).
+    #[error("{0}")]
+    InvalidImport(String),
     /// Вместо домена указан IP-адрес.
     #[error("Домен «{input}»: указывайте домены, а не IP-адреса")]
     IpAddress {
@@ -122,8 +142,8 @@ pub enum CustomSitesError {
 }
 
 impl CustomSitesError {
-    /// Код ошибки IPC: `bad_request` для валидации, `not_found` для неизвестного id,
-    /// `internal` для файловых/JSON-ошибок.
+    /// Код ошибки IPC: `bad_request` для валидации/некорректного импорта,
+    /// `not_found` для неизвестного id, `internal` для файловых/JSON-ошибок.
     pub fn error_code(&self) -> ErrorCode {
         match self {
             Self::NotFound { .. } => ErrorCode::NotFound,
@@ -391,6 +411,299 @@ pub fn build_user_list_content(existing: Option<&[u8]>, domains: &[String]) -> S
     content
 }
 
+/// Результат `custom_sites.update`: обновлённая запись/список и признак изменения.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CustomSiteUpdateOutcome {
+    /// Результат для IPC (`site` и полный `sites`).
+    pub result: CustomSiteResult,
+    /// `true`, если запись реально изменилась (persist + sync + reapply);
+    /// `false` — значения совпали, файлы не переписывались.
+    pub changed: bool,
+}
+
+/// Максимальная длина краткого описания записи в отчёте импорта (символов).
+const IMPORT_ENTRY_MAX_CHARS: usize = 120;
+
+fn short_entry(text: &str) -> String {
+    let trimmed = text.trim();
+    if trimmed.chars().count() <= IMPORT_ENTRY_MAX_CHARS {
+        return trimmed.to_owned();
+    }
+    let mut result: String = trimmed.chars().take(IMPORT_ENTRY_MAX_CHARS - 1).collect();
+    result.push('…');
+    result
+}
+
+/// Сырая запись импорта до валидации правилами `add`.
+#[derive(Debug, Clone)]
+enum RawImportEntry {
+    Entry {
+        /// `None` — текстовый список доменов без названия (имя выводится из первого домена).
+        name: Option<String>,
+        kind: CustomSiteKind,
+        domains_input: String,
+        enabled: bool,
+        /// Краткая метка для отчёта о пропусках.
+        label: String,
+    },
+    Invalid {
+        entry: String,
+        reason: String,
+    },
+}
+
+/// Разбирает строку простого текстового импорта:
+/// - `Название: domain1, domain2` (двоеточие с пробелом; имя может содержать `:`);
+/// - `Название:domain` (двоеточие без `://` и не перед цифрой порта);
+/// - иначе — список доменов без имени.
+fn split_text_entry(line: &str) -> (Option<String>, String) {
+    if let Some(index) = line.rfind(": ") {
+        let name = line[..index].trim();
+        let domains = line[index + 2..].trim();
+        if !name.is_empty() && !domains.is_empty() {
+            return (Some(name.to_owned()), domains.to_owned());
+        }
+    }
+    for (index, ch) in line.char_indices() {
+        if ch != ':' {
+            continue;
+        }
+        let after = &line[index + 1..];
+        if after.starts_with("//") {
+            continue;
+        }
+        if after.chars().next().is_some_and(|c| c.is_ascii_digit()) {
+            continue;
+        }
+        let name = line[..index].trim();
+        if !name.is_empty() {
+            return (Some(name.to_owned()), after.trim().to_owned());
+        }
+    }
+    (None, line.trim().to_owned())
+}
+
+fn parse_import_entries(data: &str) -> Result<Vec<RawImportEntry>, CustomSitesError> {
+    let trimmed = data.trim_start_matches('\u{feff}').trim();
+    if trimmed.is_empty() {
+        return Ok(Vec::new());
+    }
+    if trimmed.starts_with('{') || trimmed.starts_with('[') {
+        return parse_import_json(trimmed);
+    }
+    let mut entries = Vec::new();
+    for line in trimmed.lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let (name, domains_input) = split_text_entry(line);
+        let label = name.clone().unwrap_or_else(|| line.to_owned());
+        entries.push(RawImportEntry::Entry {
+            name,
+            kind: CustomSiteKind::Site,
+            domains_input,
+            enabled: true,
+            label: short_entry(&label),
+        });
+    }
+    Ok(entries)
+}
+
+fn parse_import_json(text: &str) -> Result<Vec<RawImportEntry>, CustomSitesError> {
+    let value: serde_json::Value = serde_json::from_str(text)
+        .map_err(|error| CustomSitesError::InvalidImport(format!("некорректный JSON: {error}")))?;
+    let Some(object) = value.as_object() else {
+        return Err(CustomSitesError::InvalidImport(
+            "ожидается JSON-объект {\"schema_version\":1,\"sites\":[...]}".to_owned(),
+        ));
+    };
+    if let Some(version) = object.get("schema_version") {
+        let Some(version) = version.as_u64() else {
+            return Err(CustomSitesError::InvalidImport(
+                "поле schema_version должно быть числом".to_owned(),
+            ));
+        };
+        if version != u64::from(CUSTOM_SITES_SCHEMA_VERSION) {
+            return Err(CustomSitesError::InvalidImport(format!(
+                "неподдерживаемая версия schema_version={version} (ожидается {CUSTOM_SITES_SCHEMA_VERSION})"
+            )));
+        }
+    }
+    let Some(sites) = object.get("sites").and_then(serde_json::Value::as_array) else {
+        return Err(CustomSitesError::InvalidImport(
+            "в JSON нет массива sites".to_owned(),
+        ));
+    };
+    let mut entries = Vec::with_capacity(sites.len());
+    for item in sites {
+        match parse_import_json_entry(item) {
+            Ok(entry) => entries.push(entry),
+            Err((entry, reason)) => entries.push(RawImportEntry::Invalid { entry, reason }),
+        }
+    }
+    Ok(entries)
+}
+
+fn parse_import_json_entry(value: &serde_json::Value) -> Result<RawImportEntry, (String, String)> {
+    let Some(object) = value.as_object() else {
+        return Err((
+            short_entry(&value.to_string()),
+            "запись должна быть JSON-объектом".to_owned(),
+        ));
+    };
+    let raw_name = match object.get("name") {
+        Some(serde_json::Value::String(name)) => name.clone(),
+        Some(_) => {
+            return Err((
+                short_entry(&value.to_string()),
+                "поле name должно быть строкой".to_owned(),
+            ));
+        }
+        None => {
+            return Err((
+                short_entry(&value.to_string()),
+                "не указано название записи (name)".to_owned(),
+            ));
+        }
+    };
+    let label = if raw_name.trim().is_empty() {
+        short_entry(&value.to_string())
+    } else {
+        short_entry(&raw_name)
+    };
+    let kind = match object.get("kind") {
+        None | Some(serde_json::Value::Null) => CustomSiteKind::Site,
+        Some(serde_json::Value::String(kind)) => match kind.as_str() {
+            "site" => CustomSiteKind::Site,
+            "app" => CustomSiteKind::App,
+            other => {
+                return Err((
+                    label,
+                    format!(
+                        "неизвестный тип записи «{}» (ожидается site или app)",
+                        short_entry(other)
+                    ),
+                ));
+            }
+        },
+        Some(_) => {
+            return Err((
+                label,
+                "поле kind должно быть строкой site или app".to_owned(),
+            ));
+        }
+    };
+    let enabled = match object.get("enabled") {
+        None | Some(serde_json::Value::Null) => true,
+        Some(serde_json::Value::Bool(enabled)) => *enabled,
+        Some(_) => {
+            return Err((label, "поле enabled должно быть true или false".to_owned()));
+        }
+    };
+    let domains_input = match object.get("domains") {
+        Some(serde_json::Value::Array(items)) => {
+            let mut parts = Vec::with_capacity(items.len());
+            for item in items {
+                let Some(domain) = item.as_str() else {
+                    return Err((label, "поле domains должно быть массивом строк".to_owned()));
+                };
+                parts.push(domain.to_owned());
+            }
+            parts.join("\n")
+        }
+        Some(serde_json::Value::String(domains)) => domains.clone(),
+        Some(_) => {
+            return Err((
+                label,
+                "поле domains должно быть массивом строк или строкой".to_owned(),
+            ));
+        }
+        None => {
+            return Err((label, "не указаны домены (domains)".to_owned()));
+        }
+    };
+    Ok(RawImportEntry::Entry {
+        name: Some(raw_name),
+        kind,
+        domains_input,
+        enabled,
+        label,
+    })
+}
+
+/// Статические пресеты «Мои сайты и приложения».
+///
+/// Только домены (без обещания обхода IP-блоков); домены проходят [`parse_domains`]
+/// и не являются protected. Для Instagram/Facebook добавлено предупреждение о
+/// возможном IP-блоке.
+pub fn custom_site_presets() -> Vec<CustomSitePreset> {
+    vec![
+        CustomSitePreset {
+            id: "rutracker".to_owned(),
+            name: "RuTracker".to_owned(),
+            description: "Торрент-трекер и зеркала".to_owned(),
+            kind: CustomSiteKind::Site,
+            domains: vec![
+                "rutracker.org".to_owned(),
+                "rutracker.net".to_owned(),
+                "rutracker.ru".to_owned(),
+                "rutracker.cc".to_owned(),
+            ],
+            warning: None,
+        },
+        CustomSitePreset {
+            id: "instagram-facebook".to_owned(),
+            name: "Instagram / Facebook".to_owned(),
+            description: "Instagram, Facebook, Messenger и WhatsApp".to_owned(),
+            kind: CustomSiteKind::Site,
+            domains: vec![
+                "instagram.com".to_owned(),
+                "cdninstagram.com".to_owned(),
+                "facebook.com".to_owned(),
+                "fbcdn.net".to_owned(),
+                "messenger.com".to_owned(),
+                "whatsapp.com".to_owned(),
+                "whatsapp.net".to_owned(),
+            ],
+            warning: Some(
+                "Серверы могут быть заблокированы по IP — DPI по имени не поможет, нужен резервный туннель (WARP/VPN)"
+                    .to_owned(),
+            ),
+        },
+        CustomSitePreset {
+            id: "spotify".to_owned(),
+            name: "Spotify".to_owned(),
+            description: "Музыкальный сервис Spotify".to_owned(),
+            kind: CustomSiteKind::Site,
+            domains: vec![
+                "spotify.com".to_owned(),
+                "scdn.co".to_owned(),
+                "spotifycdn.com".to_owned(),
+            ],
+            warning: None,
+        },
+        CustomSitePreset {
+            id: "patreon".to_owned(),
+            name: "Patreon".to_owned(),
+            description: "Платформа Patreon".to_owned(),
+            kind: CustomSiteKind::Site,
+            domains: vec![
+                "patreon.com".to_owned(),
+                "patreonusercontent.com".to_owned(),
+            ],
+            warning: None,
+        },
+    ]
+}
+
+/// Результат `custom_sites.presets`.
+pub fn custom_site_presets_result() -> CustomSitePresetsResult {
+    CustomSitePresetsResult {
+        presets: custom_site_presets(),
+    }
+}
+
 /// Хранилище записей «Мои сайты и приложения» и синхронизация hostlist.
 #[derive(Debug, Clone)]
 pub struct CustomSitesStore {
@@ -491,6 +804,42 @@ impl CustomSitesStore {
         self.sites.iter().find(|site| site.id == id)
     }
 
+    /// Суммарное число доменов во всех записях (включая выключенные).
+    pub fn total_domains(&self) -> usize {
+        self.sites.iter().map(|site| site.domains.len()).sum()
+    }
+
+    /// Ищет домен из `domains`, уже занятый другой записью (включая выключенные).
+    fn find_duplicate_domain(
+        &self,
+        domains: &[String],
+        exclude_id: Option<&str>,
+    ) -> Option<(String, String)> {
+        for domain in domains {
+            for site in &self.sites {
+                if Some(site.id.as_str()) == exclude_id {
+                    continue;
+                }
+                if site.domains.iter().any(|existing| existing == domain) {
+                    return Some((domain.clone(), site.name.clone()));
+                }
+            }
+        }
+        None
+    }
+
+    /// Проверяет имя записи по общим правилам (trim, 1..=80 символов).
+    fn validate_name(name: &str) -> Result<String, CustomSitesError> {
+        let trimmed = name.trim();
+        let len = trimmed.chars().count();
+        if len == 0 || len > MAX_NAME_CHARS {
+            return Err(CustomSitesError::InvalidName {
+                max: MAX_NAME_CHARS,
+            });
+        }
+        Ok(trimmed.to_owned())
+    }
+
     /// Добавляет запись, сохраняет JSON и синхронизирует hostlist.
     pub fn add(
         &mut self,
@@ -499,20 +848,22 @@ impl CustomSitesStore {
         domains_input: &str,
         enabled: Option<bool>,
     ) -> Result<CustomSiteResult, CustomSitesError> {
-        let name = name.trim();
-        let name_len = name.chars().count();
-        if name_len == 0 || name_len > MAX_NAME_CHARS {
-            return Err(CustomSitesError::InvalidName {
-                max: MAX_NAME_CHARS,
-            });
-        }
+        let name = Self::validate_name(name)?;
         let domains = parse_domains(domains_input)?;
         if self.sites.len() >= MAX_SITES {
             return Err(CustomSitesError::TooManySites { max: MAX_SITES });
         }
+        if let Some((domain, site_name)) = self.find_duplicate_domain(&domains, None) {
+            return Err(CustomSitesError::DuplicateDomain { domain, site_name });
+        }
+        if self.total_domains() + domains.len() > MAX_TOTAL_DOMAINS {
+            return Err(CustomSitesError::TooManyTotalDomains {
+                max: MAX_TOTAL_DOMAINS,
+            });
+        }
         let site = CustomSiteView {
             id: next_site_id(&self.sites),
-            name: name.to_owned(),
+            name,
             kind,
             domains,
             enabled: enabled.unwrap_or(true),
@@ -525,6 +876,234 @@ impl CustomSitesStore {
         self.sync_user_list_logged("add");
         Ok(CustomSiteResult {
             site,
+            sites: self.sites.clone(),
+        })
+    }
+
+    /// Частично обновляет запись: переданные поля валидируются и заменяются,
+    /// отсутствующие остаются. Если значения не изменились — файл/hostlist не
+    /// переписываются (`changed = false`).
+    pub fn update(
+        &mut self,
+        id: &str,
+        name: Option<&str>,
+        kind: Option<CustomSiteKind>,
+        domains_input: Option<&str>,
+        enabled: Option<bool>,
+    ) -> Result<CustomSiteUpdateOutcome, CustomSitesError> {
+        let Some(index) = self.sites.iter().position(|site| site.id == id) else {
+            return Err(CustomSitesError::NotFound { id: id.to_owned() });
+        };
+        let current = self.sites[index].clone();
+        let mut desired = current.clone();
+        if let Some(name) = name {
+            desired.name = Self::validate_name(name)?;
+        }
+        if let Some(kind) = kind {
+            desired.kind = kind;
+        }
+        if let Some(domains_input) = domains_input {
+            let domains = parse_domains(domains_input)?;
+            if let Some((domain, site_name)) = self.find_duplicate_domain(&domains, Some(id)) {
+                return Err(CustomSitesError::DuplicateDomain { domain, site_name });
+            }
+            let other_total = self.total_domains().saturating_sub(current.domains.len());
+            if other_total + domains.len() > MAX_TOTAL_DOMAINS {
+                return Err(CustomSitesError::TooManyTotalDomains {
+                    max: MAX_TOTAL_DOMAINS,
+                });
+            }
+            desired.domains = domains;
+        }
+        if let Some(enabled) = enabled {
+            desired.enabled = enabled;
+        }
+        if desired == current {
+            return Ok(CustomSiteUpdateOutcome {
+                result: CustomSiteResult {
+                    site: current,
+                    sites: self.sites.clone(),
+                },
+                changed: false,
+            });
+        }
+        self.sites[index] = desired.clone();
+        if let Err(error) = self.persist() {
+            self.sites[index] = current;
+            return Err(error);
+        }
+        self.sync_user_list_logged("update");
+        Ok(CustomSiteUpdateOutcome {
+            result: CustomSiteResult {
+                site: desired,
+                sites: self.sites.clone(),
+            },
+            changed: true,
+        })
+    }
+
+    /// Экспортирует все записи: pretty JSON (`{"schema_version":1,"sites":[...]}`)
+    /// и человекочитаемый текст `Название: domain1, domain2` (по строке на запись).
+    pub fn export(&self) -> CustomSiteExportResult {
+        let stored = StoredCustomSites {
+            schema_version: CUSTOM_SITES_SCHEMA_VERSION,
+            sites: self.sites.clone(),
+        };
+        let json = serde_json::to_string_pretty(&stored).unwrap_or_else(|_| {
+            format!("{{\"schema_version\":{CUSTOM_SITES_SCHEMA_VERSION},\"sites\":[]}}")
+        });
+        let mut text = String::new();
+        for site in &self.sites {
+            // Переводы строк в названии заменяем пробелом, чтобы формат «по строке
+            // на запись» оставался импортируемым (JSON хранит исходное имя точно).
+            let name = site.name.replace(['\r', '\n'], " ");
+            text.push_str(&format!("{}: {}\n", name, site.domains.join(", ")));
+        }
+        CustomSiteExportResult {
+            json,
+            text,
+            count: self.sites.len() as u32,
+        }
+    }
+
+    /// Импортирует записи из JSON (`{"schema_version":1,"sites":[...]}` или
+    /// `{"sites":[...]}`) либо из текста: по строке на запись
+    /// `Название: domain1, domain2`, либо просто список доменов.
+    ///
+    /// Невалидные/дублирующиеся/превышающие лимиты записи пропускаются с
+    /// причиной (не роняя весь импорт). Валидные новые записи добавляются одной
+    /// мутацией (persist + sync hostlist один раз); если ничего не добавлено,
+    /// файлы не переписываются.
+    pub fn import(&mut self, data: &str) -> Result<CustomSiteImportResult, CustomSitesError> {
+        let entries = parse_import_entries(data)?;
+        let mut added = 0u32;
+        let mut reasons: Vec<CustomSiteImportSkip> = Vec::new();
+        let mut new_sites: Vec<CustomSiteView> = Vec::new();
+        let mut used: HashMap<String, String> = HashMap::new();
+        for site in &self.sites {
+            for domain in &site.domains {
+                used.entry(domain.clone())
+                    .or_insert_with(|| site.name.clone());
+            }
+        }
+        let mut total_domains = self.total_domains();
+        for raw in entries {
+            let (label, name, kind, domains_input, enabled) = match raw {
+                RawImportEntry::Invalid { entry, reason } => {
+                    reasons.push(CustomSiteImportSkip { entry, reason });
+                    continue;
+                }
+                RawImportEntry::Entry {
+                    name,
+                    kind,
+                    domains_input,
+                    enabled,
+                    label,
+                } => (label, name, kind, domains_input, enabled),
+            };
+            let (name, domains) = match name.as_deref() {
+                Some(raw_name) => {
+                    let name = match Self::validate_name(raw_name) {
+                        Ok(name) => name,
+                        Err(error) => {
+                            reasons.push(CustomSiteImportSkip {
+                                entry: short_entry(&label),
+                                reason: error.to_string(),
+                            });
+                            continue;
+                        }
+                    };
+                    let domains = match parse_domains(&domains_input) {
+                        Ok(domains) => domains,
+                        Err(error) => {
+                            reasons.push(CustomSiteImportSkip {
+                                entry: short_entry(&label),
+                                reason: error.to_string(),
+                            });
+                            continue;
+                        }
+                    };
+                    (name, domains)
+                }
+                None => {
+                    let domains = match parse_domains(&domains_input) {
+                        Ok(domains) => domains,
+                        Err(error) => {
+                            reasons.push(CustomSiteImportSkip {
+                                entry: short_entry(&label),
+                                reason: error.to_string(),
+                            });
+                            continue;
+                        }
+                    };
+                    let first = domains.first().cloned().unwrap_or_default();
+                    let name = if !first.is_empty() && first.chars().count() <= MAX_NAME_CHARS {
+                        first
+                    } else {
+                        "Импорт".to_owned()
+                    };
+                    (name, domains)
+                }
+            };
+            if self.sites.len() + new_sites.len() >= MAX_SITES {
+                reasons.push(CustomSiteImportSkip {
+                    entry: short_entry(&label),
+                    reason: CustomSitesError::TooManySites { max: MAX_SITES }.to_string(),
+                });
+                continue;
+            }
+            if total_domains + domains.len() > MAX_TOTAL_DOMAINS {
+                reasons.push(CustomSiteImportSkip {
+                    entry: short_entry(&label),
+                    reason: CustomSitesError::TooManyTotalDomains {
+                        max: MAX_TOTAL_DOMAINS,
+                    }
+                    .to_string(),
+                });
+                continue;
+            }
+            let duplicate = domains.iter().find_map(|domain| {
+                used.get(domain)
+                    .map(|site_name| (domain.clone(), site_name.clone()))
+            });
+            if let Some((domain, site_name)) = duplicate {
+                reasons.push(CustomSiteImportSkip {
+                    entry: short_entry(&label),
+                    reason: CustomSitesError::DuplicateDomain { domain, site_name }.to_string(),
+                });
+                continue;
+            }
+            let mut all = self.sites.clone();
+            all.extend(new_sites.iter().cloned());
+            let site = CustomSiteView {
+                id: next_site_id(&all),
+                name: name.clone(),
+                kind,
+                domains: domains.clone(),
+                enabled,
+            };
+            for domain in &domains {
+                used.insert(domain.clone(), name.clone());
+            }
+            total_domains += domains.len();
+            new_sites.push(site);
+            added += 1;
+        }
+        let skipped = reasons.len() as u32;
+        if !new_sites.is_empty() {
+            let original_len = self.sites.len();
+            self.sites.extend(new_sites);
+            if let Err(error) = self.persist() {
+                self.sites.truncate(original_len);
+                return Err(error);
+            }
+            self.sync_user_list_logged("import");
+        }
+        tracing::info!("custom_sites: импорт завершён: добавлено {added}, пропущено {skipped}");
+        Ok(CustomSiteImportResult {
+            added,
+            skipped,
+            reasons,
             sites: self.sites.clone(),
         })
     }
@@ -1109,21 +1688,443 @@ mod tests {
     fn sync_dedupes_domains_across_enabled_sites_in_order() {
         let dir = TempDir::with_lists_dir("order");
         let list_path = dir.lists.join(USER_LIST_FILE_NAME);
-        let mut store = dir.store();
-        store
-            .add("A", CustomSiteKind::Site, "a.com, shared.com", None)
-            .unwrap();
-        store
-            .add("B", CustomSiteKind::Site, "b.com, shared.com", None)
-            .unwrap();
-        store
-            .add("C", CustomSiteKind::Site, "c.com", Some(false))
-            .unwrap();
+        // Дубликаты между записями больше нельзя создать через add/update, но
+        // загруженный старый/ручной файл может их содержать — синхронизация
+        // обязана схлопнуть домены в порядке записей.
+        let store_path = dir.root.join("Perehod").join(CUSTOM_SITES_FILE_NAME);
+        fs::write(
+            &store_path,
+            r#"{"schema_version":1,"sites":[
+                {"id":"custom-1","name":"A","kind":"site","domains":["a.com","shared.com"],"enabled":true},
+                {"id":"custom-2","name":"B","kind":"site","domains":["b.com","shared.com"],"enabled":true},
+                {"id":"custom-3","name":"C","kind":"site","domains":["c.com"],"enabled":false}
+            ]}"#,
+        )
+        .unwrap();
+        let store = dir.store();
+        store.sync_user_list().unwrap();
         let content = fs::read_to_string(&list_path).unwrap();
         assert!(content.contains(
             "# >>> Perehod custom domains\na.com\nshared.com\nb.com\n# <<< Perehod custom domains\n"
         ));
         assert!(!content.contains("c.com"));
+    }
+
+    #[test]
+    fn add_and_update_reject_duplicate_and_total_limit() {
+        let dir = TempDir::new("limits");
+        let mut store = dir.store();
+        store.add("A", CustomSiteKind::Site, "a.com", None).unwrap();
+        let duplicate = store
+            .add("B", CustomSiteKind::Site, "a.com", None)
+            .unwrap_err();
+        assert!(
+            matches!(&duplicate, CustomSitesError::DuplicateDomain { domain, site_name }
+                if domain == "a.com" && site_name == "A"),
+            "{duplicate:?}"
+        );
+        assert!(duplicate
+            .to_string()
+            .contains("уже используется в записи «A»"));
+        // Выключенная запись тоже занимает домен.
+        store.set_enabled("custom-1", false).unwrap();
+        assert!(matches!(
+            store.add("B", CustomSiteKind::Site, "a.com", None),
+            Err(CustomSitesError::DuplicateDomain { .. })
+        ));
+
+        // Суммарный лимит 2000 доменов: 40 записей по 50 = 2000.
+        let mut big = TempDir::new("total-limit").store();
+        for index in 0..40 {
+            let domains: Vec<String> = (0..MAX_DOMAINS_PER_SITE)
+                .map(|offset| format!("d{index}-{offset}.example.com"))
+                .collect();
+            big.add(
+                &format!("Big {index}"),
+                CustomSiteKind::Site,
+                &domains.join(","),
+                None,
+            )
+            .unwrap();
+        }
+        assert_eq!(big.total_domains(), MAX_TOTAL_DOMAINS);
+        let error = big
+            .add("Over", CustomSiteKind::Site, "over.example.com", None)
+            .unwrap_err();
+        assert!(matches!(
+            error,
+            CustomSitesError::TooManyTotalDomains {
+                max: MAX_TOTAL_DOMAINS
+            }
+        ));
+        assert!(error.to_string().contains("суммарный лимит доменов"));
+    }
+
+    #[test]
+    fn update_is_partial_validates_and_reports_idempotence() {
+        let dir = TempDir::with_lists_dir("update");
+        let mut store = dir.store();
+        let added = store
+            .add("First", CustomSiteKind::Site, "first.example.com", None)
+            .unwrap();
+        store
+            .add(
+                "Second",
+                CustomSiteKind::Site,
+                "second.example.com",
+                Some(false),
+            )
+            .unwrap();
+        let id = added.site.id;
+
+        // Частичное обновление: меняется только имя, остальное остаётся.
+        let outcome = store
+            .update(&id, Some("  Renamed  "), None, None, None)
+            .unwrap();
+        assert!(outcome.changed);
+        assert_eq!(outcome.result.site.name, "Renamed");
+        assert_eq!(outcome.result.site.domains, vec!["first.example.com"]);
+        assert_eq!(outcome.result.site.kind, CustomSiteKind::Site);
+        assert!(outcome.result.site.enabled);
+        assert_eq!(outcome.result.sites.len(), 2);
+
+        // Идемпотентность: те же значения → changed=false, без перезаписи.
+        let noop = store
+            .update(&id, Some("Renamed"), None, None, None)
+            .unwrap();
+        assert!(!noop.changed);
+        assert_eq!(noop.result.site.name, "Renamed");
+
+        // Домены: нормализация и проверка дубликатов с другими записями.
+        let changed = store
+            .update(
+                &id,
+                None,
+                Some(CustomSiteKind::App),
+                Some("https://www.Third.example.org/x, third.example.org"),
+                Some(false),
+            )
+            .unwrap();
+        assert!(changed.changed);
+        assert_eq!(changed.result.site.kind, CustomSiteKind::App);
+        assert_eq!(changed.result.site.domains, vec!["third.example.org"]);
+        assert!(!changed.result.site.enabled);
+
+        let duplicate = store
+            .update(&id, None, None, Some("second.example.com"), None)
+            .unwrap_err();
+        assert!(
+            matches!(&duplicate, CustomSitesError::DuplicateDomain { domain, site_name }
+                if domain == "second.example.com" && site_name == "Second"),
+            "{duplicate:?}"
+        );
+        // Тот же домен в той же записи — не дубликат с другой записью.
+        assert!(store
+            .update(&id, None, None, Some("third.example.org"), None)
+            .is_ok());
+
+        // Валидация имени/доменов и NotFound.
+        assert!(matches!(
+            store
+                .update(&id, Some("   "), None, None, None)
+                .unwrap_err(),
+            CustomSitesError::InvalidName { .. }
+        ));
+        assert!(matches!(
+            store
+                .update(&id, None, None, Some("api.github.com"), None)
+                .unwrap_err(),
+            CustomSitesError::ProtectedDomain { .. }
+        ));
+        assert!(matches!(
+            store
+                .update("custom-999", None, None, None, None)
+                .unwrap_err(),
+            CustomSitesError::NotFound { .. }
+        ));
+
+        // Файл и hostlist отражают последнее состояние (выключенная запись не в hostlist).
+        let reopened = dir.store();
+        assert_eq!(reopened.sites()[0].name, "Renamed");
+        assert_eq!(reopened.sites()[0].domains, vec!["third.example.org"]);
+        assert!(!reopened.sites()[0].enabled);
+        let content = fs::read_to_string(dir.lists.join(USER_LIST_FILE_NAME)).unwrap();
+        assert!(!content.contains("third.example.org"));
+        assert!(!content.contains("first.example.com"));
+        assert!(!content.contains("second.example.com"));
+        // Включение через update возвращает домены в hostlist.
+        let enabled = store.update(&id, None, None, None, Some(true)).unwrap();
+        assert!(enabled.changed);
+        assert!(enabled.result.site.enabled);
+        let content = fs::read_to_string(dir.lists.join(USER_LIST_FILE_NAME)).unwrap();
+        assert!(content.contains("third.example.org"));
+    }
+
+    #[test]
+    fn export_and_import_json_and_text_roundtrip() {
+        let dir = TempDir::with_lists_dir("export-import");
+        let mut store = dir.store();
+        store
+            .add(
+                "Сайт: с двоеточием",
+                CustomSiteKind::App,
+                "one.example.com, two.example.com",
+                None,
+            )
+            .unwrap();
+        store
+            .add("Off", CustomSiteKind::Site, "off.example.com", Some(false))
+            .unwrap();
+        let exported = store.export();
+        assert_eq!(exported.count, 2);
+        let json: serde_json::Value = serde_json::from_str(&exported.json).unwrap();
+        assert_eq!(json["schema_version"], 1);
+        assert_eq!(json["sites"].as_array().unwrap().len(), 2);
+        assert_eq!(json["sites"][0]["name"], "Сайт: с двоеточием");
+        assert_eq!(json["sites"][0]["kind"], "app");
+        assert_eq!(
+            exported.text,
+            "Сайт: с двоеточием: one.example.com, two.example.com\nOff: off.example.com\n"
+        );
+
+        // JSON-раундтрип в пустое хранилище.
+        let dir2 = TempDir::with_lists_dir("export-import-2");
+        let mut target = dir2.store();
+        let imported = target.import(&exported.json).unwrap();
+        assert_eq!(imported.added, 2);
+        assert_eq!(imported.skipped, 0);
+        assert!(imported.reasons.is_empty());
+        assert_eq!(imported.sites.len(), 2);
+        assert_eq!(imported.sites[0].name, "Сайт: с двоеточием");
+        assert_eq!(imported.sites[0].kind, CustomSiteKind::App);
+        assert_eq!(
+            imported.sites[0].domains,
+            vec!["one.example.com", "two.example.com"]
+        );
+        assert!(!imported.sites[1].enabled);
+        assert_eq!(imported.sites[0].id, "custom-1");
+        assert_eq!(imported.sites[1].id, "custom-2");
+        let content = fs::read_to_string(dir2.lists.join(USER_LIST_FILE_NAME)).unwrap();
+        assert!(content.contains("one.example.com"));
+        assert!(!content.contains("off.example.com"));
+
+        // Текстовый раундтрип (имя с двоеточием разбирается по последнему «: »).
+        let dir3 = TempDir::with_lists_dir("export-import-3");
+        let mut target_text = dir3.store();
+        let imported_text = target_text.import(&exported.text).unwrap();
+        assert_eq!(imported_text.added, 2);
+        assert_eq!(imported_text.skipped, 0);
+        assert_eq!(imported_text.sites[0].name, "Сайт: с двоеточием");
+        assert_eq!(
+            imported_text.sites[0].domains,
+            vec!["one.example.com", "two.example.com"]
+        );
+        assert_eq!(imported_text.sites[1].name, "Off");
+
+        // Простой текст: комментарии/пустые строки, голые домены, разделители.
+        let dir4 = TempDir::with_lists_dir("plain-text");
+        let mut plain = dir4.store();
+        let result = plain
+            .import("# comment\n\nexample.com\nexample.org, example.net\nhttps://site.example/path\nName: a.example.com; b.example.com\n")
+            .unwrap();
+        assert_eq!(result.added, 4);
+        assert_eq!(result.skipped, 0);
+        assert_eq!(result.sites[0].name, "example.com");
+        assert_eq!(result.sites[1].name, "example.org");
+        assert_eq!(result.sites[1].domains, vec!["example.org", "example.net"]);
+        assert_eq!(result.sites[2].name, "site.example");
+        assert_eq!(result.sites[3].name, "Name");
+        assert_eq!(
+            result.sites[3].domains,
+            vec!["a.example.com", "b.example.com"]
+        );
+    }
+
+    #[test]
+    fn import_reports_skips_duplicates_limits_and_bad_json_without_mutation() {
+        let dir = TempDir::with_lists_dir("import-skips");
+        let mut store = dir.store();
+        store
+            .add(
+                "Existing",
+                CustomSiteKind::Site,
+                "existing.example.com",
+                None,
+            )
+            .unwrap();
+        let before = fs::read_to_string(store.store_path()).unwrap();
+        let result = store
+            .import(
+                r#"{"schema_version":1,"sites":[
+                    {"name":"Good","kind":"site","domains":["good.example.com"],"enabled":true},
+                    {"name":"Dup existing","kind":"site","domains":["existing.example.com"]},
+                    {"name":"Dup in import","kind":"site","domains":["http://some.example.com/x","https://www.some.example.com/"]},
+                    {"name":"Dup in import 2","kind":"site","domains":["some.example.com"]},
+                    {"name":"Bad protected","kind":"site","domains":["api.github.com"]},
+                    {"name":"Bad ip","kind":"site","domains":["1.2.3.4"]},
+                    {"name":"","kind":"site","domains":["empty-name.example.com"]},
+                    {"name":"Wrong kind","kind":"vpn","domains":["x.example.com"]},
+                    "not-an-object"
+                ]}"#,
+            )
+            .unwrap();
+        assert_eq!(result.added, 2, "Good + первый some.example.com");
+        assert_eq!(result.skipped, 7);
+        assert_eq!(result.reasons.len(), 7);
+        assert_eq!(result.sites.len(), 3);
+        assert_eq!(result.sites[1].name, "Good");
+        assert_eq!(result.sites[2].name, "Dup in import");
+        let reasons: Vec<&str> = result.reasons.iter().map(|r| r.reason.as_str()).collect();
+        assert!(
+            reasons[0].contains("уже используется в записи «Existing»"),
+            "{reasons:?}"
+        );
+        assert!(
+            reasons[1].contains("уже используется в записи «Dup in import»"),
+            "{reasons:?}"
+        );
+        assert!(reasons[2].contains("контрольным сервисам"), "{reasons:?}");
+        assert!(reasons[3].contains("IP-адреса"), "{reasons:?}");
+        assert!(reasons[4].contains("от 1 до 80"), "{reasons:?}");
+        assert!(reasons[5].contains("неизвестный тип записи"), "{reasons:?}");
+        assert!(reasons[6].contains("JSON-объектом"), "{reasons:?}");
+        for skip in &result.reasons {
+            assert!(
+                skip.entry.chars().count() <= 120,
+                "entry too long: {}",
+                skip.entry
+            );
+        }
+
+        // Ничего не добавлено → файлы не переписаны (та же строка/содержимое).
+        let after = fs::read_to_string(store.store_path()).unwrap();
+        assert_ne!(before, after, "первый импорт добавил Good");
+        let snapshot = after;
+        let none = store.import("existing.example.com\n1.2.3.4\n").unwrap();
+        assert_eq!(none.added, 0);
+        assert_eq!(none.skipped, 2);
+        assert_eq!(fs::read_to_string(store.store_path()).unwrap(), snapshot);
+
+        // Битый JSON / чужая версия / не объект → BadRequest-класс, ничего не меняется.
+        for bad in [
+            "{broken",
+            "[]",
+            r#"{"schema_version":2,"sites":[]}"#,
+            r#"{"sites":"no"}"#,
+            r#"{"schema_version":1}"#,
+        ] {
+            let error = store.import(bad).unwrap_err();
+            assert_eq!(error.error_code(), ErrorCode::BadRequest, "{bad}");
+            assert!(
+                error.to_string().contains("JSON")
+                    || error.to_string().contains("schema_version")
+                    || error.to_string().contains("sites")
+                    || error.to_string().contains("объект"),
+                "{bad}: {error}"
+            );
+        }
+        assert_eq!(fs::read_to_string(store.store_path()).unwrap(), snapshot);
+
+        // Пустой текст — Ok(added=0) без изменений.
+        let empty = store.import(" \n# only comment\n").unwrap();
+        assert_eq!(empty.added, 0);
+        assert_eq!(empty.skipped, 0);
+        assert_eq!(fs::read_to_string(store.store_path()).unwrap(), snapshot);
+    }
+
+    #[test]
+    fn import_respects_max_sites_and_total_domains_limits() {
+        // Лимит записей: 100 существующих + импорт новой → пропуск с причиной.
+        let dir = TempDir::new("import-site-limit");
+        let mut store = dir.store();
+        for index in 0..MAX_SITES {
+            store
+                .add(
+                    &format!("S{index}"),
+                    CustomSiteKind::Site,
+                    &format!("s{index}.example.com"),
+                    None,
+                )
+                .unwrap();
+        }
+        let result = store
+            .import("More: more.example.com\nexample.org\n")
+            .unwrap();
+        assert_eq!(result.added, 0);
+        assert_eq!(result.skipped, 2);
+        assert!(result
+            .reasons
+            .iter()
+            .all(|skip| skip.reason.contains("лимит записей")));
+
+        // Суммарный лимит доменов: 40×50 = 2000 уже занято.
+        let dir2 = TempDir::new("import-total-limit");
+        let mut big = dir2.store();
+        for index in 0..40 {
+            let domains: Vec<String> = (0..MAX_DOMAINS_PER_SITE)
+                .map(|offset| format!("t{index}-{offset}.example.com"))
+                .collect();
+            big.add(
+                &format!("Big {index}"),
+                CustomSiteKind::Site,
+                &domains.join(","),
+                None,
+            )
+            .unwrap();
+        }
+        let result = big.import("Over: over.example.com\n").unwrap();
+        assert_eq!(result.added, 0);
+        assert_eq!(result.skipped, 1);
+        assert!(result.reasons[0].reason.contains("суммарный лимит доменов"));
+    }
+
+    #[test]
+    fn presets_domains_are_valid_unique_and_not_protected() {
+        let presets = custom_site_presets();
+        let ids: HashSet<&str> = presets.iter().map(|preset| preset.id.as_str()).collect();
+        assert_eq!(ids.len(), presets.len(), "id пресетов уникальны");
+        for required in ["rutracker", "instagram-facebook", "spotify", "patreon"] {
+            assert!(ids.contains(required), "нет пресета {required}");
+        }
+        let mut all_domains = HashSet::new();
+        for preset in &presets {
+            assert!(!preset.name.trim().is_empty());
+            assert!(!preset.description.trim().is_empty());
+            assert!(!preset.domains.is_empty());
+            for domain in &preset.domains {
+                let parsed = parse_domains(domain).unwrap_or_else(|error| {
+                    panic!("домен пресета {} ({domain}) невалиден: {error}", preset.id)
+                });
+                assert_eq!(&parsed[0], domain, "домены пресетов уже нормализованы");
+                assert!(all_domains.insert(domain.clone()), "дубль домена {domain}");
+            }
+            let parsed_all = parse_domains(&preset.domains.join(",")).unwrap();
+            assert_eq!(parsed_all, preset.domains);
+        }
+        let instagram = presets
+            .iter()
+            .find(|preset| preset.id == "instagram-facebook")
+            .unwrap();
+        assert!(instagram
+            .warning
+            .as_deref()
+            .unwrap_or_default()
+            .contains("резервный туннель"));
+        for domain in [
+            "instagram.com",
+            "cdninstagram.com",
+            "facebook.com",
+            "fbcdn.net",
+            "messenger.com",
+            "whatsapp.com",
+            "whatsapp.net",
+        ] {
+            assert!(
+                instagram.domains.iter().any(|item| item == domain),
+                "{domain}"
+            );
+        }
+        assert_eq!(custom_site_presets_result().presets.len(), presets.len());
     }
 
     #[test]
