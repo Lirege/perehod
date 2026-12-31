@@ -88,6 +88,12 @@ pub const STANDBY_STABILITY_SECS: u64 = 60;
 pub const STANDBY_MAX_AGE_SECS: u64 = 24 * 60 * 60;
 /// Cooldown повторной попытки подобрать standby после неудачи/отсутствия кандидатов.
 pub const STANDBY_RETRY_COOLDOWN_SECS: u64 = 300;
+/// Максимальный cooldown повторной попытки warm standby (экспоненциальный backoff
+/// после неудачных проверок: 300 → 600 → 1200 → 2400 → 3600 с).
+pub const STANDBY_RETRY_COOLDOWN_MAX_SECS: u64 = 3600;
+/// Сколько разных кандидатов максимум пробуем как warm standby с последнего
+/// применения стратегии/смены сети (каждая попытка кратко останавливает движок).
+pub const STANDBY_MAX_ATTEMPTS_PER_COMMIT: usize = 3;
 /// Минимальный интервал между автоматическими перезапусками движка (60 с).
 pub const AUTO_RESTART_MIN_INTERVAL_SECS: u64 = 60;
 
@@ -563,6 +569,10 @@ where
     last_probe_results: VecDeque<LastProbeResult>,
     standby: Option<StandbyState>,
     last_standby_attempt_at: Option<SystemTime>,
+    /// Число подряд неудачных проверок warm standby (для экспоненциального backoff).
+    standby_failures: u32,
+    /// Кандидаты, уже проверенные и не прошедшие с последнего применения стратегии/смены сети.
+    standby_tried: Vec<String>,
     active_committed_at: Option<SystemTime>,
     no_internet_suspended: Option<String>,
     no_internet_since: Option<SystemTime>,
@@ -642,6 +652,8 @@ where
             last_probe_results: VecDeque::new(),
             standby: None,
             last_standby_attempt_at: None,
+            standby_failures: 0,
+            standby_tried: Vec::new(),
             active_committed_at: None,
             no_internet_suspended: None,
             no_internet_since: None,
@@ -1676,7 +1688,7 @@ where
             return false;
         }
         if let Some(last_attempt) = self.last_standby_attempt_at {
-            if !interval_elapsed(last_attempt, now, STANDBY_RETRY_COOLDOWN_SECS) {
+            if !interval_elapsed(last_attempt, now, self.standby_retry_cooldown_secs()) {
                 return false;
             }
         }
@@ -1689,9 +1701,12 @@ where
     /// лёгкие целевые пробы и одну контрольную, затем останавливает кандидата и
     /// **восстанавливает активную стратегию**. Историю `best/bad` при успешной
     /// проверке не меняет — только сохраняет `standby`. При неудаче standby
-    /// очищается и повторная попытка будет не раньше чем через
-    /// [`STANDBY_RETRY_COOLDOWN_SECS`]. При простое/сне/смене сети standby
-    /// сбрасывается (перепроверяется после новой стабилизации).
+    /// очищается, а активная стратегия остаётся запущенной; повторная попытка —
+    /// не раньше экспоненциального cooldown (300 → 600 → … до
+    /// [`STANDBY_RETRY_COOLDOWN_MAX_SECS`]) следующим кандидатом, не более
+    /// [`STANDBY_MAX_ATTEMPTS_PER_COMMIT`] попыток с последнего применения
+    /// стратегии/смены сети. При простое/сне/смене сети standby сбрасывается
+    /// (перепроверяется после новой стабилизации).
     pub fn try_validate_standby(&mut self, now: SystemTime) -> StandbyOutcome {
         if !matches!(self.core_state, CoreState::Active) || self.config.mode == Mode::Off {
             return StandbyOutcome::Skipped("обход не активен");
@@ -1712,7 +1727,7 @@ where
             }
         }
         if let Some(last_attempt) = self.last_standby_attempt_at {
-            if !interval_elapsed(last_attempt, now, STANDBY_RETRY_COOLDOWN_SECS) {
+            if !interval_elapsed(last_attempt, now, self.standby_retry_cooldown_secs()) {
                 return StandbyOutcome::Skipped("cooldown standby");
             }
         }
@@ -1731,6 +1746,7 @@ where
             );
             return StandbyOutcome::NoCandidate;
         };
+        self.standby_tried.push(candidate.clone());
         let control_index = self.canary_rotation as usize;
         self.log(
             LogLevel::Info,
@@ -1813,6 +1829,8 @@ where
                 validated_at: now,
                 score,
             });
+            self.standby_failures = 0;
+            self.standby_tried.clear();
             self.log(
                 LogLevel::Info,
                 format!("standby: кандидат «{candidate}» проверен (score {score:.3}), активная «{active_id}» сохранена"),
@@ -1869,8 +1887,8 @@ where
                 reason: "не удалось восстановить активную стратегию".to_owned(),
             };
         }
-        let _ = self.stop_engine_clean();
         self.standby = None;
+        self.standby_failures = self.standby_failures.saturating_add(1);
         if !restored {
             self.active_strategy = None;
             let _ = self.stop_engine_clean();
@@ -2224,6 +2242,8 @@ where
         self.canary_failure_first_at = None;
         self.standby = None;
         self.last_standby_attempt_at = None;
+        self.standby_failures = 0;
+        self.standby_tried.clear();
         self.active_committed_at = None;
         self.no_internet_suspended = None;
         self.no_internet_since = None;
@@ -2357,6 +2377,8 @@ where
         self.canary_retry_control_index = None;
         self.standby = None;
         self.last_standby_attempt_at = None;
+        self.standby_failures = 0;
+        self.standby_tried.clear();
         self.no_internet_suspended = None;
         self.consecutive_repick_failures = 0;
         self.update_recovery_metric(now);
@@ -2388,6 +2410,9 @@ where
     /// Следующий кандидат для warm standby: `best` → вторичный из истории/seed,
     /// исключая текущую активную стратегию и помеченные плохими.
     fn next_standby_candidate(&self, targets: &[String]) -> Option<String> {
+        if self.standby_tried.len() >= STANDBY_MAX_ATTEMPTS_PER_COMMIT {
+            return None;
+        }
         let active = self.active_strategy.as_deref();
         let mut order = self.eligible_candidates_for(targets);
         // Явный приоритет: лучшая стратегия из истории (если не активна).
@@ -2397,7 +2422,17 @@ where
                 order.insert(0, id);
             }
         }
-        order.into_iter().find(|id| Some(id.as_str()) != active)
+        order.into_iter().find(|id| {
+            Some(id.as_str()) != active && !self.standby_tried.iter().any(|tried| tried == id)
+        })
+    }
+
+    /// Текущий cooldown повторной проверки standby с экспоненциальным backoff.
+    fn standby_retry_cooldown_secs(&self) -> u64 {
+        let shift = self.standby_failures.min(4);
+        STANDBY_RETRY_COOLDOWN_SECS
+            .saturating_mul(1u64 << shift)
+            .min(STANDBY_RETRY_COOLDOWN_MAX_SECS)
     }
 
     fn apply_pause(&mut self, until: SystemTime, reason: &str) {

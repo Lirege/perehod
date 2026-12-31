@@ -3078,6 +3078,54 @@ fn warm_standby_validates_in_background_without_changing_active() {
 }
 
 #[test]
+fn warm_standby_failed_candidate_keeps_active_engine_running_and_backs_off() {
+    let mut orch = setup(
+        vec![profile("alpha"), profile("beta"), profile("gamma")],
+        false,
+    );
+    activate_alpha(&mut orch, &["youtube"]);
+    // Кандидат beta не проходит проверку standby.
+    orch.probe_executor_mut()
+        .enqueue_fail("beta", "youtube", "web", 1, ProbeClass::Timeout);
+    let failed_at = after(STANDBY_STABILITY_SECS);
+    match orch.try_validate_standby(failed_at) {
+        StandbyOutcome::Failed { strategy_id, .. } => assert_eq!(strategy_id, "beta"),
+        other => panic!("ожидался провал standby, получено {other:?}"),
+    }
+    // Главное: активная стратегия alpha остаётся запущенной (движок не потушен),
+    // канарейка зелёная, ложных инцидентов «движок пропал» нет.
+    assert_eq!(orch.active_strategy(), Some("alpha"));
+    assert_eq!(running(&orch).as_deref(), Some("alpha"));
+    let tick = orch.canary_tick(failed_at + Duration::from_millis(500));
+    assert!(
+        matches!(tick, CanaryTickResult::Healthy { .. }),
+        "канарейка после провала standby: {tick:?}"
+    );
+    assert!(orch.drain_incidents().is_empty());
+    assert_eq!(orch.standby_id(), None);
+
+    // Backoff: 300 → 600 с; следующий кандидат — gamma (beta уже пробовали).
+    assert!(!orch.standby_due(failed_at + Duration::from_secs(599)));
+    assert!(orch.standby_due(failed_at + Duration::from_secs(600)));
+    orch.probe_executor_mut()
+        .enqueue_fail("gamma", "youtube", "web", 1, ProbeClass::Timeout);
+    let second_at = failed_at + Duration::from_secs(600);
+    match orch.try_validate_standby(second_at) {
+        StandbyOutcome::Failed { strategy_id, .. } => assert_eq!(strategy_id, "gamma"),
+        other => panic!("ожидался провал второго standby, получено {other:?}"),
+    }
+    assert_eq!(running(&orch).as_deref(), Some("alpha"));
+    let tick2 = orch.canary_tick(second_at + Duration::from_millis(500));
+    assert!(
+        matches!(tick2, CanaryTickResult::Healthy { .. }),
+        "канарейка после второго провала standby: {tick2:?}"
+    );
+    assert!(orch.drain_incidents().is_empty());
+    // Все кандидаты испробованы — больше не дёргаем движок до смены сети/стратегии.
+    assert!(!orch.standby_due(second_at + Duration::from_secs(10_000)));
+}
+
+#[test]
 fn warm_standby_switches_within_ten_seconds_on_degradation() {
     let mut orch = setup(
         vec![profile("alpha"), profile("beta"), profile("gamma")],
