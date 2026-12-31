@@ -542,4 +542,8 @@ Toolhelp32) и ищет `vgc.exe`, `vgtray.exe`, `faceitclient.exe`, `faceit.exe
   `win::dnsbench::SystemDnsBackend` (`ToSocketAddrs` в потоке с таймаутом); алгоритмы `core::speed` (идемпотентный
   `SpeedtestState` cooldown, fallback Cachefly, bufferbloat по медианам R-7) и `core::{dns_wire, doh, dns_bench}`
   (`rustls`+`webpki-roots`, bootstrap IP + SNI, keep-alive, consensus/mismatch/spoof). Read-only, fail-open;
-  ошибки → заметки/`None`, не паника.
+  ошибки → заметки/`None`, не паника.- **T6.1.6 (`9feda46`):** `core::scoring` — `candidate_score_v2` (p50/jitter/max_mbps/stability через
+  `core::metrics::score_v2`), топ-2 прошедших кандидата (`PICK_MAX_PASSED_CANDIDATES=2`,
+  `PICK_SECOND_CANDIDATE_MIN_REMAINING_MS=7000`), бюджет `PICK_BUDGET_MS=20000` с сужением таймаутов проб
+  (`PICK_PROBE_MIN_REMAINING_MS=500`, `PICK_COMMIT_RESERVE_MS=500`), `ServiceHistory.best_score_v2`, поля
+  `score_v2` в `PickProgress`/`PickOutcome`.

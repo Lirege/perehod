@@ -1306,3 +1306,25 @@ keep-alive HTTP/1.1 POST `application/dns-message` с `Content-Length` ≤ 64 К
 system `mismatch` — A расходятся с согласованным набором ≥ 2 DoH; system `spoof_suspect` = system mismatch
 ИЛИ A содержит bogus-адрес (`0.0.0.0/8`, `127/8`, `10/8`, `172.16/12`, `192.168/16`, `100.64/10`, `169.254/16`,
 multicast/`240/4`) при публичных A хотя бы у одного DoH; у DoH `spoof_suspect=false`.
+### 11.7 Качество стратегии v2 (M6.1, T6.1.6)
+
+- `core::scoring::{candidate_quality_input, candidate_score_v2}`: `p50_ms` — R-7 медиана задержек успешных целевых
+  проб обоих прогонов (контрольные исключены); `jitter_ms = mean(|latency_i − p50|)` (0 при < 2 проб);
+  `max_mbps` — максимум `mbps` успешных целевых проб (0 если нет); `stability = green_runs/runs` (у прошедшего
+  pass-гейт = 1.0). Считается существующей `core::metrics::score_v2`; `score_v2` только у `passed && !flaky`.
+- `CandidateVerdict.score_v2`/`score_v2_components`; в `PickProgress`/`PickProgressUpdate` добавлены `score:
+  Option<f64>`, `score_v2: Option<f64>`; `PickOutcome::Dpi` — `score_v2: Option<f64>`; логи/итоги:
+  `(score 0.92, score_v2 0.87)`.
+- История: `ServiceHistory.best_score_v2: Option<f64>` (аддитивно, `skip_serializing_if=None`; обновляется при
+  коммите победителя/standby, очищается вместе с `best_strategy`); `history_version` остаётся `2`.
+- Полный подбор проверяет не более `PICK_MAX_PASSED_CANDIDATES = 2` прошедших кандидатов (первый + следующий);
+  следующий запускается только если осталось ≥ `PICK_SECOND_CANDIDATE_MIN_REMAINING_MS = 7000` мс бюджета.
+  Победитель: `score_v2` ↓ → старый `score` ↓ → меньшая средняя задержка → порядок seed.
+- Бюджет `PICK_BUDGET_MS = 20_000`: отсчёт от начала `run_pick_inner` (в тестах — `set_pick_clock`); перед
+  прогоном/пробой проверяется остаток, таймаут пробы сужается (`ProbeExecutor::run_with_timeout`,
+  `PICK_PROBE_MIN_REMAINING_MS = 500`, `PICK_COMMIT_RESERVE_MS = 500`, `PICK_DEFAULT_PROBE_TIMEOUT_MS = 8000`);
+  при исчерпании с прошедшим — коммит лучшего из прошедших; без прошедших — `Failed`/proxy-фолбэк/Direct без
+  отравления истории (`pending_bad` не применяется, `target_streaks` откатываются). `SingleCandidate` других
+  кандидатов не сканирует.
+- Примечание: из-за `f64` в `ServiceHistory` снят derive `Eq` у `ServiceHistory`/`NetworkHistory`/
+  `NetworkProfile`/`NetworkState`/`State` и зависимых IPC-структур (остался `PartialEq`), JSON совместим.
