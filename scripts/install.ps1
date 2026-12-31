@@ -286,9 +286,11 @@ try {
     Write-Host '==> Seed-файлы'
     Copy-FileWithRetry -Source (Join-Path $SeedDir 'services.json') -Destination (Join-Path $DataRoot 'seed\services.json')
     Copy-FileWithRetry -Source (Join-Path $SeedDir 'engines.json') -Destination (Join-Path $DataRoot 'seed\engines.json')
-    $latencySeed = Join-Path $SeedDir 'latency-targets.json'
-    if (Test-Path -LiteralPath $latencySeed) {
-        Copy-FileWithRetry -Source $latencySeed -Destination (Join-Path $DataRoot 'seed\latency-targets.json')
+    foreach ($extraSeed in @('latency-targets.json', 'speedtest-endpoints.json', 'dns-providers.json')) {
+        $extraSeedPath = Join-Path $SeedDir $extraSeed
+        if (Test-Path -LiteralPath $extraSeedPath) {
+            Copy-FileWithRetry -Source $extraSeedPath -Destination (Join-Path $DataRoot "seed\$extraSeed")
+        }
     }
     $profilesSrc = Join-Path $SeedDir 'profiles'
     $profilesDst = Join-Path $DataRoot 'seed\profiles'

@@ -155,6 +155,13 @@ Flowseal; GitHub API показывает `Other/NOASSERTION` из-за допо
 `cargo-about`/`cargo-deny` и отдельный файл-отчёт; на M0 полный аудит не проводился. Никаких GPL-крейтов в
 зависимостях не заявлено.
 
+**M6.1 (T6.1.5, DoH-клиент DNS-бенчмарка; разрешено владельцем/Директором по спайку S3):** добавлены
+`rustls = 0.23.49` (Apache-2.0 OR ISC OR MIT; `default-features=false`, features `ring`/`std`/`tls12`) и
+`webpki-roots = 1.0.12` (CDLA-Permissive-2.0). Новые транзитивные пакеты в `Cargo.lock`:
+`rustls-pki-types 1.16.0` (MIT OR Apache-2.0), `rustls-webpki 0.103.17` (ISC), `subtle 2.6.1` (BSD-3-Clause);
+`ring`/`zeroize`/`untrusted`/`once_cell` уже были в lock. `reqwest` в DoH-клиенте не используется (только
+`rustls` + TCP + HTTP/1.1 вручную).
+
 ## 3. Что не коммитим
 
 - Бинари движков (`winws2.exe`, `sing-box.exe`, `wintun.dll`, `TgWsProxy_windows.exe` и любые их архивы).

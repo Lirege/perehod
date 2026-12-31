@@ -1253,3 +1253,56 @@ rename; ≤ 64 КиБ на файл с обрезкой хвоста/сообщ�
 - `WifiInfo { ssid?, bssid_hash?, signal_percent?, band_ghz?, channel?, link_speed_mbps? }` — `wlanapi`
   (`WlanQueryInterface`, `WlanGetNetworkBssList`); частота (МГц) → диапазон/канал: 2412→2.4/1, 2437→2.4/6,
   2484→2.4/14, 5180→5/36, 5745→5/149, 5955→6/1, 5925→6/1; при недоступности Wi‑Fi/API → `None`.
+### 11.5 Скорость и bufferbloat (M6.1, T6.1.3)
+
+**Seed `assets/seed/speedtest-endpoints.json`** (`schema_version: 1`, ≤ 8 эндпоинтов):
+`cloudflare-download` (`https://speed.cloudflare.com/__down?bytes=10000000`, `size_bytes=10000000`,
+`fallback_url=https://cachefly.cachefly.net/10mb.test`, `range=false`, `priority=1`), `cachefly-download`
+(`https://cachefly.cachefly.net/10mb.test`, `size_bytes=10485760`, `priority=2`), `cloudflare-upload`
+(`https://speed.cloudflare.com/__up`, `size_bytes=2500000`), `cloudflare-latency` (`1.1.1.1`, `timeout_ms=1500`).
+Валидатор: id/provider `[a-z0-9][a-z0-9_-]*`, https-only URL без userinfo/fragment/секретных query (разрешён
+`bytes=`), размеры 100 000..20 000 000 байт, таймауты 1000..60 000 (latency 200..10 000), priority 1..100.
+
+**Контракт/алгоритм:** `common::speed::{SpeedEndpoint, SpeedtestBackend, DownloadOutcome, UploadOutcome,
+LoadOutcome}`; `win::speedtest::SystemSpeedtestBackend` (curl.exe `-sS -4 --globoff --noproxy *`, тело в NUL,
+upload из временного файла в `%TEMP%` с удалением в `Drop`, `Retry-After` из `-D`-дампа, кламп 86 400 с; exit 28
+с 2xx и bytes>0 → частичный результат; latency — ICMP с fallback TCP 443); `core::speed::run_speedtest` /
+`run_speedtest_at(..., &mut SpeedtestState, now_ms)`:
+- `SpeedOptions`: default down 10 000 000, up 2 500 000, timeout 15 000 мс, interval 200 мс, max_latency_samples
+  20, idle_samples 3; `quick()` — 1 000 000/1 000 000/4 000/150/8/2; лимиты 100 000..20 000 000 байт, timeout
+  500..60 000 мс, interval 50..1000, samples 1..100, idle 1..10.
+- `speed_mbps = bytes·8 / max(1, duration_ms)·1000/1e6` (0.01); idle/loaded RTT — медианы R-7 через
+  `core::metrics::ping_stats`; `bufferbloat_delta_ms = loaded − idle` (может быть отрицательной), `grade =
+  bufferbloat_grade(delta)` только при обоих RTT; `endpoint = provider` выбранного download; `bytes` — суммарный
+  трафик; `duration_ms` — сумма idle-пауз + скачивания + отдачи.
+- 429/503: `Retry-After` (целые секунды, иначе 60 с) → cooldown провайдера в `SpeedtestState`
+  (до `now + secs`, переживает повторные запуски), заметка `"<provider>: HTTP 429 (Retry-After N с) —
+  переключение на резерв"`, выбор следующего download-кандидата (fallback_url/другой endpoint); оба download
+  упали → `result: None` + заметки; ошибка upload → результат с `up_mbps=None` + заметка. `down_bytes`
+  подставляется в `bytes=` только для Cloudflare {1, 10, 20} МБ (иначе URL не меняется).
+
+### 11.6 DNS-бенчмарк (M6.1, T6.1.5)
+
+**Seed `assets/seed/dns-providers.json`** (`schema_version: 1`): `google` (`https://dns.google/dns-query`, host
+`dns.google`, bootstrap `8.8.8.8`, `8.8.4.4`), `cloudflare` (`https://cloudflare-dns.com/dns-query`, host
+`cloudflare-dns.com`, bootstrap `1.1.1.1`, `1.0.0.1`), `quad9` (`https://dns.quad9.net/dns-query`, host
+`dns.quad9.net`, bootstrap `9.9.9.9`, `149.112.112.112`); `test_domains`: `youtube.com`, `discord.com`,
+`google.com`, `cloudflare.com`, `ya.ru` (1..16 lowercase ASCII уникальных).
+
+**DNS wire / DoH:** `core::dns_wire::{encode_query, parse_response}` (ID 0, RD, QDCOUNT 1, A/AAAA/CNAME,
+compression pointers с лимитом 32 и детектом петель, RCODE/TC; ошибки `DnsWireError`); `core::doh::DohClient`
+(TLS 1.2/1.3 `rustls 0.23.49` + `webpki-roots 1.0.12`, SNI = host провайдера, подключение по bootstrap IP,
+keep-alive HTTP/1.1 POST `application/dns-message` с `Content-Length` ≤ 64 КиБ, заголовки ≤ 16 КиБ, таймаут
+200..10 000 мс, один повтор на новом соединении при обрыве; non-200 → ошибка `DoH HTTP <code>`, chunked/без
+длины → ошибка).
+
+**Алгоритм `core::dns_bench`:** `DnsBenchOptions { timeout_ms=2500, budget_ms=12_000, min_success_ratio=0.8 }`;
+`DnsBenchBackend` (mockable) / `LiveDnsBenchBackend` (`win::dnsbench::SystemDnsBackend` + `DohClient`);
+`run_dns_benchmark(backend, providers, domains, options) -> Vec<DnsBenchEntry>` (system первым, затем DoH в
+порядке seed; домен × {A, AAAA}; RTT замеряется ядром; p50/p95 R-7 по успешным; успех DoH — `rcode=0` и не `TC`;
+`ok` = завершены все запросы, success > 0 и доля ≥ 0.8; частичный прогон из-за бюджета → `ok=false`, error
+«превышен бюджет времени»; `resolver` = `"system"`/host провайдера, `kind` = `system|doh`).
+**mismatch/spoof:** DoH `mismatch` — хотя бы по одному домену A-множества system и этого DoH различаются;
+system `mismatch` — A расходятся с согласованным набором ≥ 2 DoH; system `spoof_suspect` = system mismatch
+ИЛИ A содержит bogus-адрес (`0.0.0.0/8`, `127/8`, `10/8`, `172.16/12`, `192.168/16`, `100.64/10`, `169.254/16`,
+multicast/`240/4`) при публичных A хотя бы у одного DoH; у DoH `spoof_suspect=false`.

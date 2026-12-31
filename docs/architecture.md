@@ -537,4 +537,9 @@ Toolhelp32) и ищет `vgc.exe`, `vgtray.exe`, `faceitclient.exe`, `faceit.exe
   и `common::netprobe` (`PmtuBackend`, `TracerouteBackend`, `WifiInfo`); алгоритмы `core::ping::run_ping_targets`
   (ICMP→TCP fallback, бюджет quick 9 с) и `core::netprobe` (`probe_pmtu`/`run_mtu_probe`, `parse_tracert_output`/
   `run_traceroute`); системные примитивы и бэкенды `win::netdiag` (`SystemPingBackend`, `SystemPmtuBackend`,
-  `SystemTracerouteBackend`, `wifi_info`, `http_probe_rtt`). Runtime-вызовы и `metrics.run` — T6.1.8.
+  `SystemTracerouteBackend`, `wifi_info`, `http_probe_rtt`). Runtime-вызовы и `metrics.run` — T6.1.8.- **T6.1.3/T6.1.5 (speed/DNS):** контракты `common::speed`/`common::dns`, `win::speedtest::SystemSpeedtestBackend`
+  (curl.exe, временный upload-файл в `%TEMP%` с `Drop`-удалением, `Retry-After` из дампа заголовков) и
+  `win::dnsbench::SystemDnsBackend` (`ToSocketAddrs` в потоке с таймаутом); алгоритмы `core::speed` (идемпотентный
+  `SpeedtestState` cooldown, fallback Cachefly, bufferbloat по медианам R-7) и `core::{dns_wire, doh, dns_bench}`
+  (`rustls`+`webpki-roots`, bootstrap IP + SNI, keep-alive, consensus/mismatch/spoof). Read-only, fail-open;
+  ошибки → заметки/`None`, не паника.
