@@ -38,7 +38,7 @@ if ($LASTEXITCODE -ne 0) {
     throw "cargo build --release --offline завершился с кодом $LASTEXITCODE"
 }
 
-$version = '0.2.1'
+$version = '0.3.0'
 $cargoToml = Get-Content (Join-Path $RepoRoot 'Cargo.toml') -Raw
 if ($cargoToml -match '(?ms)\[workspace\.package\].*?version\s*=\s*"([^"]+)"') {
     $version = $Matches[1]

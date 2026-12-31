@@ -3,7 +3,7 @@
 Нативное Windows-приложение (Rust) для обхода DPI и VPN-фолбэка с гарантией **fail-open**: при любом сбое
 обхода обычный интернет продолжает работать напрямую.
 
-**by Lirege** · версия 0.2.1 · Windows 10/11 x64
+**by Lirege** · версия 0.3.0 · Windows 10/11 x64
 
 Один исполняемый файл **`perehod.exe`** (GUI-subsystem, без прав администратора для UI/CLI): без аргументов —
 окно, `--tray` — скрытый старт в трей (автозапуск), `--service` — режим службы Windows для SCM, `daemon …` —
@@ -47,6 +47,17 @@
   неудачный подбор больше не «травит» историю (пометки «плохая» фиксируются только когда найден рабочий
   кандидат, `bad_strategies` сам сбрасывается, если кандидатов не осталось); при старте службы без лучшей
   стратегии (или при её провале) автоматически запускается полный подбор.
+- **M6.0 (0.3.0, фундамент)**: диагностика «почему не работает» (`perehod.exe diagnose <сервис|url> [--json]`,
+  шаги L0–L8, вердикт и рекомендации), пробы с таймингами DNS/TCP/TLS/TTFB, сетевые профили v2
+  (`network-profiles.json`: Wi‑Fi/Ethernet, SSID, хэш BSSID, подсеть, DNS, MTU; watcher ≤ 5 с, миграция истории,
+  авто-применение лучшей стратегии при смене сети), Health 2.0 (дешёвая канарейка 5/15/30/60 с, warm standby с
+  переключением ≤ 10 с, пауза «нет интернета» без штрафа стратегии, «чёрный ящик» инцидентов
+  `incidents\*.json`, backoff 300→600→1200 с), NetGuard v2 (снапшот DNS/MTU/маршрутов/QoS/TCP и
+  crash-recovery при старте), preflight-предупреждения о чужих VPN/WinDivert, защита опасных IPC (`Forbidden`
+  для чужих клиентов), `ReapplyQueue` (изменения списков/QUIC во время подбора не теряются), «Мои сайты 2.0»
+  (редактирование, импорт/экспорт, пресеты, подсказка про IP-блок), feed v2 (реальный Ed25519-ключ,
+  `--feed-keygen`/`--sign-feed`, профильные паки `ProfilePack`). Спайки M6 (WARP/usque, IPv6, per-app, MTU/TCP/QoS,
+  Flowseal main, профили скорости) — в `docs/research/m6-spike*.md`.
 
 > Подробности: `docs/architecture.md`, `docs/formats.md`, `docs/testing.md`, `docs/THIRD_PARTY.md`,
 > `docs/manual-smoke.md`, `docs/INSTALL.md`. План и память Директора — `.director/`.
@@ -71,7 +82,7 @@ powershell -ExecutionPolicy Bypass -File scripts\check.ps1   # fmt + clippy -D w
 процессы, запись автозапуска и `bin\perehod.exe`; данные — по `-RemoveData`). Подробнее — `docs/INSTALL.md`.
 Из PowerShell: `powershell -ExecutionPolicy Bypass -File scripts\install.ps1`.
 
-Архив релиза — `dist\perehod-0.2.1-win64.zip` (в `bin\` только `perehod.exe`). Движки скачиваются по pinned URL
+Архив релиза — `dist\perehod-0.3.0-win64.zip` (в `bin\` только `perehod.exe`). Движки скачиваются по pinned URL
 с проверкой SHA-256 из `assets/seed/engines.json`: `zapret 2.0.0`, `sing-box 1.14.11`, `wintun 0.14.1`,
 `tg-ws-proxy 1.12.0` (MIT/BSD/GPL — см. `docs/THIRD_PARTY.md`). Бинари в git не коммитятся.
 
@@ -106,3 +117,9 @@ YouTube/Discord/Twitch, самовосстановление истории ст
 → `ALL CHECKS PASSED` (597 тестов, 0 failed). Живые проверки M5 и найденные/исправленные баги —
 `docs/qa/M5-REPORT.md`, `docs/qa/M5-BUGS.md` (включая раздел 0.2.1). Ручные проверки (Telegram Desktop, VPN с
 ключом INCY, другие сети, перезагрузка) — по `docs/manual-smoke.md`.
+
+**M6.0 (0.3.0)** — фундамент «в десятки раз лучше»: диагностика, сетевые профили v2, Health 2.0 (канарейка,
+warm standby, инциденты), NetGuard v2 + preflight + защита опасных IPC, очередь reapply, «Мои сайты 2.0»,
+feed v2. Гейты: `scripts\check.ps1` → `ALL CHECKS PASSED` (769 тестов, 0 failed, 37 наборов). Отчёт живой
+проверки — `docs/qa/M6-REPORT.md` (часть M6.0). Следующие этапы M6 (вкладка «Оптимизация», новая Главная,
+конструктор стратегий, DNS-щит, WARP, Центр диагностики) — в `.director/M6_VISION.md`.
