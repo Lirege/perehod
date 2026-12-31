@@ -186,3 +186,32 @@ T8.0.1/T8.0.2 — после M6.2 (стабильные форматы подп�
    `crates/mobile-core` и `ctl mobile export` (Phase 0 — сразу полезно и для Android, и для iOS).
 3. Android-волна (T8.0.3–T8.0.5) — после установки Android-тулчейна/CI; релиз `v0.8.0-android`.
 4. iOS-волна (T8.1.x) — при появлении Mac/Xcode/Apple Developer; до этого исходники + CI unsigned.
+
+## 8. Уточнения по итогам спайков S9/S10 (`docs/research/mobile-spike.md`)
+
+- **libbox:** готовых AAR/xcframework нет — собирать из тега sing-box `v1.14.11` (Go 1.26.12 + форк
+  `sagernet/gomobile@v0.1.13`, Android NDK **r28 `28.0.13004108`**, JDK 17, compileSdk 37; для Apple — macOS/Xcode
+  + патч Go). Оценка размера: arm64 APK ~37,7 МБ, universal ~130 МБ; libbox ~20–30 МБ на ABI. Лицензия GPLv3 +
+  запрет имени/ассоциации → мобильные исходники в репо под GPL-3.0.
+- **Phase 0 подтверждён:** официальные `sing-box for Android` и `sing-box MT` (iOS, есть в RU App Store, free)
+  импортируют локальный `.json`; шаблон мобильного конфига (`tun` `auto_route` + `dns_mode:"hijack"`,
+  `route.final=direct`, DoH `detour:"proxy"`/local, `sniff`+`hijack-dns`+`reverse_mapping`, `TELEGRAM_CIDRS`) прошёл
+  `sing-box 1.14.11 check/format`. Экспорт: `sing-box JSON` (основной) + опционально `links` (v2rayN-формат).
+- **mobile-core:** `common` и `core::subscription` платформенно-нейтральны; прототип C ABI/JSON без новых крейтов
+  собран (release DLL 1,1 МБ, тесты 2/2, конфиг прошёл `sing-box check`); нужны rustup targets
+  (`aarch64-linux-android`, `armv7-linux-androideabi`, `x86_64-linux-android`, `aarch64-apple-ios`,
+  `aarch64-apple-ios-sim`) и NDK/Xcode clang для `ring`; JNI — тонкий shim (`jni 0.22.5` в кэше есть, но без
+  `cesu8/combine`; проще C ABI). Новых внешних крейтов в Rust-часть не нужно.
+- **Android-сборка:** на машине нет JDK 17/SDK/NDK/Go/adb → основной путь GitHub Actions `ubuntu-latest`
+  (публичный репо: стандартные раннеры бесплатны) для `libbox` AAR + `mobile-core` + APK; локально — Temurin 17 +
+  cmdline-tools (`platforms;android-37`, `build-tools`, `ndk;28.0.13004108`) + Go 1.26.12 (~2,5–4 ГБ, 1–2 ч),
+  libbox лучше в WSL2/CI. Живой QA на телефоне — владелец (устройства в окружении нет).
+- **iOS:** Apple Developer Program **как организация** (правило 5.4 для VPN-приложений, 99 $/год, D-U-N-S),
+  entitlement `packet-tunnel-provider`, App Groups, Keychain; каналы — TestFlight (100/10 000), Ad Hoc (100
+  устройств), самосборка (AltStore/SideStore — 7 дней/платный аккаунт), App Store — только после юридической
+  оценки GPLv3 и требований РФ к VPN-лицензиям. Симулятор — UI без VPN; сроки 1–2 мес до TestFlight/Ad Hoc
+  после появления аккаунта.
+- **WARP/Telegram:** WARP на мобильных — M8.2 (usque не портирован, WG в сети владельца не проходит; нужен спайк);
+  Telegram — через `TELEGRAM_CIDRS` + домены в `proxy` (tg-ws-proxy на мобильные не переносится).
+- **Порядок:** T8.0.1 + T8.0.2 (Phase 0) — сразу после T6.1.x (дают рабочий экспорт для iPhone/Android уже
+  сейчас), затем CI-каркас libbox → Android-волна T8.0.3–T8.0.5 → iOS T8.1.x по появлении Mac/аккаунта.
