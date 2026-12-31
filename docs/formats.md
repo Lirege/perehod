@@ -477,8 +477,31 @@ temp в том же каталоге + `sync_all` + rename):
   add/remove/set_enabled и при установке движка. Каталога `lists` нет — синхронизация пропускается (записи
   сохраняются).
 - После изменения списка при активной DPI-стратегии daemon запускает фоновое пере-применение
-  (`PickRequest::SingleCandidate`); при `Off`/без активной стратегии — только синхронизация файла; при занятом
-  `pick_job` пере-применение пропускается с записью в лог (применится при следующем запуске стратегии).
+  (`PickRequest::SingleCandidate`, M6.0 — через `ReapplyQueue`, см. ниже); при `Off`/без активной стратегии —
+  только синхронизация файла; при занятом `pick_job` запрос ставится в `ReapplyQueue` (последний по типу
+  выигрывает) и применяется после завершения подбора.
+- **Лимиты (M6.0, T6.0.7):** `MAX_SITES = 100`, `MAX_DOMAINS_PER_SITE = 50`, `MAX_NAME_CHARS = 80`,
+  `MAX_TOTAL_DOMAINS = 2000` (суммарно по всем записям; проверяется в add/update/import). Дубликат домена в
+  другой записи (включая выключенные) запрещён в `add`/`update`/`import`.
+- **Обновление (`custom_sites.update`)** — частичное: переданные поля (`name`/алиас `label`, `kind`, `domains`,
+  `enabled`) валидируются и заменяются, отсутствующие сохраняются; неизвестный `id` → `NotFound`. Если ничего
+  не изменилось — файл/`list-general-user.txt` не переписываются, reapply не запускается.
+- **Экспорт (`custom_sites.export`):** `{json, text, count}`; `json` — pretty JSON
+  `{"schema_version":1,"sites":[CustomSiteView...]}` (пригоден для импорта); `text` — по строке на запись
+  `Название: domain1, domain2` (импортируется обратно); без секретов.
+- **Импорт (`custom_sites.import {data}`):** `data` — JSON (`{"schema_version":1,"sites":[...]}` или
+  `{"sites":[...]}`; битый JSON/не объект/чужая `schema_version` → `BadRequest`, ничего не меняется) либо
+  текст: пустые строки и `#`-комментарии игнорируются; строка `Название: dom1, dom2` (разделитель `: `;
+  допускается `Название:dom` без `://`/порта) или просто список доменов через запятую/`;`/пробелы (имя —
+  первый нормализованный домен, если ≤ 80 символов, иначе «Импорт»). Невалидные записи, дубликаты доменов
+  (с существующими и ранее добавленными в этом импорте) и превышения лимитов пропускаются с русской причиной
+  в `reasons: [{entry, reason}]`; валидные добавляются одной мутацией (persist + sync + один reapply); при
+  `added = 0` файлы не переписываются. Результат `{added, skipped, reasons, sites}`. Метод остаётся в
+  `SENSITIVE_METHODS` (проверка доверия клиента).
+- **Пресеты (`custom_sites.presets`):** `{presets: [{id, name, description, kind, domains, warning?}]}` —
+  статические русские пресеты (RuTracker, Instagram/Facebook с предупреждением про IP-блок и резервный
+  туннель, Spotify, Patreon); домены проходят валидацию и не protected. UI применяет пресет через
+  `custom_sites.import` (дубликаты пропускаются с отчётом).
 
 ### 5.2 `ui-settings.json` и автозапуск
 
@@ -966,6 +989,10 @@ DPAPI: `CryptProtectData` с `CRYPTPROTECT_LOCAL_MACHINE | CRYPTPROTECT_UI_FORBI
 | `custom_sites.remove` | `{id}` | `{sites:[CustomSiteView...]}` (`NotFound` для неизвестного id) | M5 |
 | `custom_sites.set_enabled` | `{id, enabled}` | `{site:CustomSiteView, sites:[CustomSiteView...]}` | M5 |
 | `custom_sites.probe` | `{id}` | `{result: ProbeResult}` (HTTP GET `https://<первый домен>/`, таймаут 5 с, учитывает текущий обход) | M5 |
+| `custom_sites.update` | `{id, name?, kind?, domains?, enabled?}` (частичное; алиас `name` — `label`) | `{site:CustomSiteView, sites:[CustomSiteView...]}` (идемпотентно; `NotFound`/`BadRequest`) | M6.0 |
+| `custom_sites.export` | `{}` | `{json, text, count}` (см. §5.1) | M6.0 |
+| `custom_sites.import` | `{data}` (JSON или текст) | `{added, skipped, reasons:[{entry, reason}], sites:[CustomSiteView...]}` (`BadRequest` для битого JSON; sensitive) | M6.0 |
+| `custom_sites.presets` | `{}` | `{presets:[{id, name, description, kind, domains, warning?}]}` | M6.0 |
 | `subscribe` | `{topics:["state","service_status","probe_result","log","toast"]}` | `{ok:true}` | ★ |
 | `set_mode` | `{mode:"auto"\|"dpi"\|"off"}` | `{state}` (во время подбора отменяет его) | ★ |
 | `set_service` | `{id, enabled?, route?}` | `{service}` | ★ |
@@ -995,6 +1022,10 @@ DPAPI: `CryptProtectData` с `CRYPTPROTECT_LOCAL_MACHINE | CRYPTPROTECT_UI_FORBI
   `list-general-user.txt` (см. §5.1); при активной DPI-стратегии запускается фоновое пере-применение
   (`SingleCandidate`, см. §6.2), результат возвращается до его завершения; `custom_sites.probe` — обычная
   HTTP-проба первого домена записи (ошибка `NotFound`/`BadRequest`, если записи/домена нет).
+- [M6.0, T6.0.7] `custom_sites.update/import/export/presets` — см. §5.1. Контракт `custom_sites.probe` не
+  менялся; классификацию причины провала (IP-блок/SNI) UI получает через существующий IPC `diagnose {url}`
+  (например, `verdict = ip_blocked` → подсказка «сервер заблокирован по IP — DPI по имени не поможет; нужен
+  резервный туннель (WARP/VPN)»). `custom_sites.import` входит в `SENSITIVE_METHODS`.
 - `PickProgress` (аддитивное поле `get_state.pick`, отсутствует вне подбора, `skip_serializing_if=None`):
   `{job_id, state: "running"|"done"|"cancelled"|"failed", candidate_id?, candidate_index, candidate_total,
   run, runs_total, service_id?, probe_name?, started_at, finished_at?, message?}`; обновляется во время подбора

@@ -512,4 +512,16 @@ Toolhelp32) и ищет `vgc.exe`, `vgtray.exe`, `faceitclient.exe`, `faceit.exe
   `updates.apply`, `warp.register/enable/forget`, `dns.enable/disable`, `custom_sites.import`); чистая
   `is_trusted_client` (ProgramData `perehod.exe` или dev-канал/`PEREHOD_ALLOW_DEV_IPC=1` + `current_exe()`,
   активная интерактивная сессия; PID 0/session 0 → отказ) и `ErrorCode::Forbidden` до диспетчеризации;
-  провайдер идентичности инъецируется через `DaemonInit`.
+  провайдер идентичности инъецируется через `DaemonInit`.- **ReapplyQueue + Custom Sites 2.0 (T6.0.7):** `daemon::reapply_queue::ReapplyQueue` (`ReapplyKind:
+  CustomSites | QuicPolicy | DnsPolicy | Other`, last wins по ключу с `coalesced`, порядок первого появления,
+  `take_all`/`restore`/`clear`). `reapply_active_dpi_if_needed(reason, kind)` при занятом `pick_job` кладёт
+  запрос в очередь (IPC `custom_sites.*` не блокируется мьютексом ядра), при `Off`/без активной стратегии
+  очищает очередь, иначе запускает `SingleCandidate { fallback_full: false }`; `Conflict` возвращает запрос в
+  очередь. В потоке `launch_pick_job` после снятия `pick_job`: приоритет `pending_network_pick` (авто-старт
+  сети, очередь не трогается) → `run_pending_reapply` (один `SingleCandidate` для текущей активной стратегии,
+  при ошибке — `restore`) → `fallback_full`. Флаг `network_apply_in_progress` защищает очередь от гонки с
+  `network_tick`. Custom Sites 2.0: `custom_sites.update/export/import/presets` (см. `docs/formats.md` §5.1),
+  лимит `MAX_TOTAL_DOMAINS = 2000`, дубликаты доменов между записями запрещены, пресеты (RuTracker,
+  Instagram/Facebook с warning, Spotify, Patreon); UI — inline-редактирование, импорт/экспорт
+  (копирование в буфер), кнопки-пресеты, авто-проба после add/update/import и follow-up `diagnose {url}` при
+  провале с подсказкой про IP-блок/SNI (backend `custom_sites.probe` не менялся).
