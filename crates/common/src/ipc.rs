@@ -743,7 +743,7 @@ pub struct SubscriptionStatusView {
 }
 
 /// Результат `get_state`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct GetStateResult {
     /// Runtime-состояние ядра.
     pub core_state: CoreState,
@@ -1453,6 +1453,7 @@ mod tests {
                 healthy: true,
                 last_check_at: Some("2026-12-27T10:00:00Z".to_owned()),
                 last_failure: None,
+                ..HealthSummary::default()
             },
             telegram: TelegramStatusView {
                 state: TelegramBridgeState::Running { pid: 7, port: 1443 },

@@ -20,6 +20,7 @@ use thiserror::Error;
 use zip::write::SimpleFileOptions;
 use zip::{CompressionMethod, ZipWriter};
 
+use crate::incidents::IncidentSummary;
 use crate::util::format_file_timestamp;
 
 /// Максимальный размер хвоста `daemon.log`, включаемого в отчёт (512 КиБ).
@@ -82,6 +83,8 @@ pub struct ReportData {
     pub diagnostics: DiagnosticsResult,
     /// Список движков из seed `engines.json`.
     pub engines: Vec<EngineReportEntry>,
+    /// Последние инциденты «чёрного ящика» (без секретов/хвоста лога).
+    pub incidents: Vec<IncidentSummary>,
 }
 
 #[derive(Serialize)]
@@ -95,6 +98,7 @@ struct DiagnosticsReport<'a> {
     last_probes: &'a [ProbeRecord],
     netguard_snapshot_summary: Option<&'a str>,
     engines: &'a [EngineReportEntry],
+    incidents: &'a [IncidentSummary],
 }
 
 /// Формирует список движков для отчёта из манифеста seed.
@@ -171,6 +175,7 @@ pub fn write_report(
         last_probes: &data.diagnostics.last_probes,
         netguard_snapshot_summary: data.diagnostics.netguard_snapshot_summary.as_deref(),
         engines: &data.engines,
+        incidents: &data.incidents,
     };
     let diagnostics_json = serde_json::to_string_pretty(&diagnostics)
         .map_err(|error| ReportError::Json(error.to_string()))?;
@@ -290,6 +295,7 @@ mod tests {
                 entry: "bin/winws2.exe".to_owned(),
                 installed: false,
             }],
+            incidents: Vec::new(),
         }
     }
 

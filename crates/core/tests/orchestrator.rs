@@ -7,13 +7,16 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use perehod_common::{
-    seed_services, Config, CoreState, LogLevel, Mode, PickProgressState, ProbeClass, ProbeDef,
-    ProbeResult, QuicPolicy, ServiceHistory, ServiceRoute, ServiceRuntime, State, StrategyProfile,
-    SubscribeTopic, ToastLevel,
+    seed_services, Config, CoreState, IncidentAction, IncidentOutcome, LogLevel, Mode,
+    PickProgressState, ProbeClass, ProbeDef, ProbeKind, ProbeResult, QuicPolicy, ServiceHistory,
+    ServiceRoute, ServiceRuntime, State, StrategyProfile, SubscribeTopic, ToastLevel,
 };
 use perehod_core::orchestrator::{
-    CoreEvent, DpiEngine, EngineError, HealthTickResult, NetGuardAction, PickOutcome,
-    PickProgressUpdate, ProbeExecutor, ProxyStub, HEALTH_REPICK_COOLDOWN_SECS,
+    canary_interval_secs, canary_probe_for_service, host_port_from_url, repick_backoff_secs,
+    CanaryTickResult, CoreEvent, DpiEngine, EngineError, HealthTickResult, NetGuardAction,
+    PickOutcome, PickProgressUpdate, ProbeExecutor, ProxyStub, StandbyOutcome,
+    AUTO_RESTART_MIN_INTERVAL_SECS, CANARY_INTERVAL_SECS, CANARY_RETRY_DELAY_SECS,
+    HEALTH_REPICK_COOLDOWN_SECS, STANDBY_MAX_AGE_SECS, STANDBY_STABILITY_SECS,
 };
 use perehod_core::{Orchestrator, SCORING_RUNS};
 
@@ -2717,4 +2720,732 @@ fn events_convert_to_ipc_envelopes() {
     assert_eq!(toast_event.method(), "toast");
     assert_eq!(toast_event.topic(), SubscribeTopic::Toast);
     assert!(toast_event.to_envelope("evt-5").is_ok());
+}
+
+// --- Health 2.0: канарейка, standby, инциденты, backoff --------------------------------
+
+#[test]
+fn canary_probe_derivation_is_light_and_uses_tcp_hosts() {
+    let services = seed_services();
+    let youtube = services
+        .iter()
+        .find(|service| service.id == "youtube")
+        .expect("youtube");
+    let probe = canary_probe_for_service(youtube).expect("канареечная проба youtube");
+    assert_eq!(probe.kind, ProbeKind::TcpConnect);
+    assert_eq!(probe.name, "canary");
+    assert_eq!(probe.host.as_deref(), Some("www.youtube.com"));
+    assert_eq!(probe.port, Some(443));
+    assert!(probe.timeout_ms.unwrap_or(0) <= 3000);
+    assert_ne!(probe.kind, ProbeKind::YoutubeVideo);
+
+    let discord = services
+        .iter()
+        .find(|service| service.id == "discord")
+        .expect("discord");
+    let probe = canary_probe_for_service(discord).expect("канареечная проба discord");
+    assert_eq!(probe.kind, ProbeKind::TcpConnect);
+    assert_eq!(probe.host.as_deref(), Some("discord.com"));
+    assert_eq!(probe.port, Some(443));
+
+    let opencode = services
+        .iter()
+        .find(|service| service.id == "opencode")
+        .expect("opencode");
+    let probe = canary_probe_for_service(opencode).expect("канареечная проба opencode");
+    assert_eq!(probe.host.as_deref(), Some("opencode.ai"));
+    assert_eq!(probe.port, Some(443));
+
+    assert_eq!(
+        host_port_from_url("https://www.youtube.com/watch?v=1"),
+        Some(("www.youtube.com".to_owned(), 443))
+    );
+    assert_eq!(
+        host_port_from_url("http://example.com:8080/x"),
+        Some(("example.com".to_owned(), 8080))
+    );
+    assert_eq!(
+        host_port_from_url("https://user@host.example/path"),
+        Some(("host.example".to_owned(), 443))
+    );
+    assert_eq!(host_port_from_url("not-a-url"), None);
+
+    // Интервал канарейки: 15 с штатно, 30/60 с при стабильности, 5 с при деградации.
+    assert_eq!(canary_interval_secs(0, false), CANARY_INTERVAL_SECS);
+    assert_eq!(canary_interval_secs(3, false), 15);
+    assert_eq!(canary_interval_secs(4, false), 30);
+    assert_eq!(canary_interval_secs(7, false), 30);
+    assert_eq!(canary_interval_secs(8, false), 60);
+    assert_eq!(canary_interval_secs(100, false), 60);
+    assert_eq!(canary_interval_secs(100, true), 5);
+}
+
+#[test]
+fn canary_adapts_interval_rotates_controls_and_never_uses_video() {
+    let mut orch = setup(vec![profile("alpha")], false);
+    activate_alpha(&mut orch, &["youtube"]);
+    let video_before = orch.probe_executor().count_probe_calls("youtube", "video");
+    let canary_before = orch.probe_executor().count_probe_calls("youtube", "canary");
+
+    // До 15 с канарейка не запускается.
+    assert!(matches!(
+        orch.canary_tick(after(14)),
+        CanaryTickResult::Skipped(_)
+    ));
+    assert_eq!(
+        orch.probe_executor().count_probe_calls("youtube", "canary"),
+        canary_before
+    );
+
+    let mut intervals = Vec::new();
+    let mut now_secs = 15u64;
+    for _ in 0..10 {
+        match orch.canary_tick(after(now_secs)) {
+            CanaryTickResult::Healthy { interval_secs, .. } => intervals.push(interval_secs),
+            other => panic!("ожидалась зелёная канарейка, получено {other:?}"),
+        }
+        now_secs += match intervals.last().copied().unwrap_or(15) {
+            value if value >= 60 => 60,
+            value if value >= 30 => 30,
+            _ => 15,
+        };
+    }
+    assert!(intervals.contains(&15));
+    assert!(intervals.contains(&30));
+    assert!(intervals.contains(&60));
+    assert_eq!(
+        orch.probe_executor().count_probe_calls("youtube", "video"),
+        video_before,
+        "канарейка не должна использовать тяжёлую youtube_video"
+    );
+    assert!(orch.probe_executor().count_probe_calls("youtube", "canary") > canary_before);
+    // Ротация контрольных protected-сервисов: за 10 циклов проверено >1 сервиса.
+    let controls: BTreeSet<String> = orch
+        .probe_executor()
+        .calls
+        .iter()
+        .filter(|(strategy, service, probe)| {
+            strategy == "alpha"
+                && probe == "web"
+                && matches!(
+                    service.as_str(),
+                    "opencode" | "github" | "yandex" | "gosuslugi" | "steam"
+                )
+        })
+        .map(|(_, service, _)| service.clone())
+        .collect();
+    assert!(
+        controls.len() > 1,
+        "контроль канарейки должен ротироваться по кругу: {controls:?}"
+    );
+    assert_eq!(orch.active_strategy(), Some("alpha"));
+    let health = orch.health_summary();
+    assert_eq!(health.canary_interval_ms, Some(60_000));
+    assert!(health.last_canary_at.is_some());
+    assert!(health.healthy);
+    // Все зелёные циклы: инцидентов нет.
+    assert!(orch.drain_incidents().is_empty());
+}
+
+#[test]
+fn canary_first_failure_retries_after_delay_without_penalty() {
+    let mut orch = setup(vec![profile("alpha"), profile("beta")], false);
+    activate_alpha(&mut orch, &["youtube"]);
+    let _ = orch.drain_events();
+    orch.probe_executor_mut()
+        .enqueue("alpha", "youtube", "canary", [timeout()]);
+
+    let first = orch.canary_tick(after(15));
+    assert_eq!(
+        first,
+        CanaryTickResult::RetryScheduled {
+            class: ProbeClass::Timeout
+        }
+    );
+    assert_eq!(orch.active_strategy(), Some("alpha"));
+    assert_eq!(running(&orch).as_deref(), Some("alpha"));
+    assert!(!orch
+        .history_for("youtube")
+        .map(|history| history.bad_strategies.contains(&"alpha".to_owned()))
+        .unwrap_or(false));
+    // До ретрая тик пропускается.
+    assert_eq!(
+        orch.canary_tick(after(15 + CANARY_RETRY_DELAY_SECS - 1)),
+        CanaryTickResult::Skipped("ожидание ретрая канарейки")
+    );
+    assert!(!starts(&orch).contains(&"beta".to_owned()));
+
+    // Через 2 с ретрай проходит — штрафа нет, цикл восстановлен.
+    assert_eq!(
+        orch.canary_tick(after(15 + CANARY_RETRY_DELAY_SECS)),
+        CanaryTickResult::Healthy {
+            recovered_after_retry: true,
+            interval_secs: 15
+        }
+    );
+    assert_eq!(orch.active_strategy(), Some("alpha"));
+    assert_eq!(running(&orch).as_deref(), Some("alpha"));
+    assert!(!orch
+        .history_for("youtube")
+        .map(|history| history.bad_strategies.contains(&"alpha".to_owned()))
+        .unwrap_or(false));
+    assert!(orch.health_summary().healthy);
+    assert_eq!(orch.health_summary().recovery_time_ms, Some(2000));
+    let incidents = orch.drain_incidents();
+    assert!(incidents
+        .iter()
+        .any(|incident| incident.action == IncidentAction::Recovery
+            && incident.outcome == IncidentOutcome::Restored));
+}
+
+#[test]
+fn canary_transient_control_failure_is_ignored_when_direct_works() {
+    let mut orch = setup(vec![profile("alpha"), profile("beta")], false);
+    activate_alpha(&mut orch, &["youtube"]);
+    // Два провала контроля подряд в канарейке (первый цикл + ретрай).
+    orch.probe_executor_mut()
+        .enqueue_fail("alpha", "opencode", "web", 2, ProbeClass::Timeout);
+
+    assert_eq!(
+        orch.canary_tick(after(15)),
+        CanaryTickResult::RetryScheduled {
+            class: ProbeClass::Timeout
+        }
+    );
+    // Ретрай: контроль снова провалился, но после остановки движка Direct-контроль
+    // (opencode/github) проходит → временный сбой, стратегия не штрафуется.
+    assert_eq!(
+        orch.canary_tick(after(15 + CANARY_RETRY_DELAY_SECS)),
+        CanaryTickResult::Healthy {
+            recovered_after_retry: true,
+            interval_secs: 15
+        }
+    );
+    assert_eq!(orch.active_strategy(), Some("alpha"));
+    assert_eq!(running(&orch).as_deref(), Some("alpha"));
+    assert!(!orch
+        .history_for("youtube")
+        .map(|history| history.bad_strategies.contains(&"alpha".to_owned()))
+        .unwrap_or(false));
+    assert!(orch.health_summary().healthy);
+    let incidents = orch.drain_incidents();
+    assert!(incidents.iter().any(|incident| {
+        incident.action == IncidentAction::CanaryFailure
+            && incident.outcome == IncidentOutcome::Ignored
+    }));
+}
+
+#[test]
+fn canary_confirmed_failure_without_direct_is_no_internet_then_recovers() {
+    let mut orch = setup(vec![profile("alpha"), profile("beta")], false);
+    activate_alpha(&mut orch, &["youtube"]);
+    let _ = orch.drain_events();
+    let _ = orch.drain_incidents();
+
+    // Цель и контроль падают в двух попытках (цикл + ретрай), затем Direct-контроль
+    // (opencode и github без движка) тоже недоступен → нет интернета.
+    orch.probe_executor_mut()
+        .enqueue_fail("alpha", "youtube", "canary", 2, ProbeClass::Timeout);
+    orch.probe_executor_mut()
+        .enqueue_fail("alpha", "opencode", "web", 2, ProbeClass::Timeout);
+    orch.probe_executor_mut()
+        .enqueue_fail("none", "opencode", "web", 1, ProbeClass::Timeout);
+    orch.probe_executor_mut()
+        .enqueue_fail("none", "github", "web", 1, ProbeClass::Timeout);
+
+    assert!(matches!(
+        orch.canary_tick(after(15)),
+        CanaryTickResult::RetryScheduled { .. }
+    ));
+    let result = orch.canary_tick(after(15 + CANARY_RETRY_DELAY_SECS));
+    assert_eq!(
+        result,
+        CanaryTickResult::NoInternet {
+            class: ProbeClass::Timeout
+        }
+    );
+    assert_eq!(orch.active_strategy(), None);
+    assert_eq!(running(&orch), None);
+    assert!(orch.is_no_internet());
+    assert_eq!(runtime(&orch, "youtube"), ServiceRuntime::Direct);
+    assert!(!orch
+        .history_for("youtube")
+        .map(|history| history.bad_strategies.contains(&"alpha".to_owned()))
+        .unwrap_or(false));
+    let health = orch.health_summary();
+    assert!(!health.healthy);
+    assert!(health.no_internet);
+    assert_eq!(health.canary_interval_ms, Some(5_000));
+    let incidents = orch.drain_incidents();
+    assert!(incidents.iter().any(|incident| {
+        incident.action == IncidentAction::CanaryFailure
+            && incident.outcome == IncidentOutcome::NoInternet
+    }));
+    let events = orch.drain_events();
+    assert!(has_toast(&events, ToastLevel::Warn));
+
+    // Сеть вернулась (Direct-контроль проходит) → приостановленная стратегия
+    // восстанавливается без полного подбора, bad не растёт.
+    let recovered_at = 15 + CANARY_RETRY_DELAY_SECS + 5;
+    let recovered = orch.canary_tick(after(recovered_at));
+    assert_eq!(
+        recovered,
+        CanaryTickResult::Healthy {
+            recovered_after_retry: true,
+            interval_secs: 15
+        }
+    );
+    assert_eq!(orch.active_strategy(), Some("alpha"));
+    assert_eq!(running(&orch).as_deref(), Some("alpha"));
+    assert_eq!(
+        runtime(&orch, "youtube"),
+        ServiceRuntime::Dpi {
+            strategy_id: "alpha".to_owned()
+        }
+    );
+    assert!(!orch.is_no_internet());
+    assert!(!orch
+        .history_for("youtube")
+        .map(|history| history.bad_strategies.contains(&"alpha".to_owned()))
+        .unwrap_or(false));
+    let health = orch.health_summary();
+    assert!(health.healthy);
+    assert!(!health.no_internet);
+    let recovery_ms = health.recovery_time_ms.expect("recovery_time_ms");
+    assert!(
+        recovery_ms <= 10_000,
+        "восстановление {recovery_ms} мс > 10 с"
+    );
+    let incidents = orch.drain_incidents();
+    assert!(incidents.iter().any(|incident| {
+        incident.action == IncidentAction::Recovery && incident.outcome == IncidentOutcome::Restored
+    }));
+    // Полного переподбора (других кандидатов) не было.
+    assert!(!starts(&orch).contains(&"beta".to_owned()));
+}
+
+#[test]
+fn warm_standby_validates_in_background_without_changing_active() {
+    let mut orch = setup(vec![profile("alpha"), profile("beta")], false);
+    activate_alpha(&mut orch, &["youtube"]);
+    assert_eq!(
+        orch.try_validate_standby(after(STANDBY_STABILITY_SECS - 1)),
+        StandbyOutcome::Skipped("сеть стабильна менее 60 с")
+    );
+    assert_eq!(orch.standby_id(), None);
+    assert!(!orch.standby_due(after(59)));
+    assert!(orch.standby_due(after(STANDBY_STABILITY_SECS)));
+
+    let outcome = orch.try_validate_standby(after(STANDBY_STABILITY_SECS));
+    match outcome {
+        StandbyOutcome::Validated { strategy_id, score } => {
+            assert_eq!(strategy_id, "beta");
+            assert!(score.is_finite() && (0.0..=1.0).contains(&score));
+        }
+        other => panic!("ожидался проверенный standby, получено {other:?}"),
+    }
+    // Активная стратегия и история не изменились.
+    assert_eq!(orch.active_strategy(), Some("alpha"));
+    assert_eq!(running(&orch).as_deref(), Some("alpha"));
+    assert_eq!(
+        runtime(&orch, "youtube"),
+        ServiceRuntime::Dpi {
+            strategy_id: "alpha".to_owned()
+        }
+    );
+    let history = orch.history_for("youtube").expect("история");
+    assert_eq!(history.best_strategy.as_deref(), Some("alpha"));
+    assert!(history.bad_strategies.is_empty());
+    let standby = orch.standby_info().expect("standby в health");
+    assert_eq!(standby.id, "beta");
+    assert_eq!(standby.validated_at, "2026-12-27T10:01:00Z");
+    // Повторно не проверяем, пока standby валиден.
+    assert!(!orch.standby_due(after(120)));
+    assert_eq!(
+        orch.try_validate_standby(after(120)),
+        StandbyOutcome::Skipped("standby уже проверен")
+    );
+    // Проверка standby запускала кандидата beta и вернула alpha.
+    let starts_list = starts(&orch);
+    let beta_pos = starts_list
+        .iter()
+        .position(|id| id == "beta")
+        .expect("beta");
+    assert_eq!(starts_list.last().map(String::as_str), Some("alpha"));
+    assert!(beta_pos < starts_list.len() - 1);
+    // Инцидентов на успешную фоновую проверку нет.
+    assert!(orch.drain_incidents().is_empty());
+}
+
+#[test]
+fn warm_standby_switches_within_ten_seconds_on_degradation() {
+    let mut orch = setup(
+        vec![profile("alpha"), profile("beta"), profile("gamma")],
+        false,
+    );
+    activate_alpha(&mut orch, &["youtube"]);
+    assert!(matches!(
+        orch.try_validate_standby(after(STANDBY_STABILITY_SECS)),
+        StandbyOutcome::Validated { .. }
+    ));
+    let _ = orch.drain_incidents();
+    let _ = orch.drain_events();
+
+    // Деградация active: два провала канарейки (цикл + ретрай через 2 с).
+    orch.probe_executor_mut()
+        .enqueue_fail("alpha", "youtube", "canary", 2, ProbeClass::Timeout);
+    let fail_at = 75u64;
+    assert!(matches!(
+        orch.canary_tick(after(fail_at)),
+        CanaryTickResult::RetryScheduled { .. }
+    ));
+    let switched_at = fail_at + CANARY_RETRY_DELAY_SECS;
+    let result = orch.canary_tick(after(switched_at));
+    assert_eq!(
+        result,
+        CanaryTickResult::Degraded {
+            class: ProbeClass::Timeout
+        }
+    );
+    // Warm standby включён транзакцией: alpha помечена плохой, beta — active/best.
+    assert_eq!(orch.active_strategy(), Some("beta"));
+    assert_eq!(running(&orch).as_deref(), Some("beta"));
+    assert_eq!(
+        runtime(&orch, "youtube"),
+        ServiceRuntime::Dpi {
+            strategy_id: "beta".to_owned()
+        }
+    );
+    let history = orch.history_for("youtube").expect("история");
+    assert!(history.bad_strategies.contains(&"alpha".to_owned()));
+    assert_eq!(history.best_strategy.as_deref(), Some("beta"));
+    assert_eq!(orch.standby_id(), None);
+    let health = orch.health_summary();
+    assert!(health.healthy);
+    let recovery_ms = health.recovery_time_ms.expect("recovery_time_ms");
+    assert_eq!(recovery_ms, 2000);
+    assert!(recovery_ms <= 10_000);
+    let elapsed = switched_at - fail_at;
+    assert!(elapsed <= 10, "переключение заняло {elapsed} с");
+    // Полный перебор gamma не запускался.
+    assert!(!starts(&orch).contains(&"gamma".to_owned()));
+    let incidents = orch.drain_incidents();
+    assert!(incidents.iter().any(|incident| {
+        incident.action == IncidentAction::CanaryFailure
+            && incident.outcome == IncidentOutcome::SwitchedStandby
+            && incident.candidate.as_deref() == Some("beta")
+    }));
+    let events = orch.drain_events();
+    assert!(has_toast(&events, ToastLevel::Info));
+}
+
+#[test]
+fn warm_standby_failure_clears_standby_and_runs_full_pick() {
+    let mut orch = setup(
+        vec![profile("alpha"), profile("beta"), profile("gamma")],
+        false,
+    );
+    activate_alpha(&mut orch, &["youtube"]);
+    assert!(matches!(
+        orch.try_validate_standby(after(STANDBY_STABILITY_SECS)),
+        StandbyOutcome::Validated { ref strategy_id, .. } if strategy_id == "beta"
+    ));
+    let _ = orch.drain_incidents();
+
+    orch.probe_executor_mut()
+        .enqueue_fail("alpha", "youtube", "canary", 2, ProbeClass::Timeout);
+    // Проверка standby при переключении проваливается (canary-проба beta), а
+    // полный подбор отбраковывает beta по основной пробе web и выбирает gamma.
+    orch.probe_executor_mut()
+        .enqueue_fail("beta", "youtube", "canary", 1, ProbeClass::Timeout);
+    orch.probe_executor_mut()
+        .enqueue_fail("beta", "youtube", "web", 1, ProbeClass::Timeout);
+
+    assert!(matches!(
+        orch.canary_tick(after(75)),
+        CanaryTickResult::RetryScheduled { .. }
+    ));
+    let result = orch.canary_tick(after(75 + CANARY_RETRY_DELAY_SECS));
+    assert_eq!(
+        result,
+        CanaryTickResult::Degraded {
+            class: ProbeClass::Timeout
+        }
+    );
+    assert_eq!(orch.active_strategy(), Some("gamma"));
+    assert_eq!(running(&orch).as_deref(), Some("gamma"));
+    assert_eq!(orch.standby_id(), None);
+    let history = orch.history_for("youtube").expect("история");
+    assert!(history.bad_strategies.contains(&"alpha".to_owned()));
+    assert_eq!(history.best_strategy.as_deref(), Some("gamma"));
+    assert!(starts(&orch).contains(&"beta".to_owned()));
+    assert!(starts(&orch).contains(&"gamma".to_owned()));
+    let incidents = orch.drain_incidents();
+    assert!(incidents.iter().any(|incident| {
+        incident.action == IncidentAction::StandbySwitch
+            && incident.outcome == IncidentOutcome::Failed
+    }));
+    assert!(incidents.iter().any(|incident| {
+        incident.action == IncidentAction::CanaryFailure
+            && incident.outcome == IncidentOutcome::Picked
+            && incident.candidate.as_deref() == Some("gamma")
+    }));
+    assert_eq!(orch.last_health_repick_at(), Some(after(77)));
+}
+
+#[test]
+fn standby_cleared_on_sleep_and_network_change() {
+    let mut orch = setup(vec![profile("alpha"), profile("beta")], false);
+    activate_alpha(&mut orch, &["youtube"]);
+    assert!(matches!(
+        orch.canary_tick(after(15)),
+        CanaryTickResult::Healthy { .. }
+    ));
+    assert!(matches!(
+        orch.try_validate_standby(after(STANDBY_STABILITY_SECS)),
+        StandbyOutcome::Validated { .. }
+    ));
+    assert_eq!(orch.standby_id(), Some("beta"));
+
+    // Сон > 90 с: standby сбрасывается, штрафов нет, канарейка снова зелёная.
+    let wake = 15 + 600;
+    assert!(matches!(
+        orch.canary_tick(after(wake)),
+        CanaryTickResult::Healthy { .. }
+    ));
+    assert_eq!(orch.standby_id(), None);
+    assert_eq!(orch.active_strategy(), Some("alpha"));
+    assert!(orch
+        .history_for("youtube")
+        .map(|history| history.bad_strategies.is_empty())
+        .unwrap_or(true));
+    // После пробуждения standby перепроверяется.
+    assert_eq!(
+        orch.try_validate_standby(after(wake + 1)),
+        StandbyOutcome::Validated {
+            strategy_id: "beta".to_owned(),
+            score: orch.standby_info().map(|info| info.score).unwrap_or(0.0)
+        }
+    );
+    assert_eq!(orch.standby_id(), Some("beta"));
+
+    // Смена сети: активный обход и standby сброшены, история — новая.
+    let _ = orch.drain_netguard_actions();
+    let _ = orch.drain_events();
+    orch.on_network_change_with_history("np-new00001", BTreeMap::new());
+    assert_eq!(orch.standby_id(), None);
+    assert_eq!(orch.active_strategy(), None);
+    assert_eq!(running(&orch), None);
+    assert!(orch.state().network.history.is_empty());
+    assert_eq!(orch.last_health_repick_at(), None);
+    assert_eq!(orch.health_summary().recovery_time_ms, None);
+    assert!(!orch.standby_due(after(wake + 100)));
+    // Старый standby после смены сети не используется.
+    assert!(matches!(
+        orch.try_validate_standby(after(wake + 100)),
+        StandbyOutcome::Skipped(_)
+    ));
+    let _ = STANDBY_MAX_AGE_SECS;
+}
+
+#[test]
+fn canary_engine_loss_recovers_immediately_and_restart_is_limited_per_minute() {
+    let mut orch = setup(vec![profile("alpha"), profile("beta")], false);
+    activate_alpha(&mut orch, &["youtube"]);
+    let _ = orch.drain_incidents();
+
+    // Движок умер: канарейка замечает это на ближайшем тике (1 с), не дожидаясь 15 с.
+    orch.dpi_engine_mut().stop().expect("mock stop");
+    assert_eq!(
+        orch.canary_tick(after(1)),
+        CanaryTickResult::Degraded {
+            class: ProbeClass::Engine
+        }
+    );
+    assert_eq!(orch.active_strategy(), Some("alpha"));
+    assert_eq!(running(&orch).as_deref(), Some("alpha"));
+    let recovery_ms = orch
+        .health_summary()
+        .recovery_time_ms
+        .expect("recovery_time_ms");
+    assert!(recovery_ms <= 10_000);
+    let incidents = orch.drain_incidents();
+    assert!(incidents.iter().any(|incident| {
+        incident.action == IncidentAction::EngineLost
+            && incident.outcome == IncidentOutcome::Restored
+    }));
+
+    // Повторная потеря в пределах 60 с: лимит 1 автоперезапуска исчерпан → Direct,
+    // без бесконечного цикла рестартов.
+    orch.dpi_engine_mut().stop().expect("mock stop 2");
+    let starts_before = starts(&orch).len();
+    let result = orch.canary_tick(after(1 + AUTO_RESTART_MIN_INTERVAL_SECS - 10));
+    assert_eq!(
+        result,
+        CanaryTickResult::Degraded {
+            class: ProbeClass::Engine
+        }
+    );
+    assert_eq!(orch.active_strategy(), None);
+    assert_eq!(running(&orch), None);
+    assert_eq!(runtime(&orch, "youtube"), ServiceRuntime::Direct);
+    assert_eq!(
+        starts(&orch).len(),
+        starts_before,
+        "в пределах 60 с автоперезапуск не выполняется"
+    );
+    let incidents = orch.drain_incidents();
+    assert!(incidents.iter().any(|incident| {
+        incident.action == IncidentAction::EngineLost && incident.outcome == IncidentOutcome::Direct
+    }));
+}
+
+#[test]
+fn health_repick_backoff_grows_and_resets() {
+    assert_eq!(repick_backoff_secs(0), HEALTH_REPICK_COOLDOWN_SECS);
+    assert_eq!(repick_backoff_secs(1), 300);
+    assert_eq!(repick_backoff_secs(2), 600);
+    assert_eq!(repick_backoff_secs(3), 1200);
+    assert_eq!(repick_backoff_secs(10), 1200);
+
+    let mut orch = setup(vec![profile("alpha")], false);
+    activate_alpha(&mut orch, &["youtube"]);
+    orch.probe_executor_mut()
+        .enqueue_fail("alpha", "youtube", "web", 300, ProbeClass::Timeout);
+    for tick in [45_u64, 90] {
+        assert!(matches!(
+            orch.health_tick(after(tick)),
+            HealthTickResult::Unhealthy { .. }
+        ));
+    }
+    // 1-я неудачная автоматическая попытка в 90 → следующий интервал 300 с.
+    assert_eq!(orch.last_health_repick_at(), Some(after(90)));
+    assert_eq!(
+        orch.health_tick(after(390)),
+        HealthTickResult::Unhealthy {
+            class: ProbeClass::Timeout
+        }
+    );
+    assert_eq!(orch.last_health_repick_at(), Some(after(390)));
+    // 2-я неудача → backoff 600 с: в 690 (прошло 300) ещё рано.
+    assert_eq!(
+        orch.health_tick(after(690)),
+        HealthTickResult::Skipped("cooldown переподбора")
+    );
+    // В 990 (прошло 600) — 3-я попытка, снова неудачна → backoff 1200 с.
+    assert_eq!(
+        orch.health_tick(after(990)),
+        HealthTickResult::Unhealthy {
+            class: ProbeClass::Timeout
+        }
+    );
+    assert_eq!(orch.last_health_repick_at(), Some(after(990)));
+    assert_eq!(
+        orch.health_tick(after(990 + 600)),
+        HealthTickResult::Skipped("cooldown переподбора")
+    );
+    // Ручной подбор сбрасывает backoff и выбирает стратегию.
+    orch.probe_executor_mut().queues.clear();
+    let manual = orch.pick_and_enable_strategy(&targets(&["youtube"]), None, after(1700));
+    assert!(matches!(manual, PickOutcome::Dpi { .. }));
+    assert_eq!(orch.active_strategy(), Some("alpha"));
+    // После успеха/ручного pick новая деградация снова стартует с cooldown 300 с.
+    orch.probe_executor_mut()
+        .enqueue_fail("alpha", "youtube", "web", 10, ProbeClass::Timeout);
+    for tick in [1745_u64, 1790] {
+        orch.probe_executor_mut()
+            .enqueue_fail("alpha", "youtube", "web", 2, ProbeClass::Timeout);
+        assert!(matches!(
+            orch.health_tick(after(tick)),
+            HealthTickResult::Unhealthy { .. }
+        ));
+    }
+    assert_eq!(orch.last_health_repick_at(), Some(after(1790)));
+    assert_eq!(
+        orch.health_tick(after(1790 + 299)),
+        HealthTickResult::Skipped("cooldown переподбора")
+    );
+}
+
+#[test]
+fn canary_24h_simulation_has_zero_false_bad() {
+    let mut orch = setup(vec![profile("alpha"), profile("beta")], false);
+    activate_alpha(&mut orch, &["youtube"]);
+    let _ = orch.drain_incidents();
+    let mut current = t0();
+    let mut network_index = 0u32;
+    let steps = 24 * 60 * 60 / 15; // 5760 шагов по 15 с
+    for step in 1..=steps {
+        current += Duration::from_secs(15);
+        if step % 401 == 0 {
+            // Сон/пробуждение (скачок > 90 с).
+            current += Duration::from_secs(600);
+        }
+        if step % 37 == 0 {
+            // Временный единичный сбой канарейки: ретрай через 2 с должен пройти.
+            orch.probe_executor_mut()
+                .enqueue("alpha", "youtube", "canary", [timeout()]);
+        }
+        let _ = orch.canary_tick(current);
+        let _ = orch.health_tick(current);
+        if step % 211 == 0 {
+            // Пауза на минуту: health/канарейка пропускаются, после истечения — перевалидация.
+            orch.pause(1, current);
+            let paused_tick = current + Duration::from_secs(10);
+            assert!(matches!(
+                orch.canary_tick(paused_tick),
+                CanaryTickResult::Skipped("пауза")
+            ));
+            assert!(matches!(
+                orch.health_tick(paused_tick),
+                HealthTickResult::Skipped("пауза")
+            ));
+            current += Duration::from_secs(61);
+            let _ = orch.health_tick(current);
+            let _ = orch.canary_tick(current);
+        }
+        if step % 301 == 0 {
+            // Смена сети: активный обход сбрасывается, новый профиль истории пуст.
+            assert!(
+                orch.history_for("youtube")
+                    .map(|history| history.bad_strategies.is_empty())
+                    .unwrap_or(true),
+                "ложный bad на шаге {step}: {:?}",
+                orch.history_for("youtube")
+            );
+            network_index += 1;
+            orch.on_network_change_with_history(
+                &format!("np-sim{network_index:04}"),
+                BTreeMap::new(),
+            );
+            let outcome = orch.pick_and_enable_strategy(&targets(&["youtube"]), None, current);
+            assert!(
+                matches!(outcome, PickOutcome::Dpi { .. }),
+                "ожидался подбор после смены сети, получено {outcome:?}"
+            );
+        }
+        // Ни на одном шаге стратегия не должна быть помечена плохой без прямого сбоя DPI.
+        if let Some(history) = orch.history_for("youtube") {
+            assert!(
+                !history.bad_strategies.contains(&"alpha".to_owned()),
+                "ложный bad на шаге {step}"
+            );
+        }
+    }
+    assert!(orch
+        .history_for("youtube")
+        .map(|history| history.bad_strategies.is_empty())
+        .unwrap_or(true));
+    assert_eq!(orch.active_strategy(), Some("alpha"));
+    // Инциденты не спамят: только осмысленные восстановления после временных сбоев.
+    let incidents = orch.drain_incidents();
+    assert!(
+        incidents.len() < 200,
+        "слишком много инцидентов: {}",
+        incidents.len()
+    );
+    assert!(incidents.iter().all(|incident| {
+        incident.outcome != IncidentOutcome::Failed
+            && !incident.message.as_deref().unwrap_or("").contains("bad")
+    }));
 }

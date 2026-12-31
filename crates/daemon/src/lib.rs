@@ -26,6 +26,8 @@ pub mod diagnose_runtime;
 /// Единая точка входа CLI/службы (используется мультиколл-бинарями `perehod.exe`).
 pub mod entry;
 pub mod feed_cli;
+/// «Чёрный ящик» инцидентов: запись/ротация/редакция `incidents/*.json`.
+pub mod incidents;
 pub mod install_engines;
 pub mod ipc_handler;
 pub mod logging;

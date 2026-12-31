@@ -1316,6 +1316,7 @@ mod tests {
                 } else {
                     Some(ProbeClass::Timeout)
                 },
+                ..HealthSummary::default()
             },
             telegram: TelegramStatusView {
                 state: TelegramBridgeState::Stopped,
@@ -1715,6 +1716,7 @@ mod tests {
             healthy: true,
             last_check_at: Some("2026-12-27T10:00:00Z".to_owned()),
             last_failure: None,
+            ..HealthSummary::default()
         };
         assert_eq!(
             health_summary(&healthy),
@@ -1726,6 +1728,7 @@ mod tests {
             healthy: false,
             last_check_at: Some("2026-12-27T10:00:00Z".to_owned()),
             last_failure: Some(ProbeClass::Timeout),
+            ..HealthSummary::default()
         };
         assert_eq!(
             health_summary(&failing),
@@ -1737,6 +1740,7 @@ mod tests {
             healthy: false,
             last_check_at: None,
             last_failure: None,
+            ..HealthSummary::default()
         };
         assert_eq!(
             health_summary(&unknown_failure),
@@ -1992,6 +1996,7 @@ mod tests {
             healthy: true,
             last_check_at: Some("2026-12-27T10:00:00Z".to_owned()),
             last_failure: None,
+            ..HealthSummary::default()
         };
         assert_eq!(health_headline(&healthy), "В норме");
         assert_eq!(health_detail(&healthy), "проверка 10:00:00");
@@ -2000,6 +2005,7 @@ mod tests {
             healthy: false,
             last_check_at: Some("2026-12-27T10:00:00Z".to_owned()),
             last_failure: Some(ProbeClass::Timeout),
+            ..HealthSummary::default()
         };
         assert_eq!(health_headline(&failing), "Есть сбой");
         assert_eq!(health_detail(&failing), "сбой: таймаут · проверка 10:00:00");

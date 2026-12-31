@@ -693,6 +693,7 @@ mod tests {
                 healthy: true,
                 last_check_at: Some("2026-12-27T10:00:00Z".to_owned()),
                 last_failure: None,
+                ..HealthSummary::default()
             },
             telegram: TelegramStatusView {
                 state: TelegramBridgeState::Stopped,

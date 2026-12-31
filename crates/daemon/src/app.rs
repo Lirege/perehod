@@ -42,8 +42,8 @@ use perehod_common::{
     TelegramStatusView, ToastEvent, ToastLevel,
 };
 use perehod_core::orchestrator::{
-    CoreEvent, DpiEngine, HealthTickResult, NetGuardAction, Orchestrator, OrchestratorError,
-    PickOutcome, PickProgressUpdate, ProbeExecutor, ProxyStub,
+    CanaryTickResult, CoreEvent, DpiEngine, HealthTickResult, NetGuardAction, Orchestrator,
+    OrchestratorError, PickOutcome, PickProgressUpdate, ProbeExecutor, ProxyStub, StandbyOutcome,
 };
 use perehod_core::probes::ProbeEngine;
 use perehod_core::scoring::probe_pass;
@@ -63,6 +63,7 @@ use crate::cli::RunOptions;
 use crate::config::{resolve_paths, ConfigStore};
 use crate::custom_sites::{CustomSitesStore, UserListSyncOutcome};
 use crate::diagnose_runtime::{DiagnoseRunner, SystemDiagnoseRunner};
+use crate::incidents::{count_incidents_24h, recent_incident_summaries, write_incident};
 use crate::logging::{init_logging, parse_log_level, read_log_tail, LOG_LEVEL_ENV};
 use crate::network_profiles::{
     NetworkProfilesStore, NetworkSource, NetworkWatch, SystemNetworkSource, WatchOutcome,
@@ -113,6 +114,10 @@ pub const SHUTDOWN_RESPONSE_GRACE: Duration = Duration::from_millis(100);
 pub const STOP_DAEMON_DELAY: Duration = Duration::from_millis(80);
 /// Таймаут HTTP-пробы пользовательского сайта/приложения (`custom_sites.probe`), мс.
 pub const CUSTOM_SITE_PROBE_TIMEOUT_MS: u32 = 5000;
+/// Ёмкость кольцевого буфера последних строк лога для инцидентов.
+pub const INCIDENT_LOG_RING_CAPACITY: usize = 20;
+/// Окно дедупликации одинаковых инцидентов (защита от шторма записи на диск), сек.
+pub const INCIDENT_DEDUP_WINDOW_SECS: u64 = 30;
 
 /// Имя single-instance мьютекса для штатного режима службы.
 pub const SERVICE_MUTEX_NAME: &str = "Global\\PerehodDaemon";
@@ -674,6 +679,9 @@ where
     network_watch: Mutex<NetworkWatch>,
     pending_network_pick: AtomicBool,
     startup_notices: Mutex<Vec<String>>,
+    standby_job: AtomicBool,
+    log_ring: Mutex<VecDeque<String>>,
+    last_incident: Mutex<Option<(String, SystemTime)>>,
 }
 
 #[derive(Default)]
@@ -781,7 +789,7 @@ where
                 );
             }
         }
-        let orchestrator = Orchestrator::new(
+        let mut orchestrator = Orchestrator::new(
             config,
             services.clone(),
             profiles,
@@ -790,6 +798,10 @@ where
             probes,
             proxy,
         );
+        orchestrator.set_incident_count_24h(count_incidents_24h(
+            &init.paths.incidents_dir(),
+            SystemTime::now(),
+        ));
         let service_ids = services.iter().map(|service| service.id.clone()).collect();
         Arc::new(Self {
             core: Mutex::new(DaemonCore {
@@ -832,6 +844,9 @@ where
             network_watch: Mutex::new(NetworkWatch::default()),
             pending_network_pick: AtomicBool::new(false),
             startup_notices: Mutex::new(startup_notices),
+            standby_job: AtomicBool::new(false),
+            log_ring: Mutex::new(VecDeque::new()),
+            last_incident: Mutex::new(None),
         })
     }
 
@@ -1678,6 +1693,7 @@ where
                 config: core.orchestrator.config().clone(),
                 diagnostics,
                 engines,
+                incidents: recent_incident_summaries(&self.paths.incidents_dir(), 20),
             }
         };
         let log_tail = read_log_tail(&self.paths.daemon_log_file(), REPORT_LOG_TAIL_BYTES);
@@ -1881,6 +1897,8 @@ where
     pub fn initialize_startup(&self, legacy_fingerprint: Option<&str>) {
         let now = SystemTime::now();
         let mut core = lock_unpoisoned(&self.core);
+        core.orchestrator
+            .set_incident_count_24h(count_incidents_24h(&self.paths.incidents_dir(), now));
         if let Some(admin) = &self.proxy_admin {
             let status = admin.subscription_status();
             core.orchestrator.update_subscription_meta(
@@ -2081,13 +2099,33 @@ where
         }
     }
 
-    /// Один тик фонового цикла: health, Telegram watchdog, proxy health,
-    /// античит, NetGuard-очередь, события, persist. Смена сети обрабатывается
-    /// отдельно через [`DaemonShared::network_tick`].
-    pub fn tick_once(&self, now: SystemTime) {
+    /// Один тик фонового цикла: канарейка (каждые ~0.5 с гейтит сама), health,
+    /// Telegram watchdog, proxy health, античит, NetGuard-очередь, события,
+    /// persist; при стабильной сети запускает фоновую проверку warm standby.
+    /// Смена сети обрабатывается отдельно через [`DaemonShared::network_tick`].
+    pub fn tick_once(self: &Arc<Self>, now: SystemTime) {
         let mut core = lock_unpoisoned(&self.core);
+        let canary_result = core.orchestrator.canary_tick(now);
+        let mut changed = !matches!(canary_result, CanaryTickResult::Skipped(_));
+        match &canary_result {
+            CanaryTickResult::Skipped(_) => {}
+            CanaryTickResult::Healthy { interval_secs, .. } => {
+                tracing::debug!("канарейка: зелёная (интервал {interval_secs} с)");
+            }
+            CanaryTickResult::RetryScheduled { class } => {
+                tracing::debug!("канарейка: провал ({class}) — запланирован ретрай");
+            }
+            CanaryTickResult::Degraded { class } => {
+                tracing::warn!("канарейка: подтверждённая деградация ({class})");
+            }
+            CanaryTickResult::NoInternet { class } => {
+                tracing::warn!("канарейка: нет интернета ({class})");
+            }
+        }
         let tick_result = core.orchestrator.health_tick(now);
-        let mut changed = !matches!(tick_result, HealthTickResult::Skipped(_));
+        if !matches!(tick_result, HealthTickResult::Skipped(_)) {
+            changed = true;
+        }
         if let HealthTickResult::Unhealthy { class } = &tick_result {
             tracing::debug!("health: провал ({class})");
         }
@@ -2129,6 +2167,61 @@ where
         if changed || events > 0 {
             self.persist_state(&core);
             self.refresh_cached_state(&core);
+        }
+        let want_standby = !self.standby_job.load(Ordering::SeqCst)
+            && !self.is_pick_running()
+            && core.orchestrator.standby_due(now);
+        drop(core);
+        if want_standby {
+            self.spawn_standby_validation(now);
+        }
+    }
+
+    /// Запускает фоновую проверку warm standby в отдельном потоке (не блокируя
+    /// фоновый цикл). Мьютекс ядра удерживается на время проверки (как в pick).
+    fn spawn_standby_validation(self: &Arc<Self>, now: SystemTime) {
+        if self.standby_job.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        let shared = Arc::clone(self);
+        let spawn = thread::Builder::new()
+            .name("perehod-standby".to_owned())
+            .spawn(move || {
+                let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    let mut core = lock_unpoisoned(&shared.core);
+                    let outcome = core.orchestrator.try_validate_standby(now);
+                    shared.finish_mutation(
+                        &mut core,
+                        now,
+                        PersistFlags {
+                            state: false,
+                            config: false,
+                        },
+                    );
+                    outcome
+                }));
+                match outcome {
+                    Ok(StandbyOutcome::Validated { strategy_id, score }) => tracing::info!(
+                        "standby: проверен кандидат «{strategy_id}» (score {score:.3})"
+                    ),
+                    Ok(StandbyOutcome::Failed {
+                        strategy_id,
+                        reason,
+                    }) => tracing::info!(
+                        "standby: кандидат «{strategy_id}» не прошёл: {}",
+                        redact_text(&reason)
+                    ),
+                    Ok(StandbyOutcome::NoCandidate) => {
+                        tracing::debug!("standby: кандидатов нет");
+                    }
+                    Ok(StandbyOutcome::Skipped(_)) => {}
+                    Err(_) => tracing::error!("standby: фоновая проверка прервана (panic)"),
+                }
+                shared.standby_job.store(false, Ordering::SeqCst);
+            });
+        if let Err(error) = spawn {
+            self.standby_job.store(false, Ordering::SeqCst);
+            tracing::warn!("standby: не удалось запустить фоновый поток: {error}");
         }
     }
 
@@ -2444,6 +2537,27 @@ where
                 CoreEvent::Log(log_event) => {
                     let message = redact_text(&log_event.message);
                     let target = log_event.target.clone();
+                    {
+                        let mut ring = lock_unpoisoned(&self.log_ring);
+                        if ring.len() >= INCIDENT_LOG_RING_CAPACITY {
+                            ring.pop_front();
+                        }
+                        let level = match log_event.level {
+                            LogLevel::Debug => "DEBUG",
+                            LogLevel::Info => "INFO",
+                            LogLevel::Warn => "WARN",
+                            LogLevel::Error => "ERROR",
+                        };
+                        let mut line = format!("{level} {message}");
+                        if line.len() > 512 {
+                            let mut cut = 512;
+                            while !line.is_char_boundary(cut) {
+                                cut -= 1;
+                            }
+                            line.truncate(cut);
+                        }
+                        ring.push_back(line);
+                    }
                     match log_event.level {
                         LogLevel::Debug => tracing::debug!(target: "perehod_core", "{message}"),
                         LogLevel::Info => tracing::info!(target: "perehod_core", "{message}"),
@@ -2475,7 +2589,100 @@ where
                 other => self.bus.publish_core_event(&other),
             }
         }
+        self.flush_incidents(core, now);
         count
+    }
+
+    /// Переносит черновики инцидентов оркестратора в «чёрный ящик»
+    /// (`incidents/incident-<ts>.json`): обогащает профилем сети, версиями
+    /// движков и хвостом лога (redaction), дедуплицирует шторм и обновляет
+    /// `health.incident_count_24h`.
+    fn flush_incidents(&self, core: &mut DaemonCore<D, P, X>, now: SystemTime) {
+        let drafts = core.orchestrator.drain_incidents();
+        let has_drafts = !drafts.is_empty();
+        if has_drafts {
+            let engine_versions = self.engine_versions(core);
+            for draft in drafts {
+                let mut record = perehod_common::IncidentRecord::from_draft(&draft);
+                let network_label = {
+                    let store = lock_unpoisoned(&self.network_profiles);
+                    record
+                        .network
+                        .id
+                        .as_deref()
+                        .and_then(|id| store.get(id).map(|profile| profile.label.clone()))
+                        .or_else(|| store.list_result().current_label)
+                };
+                record.network.label = network_label;
+                record.engine_versions = engine_versions.clone();
+                record.log_tail = lock_unpoisoned(&self.log_ring).iter().cloned().collect();
+                let signature = format!(
+                    "{}|{}|{:?}|{:?}|{:?}",
+                    record.action.as_str(),
+                    record.outcome.as_str(),
+                    record.active_strategy,
+                    record.candidate,
+                    record.message
+                );
+                {
+                    let last = lock_unpoisoned(&self.last_incident);
+                    if let Some((last_signature, last_time)) = last.as_ref() {
+                        let within_window = draft
+                            .timestamp
+                            .duration_since(*last_time)
+                            .map(|elapsed| elapsed.as_secs() < INCIDENT_DEDUP_WINDOW_SECS)
+                            .unwrap_or(false);
+                        if *last_signature == signature && within_window {
+                            tracing::debug!(
+                                "инцидент: дедуп в окне {} с ({} / {})",
+                                INCIDENT_DEDUP_WINDOW_SECS,
+                                record.action.as_str(),
+                                record.outcome.as_str()
+                            );
+                            continue;
+                        }
+                    }
+                }
+                match write_incident(&self.paths.incidents_dir(), &record, draft.timestamp) {
+                    Ok(path) => {
+                        tracing::info!(
+                            "инцидент записан: {} ({} / {})",
+                            path.file_name()
+                                .map(|name| name.to_string_lossy().into_owned())
+                                .unwrap_or_default(),
+                            record.action.as_str(),
+                            record.outcome.as_str()
+                        );
+                        *lock_unpoisoned(&self.last_incident) = Some((signature, draft.timestamp));
+                    }
+                    Err(error) => {
+                        tracing::warn!("инцидент не записан: {error}");
+                    }
+                }
+            }
+        }
+        if has_drafts {
+            let count = count_incidents_24h(&self.paths.incidents_dir(), now);
+            core.orchestrator.set_incident_count_24h(count);
+        }
+    }
+
+    fn engine_versions(
+        &self,
+        core: &DaemonCore<D, P, X>,
+    ) -> std::collections::BTreeMap<String, String> {
+        let mut versions = std::collections::BTreeMap::new();
+        if let Some(manifest) = core.engines_manifest.as_ref() {
+            for engine in &manifest.engines {
+                versions.insert(engine.id.clone(), engine.version.clone());
+            }
+        }
+        if !versions.contains_key("zapret") {
+            if let Some(version) = core.orchestrator.dpi_engine().process_status().version {
+                versions.insert("dpi".to_owned(), version);
+            }
+        }
+        versions
     }
 
     fn capture_netguard_snapshot(&self, core: &mut DaemonCore<D, P, X>) {

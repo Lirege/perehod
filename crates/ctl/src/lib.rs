@@ -1557,6 +1557,7 @@ mod tests {
                 healthy: true,
                 last_check_at: Some("2026-12-27T10:00:00Z".into()),
                 last_failure: None,
+                ..Default::default()
             },
             telegram: perehod_common::TelegramStatusView {
                 state: perehod_common::TelegramBridgeState::Stopped,

@@ -367,6 +367,7 @@ mod tests {
                 healthy: true,
                 last_check_at: None,
                 last_failure: None,
+                ..HealthSummary::default()
             },
             telegram: TelegramStatusView {
                 state: TelegramBridgeState::Running { pid: 1, port: 1443 },

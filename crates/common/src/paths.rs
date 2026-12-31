@@ -71,6 +71,8 @@ pub const LISTS_DIR_NAME: &str = "lists";
 pub const LOGS_DIR_NAME: &str = "logs";
 /// Имя каталога отчётов.
 pub const REPORTS_DIR_NAME: &str = "reports";
+/// Имя каталога «чёрного ящика» инцидентов.
+pub const INCIDENTS_DIR_NAME: &str = "incidents";
 /// Имя каталога seed-файлов.
 pub const SEED_DIR_NAME: &str = "seed";
 /// Имя каталога seed-профилей внутри `seed`.
@@ -191,6 +193,11 @@ impl DaemonPaths {
         self.program_data.join(REPORTS_DIR_NAME)
     }
 
+    /// Каталог инцидентов (`incidents`, «чёрный ящик», ≤ 20 файлов).
+    pub fn incidents_dir(&self) -> PathBuf {
+        self.program_data.join(INCIDENTS_DIR_NAME)
+    }
+
     /// Каталог seed-файлов (`seed`).
     pub fn seed_dir(&self) -> PathBuf {
         self.program_data.join(SEED_DIR_NAME)
@@ -279,6 +286,7 @@ mod tests {
         assert_eq!(paths.lists_dir(), Path::new(r"C:\PD\Perehod\data\lists"));
         assert_eq!(paths.logs_dir(), Path::new(r"C:\PD\Perehod\logs"));
         assert_eq!(paths.reports_dir(), Path::new(r"C:\PD\Perehod\reports"));
+        assert_eq!(paths.incidents_dir(), Path::new(r"C:\PD\Perehod\incidents"));
         assert_eq!(paths.seed_dir(), Path::new(r"C:\PD\Perehod\seed"));
         assert_eq!(
             paths.seed_engines_manifest(),

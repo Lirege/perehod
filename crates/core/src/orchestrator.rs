@@ -23,15 +23,16 @@
 //! `method`/`topic`), а действия NetGuard передаёт в `crates/win::netguard` до/после
 //! соответствующих вызовов оркестратора.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use perehod_common::ipc::events;
 use perehod_common::{
-    Config, CoreState, Envelope, HealthSummary, LogEvent, LogLevel, Mode, PickProgressState,
-    ProbeClass, ProbeDef, ProbeKind, ProbeResult, ProbeResultEvent, QuicPolicy, ServiceConfig,
-    ServiceDef, ServiceHistory, ServiceRoute, ServiceRuntime, ServiceStateView, ServiceStatusEvent,
+    Config, CoreState, Envelope, HealthSummary, IncidentAction, IncidentDraft, IncidentOutcome,
+    IncidentProbe, LogEvent, LogLevel, Mode, PickProgressState, ProbeClass, ProbeDef, ProbeKind,
+    ProbeResult, ProbeResultEvent, QuicPolicy, ServiceConfig, ServiceDef, ServiceHistory,
+    ServiceRoute, ServiceRuntime, ServiceStateView, ServiceStatusEvent, StandbyInfo, StandbyKind,
     State, StateEvent, StrategyProfile, SubscribeTopic, ToastEvent, ToastLevel,
 };
 use thiserror::Error;
@@ -54,9 +55,163 @@ pub const HEALTH_VIDEO_EVERY: u32 = 3;
 /// Минимальный интервал между автоматическими health-переподборами на одной сети (5 мин).
 pub const HEALTH_REPICK_COOLDOWN_SECS: u64 = 300;
 
+/// Максимальная задержка антифлап-backoff автопереподбора (20 мин).
+pub const REPICK_BACKOFF_MAX_SECS: u64 = 1200;
+
 /// Скачок времени между тиками health больше этого порога (2× периода) считается
 /// сном/гибернацией: серии провалов сбрасываются, выполняется немедленная перевалидация.
 pub const HEALTH_SLEEP_GAP_SECS: u64 = HEALTH_INTERVAL_SECS * 2;
+
+/// Штатный интервал дешёвой канарейки (15 с).
+pub const CANARY_INTERVAL_SECS: u64 = 15;
+/// Интервал канарейки при накопленной стабильности (30 с).
+pub const CANARY_STABLE_INTERVAL_SECS: u64 = 30;
+/// Интервал канарейки при длительной стабильности (60 с).
+pub const CANARY_IDLE_INTERVAL_SECS: u64 = 60;
+/// Интервал канарейки при деградации/ожидании (5 с).
+pub const CANARY_DEGRADED_INTERVAL_SECS: u64 = 5;
+/// Задержка немедленного ретрая канарейки после первого провала (2 с).
+pub const CANARY_RETRY_DELAY_SECS: u64 = 2;
+/// После скольких зелёных циклов канарейка переходит на 30 с.
+pub const CANARY_STABLE_MEDIUM_CYCLES: u32 = 4;
+/// После скольких зелёных циклов канарейка переходит на 60 с.
+pub const CANARY_STABLE_SLOW_CYCLES: u32 = 8;
+/// Таймаут лёгкой канареечной пробы, мс.
+pub const CANARY_PROBE_TIMEOUT_MS: u32 = 3000;
+/// Сколько последних результатов проб класть в инцидент.
+pub const INCIDENT_PROBE_LIMIT: usize = 12;
+
+/// Сколько секунд сеть должна быть стабильна после применения стратегии перед
+/// фоновой проверкой warm standby.
+pub const STANDBY_STABILITY_SECS: u64 = 60;
+/// Максимальный возраст проверенного warm standby (24 ч).
+pub const STANDBY_MAX_AGE_SECS: u64 = 24 * 60 * 60;
+/// Cooldown повторной попытки подобрать standby после неудачи/отсутствия кандидатов.
+pub const STANDBY_RETRY_COOLDOWN_SECS: u64 = 300;
+/// Минимальный интервал между автоматическими перезапусками движка (60 с).
+pub const AUTO_RESTART_MIN_INTERVAL_SECS: u64 = 60;
+
+/// Интервал канарейки по накопленной стабильности и признаку деградации.
+///
+/// Чистая функция: `degraded` (был провал/ожидание) → 5 с; иначе 15 с → 30 с
+/// после [`CANARY_STABLE_MEDIUM_CYCLES`] зелёных циклов → 60 с после
+/// [`CANARY_STABLE_SLOW_CYCLES`].
+pub fn canary_interval_secs(stable_cycles: u32, degraded: bool) -> u64 {
+    if degraded {
+        CANARY_DEGRADED_INTERVAL_SECS
+    } else if stable_cycles >= CANARY_STABLE_SLOW_CYCLES {
+        CANARY_IDLE_INTERVAL_SECS
+    } else if stable_cycles >= CANARY_STABLE_MEDIUM_CYCLES {
+        CANARY_STABLE_INTERVAL_SECS
+    } else {
+        CANARY_INTERVAL_SECS
+    }
+}
+
+/// Экспоненциальный backoff автопереподбора 300 → 600 → 1200 с.
+///
+/// `consecutive_failures` — число подряд неудачных автоматических попыток
+/// (0/1 → 300 с, 2 → 600 с, ≥3 → 1200 с).
+pub fn repick_backoff_secs(consecutive_failures: u32) -> u64 {
+    match consecutive_failures {
+        0 | 1 => HEALTH_REPICK_COOLDOWN_SECS,
+        2 => HEALTH_REPICK_COOLDOWN_SECS.saturating_mul(2),
+        _ => REPICK_BACKOFF_MAX_SECS,
+    }
+}
+
+/// Минимальная канареечная проба для сервиса: `tcp_connect` до хоста:443,
+/// выведенный из http/discord_gateway-пробы (или первого домена), либо
+/// существующая `tcp_connect`-проба. Тяжёлые пробы (`youtube_video`) и
+/// UDP-only сервисы без домена пропускаются (`None`). Чистая функция.
+pub fn canary_probe_for_service(service: &ServiceDef) -> Option<ProbeDef> {
+    if let Some(probe) = service.probes.iter().find(|probe| {
+        probe.kind == ProbeKind::TcpConnect && probe.host.is_some() && probe.port.is_some()
+    }) {
+        let mut canary = probe.clone();
+        canary.name = "canary".to_owned();
+        canary.timeout_ms = Some(
+            probe
+                .timeout_ms
+                .unwrap_or(CANARY_PROBE_TIMEOUT_MS)
+                .min(CANARY_PROBE_TIMEOUT_MS),
+        );
+        return Some(canary);
+    }
+    for probe in &service.probes {
+        if !matches!(probe.kind, ProbeKind::Http | ProbeKind::DiscordGateway) {
+            continue;
+        }
+        let Some(url) = probe.url.as_deref() else {
+            continue;
+        };
+        let Some((host, port)) = host_port_from_url(url) else {
+            continue;
+        };
+        return Some(ProbeDef {
+            kind: ProbeKind::TcpConnect,
+            name: "canary".to_owned(),
+            url: None,
+            timeout_ms: Some(
+                probe
+                    .timeout_ms
+                    .unwrap_or(CANARY_PROBE_TIMEOUT_MS)
+                    .min(CANARY_PROBE_TIMEOUT_MS),
+            ),
+            min_mbps: None,
+            host: Some(host),
+            port: Some(port),
+            family: probe.family,
+        });
+    }
+    if let Some(domain) = service.domains.first() {
+        return Some(ProbeDef {
+            kind: ProbeKind::TcpConnect,
+            name: "canary".to_owned(),
+            url: None,
+            timeout_ms: Some(CANARY_PROBE_TIMEOUT_MS),
+            min_mbps: None,
+            host: Some(domain.clone()),
+            port: Some(443),
+            family: perehod_common::ProbeFamily::Any,
+        });
+    }
+    None
+}
+
+/// Извлекает `host` и порт (по умолчанию 443 для https, 80 для http) из URL.
+pub fn host_port_from_url(url: &str) -> Option<(String, u16)> {
+    let (scheme, rest) = url.split_once("://")?;
+    let default_port = if scheme.eq_ignore_ascii_case("https") {
+        443
+    } else if scheme.eq_ignore_ascii_case("http") {
+        80
+    } else {
+        return None;
+    };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or(rest);
+    let authority = authority
+        .rsplit_once('@')
+        .map_or(authority, |(_, host)| host);
+    if authority.is_empty() {
+        return None;
+    }
+    if let Some(stripped) = authority.strip_prefix('[') {
+        let (host, remainder) = stripped.split_once(']')?;
+        let port = remainder
+            .strip_prefix(':')
+            .and_then(|value| value.parse::<u16>().ok())
+            .unwrap_or(default_port);
+        return (!host.is_empty()).then(|| (host.to_owned(), port));
+    }
+    match authority.rsplit_once(':') {
+        Some((host, port)) if !host.contains(':') => {
+            let port = port.parse::<u16>().ok()?;
+            (!host.is_empty()).then(|| (host.to_owned(), port))
+        }
+        _ => Some((authority.to_owned(), default_port)),
+    }
+}
 
 /// Целевой компонент для [`LogEvent::target`].
 pub const LOG_TARGET: &str = "core.orchestrator";
@@ -296,6 +451,74 @@ pub enum HealthTickResult {
     },
 }
 
+/// Результат одного тика дешёвой канарейки (Health 2.0).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CanaryTickResult {
+    /// Тик пропущен (интервал не истёк, пауза, Off, SafeMode, нет активной стратегии).
+    Skipped(&'static str),
+    /// Канарейка зелёная.
+    Healthy {
+        /// Был ли провал, исправленный немедленным ретраем.
+        recovered_after_retry: bool,
+        /// Текущий адаптивный интервал канарейки, с.
+        interval_secs: u64,
+    },
+    /// Первый провал: запланирован ретрай через [`CANARY_RETRY_DELAY_SECS`].
+    RetryScheduled {
+        /// Класс сбоя.
+        class: ProbeClass,
+    },
+    /// Подтверждённая деградация: выполнено действие (standby/полный подбор/Direct).
+    Degraded {
+        /// Класс сбоя.
+        class: ProbeClass,
+    },
+    /// Direct-контроль тоже недоступен: нет интернета, стратегия не штрафуется.
+    NoInternet {
+        /// Класс сбоя.
+        class: ProbeClass,
+    },
+}
+
+/// Итог фоновой проверки warm standby.
+#[derive(Debug, Clone, PartialEq)]
+pub enum StandbyOutcome {
+    /// Проверка не требовалась (рано/cooldown/нет активной стратегии).
+    Skipped(&'static str),
+    /// Кандидат проверен и сохранён как standby (активная стратегия не менялась).
+    Validated {
+        /// Идентификатор кандидата.
+        strategy_id: String,
+        /// Оценка кандидата.
+        score: f64,
+    },
+    /// Кандидат не прошёл проверку; standby очищен, активная стратегия восстановлена.
+    Failed {
+        /// Идентификатор кандидата.
+        strategy_id: String,
+        /// Безопасная причина.
+        reason: String,
+    },
+    /// Подходящих кандидатов нет (все bad/только активная); standby пуст.
+    NoCandidate,
+}
+
+/// Проверенный warm standby (внутреннее представление с точным временем).
+#[derive(Debug, Clone, PartialEq)]
+struct StandbyState {
+    id: String,
+    validated_at: SystemTime,
+    score: f64,
+}
+
+/// Последний результат пробы (кольцевой буфер для инцидентов).
+#[derive(Debug, Clone)]
+struct LastProbeResult {
+    service: String,
+    probe: String,
+    result: ProbeResult,
+}
+
 /// Оркестратор Perehod: policy, state machine, автоподбор, health, история.
 pub struct Orchestrator<D, P, X>
 where
@@ -327,6 +550,28 @@ where
     last_toast: Option<(ToastLevel, String)>,
     paused_until: Option<SystemTime>,
     paused_reason: String,
+    // --- Health 2.0: канарейка, standby, антифлап, инциденты ---
+    last_canary_at: Option<SystemTime>,
+    last_canary_call_at: Option<SystemTime>,
+    canary_rotation: u32,
+    canary_stable_cycles: u32,
+    canary_failure_streak: u32,
+    canary_retry_at: Option<SystemTime>,
+    canary_retry_control_index: Option<usize>,
+    canary_failure_first_at: Option<SystemTime>,
+    degraded_since: Option<SystemTime>,
+    last_probe_results: VecDeque<LastProbeResult>,
+    standby: Option<StandbyState>,
+    last_standby_attempt_at: Option<SystemTime>,
+    active_committed_at: Option<SystemTime>,
+    no_internet_suspended: Option<String>,
+    no_internet_since: Option<SystemTime>,
+    recovery_time_ms: Option<u64>,
+    consecutive_repick_failures: u32,
+    last_auto_restart_at: Option<SystemTime>,
+    incident_drafts: Vec<IncidentDraft>,
+    incident_emit_times: VecDeque<SystemTime>,
+    incident_count_override: Option<u32>,
 }
 
 impl<D, P, X> Orchestrator<D, P, X>
@@ -373,6 +618,7 @@ where
                 healthy: true,
                 last_check_at: None,
                 last_failure: None,
+                ..HealthSummary::default()
             },
             health_cycle: 0,
             last_health_at: None,
@@ -384,6 +630,27 @@ where
             last_toast: None,
             paused_until: None,
             paused_reason: String::new(),
+            last_canary_at: None,
+            last_canary_call_at: None,
+            canary_rotation: 0,
+            canary_stable_cycles: 0,
+            canary_failure_streak: 0,
+            canary_retry_at: None,
+            canary_retry_control_index: None,
+            canary_failure_first_at: None,
+            degraded_since: None,
+            last_probe_results: VecDeque::new(),
+            standby: None,
+            last_standby_attempt_at: None,
+            active_committed_at: None,
+            no_internet_suspended: None,
+            no_internet_since: None,
+            recovery_time_ms: None,
+            consecutive_repick_failures: 0,
+            last_auto_restart_at: None,
+            incident_drafts: Vec::new(),
+            incident_emit_times: VecDeque::new(),
+            incident_count_override: None,
         };
         let services_snapshot = orchestrator.services.clone();
         for service in &services_snapshot {
@@ -458,9 +725,46 @@ where
             .collect()
     }
 
-    /// Сводка здоровья для IPC `get_state`.
+    /// Сводка здоровья для IPC `get_state` (с аддитивными полями Health 2.0).
     pub fn health_summary(&self) -> HealthSummary {
-        self.health.clone()
+        let mut summary = self.health.clone();
+        summary.canary_interval_ms = Some(self.canary_interval_secs().saturating_mul(1000));
+        summary.last_canary_at = self.last_canary_at.map(format_rfc3339);
+        summary.standby = self.standby.clone().map(|state| StandbyInfo {
+            kind: StandbyKind::Strategy,
+            id: state.id,
+            validated_at: format_rfc3339(state.validated_at),
+            score: state.score,
+        });
+        summary.incident_count_24h = self.incident_count_recent();
+        summary.recovery_time_ms = self.recovery_time_ms;
+        summary.no_internet = self.no_internet_suspended.is_some();
+        summary
+    }
+
+    /// Проверенный запасной кандидат (warm standby), если есть.
+    pub fn standby_info(&self) -> Option<StandbyInfo> {
+        self.health_summary().standby
+    }
+
+    /// Забирает накопленные черновики инцидентов «чёрного ящика».
+    pub fn drain_incidents(&mut self) -> Vec<IncidentDraft> {
+        std::mem::take(&mut self.incident_drafts)
+    }
+
+    /// Устанавливает фактическое число инцидентов за 24 ч (по файлам на диске).
+    pub fn set_incident_count_24h(&mut self, count: u32) {
+        self.incident_count_override = Some(count);
+    }
+
+    /// Идентификатор проверенного warm standby (для тестов/диагностики).
+    pub fn standby_id(&self) -> Option<&str> {
+        self.standby.as_ref().map(|state| state.id.as_str())
+    }
+
+    /// Идёт ли ожидание возврата сети после `NoInternet`.
+    pub fn is_no_internet(&self) -> bool {
+        self.no_internet_suspended.is_some()
     }
 
     /// Момент последнего автоматического health-переподбора (для cooldown на
@@ -535,6 +839,7 @@ where
                 self.paused_until = None;
                 self.paused_reason.clear();
                 self.reset_health_trackers();
+                self.reset_health2_state();
                 self.last_health_repick_at = None;
                 self.last_toast = None;
                 self.health.healthy = true;
@@ -815,9 +1120,10 @@ where
         cancel: &AtomicBool,
         progress: &mut dyn FnMut(PickProgressUpdate),
     ) -> PickOutcome {
-        // Ручной подбор (кнопка/API) всегда разрешён и сбрасывает cooldown
+        // Ручной подбор (кнопка/API) всегда разрешён и сбрасывает cooldown/backoff
         // автоматического health-переподбора.
         self.last_health_repick_at = None;
+        self.consecutive_repick_failures = 0;
         self.run_pick_transaction(target_services, candidate_ids, now, cancel, true, progress)
     }
 
@@ -837,6 +1143,7 @@ where
         progress: &mut dyn FnMut(PickProgressUpdate),
     ) -> PickOutcome {
         self.last_health_repick_at = None;
+        self.consecutive_repick_failures = 0;
         let candidates = [candidate_id.to_owned()];
         self.run_pick_transaction(
             target_services,
@@ -1185,6 +1492,402 @@ where
         self.state.subscription.servers_count = servers_count;
     }
 
+    /// Тик дешёвой канарейки (Health 2.0).
+    ///
+    /// Вызывается из фонового цикла демона часто (каждые ~0.5 с), но пробы
+    /// выполняет адаптивно: 15 с штатно → 30/60 с при стабильности → 5 с при
+    /// деградации. Проверка живости движка выполняется на каждом вызове (без
+    /// ожидания интервала). 1 провал → ретрай через [`CANARY_RETRY_DELAY_SECS`];
+    /// 2 подряд → классификация: при недоступном Direct — `NoInternet` без штрафа
+    /// стратегии, при рабочем Direct — пометка плохой + standby/полный подбор/Direct.
+    /// Канарейка использует только лёгкие `tcp_connect`-пробы и одну контрольную
+    /// пробу protected-сервиса (ротация по кругу), без `youtube_video`.
+    pub fn canary_tick(&mut self, now: SystemTime) -> CanaryTickResult {
+        let sleep_gap = self.last_canary_call_at.and_then(|last| {
+            now.duration_since(last)
+                .ok()
+                .filter(|elapsed| *elapsed > Duration::from_secs(HEALTH_SLEEP_GAP_SECS))
+                .map(|elapsed| elapsed.as_secs())
+        });
+        self.last_canary_call_at = Some(now);
+        if let Some(gap) = sleep_gap {
+            self.reset_canary_streaks();
+            self.canary_failure_first_at = None;
+            self.degraded_since = None;
+            self.standby = None;
+            self.last_standby_attempt_at = None;
+            self.last_canary_at = None;
+            if self.active_strategy.is_some() || self.no_internet_suspended.is_some() {
+                self.log(
+                    LogLevel::Warn,
+                    format!(
+                        "канарейка: после паузы {gap} с (сон/пробуждение) — серии и standby сброшены, без штрафа"
+                    ),
+                );
+            }
+        }
+        if matches!(self.core_state, CoreState::Paused { .. }) {
+            return CanaryTickResult::Skipped("пауза");
+        }
+        if matches!(self.core_state, CoreState::SafeMode) {
+            return CanaryTickResult::Skipped("SafeMode");
+        }
+        if matches!(self.core_state, CoreState::Off) || self.config.mode == Mode::Off {
+            return CanaryTickResult::Skipped("режим выключен");
+        }
+        let Some(active_id) = self.active_strategy.clone() else {
+            if self.no_internet_suspended.is_some() {
+                return self.canary_tick_suspended(now);
+            }
+            return CanaryTickResult::Skipped("нет активной стратегии");
+        };
+        // Живость движка проверяем на каждом вызове, не дожидаясь интервала.
+        if self.engine.running_strategy() != Some(active_id.as_str()) {
+            let result = self.recover_engine_lost(now, &active_id);
+            return match result {
+                HealthTickResult::Unhealthy { .. } if self.no_internet_suspended.is_some() => {
+                    CanaryTickResult::NoInternet {
+                        class: ProbeClass::Engine,
+                    }
+                }
+                _ => CanaryTickResult::Degraded {
+                    class: ProbeClass::Engine,
+                },
+            };
+        }
+        let is_retry = self.canary_retry_at.is_some();
+        let due = if let Some(retry_at) = self.canary_retry_at {
+            now >= retry_at
+        } else if let Some(last) = self.last_canary_at {
+            interval_elapsed(last, now, self.canary_interval_secs())
+        } else {
+            true
+        };
+        if !due {
+            return CanaryTickResult::Skipped(if is_retry {
+                "ожидание ретрая канарейки"
+            } else {
+                "интервал канарейки не истёк"
+            });
+        }
+        let targets = self.active_dpi_targets();
+        if targets.is_empty() {
+            return CanaryTickResult::Skipped("нет активных DPI-маршрутов");
+        }
+        let control_index = if is_retry {
+            self.canary_retry_control_index.unwrap_or(0)
+        } else {
+            let index = self.next_control_index();
+            self.canary_retry_control_index = Some(index);
+            index
+        };
+        let light = self.run_light_probes(&targets, control_index);
+        if light.ok {
+            let recovered_after_retry = is_retry || self.canary_failure_streak > 0;
+            self.canary_failure_streak = 0;
+            self.canary_retry_at = None;
+            self.canary_retry_control_index = None;
+            self.canary_stable_cycles = self.canary_stable_cycles.saturating_add(1);
+            self.last_canary_at = Some(now);
+            self.set_health_healthy(now);
+            if recovered_after_retry {
+                self.update_recovery_metric(now);
+                self.log(
+                    LogLevel::Info,
+                    "канарейка: проба восстановилась после ретрая — стратегия не штрафуется",
+                );
+                self.push_incident(
+                    now,
+                    IncidentAction::Recovery,
+                    IncidentOutcome::Restored,
+                    Some(active_id),
+                    None,
+                    Some("канарейка восстановилась после ретрая".to_owned()),
+                );
+            }
+            self.last_toast = None;
+            return CanaryTickResult::Healthy {
+                recovered_after_retry,
+                interval_secs: self.canary_interval_secs(),
+            };
+        }
+        let class = light.first_class.unwrap_or(ProbeClass::Timeout);
+        self.canary_stable_cycles = 0;
+        self.last_canary_at = Some(now);
+        if self.canary_failure_first_at.is_none() {
+            self.canary_failure_first_at = Some(now);
+        }
+        if !is_retry {
+            self.canary_failure_streak = 1;
+            self.canary_retry_at = Some(now + Duration::from_secs(CANARY_RETRY_DELAY_SECS));
+            self.canary_retry_control_index = Some(control_index);
+            self.set_health_unhealthy(now, class);
+            let failed_desc = describe_light_failures(&light);
+            self.log(
+                LogLevel::Warn,
+                format!(
+                    "канарейка: провал ({class}: {failed_desc}) — немедленный ретрай через {CANARY_RETRY_DELAY_SECS} с"
+                ),
+            );
+            return CanaryTickResult::RetryScheduled { class };
+        }
+        self.canary_failure_streak = self.canary_failure_streak.saturating_add(1);
+        self.canary_retry_at = None;
+        self.canary_retry_control_index = None;
+        let failed_desc = describe_light_failures(&light);
+        self.log(
+            LogLevel::Error,
+            format!(
+                "канарейка: подтверждённый провал ({class}: {failed_desc}, подряд: {})",
+                self.canary_failure_streak
+            ),
+        );
+        self.canary_handle_confirmed(now, &active_id, &targets, &light, class, control_index)
+    }
+
+    /// Пора ли фоново проверять warm standby (активная стратегия стабильна ≥ 60 с,
+    /// standby ещё нет/устарел, cooldown попытки истёк, есть следующий кандидат).
+    pub fn standby_due(&self, now: SystemTime) -> bool {
+        if !matches!(self.core_state, CoreState::Active)
+            || self.config.mode == Mode::Off
+            || !self.health.healthy
+        {
+            return false;
+        }
+        let Some(active_id) = self.active_strategy.as_deref() else {
+            return false;
+        };
+        if self.engine.running_strategy() != Some(active_id) {
+            return false;
+        }
+        let targets = self.resolve_targets(&[]);
+        if targets.is_empty() {
+            return false;
+        }
+        if let Some(standby) = &self.standby {
+            if standby.id != active_id && self.standby_valid_at(now, &targets, active_id) {
+                return false;
+            }
+        }
+        let Some(committed) = self.active_committed_at else {
+            return false;
+        };
+        if !interval_elapsed(committed, now, STANDBY_STABILITY_SECS) {
+            return false;
+        }
+        if let Some(last_attempt) = self.last_standby_attempt_at {
+            if !interval_elapsed(last_attempt, now, STANDBY_RETRY_COOLDOWN_SECS) {
+                return false;
+            }
+        }
+        self.next_standby_candidate(&targets).is_some()
+    }
+
+    /// Фоновая проверка следующего кандидата (warm standby).
+    ///
+    /// Аккуратно останавливает текущий движок, запускает кандидата, прогоняет
+    /// лёгкие целевые пробы и одну контрольную, затем останавливает кандидата и
+    /// **восстанавливает активную стратегию**. Историю `best/bad` при успешной
+    /// проверке не меняет — только сохраняет `standby`. При неудаче standby
+    /// очищается и повторная попытка будет не раньше чем через
+    /// [`STANDBY_RETRY_COOLDOWN_SECS`]. При простое/сне/смене сети standby
+    /// сбрасывается (перепроверяется после новой стабилизации).
+    pub fn try_validate_standby(&mut self, now: SystemTime) -> StandbyOutcome {
+        if !matches!(self.core_state, CoreState::Active) || self.config.mode == Mode::Off {
+            return StandbyOutcome::Skipped("обход не активен");
+        }
+        let Some(active_id) = self.active_strategy.clone() else {
+            return StandbyOutcome::Skipped("нет активной стратегии");
+        };
+        if self.engine.running_strategy() != Some(active_id.as_str()) {
+            return StandbyOutcome::Skipped("движок не запущен");
+        }
+        let targets = self.resolve_targets(&[]);
+        if targets.is_empty() {
+            return StandbyOutcome::Skipped("нет активных сервисов для DPI");
+        }
+        if let Some(standby) = &self.standby {
+            if self.standby_valid_at(now, &targets, &active_id) && standby.id != active_id {
+                return StandbyOutcome::Skipped("standby уже проверен");
+            }
+        }
+        if let Some(last_attempt) = self.last_standby_attempt_at {
+            if !interval_elapsed(last_attempt, now, STANDBY_RETRY_COOLDOWN_SECS) {
+                return StandbyOutcome::Skipped("cooldown standby");
+            }
+        }
+        let Some(committed) = self.active_committed_at else {
+            return StandbyOutcome::Skipped("стратегия ещё не применена");
+        };
+        if !interval_elapsed(committed, now, STANDBY_STABILITY_SECS) {
+            return StandbyOutcome::Skipped("сеть стабильна менее 60 с");
+        }
+        self.standby = None;
+        self.last_standby_attempt_at = Some(now);
+        let Some(candidate) = self.next_standby_candidate(&targets) else {
+            self.log(
+                LogLevel::Debug,
+                "standby: подходящих кандидатов нет — повторим позже",
+            );
+            return StandbyOutcome::NoCandidate;
+        };
+        let control_index = self.canary_rotation as usize;
+        self.log(
+            LogLevel::Info,
+            format!("standby: фоновая проверка кандидата «{candidate}»"),
+        );
+        if let Err(error) = self.stop_engine_clean() {
+            self.log(
+                LogLevel::Warn,
+                format!("standby: ошибка остановки движка перед проверкой: {error}"),
+            );
+        }
+        let mut score = 0.0;
+        let mut passed = true;
+        let mut reason = String::new();
+        if let Err(error) = self.engine.start(&candidate) {
+            passed = false;
+            reason = format!("не запустилась: {error}");
+        } else if self.engine.running_strategy() != Some(candidate.as_str()) {
+            passed = false;
+            reason = "движок не подтвердил запуск".to_owned();
+        } else {
+            let probes = self.collect_validation_probes(&targets, control_index);
+            let mut run = CandidateRun::default();
+            for health_probe in probes {
+                let result = self.execute_probe(&health_probe.service_id, &health_probe.probe);
+                if health_probe.control {
+                    let probe_ok = probe_pass(&health_probe.probe, &result);
+                    run.controls.push(RunProbe::from_result(
+                        &health_probe.service_id,
+                        &health_probe.probe,
+                        &result,
+                    ));
+                    if !probe_ok {
+                        passed = false;
+                        reason = format!(
+                            "контроль {}/{}: {}",
+                            health_probe.service_id,
+                            health_probe.probe.name,
+                            result_failure_class(&result)
+                        );
+                        break;
+                    }
+                } else {
+                    let probe_ok = probe_pass(&health_probe.probe, &result);
+                    run.targets.push(RunProbe::from_result(
+                        &health_probe.service_id,
+                        &health_probe.probe,
+                        &result,
+                    ));
+                    if !probe_ok {
+                        passed = false;
+                        reason = format!(
+                            "цель {}/{}: {}",
+                            health_probe.service_id,
+                            health_probe.probe.name,
+                            result_failure_class(&result)
+                        );
+                        break;
+                    }
+                }
+            }
+            if passed {
+                let verdict = evaluate_candidate(&[run]);
+                if verdict.passed && !verdict.flaky {
+                    score = verdict.score;
+                } else {
+                    passed = false;
+                    reason = "пробы кандидата не зелёные".to_owned();
+                }
+            }
+        }
+        let _ = self.stop_engine_clean();
+        // Восстанавливаем активную стратегию в любом случае (fail-open: не
+        // оставляем систему без обхода из-за фоновой проверки).
+        let restored = self.engine.start(&active_id).is_ok()
+            && self.engine.running_strategy() == Some(active_id.as_str());
+        if passed && restored {
+            self.standby = Some(StandbyState {
+                id: candidate.clone(),
+                validated_at: now,
+                score,
+            });
+            self.log(
+                LogLevel::Info,
+                format!("standby: кандидат «{candidate}» проверен (score {score:.3}), активная «{active_id}» сохранена"),
+            );
+            return StandbyOutcome::Validated {
+                strategy_id: candidate,
+                score,
+            };
+        }
+        if passed && !restored {
+            // Активная не поднялась, а кандидат проверен — аварийно переключаемся
+            // на кандидата, чтобы не остаться без обхода.
+            let _ = self.stop_engine_clean();
+            if self.engine.start(&candidate).is_ok()
+                && self.engine.running_strategy() == Some(candidate.as_str())
+            {
+                self.active_strategy = Some(candidate.clone());
+                for target in &targets {
+                    self.set_runtime(
+                        target,
+                        ServiceRuntime::Dpi {
+                            strategy_id: candidate.clone(),
+                        },
+                    );
+                    let entry = self
+                        .state
+                        .network
+                        .history
+                        .entry(target.clone())
+                        .or_default();
+                    entry.best_strategy = Some(candidate.clone());
+                    entry.bad_strategies.retain(|bad| bad != &candidate);
+                }
+                self.note_strategy_committed(now);
+                self.set_health_healthy(now);
+                self.push_incident(
+                    now,
+                    IncidentAction::StandbySwitch,
+                    IncidentOutcome::SwitchedStandby,
+                    Some(active_id),
+                    Some(candidate.clone()),
+                    Some("активная стратегия не поднялась — включён standby".to_owned()),
+                );
+                return StandbyOutcome::Validated {
+                    strategy_id: candidate,
+                    score,
+                };
+            }
+            self.active_strategy = None;
+            let _ = self.stop_engine_clean();
+            self.set_health_unhealthy(now, ProbeClass::Engine);
+            return StandbyOutcome::Failed {
+                strategy_id: candidate,
+                reason: "не удалось восстановить активную стратегию".to_owned(),
+            };
+        }
+        let _ = self.stop_engine_clean();
+        self.standby = None;
+        if !restored {
+            self.active_strategy = None;
+            let _ = self.stop_engine_clean();
+            self.set_health_unhealthy(now, ProbeClass::Engine);
+        }
+        self.log(
+            LogLevel::Warn,
+            format!(
+                "standby: кандидат «{candidate}» не прошёл проверку ({reason}) — standby очищен"
+            ),
+        );
+        StandbyOutcome::Failed {
+            strategy_id: candidate,
+            reason,
+        }
+    }
+
     /// Health-тик (вызывать периодически; период — [`HEALTH_INTERVAL_SECS`]).
     ///
     /// - В `Paused`: до истечения `until` ничего не делает; после — снимает паузу и
@@ -1208,9 +1911,16 @@ where
         });
         self.last_tick_at = Some(now);
         if sleep_gap_secs.is_some() {
-            // Сон/гибернация не должны превращаться в серию провалов.
+            // Сон/гибернация не должны превращаться в серию провалов; standby
+            // сбрасывается и будет перепроверен после новой стабилизации.
             self.control_streak = 0;
             self.target_streaks.clear();
+            self.reset_canary_streaks();
+            self.canary_failure_first_at = None;
+            self.degraded_since = None;
+            self.standby = None;
+            self.last_standby_attempt_at = None;
+            self.last_canary_at = None;
         }
         if matches!(self.core_state, CoreState::Paused { .. }) {
             let expired = match self.paused_until {
@@ -1263,6 +1973,7 @@ where
         self.paused_until = None;
         self.paused_reason.clear();
         self.reset_health_trackers();
+        self.reset_health2_state();
         self.last_health_repick_at = None;
         self.last_toast = None;
         self.health.healthy = true;
@@ -1499,6 +2210,194 @@ where
         self.target_streaks.clear();
         self.health_unknown_logged.clear();
         self.last_health_at = None;
+        self.last_probe_results.clear();
+    }
+
+    /// Сбрасывает состояние Health 2.0 (канарейка, standby, NoInternet, backoff).
+    fn reset_health2_state(&mut self) {
+        self.last_canary_at = None;
+        self.last_canary_call_at = None;
+        self.canary_stable_cycles = 0;
+        self.canary_failure_streak = 0;
+        self.canary_retry_at = None;
+        self.canary_retry_control_index = None;
+        self.canary_failure_first_at = None;
+        self.standby = None;
+        self.last_standby_attempt_at = None;
+        self.active_committed_at = None;
+        self.no_internet_suspended = None;
+        self.no_internet_since = None;
+        self.recovery_time_ms = None;
+        self.consecutive_repick_failures = 0;
+        self.last_auto_restart_at = None;
+    }
+
+    /// Сбрасывает только серии/ретраи канарейки (например, после сна).
+    fn reset_canary_streaks(&mut self) {
+        self.canary_failure_streak = 0;
+        self.canary_retry_at = None;
+        self.canary_retry_control_index = None;
+        self.canary_stable_cycles = 0;
+    }
+
+    fn canary_interval_secs(&self) -> u64 {
+        let degraded = self.canary_failure_streak > 0 || self.no_internet_suspended.is_some();
+        canary_interval_secs(self.canary_stable_cycles, degraded)
+    }
+
+    fn incident_count_recent(&self) -> u32 {
+        if let Some(count) = self.incident_count_override {
+            return count;
+        }
+        let reference = self.last_canary_call_at.or(self.last_tick_at);
+        let Some(reference) = reference else {
+            return self.incident_emit_times.len() as u32;
+        };
+        let cutoff = reference
+            .checked_sub(Duration::from_secs(24 * 60 * 60))
+            .unwrap_or(UNIX_EPOCH);
+        self.incident_emit_times
+            .iter()
+            .filter(|time| **time >= cutoff && **time <= reference)
+            .count() as u32
+    }
+
+    fn push_incident(
+        &mut self,
+        now: SystemTime,
+        action: IncidentAction,
+        outcome: IncidentOutcome,
+        active_strategy: Option<String>,
+        candidate: Option<String>,
+        message: Option<String>,
+    ) {
+        // В инцидент в первую очередь попадают последние неуспешные/неизвестные
+        // пробы (доказательство сбоя), затем свежие успешные — всего до лимита.
+        let mut selected_indices: Vec<usize> = Vec::new();
+        for (index, probe) in self.last_probe_results.iter().enumerate().rev() {
+            if !probe.result.is_ok() && selected_indices.len() < INCIDENT_PROBE_LIMIT {
+                selected_indices.push(index);
+            }
+        }
+        for (index, probe) in self.last_probe_results.iter().enumerate().rev() {
+            if probe.result.is_ok() && selected_indices.len() < INCIDENT_PROBE_LIMIT {
+                selected_indices.push(index);
+            }
+        }
+        selected_indices.sort_unstable();
+        let probes: Vec<IncidentProbe> = selected_indices
+            .into_iter()
+            .filter_map(|index| self.last_probe_results.get(index))
+            .map(|probe| {
+                IncidentProbe::from_result(
+                    probe.service.clone(),
+                    probe.probe.clone(),
+                    &probe.result,
+                )
+            })
+            .collect();
+        let network_id = {
+            let id = self.state.network.fingerprint.trim();
+            (!id.is_empty()).then(|| id.to_owned())
+        };
+        let draft = IncidentDraft {
+            timestamp: now,
+            at: format_rfc3339(now),
+            network_id,
+            active_strategy,
+            candidate,
+            probes,
+            action,
+            outcome,
+            message,
+        };
+        self.incident_drafts.push(draft);
+        self.incident_emit_times.push_back(now);
+        while self.incident_emit_times.len() > 64 {
+            self.incident_emit_times.pop_front();
+        }
+    }
+
+    fn record_last_probe(&mut self, service_id: &str, probe: &ProbeDef, result: &ProbeResult) {
+        if self.last_probe_results.len() >= 32 {
+            self.last_probe_results.pop_front();
+        }
+        self.last_probe_results.push_back(LastProbeResult {
+            service: service_id.to_owned(),
+            probe: probe.name.clone(),
+            result: result.clone(),
+        });
+    }
+
+    fn update_recovery_metric(&mut self, now: SystemTime) {
+        if let Some(start) = self
+            .canary_failure_first_at
+            .or(self.no_internet_since)
+            .or(self.degraded_since)
+        {
+            let elapsed = now
+                .duration_since(start)
+                .map(|duration| duration.as_millis().min(u128::from(u64::MAX)) as u64)
+                .unwrap_or(0);
+            self.recovery_time_ms = Some(elapsed);
+        }
+        self.canary_failure_first_at = None;
+        self.no_internet_since = None;
+        self.degraded_since = None;
+    }
+
+    /// Момент, когда стратегия была успешно применена (для 60-секундной
+    /// стабильности перед проверкой standby).
+    fn note_strategy_committed(&mut self, now: SystemTime) {
+        self.active_committed_at = Some(now);
+        self.last_canary_at = Some(now);
+        self.canary_stable_cycles = 0;
+        self.canary_failure_streak = 0;
+        self.canary_retry_at = None;
+        self.canary_retry_control_index = None;
+        self.standby = None;
+        self.last_standby_attempt_at = None;
+        self.no_internet_suspended = None;
+        self.consecutive_repick_failures = 0;
+        self.update_recovery_metric(now);
+    }
+
+    fn standby_valid_at(&self, now: SystemTime, targets: &[String], active_id: &str) -> bool {
+        let Some(standby) = &self.standby else {
+            return false;
+        };
+        if standby.id == active_id {
+            return false;
+        }
+        let fresh = now
+            .duration_since(standby.validated_at)
+            .map(|elapsed| elapsed.as_secs() <= STANDBY_MAX_AGE_SECS)
+            .unwrap_or(false);
+        if !fresh {
+            return false;
+        }
+        let Some(profile) = self.profile(&standby.id) else {
+            return false;
+        };
+        if !strategy_covers_all(profile, targets) {
+            return false;
+        }
+        !strategy_is_bad(&self.state.network.history, &standby.id, targets)
+    }
+
+    /// Следующий кандидат для warm standby: `best` → вторичный из истории/seed,
+    /// исключая текущую активную стратегию и помеченные плохими.
+    fn next_standby_candidate(&self, targets: &[String]) -> Option<String> {
+        let active = self.active_strategy.as_deref();
+        let mut order = self.eligible_candidates_for(targets);
+        // Явный приоритет: лучшая стратегия из истории (если не активна).
+        if let Some(best) = self.history_best_candidate(targets) {
+            if let Some(position) = order.iter().position(|id| id == &best) {
+                let id = order.remove(position);
+                order.insert(0, id);
+            }
+        }
+        order.into_iter().find(|id| Some(id.as_str()) != active)
     }
 
     fn apply_pause(&mut self, until: SystemTime, reason: &str) {
@@ -1516,6 +2415,13 @@ where
             until: until_text.clone(),
             reason: reason.to_owned(),
         };
+        // Пауза — не провал: серии/ретраи канарейки и health сбрасываются, чтобы
+        // после возобновления не накопить ложный «второй подряд» сбой.
+        self.control_streak = 0;
+        self.target_streaks.clear();
+        self.reset_canary_streaks();
+        self.canary_failure_first_at = None;
+        self.degraded_since = None;
         self.emit_state_event();
         self.log(LogLevel::Info, format!("пауза до {until_text} ({reason})"));
     }
@@ -1641,6 +2547,7 @@ where
 
     fn execute_probe(&mut self, service_id: &str, probe: &ProbeDef) -> ProbeResult {
         let result = self.probes.run(service_id, probe);
+        self.record_last_probe(service_id, probe, &result);
         self.events.push(CoreEvent::ProbeResult(ProbeResultEvent {
             service_id: service_id.to_owned(),
             probe: probe.name.clone(),
@@ -2132,10 +3039,12 @@ where
                 self.target_streaks
                     .remove(&(target.clone(), committed_id.clone()));
             }
+            self.note_strategy_committed(now);
             self.health = HealthSummary {
                 healthy: true,
                 last_check_at: Some(format_rfc3339(now)),
                 last_failure: None,
+                ..HealthSummary::default()
             };
             self.log(
                 LogLevel::Info,
@@ -2331,6 +3240,7 @@ where
     fn apply_direct_failure(&mut self, targets: &[String], reason: String) -> PickOutcome {
         let _ = self.stop_engine_clean();
         self.active_strategy = None;
+        self.active_committed_at = None;
         self.restore_netguard_if_active();
         self.health_cycle = 0;
         self.control_streak = 0;
@@ -2359,6 +3269,7 @@ where
     fn apply_dpi_fallback(&mut self, targets: &[String], reason: String) -> PickOutcome {
         let _ = self.stop_engine_clean();
         self.active_strategy = None;
+        self.active_committed_at = None;
         self.restore_netguard_if_active();
         self.health_cycle = 0;
         self.control_streak = 0;
@@ -2500,6 +3411,791 @@ where
         (first_failure.is_none(), first_failure)
     }
 
+    fn protected_controls(&self) -> Vec<(String, ProbeDef)> {
+        self.services
+            .iter()
+            .filter(|service| service.policy.protected)
+            .filter_map(|service| {
+                let probe = service
+                    .probes
+                    .iter()
+                    .find(|probe| probe.kind != ProbeKind::YoutubeVideo)?;
+                let mut control = probe.clone();
+                control.timeout_ms = Some(
+                    probe
+                        .timeout_ms
+                        .unwrap_or(CANARY_PROBE_TIMEOUT_MS)
+                        .min(CANARY_PROBE_TIMEOUT_MS),
+                );
+                Some((service.id.clone(), control))
+            })
+            .collect()
+    }
+
+    fn collect_canary_probes(&self, targets: &[String], control_index: usize) -> Vec<HealthProbe> {
+        let mut probes = Vec::new();
+        for target_id in targets {
+            let Some(service) = self.service(target_id) else {
+                continue;
+            };
+            if let Some(probe) = canary_probe_for_service(service) {
+                probes.push(HealthProbe {
+                    service_id: service.id.clone(),
+                    probe,
+                    control: false,
+                });
+            }
+        }
+        let controls = self.protected_controls();
+        if !controls.is_empty() {
+            let (service_id, probe) = controls[control_index % controls.len()].clone();
+            probes.push(HealthProbe {
+                service_id,
+                probe,
+                control: true,
+            });
+        }
+        probes
+    }
+
+    fn run_light_probes(&mut self, targets: &[String], control_index: usize) -> LightProbeOutcome {
+        let probes = self.collect_canary_probes(targets, control_index);
+        let mut outcome = LightProbeOutcome::default();
+        for health_probe in probes {
+            let result = self.execute_probe(&health_probe.service_id, &health_probe.probe);
+            if probe_pass(&health_probe.probe, &result) {
+                self.health_unknown_logged.remove(&(
+                    health_probe.service_id.clone(),
+                    health_probe.probe.name.clone(),
+                ));
+                continue;
+            }
+            let class = result_failure_class(&result);
+            if matches!(&result, ProbeResult::Unknown) {
+                let key = (
+                    health_probe.service_id.clone(),
+                    health_probe.probe.name.clone(),
+                );
+                if self.health_unknown_logged.insert(key) {
+                    self.log(
+                        LogLevel::Warn,
+                        format!(
+                            "канарейка: проба {}/{} недоступна (Unknown)",
+                            health_probe.service_id, health_probe.probe.name
+                        ),
+                    );
+                }
+                continue;
+            }
+            outcome.ok = false;
+            if outcome.first_class.is_none() {
+                outcome.first_class = Some(class);
+            }
+            if health_probe.control {
+                outcome.control_failed = true;
+            } else {
+                outcome.failed_targets.push(health_probe.service_id);
+            }
+        }
+        outcome
+    }
+
+    fn collect_validation_probes(
+        &self,
+        targets: &[String],
+        control_index: usize,
+    ) -> Vec<HealthProbe> {
+        let mut probes = Vec::new();
+        for target_id in targets {
+            let Some(service) = self.service(target_id) else {
+                continue;
+            };
+            let probe = service
+                .probes
+                .iter()
+                .find(|probe| !matches!(probe.kind, ProbeKind::YoutubeVideo | ProbeKind::UdpStun))
+                .cloned()
+                .or_else(|| canary_probe_for_service(service));
+            if let Some(mut probe) = probe {
+                probe.timeout_ms = Some(
+                    probe
+                        .timeout_ms
+                        .unwrap_or(CANARY_PROBE_TIMEOUT_MS)
+                        .min(5000),
+                );
+                probes.push(HealthProbe {
+                    service_id: service.id.clone(),
+                    probe,
+                    control: false,
+                });
+            }
+        }
+        let controls = self.protected_controls();
+        if !controls.is_empty() {
+            let (service_id, probe) = controls[control_index % controls.len()].clone();
+            probes.push(HealthProbe {
+                service_id,
+                probe,
+                control: true,
+            });
+        }
+        probes
+    }
+
+    /// Проверяет Direct-контроль (защищённые пробы вне DPI) после остановки движка.
+    /// Возвращает `(доступен ли Direct, класс сбоя)`. Пробует до двух контрольных
+    /// сервисов, чтобы не принять единичный сбой контроля за отсутствие интернета.
+    fn check_direct_canary(&mut self, control_index: usize) -> (bool, Option<ProbeClass>) {
+        let controls = self.protected_controls();
+        if controls.is_empty() {
+            return (true, None);
+        }
+        let mut last_class = None;
+        for attempt in 0..controls.len().min(2) {
+            let (service_id, probe) = controls[(control_index + attempt) % controls.len()].clone();
+            let result = self.execute_probe(&service_id, &probe);
+            if probe_pass(&probe, &result) {
+                return (true, None);
+            }
+            last_class = Some(result_failure_class(&result));
+        }
+        (false, last_class)
+    }
+
+    /// Ожидание возврата сети (после `NoInternet`): лёгкая проверка Direct и
+    /// восстановление приостановленной стратегии либо failover без штрафа до возврата.
+    fn canary_tick_suspended(&mut self, now: SystemTime) -> CanaryTickResult {
+        let Some(suspended) = self.no_internet_suspended.clone() else {
+            return CanaryTickResult::Skipped("нет активной стратегии");
+        };
+        if let Some(last) = self.last_canary_at {
+            if !interval_elapsed(last, now, CANARY_DEGRADED_INTERVAL_SECS) {
+                return CanaryTickResult::Skipped("интервал канарейки не истёк");
+            }
+        }
+        let control_index = self.canary_rotation as usize;
+        let (direct_ok, direct_class) = self.check_direct_canary(control_index);
+        self.last_canary_at = Some(now);
+        if !direct_ok {
+            let class = direct_class.unwrap_or(ProbeClass::Timeout);
+            self.set_health_unhealthy(now, class);
+            return CanaryTickResult::NoInternet { class };
+        }
+        let targets = self.resolve_targets(&[]);
+        let _ = self.stop_engine_clean();
+        let started = self.engine.start(&suspended).is_ok()
+            && self.engine.running_strategy() == Some(suspended.as_str());
+        let mut failed_class = ProbeClass::Engine;
+        if started {
+            let light = self.run_light_probes(&targets, control_index);
+            if light.ok {
+                self.active_strategy = Some(suspended.clone());
+                for target in &targets {
+                    self.set_runtime(
+                        target,
+                        ServiceRuntime::Dpi {
+                            strategy_id: suspended.clone(),
+                        },
+                    );
+                }
+                self.note_strategy_committed(now);
+                self.set_health_healthy(now);
+                self.log(
+                    LogLevel::Info,
+                    format!("сеть вернулась — стратегия «{suspended}» восстановлена"),
+                );
+                self.toast(ToastLevel::Info, "Интернет вернулся — обход восстановлен");
+                self.push_incident(
+                    now,
+                    IncidentAction::Recovery,
+                    IncidentOutcome::Restored,
+                    Some(suspended.clone()),
+                    None,
+                    Some("сеть вернулась, приостановленная стратегия восстановлена".to_owned()),
+                );
+                return CanaryTickResult::Healthy {
+                    recovered_after_retry: true,
+                    interval_secs: self.canary_interval_secs(),
+                };
+            }
+            failed_class = light.first_class.unwrap_or(ProbeClass::Engine);
+            let failed_targets = if light.failed_targets.is_empty() {
+                targets.clone()
+            } else {
+                light.failed_targets.clone()
+            };
+            let _ = self.stop_engine_clean();
+            self.no_internet_suspended = None;
+            let estimate = self.failover_after_direct_ok(
+                now,
+                &targets,
+                &suspended,
+                &failed_targets,
+                failed_class,
+                control_index,
+                IncidentAction::Recovery,
+            );
+            if matches!(estimate, FailoverEstimate::Fallback) {
+                self.set_health_unhealthy(now, failed_class);
+            }
+            return CanaryTickResult::Degraded {
+                class: failed_class,
+            };
+        }
+        let _ = self.stop_engine_clean();
+        self.no_internet_suspended = None;
+        let estimate = self.failover_after_direct_ok(
+            now,
+            &targets,
+            &suspended,
+            &targets,
+            failed_class,
+            control_index,
+            IncidentAction::Recovery,
+        );
+        if matches!(estimate, FailoverEstimate::Fallback) {
+            self.set_health_unhealthy(now, failed_class);
+        }
+        CanaryTickResult::Degraded {
+            class: failed_class,
+        }
+    }
+
+    /// Обработка подтверждённого (2 подряд) провала канарейки.
+    fn canary_handle_confirmed(
+        &mut self,
+        now: SystemTime,
+        active_id: &str,
+        targets: &[String],
+        light: &LightProbeOutcome,
+        class: ProbeClass,
+        control_index: usize,
+    ) -> CanaryTickResult {
+        if let Err(error) = self.stop_engine_clean() {
+            self.log(
+                LogLevel::Error,
+                format!("канарейка: не удалось остановить движок: {error}"),
+            );
+        }
+        if self.degraded_since.is_none() {
+            self.degraded_since = self.canary_failure_first_at.or(Some(now));
+        }
+        let (direct_ok, direct_class) = self.check_direct_canary(control_index);
+        if !direct_ok {
+            let direct_class = direct_class.unwrap_or(class);
+            self.suspend_no_internet(
+                now,
+                active_id.to_owned(),
+                targets,
+                direct_class,
+                IncidentAction::CanaryFailure,
+            );
+            return CanaryTickResult::NoInternet {
+                class: direct_class,
+            };
+        }
+        if light.failed_targets.is_empty() {
+            // Провалился только контроль канарейки, но Direct сейчас работает:
+            // считаем сбой временным и не штрафуем стратегию.
+            if self.engine.start(active_id).is_ok()
+                && self.engine.running_strategy() == Some(active_id)
+            {
+                self.canary_failure_streak = 0;
+                self.canary_retry_at = None;
+                self.canary_retry_control_index = None;
+                self.canary_stable_cycles = 0;
+                self.health_unknown_logged.clear();
+                self.set_health_healthy(now);
+                self.update_recovery_metric(now);
+                self.log(
+                    LogLevel::Warn,
+                    "канарейка: контрольная проба восстановилась при рабочем Direct — стратегия не штрафуется",
+                );
+                self.push_incident(
+                    now,
+                    IncidentAction::CanaryFailure,
+                    IncidentOutcome::Ignored,
+                    Some(active_id.to_owned()),
+                    None,
+                    Some("временный сбой контроля при рабочем Direct".to_owned()),
+                );
+                return CanaryTickResult::Healthy {
+                    recovered_after_retry: true,
+                    interval_secs: self.canary_interval_secs(),
+                };
+            }
+            let result = self.recover_engine_lost(now, active_id);
+            return match result {
+                HealthTickResult::SafeMode { .. } => CanaryTickResult::Skipped("SafeMode"),
+                _ if self.no_internet_suspended.is_some() => CanaryTickResult::NoInternet {
+                    class: ProbeClass::Engine,
+                },
+                _ => CanaryTickResult::Degraded {
+                    class: ProbeClass::Engine,
+                },
+            };
+        }
+        let failed_targets = light.failed_targets.clone();
+        let estimate = self.failover_after_direct_ok(
+            now,
+            targets,
+            active_id,
+            &failed_targets,
+            class,
+            control_index,
+            IncidentAction::CanaryFailure,
+        );
+        if matches!(estimate, FailoverEstimate::Fallback) {
+            self.set_health_unhealthy(now, class);
+        }
+        CanaryTickResult::Degraded { class }
+    }
+
+    /// Восстановление после потери процесса DPI-движка (лимит 1 автоперезапуска
+    /// за 60 с, затем standby/классификация Direct/полный подбор с backoff).
+    fn recover_engine_lost(&mut self, now: SystemTime, expected: &str) -> HealthTickResult {
+        if self.degraded_since.is_none() {
+            self.degraded_since = self.canary_failure_first_at.or(Some(now));
+        }
+        let active_targets = self.active_dpi_targets();
+        let targets = if active_targets.is_empty() {
+            self.resolve_targets(&[])
+        } else {
+            active_targets
+        };
+        let limit_blocked = self
+            .last_auto_restart_at
+            .map(|last| !interval_elapsed(last, now, AUTO_RESTART_MIN_INTERVAL_SECS))
+            .unwrap_or(false);
+        self.log(
+            LogLevel::Error,
+            format!(
+                "health: DPI-движок не запущен (ожидалась стратегия «{expected}»){}",
+                if limit_blocked {
+                    " — лимит автоперезапуска (60 с) исчерпан, классификация/Direct"
+                } else {
+                    " — восстановление/переподбор"
+                }
+            ),
+        );
+        if limit_blocked {
+            let _ = self.stop_engine_clean();
+            self.active_strategy = None;
+            self.health_cycle = 0;
+            self.control_streak = 0;
+            self.target_streaks.clear();
+            self.last_health_at = Some(now);
+            self.last_health_repick_at = Some(now);
+            self.consecutive_repick_failures = self.consecutive_repick_failures.saturating_add(1);
+            self.set_health_unhealthy(now, ProbeClass::Engine);
+            self.restore_netguard_if_active();
+            for target in &targets {
+                self.set_runtime(target, ServiceRuntime::Direct);
+            }
+            self.push_incident(
+                now,
+                IncidentAction::EngineLost,
+                IncidentOutcome::Direct,
+                Some(expected.to_owned()),
+                None,
+                Some("лимит 1 автоперезапуска движка за 60 с — Direct".to_owned()),
+            );
+            return HealthTickResult::Unhealthy {
+                class: ProbeClass::Engine,
+            };
+        }
+        self.last_auto_restart_at = Some(now);
+        let control_index = self.next_control_index();
+        if self.standby_valid_at(now, &targets, expected) {
+            if let Some((id, _)) = self.try_switch_standby(now, &targets, expected, control_index) {
+                self.last_health_at = Some(now);
+                self.set_health_unhealthy(now, ProbeClass::Engine);
+                self.push_incident(
+                    now,
+                    IncidentAction::EngineLost,
+                    IncidentOutcome::SwitchedStandby,
+                    Some(expected.to_owned()),
+                    Some(id),
+                    Some("движок перезапущен на warm standby".to_owned()),
+                );
+                return HealthTickResult::Unhealthy {
+                    class: ProbeClass::Engine,
+                };
+            }
+            self.push_incident(
+                now,
+                IncidentAction::StandbySwitch,
+                IncidentOutcome::Failed,
+                Some(expected.to_owned()),
+                None,
+                Some("standby не прошёл проверку при потере движка".to_owned()),
+            );
+        }
+        let _ = self.stop_engine_clean();
+        let restarted =
+            self.engine.start(expected).is_ok() && self.engine.running_strategy() == Some(expected);
+        if restarted {
+            let light = self.run_light_probes(&targets, control_index);
+            if light.ok {
+                self.active_strategy = Some(expected.to_owned());
+                for target in &targets {
+                    self.set_runtime(
+                        target,
+                        ServiceRuntime::Dpi {
+                            strategy_id: expected.to_owned(),
+                        },
+                    );
+                }
+                self.canary_failure_streak = 0;
+                self.canary_retry_at = None;
+                self.canary_retry_control_index = None;
+                self.canary_stable_cycles = 0;
+                self.last_canary_at = Some(now);
+                self.last_health_at = Some(now);
+                self.update_recovery_metric(now);
+                self.set_health_unhealthy(now, ProbeClass::Engine);
+                self.log(
+                    LogLevel::Info,
+                    format!("движок перезапущен со стратегией «{expected}»"),
+                );
+                self.push_incident(
+                    now,
+                    IncidentAction::EngineLost,
+                    IncidentOutcome::Restored,
+                    Some(expected.to_owned()),
+                    None,
+                    Some("движок перезапущен с активной стратегией".to_owned()),
+                );
+                return HealthTickResult::Unhealthy {
+                    class: ProbeClass::Engine,
+                };
+            }
+        }
+        let _ = self.stop_engine_clean();
+        self.active_strategy = None;
+        self.health_cycle = 0;
+        self.control_streak = 0;
+        self.target_streaks.clear();
+        let (direct_ok, direct_class) = self.check_direct_canary(control_index);
+        if !direct_ok {
+            let class = direct_class.unwrap_or(ProbeClass::Engine);
+            self.suspend_no_internet(
+                now,
+                expected.to_owned(),
+                &targets,
+                class,
+                IncidentAction::EngineLost,
+            );
+            return HealthTickResult::Unhealthy {
+                class: ProbeClass::Engine,
+            };
+        }
+        for target in &targets {
+            self.mark_strategy_bad(target, expected);
+        }
+        let estimate = self.failover_after_direct_ok(
+            now,
+            &targets,
+            expected,
+            &targets,
+            ProbeClass::Engine,
+            control_index,
+            IncidentAction::EngineLost,
+        );
+        let _ = estimate;
+        self.last_health_at = Some(now);
+        self.set_health_unhealthy(now, ProbeClass::Engine);
+        HealthTickResult::Unhealthy {
+            class: ProbeClass::Engine,
+        }
+    }
+
+    fn next_control_index(&mut self) -> usize {
+        let count = self.protected_controls().len();
+        if count == 0 {
+            return 0;
+        }
+        let index = self.canary_rotation as usize % count;
+        self.canary_rotation = self.canary_rotation.wrapping_add(1);
+        index
+    }
+
+    /// Сбрасывает свободный обход в Direct и запоминает стратегию как
+    /// приостановленную до возврата сети (без штрафа истории).
+    fn suspend_no_internet(
+        &mut self,
+        now: SystemTime,
+        active_id: String,
+        targets: &[String],
+        class: ProbeClass,
+        action: IncidentAction,
+    ) {
+        let _ = self.stop_engine_clean();
+        self.active_strategy = None;
+        self.no_internet_suspended = Some(active_id.clone());
+        self.no_internet_since = Some(now);
+        if self.canary_failure_first_at.is_none() && self.degraded_since.is_none() {
+            self.degraded_since = Some(now);
+        }
+        self.canary_failure_streak = 0;
+        self.canary_retry_at = None;
+        self.canary_retry_control_index = None;
+        self.canary_stable_cycles = 0;
+        self.last_canary_at = Some(now);
+        self.restore_netguard_if_active();
+        for target in targets {
+            self.set_runtime(target, ServiceRuntime::Direct);
+        }
+        self.health.healthy = false;
+        self.health.last_check_at = Some(format_rfc3339(now));
+        self.health.last_failure = Some(class);
+        self.log(
+            LogLevel::Warn,
+            format!(
+                "нет интернета ({class}): стратегия «{active_id}» не помечена плохой, ожидаем возврат сети"
+            ),
+        );
+        self.toast(
+            ToastLevel::Warn,
+            "Нет интернета — обход приостановлен, ждём возврата сети",
+        );
+        self.push_incident(
+            now,
+            action,
+            IncidentOutcome::NoInternet,
+            Some(active_id),
+            None,
+            Some(format!("Direct-контроль недоступен ({class})")),
+        );
+    }
+
+    /// Пытается переключиться на проверенный warm standby (транзакция:
+    /// стоп → старт → лёгкая проверка → коммит; при провале standby очищается,
+    /// активная стратегия не меняется — вызывающий делает полный подбор).
+    fn try_switch_standby(
+        &mut self,
+        now: SystemTime,
+        targets: &[String],
+        active_id: &str,
+        control_index: usize,
+    ) -> Option<(String, f64)> {
+        if !self.standby_valid_at(now, targets, active_id) {
+            self.standby = None;
+            return None;
+        }
+        let standby = self.standby.clone()?;
+        self.log(
+            LogLevel::Info,
+            format!(
+                "standby: переключение на «{}» (score {:.3})",
+                standby.id, standby.score
+            ),
+        );
+        if let Err(error) = self.stop_engine_clean() {
+            self.log(
+                LogLevel::Error,
+                format!("standby: не удалось остановить движок: {error}"),
+            );
+        }
+        if let Err(error) = self.engine.start(&standby.id) {
+            self.log(
+                LogLevel::Warn,
+                format!("standby: «{}» не запустилась: {error}", standby.id),
+            );
+            let _ = self.stop_engine_clean();
+            self.standby = None;
+            return None;
+        }
+        if self.engine.running_strategy() != Some(standby.id.as_str()) {
+            self.log(
+                LogLevel::Error,
+                format!("standby: движок не подтвердил запуск «{}»", standby.id),
+            );
+            let _ = self.stop_engine_clean();
+            self.standby = None;
+            return None;
+        }
+        let light = self.run_light_probes(targets, control_index);
+        if !light.ok {
+            self.log(
+                LogLevel::Warn,
+                format!(
+                    "standby: «{}» не прошёл проверку ({}) — очищен, нужен полный подбор",
+                    standby.id,
+                    light
+                        .first_class
+                        .map(|class| class.to_string())
+                        .unwrap_or_else(|| "fail".to_owned())
+                ),
+            );
+            let _ = self.stop_engine_clean();
+            self.standby = None;
+            return None;
+        }
+        let id = standby.id.clone();
+        let score = standby.score;
+        self.active_strategy = Some(id.clone());
+        for target in targets {
+            self.set_runtime(
+                target,
+                ServiceRuntime::Dpi {
+                    strategy_id: id.clone(),
+                },
+            );
+            let entry = self
+                .state
+                .network
+                .history
+                .entry(target.clone())
+                .or_default();
+            entry.best_strategy = Some(id.clone());
+            entry.bad_strategies.retain(|bad| bad != &id);
+        }
+        self.note_strategy_committed(now);
+        self.health = HealthSummary {
+            healthy: true,
+            last_check_at: Some(format_rfc3339(now)),
+            last_failure: None,
+            ..HealthSummary::default()
+        };
+        self.log(
+            LogLevel::Info,
+            format!("standby: стратегия «{id}» включена после проверки (score {score:.3})"),
+        );
+        self.toast(
+            ToastLevel::Info,
+            format!("Переключение на резервную стратегию «{id}»"),
+        );
+        Some((id, score))
+    }
+
+    /// Деградация подтверждена и Direct работает: пометить плохие цели, попробовать
+    /// standby, иначе полный подбор с антифлап-backoff (или Direct при cooldown).
+    #[allow(clippy::too_many_arguments)]
+    fn failover_after_direct_ok(
+        &mut self,
+        now: SystemTime,
+        targets: &[String],
+        active_id: &str,
+        failed_targets: &[String],
+        class: ProbeClass,
+        control_index: usize,
+        action: IncidentAction,
+    ) -> FailoverEstimate {
+        for target in failed_targets {
+            if targets.contains(target) {
+                self.mark_strategy_bad(target, active_id);
+            }
+        }
+        let standby_before = self.standby.clone();
+        if self.standby_valid_at(now, targets, active_id) {
+            if let Some((id, _)) = self.try_switch_standby(now, targets, active_id, control_index) {
+                self.push_incident(
+                    now,
+                    action,
+                    IncidentOutcome::SwitchedStandby,
+                    Some(active_id.to_owned()),
+                    Some(id.clone()),
+                    Some(format!("переключение на warm standby «{id}»")),
+                );
+                return FailoverEstimate::Standby(id);
+            }
+            if let Some(failed) = standby_before {
+                self.push_incident(
+                    now,
+                    IncidentAction::StandbySwitch,
+                    IncidentOutcome::Failed,
+                    Some(active_id.to_owned()),
+                    Some(failed.id),
+                    Some("warm standby не прошёл проверку при переключении".to_owned()),
+                );
+            }
+        }
+        if self.health_repick_allowed(now) {
+            let outcome = self.pick_for_health(targets, now);
+            match &outcome {
+                PickOutcome::Dpi { strategy_id, score } => {
+                    self.push_incident(
+                        now,
+                        action,
+                        IncidentOutcome::Picked,
+                        Some(active_id.to_owned()),
+                        Some(strategy_id.clone()),
+                        Some(format!(
+                            "полный подбор выбрал «{strategy_id}» (score {score:.3})"
+                        )),
+                    );
+                    FailoverEstimate::Picked(strategy_id.clone())
+                }
+                _ => {
+                    self.health.healthy = false;
+                    self.health.last_check_at = Some(format_rfc3339(now));
+                    self.health.last_failure = Some(class);
+                    let outcome_text = match &outcome {
+                        PickOutcome::ProxyFallback { services } => {
+                            format!("proxy-фолбэк: {}", services.join(", "))
+                        }
+                        PickOutcome::Failed { services, reason } => {
+                            format!("DPI недоступно ({}): {reason}", services.join(", "))
+                        }
+                        PickOutcome::RolledBack { reason, .. } => {
+                            format!("откат: {reason}")
+                        }
+                        PickOutcome::Skipped { reason } => format!("пропущено: {reason}"),
+                        PickOutcome::Dpi { .. } => String::new(),
+                    };
+                    self.push_incident(
+                        now,
+                        action,
+                        IncidentOutcome::Failed,
+                        Some(active_id.to_owned()),
+                        None,
+                        Some(outcome_text),
+                    );
+                    FailoverEstimate::Fallback
+                }
+            }
+        } else {
+            self.restore_netguard_if_active();
+            for target in targets {
+                self.set_runtime(target, ServiceRuntime::Direct);
+            }
+            self.active_strategy = None;
+            self.health.healthy = false;
+            self.health.last_check_at = Some(format_rfc3339(now));
+            self.health.last_failure = Some(class);
+            let wait = repick_backoff_secs(self.consecutive_repick_failures);
+            self.log(
+                LogLevel::Warn,
+                format!(
+                    "переподбор отложен (cooldown/backoff {wait} с), сервисы Direct: {}",
+                    targets.join(", ")
+                ),
+            );
+            self.push_incident(
+                now,
+                action,
+                IncidentOutcome::Direct,
+                Some(active_id.to_owned()),
+                None,
+                Some(format!("backoff {wait} с: сервисы Direct")),
+            );
+            FailoverEstimate::Fallback
+        }
+    }
+
+    fn set_health_unhealthy(&mut self, now: SystemTime, class: ProbeClass) {
+        self.health.healthy = false;
+        self.health.last_check_at = Some(format_rfc3339(now));
+        self.health.last_failure = Some(class);
+    }
+
+    fn set_health_healthy(&mut self, now: SystemTime) {
+        self.health.healthy = true;
+        self.health.last_check_at = Some(format_rfc3339(now));
+        self.health.last_failure = None;
+    }
+
     fn enter_safe_mode(&mut self, class: ProbeClass, now: SystemTime) {
         self.core_state = CoreState::SafeMode;
         self.paused_until = None;
@@ -2508,6 +4204,7 @@ where
         self.active_strategy = None;
         self.restore_netguard_if_active();
         self.reset_health_trackers();
+        self.reset_health2_state();
         self.last_health_repick_at = None;
         self.last_toast = None;
         self.last_health_at = Some(now);
@@ -2533,6 +4230,7 @@ where
             healthy: false,
             last_check_at: Some(format_rfc3339(now)),
             last_failure: Some(class),
+            ..HealthSummary::default()
         };
         self.emit_state_event();
         self.log(
@@ -2583,50 +4281,7 @@ where
     }
 
     fn handle_engine_lost(&mut self, now: SystemTime, expected: &str) -> HealthTickResult {
-        let targets = self.active_dpi_targets();
-        let allowed = self.health_repick_allowed(now);
-        self.log(
-            LogLevel::Error,
-            format!(
-                "health: DPI-движок не запущен (ожидалась стратегия «{expected}»){}",
-                if allowed {
-                    " — переподбор"
-                } else {
-                    " — переподбор отложен (cooldown)"
-                }
-            ),
-        );
-        if let Err(error) = self.stop_engine_clean() {
-            self.log(
-                LogLevel::Error,
-                format!("не удалось очистить движок после потери: {error}"),
-            );
-        }
-        self.active_strategy = None;
-        self.health_cycle = 0;
-        self.control_streak = 0;
-        self.target_streaks.clear();
-        self.last_health_at = Some(now);
-        self.health.healthy = false;
-        self.health.last_check_at = Some(format_rfc3339(now));
-        self.health.last_failure = Some(ProbeClass::Engine);
-        if !targets.is_empty() {
-            if allowed {
-                let _ = self.pick_for_health(&targets, now);
-                self.last_health_at = Some(now);
-                self.health.healthy = false;
-                self.health.last_check_at = Some(format_rfc3339(now));
-                self.health.last_failure = Some(ProbeClass::Engine);
-            } else {
-                self.restore_netguard_if_active();
-                for target in &targets {
-                    self.set_runtime(target, ServiceRuntime::Direct);
-                }
-            }
-        }
-        HealthTickResult::Unhealthy {
-            class: ProbeClass::Engine,
-        }
+        self.recover_engine_lost(now, expected)
     }
 
     fn run_health_cycle(&mut self, now: SystemTime) -> HealthTickResult {
@@ -2716,6 +4371,9 @@ where
         self.health.last_check_at = Some(format_rfc3339(now));
         self.health.healthy = first_failure.is_none();
         self.health.last_failure = first_failure;
+        if first_failure.is_some() && self.degraded_since.is_none() {
+            self.degraded_since = Some(now);
+        }
 
         if !control_failures.is_empty() {
             self.control_streak = self.control_streak.saturating_add(1);
@@ -2770,9 +4428,29 @@ where
                     LogLevel::Warn,
                     "откат к Direct: контрольные пробы напрямую проходят",
                 );
+                self.push_incident(
+                    now,
+                    IncidentAction::Rollback,
+                    IncidentOutcome::RolledBack,
+                    Some(active_id.clone()),
+                    None,
+                    Some(format!(
+                        "контроль {first_service}/{first_probe} не прошёл ({class}); Direct работает"
+                    )),
+                );
                 return HealthTickResult::Unhealthy { class };
             }
             let safe_class = direct_class.unwrap_or(class);
+            self.push_incident(
+                now,
+                IncidentAction::Rollback,
+                IncidentOutcome::Direct,
+                Some(active_id.clone()),
+                None,
+                Some(format!(
+                    "контроль не прошёл, Direct недоступен ({safe_class}) — SafeMode"
+                )),
+            );
             self.enter_safe_mode(safe_class, now);
             return HealthTickResult::SafeMode { class };
         }
@@ -2784,6 +4462,11 @@ where
         for target in &targets {
             let key = (target.clone(), active_id.clone());
             if let Some(class) = target_failures.get(target).copied() {
+                if !control_unknowns.is_empty() {
+                    // Контроль не подтвердил рабочий Direct в этом цикле — не штрафуем
+                    // стратегию (0 ложных bad).
+                    continue;
+                }
                 let streak = self.target_streaks.entry(key).or_insert(0);
                 *streak = streak.saturating_add(1);
                 let streak_value = *streak;
@@ -2823,6 +4506,39 @@ where
             self.health.healthy = false;
             self.health.last_failure = Some(class);
             self.health.last_check_at = Some(format_rfc3339(now));
+            let control_index = self.next_control_index();
+            // Warm standby пробуем даже в cooldown полного подбора.
+            if self.standby_valid_at(now, &targets, &active_id) {
+                let standby_before = self.standby.clone();
+                if let Some((id, _)) =
+                    self.try_switch_standby(now, &targets, &active_id, control_index)
+                {
+                    self.push_incident(
+                        now,
+                        IncidentAction::HealthFailure,
+                        IncidentOutcome::SwitchedStandby,
+                        Some(active_id.clone()),
+                        Some(id),
+                        Some(format!(
+                            "health: цель {} не прошла; standby включён",
+                            bad_services.join(", ")
+                        )),
+                    );
+                    self.last_health_at = Some(now);
+                    self.set_health_unhealthy(now, class);
+                    return HealthTickResult::Unhealthy { class };
+                }
+                if let Some(failed) = standby_before {
+                    self.push_incident(
+                        now,
+                        IncidentAction::StandbySwitch,
+                        IncidentOutcome::Failed,
+                        Some(active_id.clone()),
+                        Some(failed.id),
+                        Some("standby не прошёл проверку при деградации".to_owned()),
+                    );
+                }
+            }
             if self.health_repick_allowed(now) {
                 self.log(
                     LogLevel::Warn,
@@ -2832,7 +4548,24 @@ where
                     ),
                 );
                 let pick_targets = targets.clone();
-                let _ = self.pick_for_health(&pick_targets, now);
+                let outcome = self.pick_for_health(&pick_targets, now);
+                let (incident_outcome, candidate) = match &outcome {
+                    PickOutcome::Dpi { strategy_id, .. } => {
+                        (IncidentOutcome::Picked, Some(strategy_id.clone()))
+                    }
+                    _ => (IncidentOutcome::Failed, None),
+                };
+                self.push_incident(
+                    now,
+                    IncidentAction::HealthFailure,
+                    incident_outcome,
+                    Some(active_id.clone()),
+                    candidate,
+                    Some(format!(
+                        "health: плохая цель {}; полный подбор",
+                        bad_services.join(", ")
+                    )),
+                );
                 self.last_health_at = Some(now);
                 self.health.healthy = false;
                 self.health.last_failure = Some(class);
@@ -2841,10 +4574,11 @@ where
             }
             // Cooldown health-переподбора: не запускаем новый автоматический pick,
             // не спамим bad-отметками/логами/тостами; сервисы остаются в Direct.
+            let cooldown = repick_backoff_secs(self.consecutive_repick_failures);
             self.log(
                 LogLevel::Warn,
                 format!(
-                    "health: стратегия «{active_id}» помечена плохой для {}; переподбор отложен (cooldown {HEALTH_REPICK_COOLDOWN_SECS} с), сервисы Direct",
+                    "health: стратегия «{active_id}» помечена плохой для {}; переподбор отложен (cooldown/backoff {cooldown} с), сервисы Direct",
                     bad_services.join(", ")
                 ),
             );
@@ -2852,11 +4586,22 @@ where
             for target in &targets {
                 self.set_runtime(target, ServiceRuntime::Direct);
             }
+            self.push_incident(
+                now,
+                IncidentAction::HealthFailure,
+                IncidentOutcome::Direct,
+                Some(active_id.clone()),
+                None,
+                Some(format!(
+                    "переподбор отложен (cooldown/backoff {cooldown} с), сервисы Direct"
+                )),
+            );
             return HealthTickResult::Unhealthy { class };
         }
         if let Some(class) = first_failure {
             return HealthTickResult::Unhealthy { class };
         }
+        self.update_recovery_metric(now);
         self.last_toast = None;
         HealthTickResult::Healthy {
             recovered_after_retry: recovered,
@@ -2868,27 +4613,43 @@ where
     fn health_repick_allowed(&self, now: SystemTime) -> bool {
         match self.last_health_repick_at {
             None => true,
-            Some(last) => interval_elapsed(last, now, HEALTH_REPICK_COOLDOWN_SECS),
+            Some(last) => interval_elapsed(
+                last,
+                now,
+                repick_backoff_secs(self.consecutive_repick_failures),
+            ),
         }
     }
 
-    /// Автоматический health-переподбор: помечает момент попытки (для cooldown) и
-    /// запускает обычную транзакцию подбора без сброса cooldown (в отличие от
-    /// ручного [`Orchestrator::pick_and_enable_strategy`]).
+    /// Автоматический health-переподбор: помечает момент попытки (для cooldown/
+    /// backoff), запускает обычную транзакцию подбора и учитывает исход для
+    /// экспоненциального backoff 300 → 600 → 1200 с (успех сбрасывает счётчик).
     fn pick_for_health(&mut self, targets: &[String], now: SystemTime) -> PickOutcome {
         self.last_health_repick_at = Some(now);
         let cancel = AtomicBool::new(false);
         let mut noop = |_update: PickProgressUpdate| {};
-        self.pick_and_enable_strategy_inner(targets, None, now, &cancel, true, &mut noop)
+        let outcome =
+            self.pick_and_enable_strategy_inner(targets, None, now, &cancel, true, &mut noop);
+        if matches!(outcome, PickOutcome::Dpi { .. }) {
+            self.consecutive_repick_failures = 0;
+        } else {
+            self.consecutive_repick_failures = self.consecutive_repick_failures.saturating_add(1);
+        }
+        outcome
     }
 
     /// Health-цикл без активной стратегии: если health-переподбор уже пытался
     /// восстановить обход и cooldown истёк — пробуем ещё раз (без спама в логах/тостах).
     fn handle_no_active_strategy(&mut self, now: SystemTime) -> HealthTickResult {
+        if self.no_internet_suspended.is_some() {
+            self.last_health_at = Some(now);
+            return HealthTickResult::Skipped("нет интернета");
+        }
         let Some(last_repick) = self.last_health_repick_at else {
             return HealthTickResult::Skipped("нет активной стратегии");
         };
-        if !interval_elapsed(last_repick, now, HEALTH_REPICK_COOLDOWN_SECS) {
+        let backoff = repick_backoff_secs(self.consecutive_repick_failures);
+        if !interval_elapsed(last_repick, now, backoff) {
             // Сдвигаем отметку проверки, чтобы не крутить цикл каждые 500 мс.
             self.last_health_at = Some(now);
             self.health.last_check_at = Some(format_rfc3339(now));
@@ -2907,7 +4668,21 @@ where
         self.health_cycle = 0;
         self.control_streak = 0;
         self.target_streaks.clear();
-        let _ = self.pick_for_health(&targets, now);
+        let outcome = self.pick_for_health(&targets, now);
+        let (incident_outcome, candidate) = match &outcome {
+            PickOutcome::Dpi { strategy_id, .. } => {
+                (IncidentOutcome::Picked, Some(strategy_id.clone()))
+            }
+            _ => (IncidentOutcome::Failed, None),
+        };
+        self.push_incident(
+            now,
+            IncidentAction::FullPick,
+            incident_outcome,
+            None,
+            candidate,
+            Some("повтор автоматического переподбора после backoff".to_owned()),
+        );
         self.last_health_at = Some(now);
         self.health.healthy = false;
         self.health.last_failure = Some(class);
@@ -2924,13 +4699,16 @@ where
         self.active_strategy = None;
         self.restore_netguard_if_active();
         self.reset_health_trackers();
+        self.reset_health2_state();
         self.last_health_repick_at = None;
         self.last_toast = None;
         self.last_tick_at = None;
+        self.last_canary_call_at = None;
         self.health = HealthSummary {
             healthy: true,
             last_check_at: None,
             last_failure: None,
+            ..HealthSummary::default()
         };
         let service_cfgs: Vec<(String, bool)> = self
             .services
@@ -3022,6 +4800,47 @@ struct HealthProbe {
     service_id: String,
     probe: ProbeDef,
     control: bool,
+}
+
+#[derive(Debug)]
+struct LightProbeOutcome {
+    ok: bool,
+    failed_targets: Vec<String>,
+    control_failed: bool,
+    first_class: Option<ProbeClass>,
+}
+
+impl Default for LightProbeOutcome {
+    fn default() -> Self {
+        Self {
+            ok: true,
+            failed_targets: Vec::new(),
+            control_failed: false,
+            first_class: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum FailoverEstimate {
+    Standby(String),
+    Picked(String),
+    Fallback,
+}
+
+fn describe_light_failures(light: &LightProbeOutcome) -> String {
+    let mut parts = Vec::new();
+    if !light.failed_targets.is_empty() {
+        parts.push(format!("цели: {}", light.failed_targets.join(", ")));
+    }
+    if light.control_failed {
+        parts.push("контроль".to_owned());
+    }
+    if parts.is_empty() {
+        "unknown".to_owned()
+    } else {
+        parts.join("; ")
+    }
 }
 
 fn result_failure_class(result: &ProbeResult) -> ProbeClass {

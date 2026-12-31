@@ -16,6 +16,7 @@
 pub mod diagnose;
 pub mod engine;
 pub mod error;
+pub mod incidents;
 pub mod ipc;
 pub mod network_profile;
 pub mod paths;
@@ -35,6 +36,9 @@ pub use engine::{ArchiveKind, EngineEntry, EngineManifest, InstallLayout};
 pub use error::{
     InstallError, IpcValidationError, SecretHexError, ServiceValidationError, SubscriptionError,
     TelegramError,
+};
+pub use incidents::{
+    IncidentAction, IncidentDraft, IncidentNetwork, IncidentOutcome, IncidentProbe, IncidentRecord,
 };
 pub use ipc::{
     validate_envelope, ClientKind, CustomSiteAddParams, CustomSiteKind, CustomSiteParams,
@@ -62,9 +66,9 @@ pub use network_profile::{
 };
 pub use paths::{
     DaemonPaths, ARGV_MAX_LEN, CONFIG_VERSION, DEFAULT_TELEGRAM_HOST, DEFAULT_TELEGRAM_PORT,
-    ENVELOPE_VERSION, IPC_MAX_MESSAGE_BYTES, IPC_PROTOCOL_VERSION, LOG_MAX_FILES,
-    LOG_MAX_FILE_BYTES, NETWORK_PROFILES_FILE_NAME, PIPE_NAME, PROFILE_MAX_FILTERS, SCHEMA_VERSION,
-    STATE_VERSION, SUBSCRIPTION_MAX_BYTES, SUBSCRIPTION_MAX_SERVERS,
+    ENVELOPE_VERSION, INCIDENTS_DIR_NAME, IPC_MAX_MESSAGE_BYTES, IPC_PROTOCOL_VERSION,
+    LOG_MAX_FILES, LOG_MAX_FILE_BYTES, NETWORK_PROFILES_FILE_NAME, PIPE_NAME, PROFILE_MAX_FILTERS,
+    SCHEMA_VERSION, STATE_VERSION, SUBSCRIPTION_MAX_BYTES, SUBSCRIPTION_MAX_SERVERS,
 };
 pub use probe::{HttpTimings, ProbeClass, ProbeKind, ProbeResult};
 pub use profile::{
@@ -78,8 +82,8 @@ pub use service::{
 };
 pub use state::{
     Config, CoreState, DevConfig, HealthSummary, Mode, NetworkState, QuicPolicy, ServiceConfig,
-    ServiceHistory, ServiceRoute, ServiceRuntime, State, SubscriptionMeta, SubscriptionStateMeta,
-    TelegramPrefs, TelegramStateMeta, HISTORY_VERSION,
+    ServiceHistory, ServiceRoute, ServiceRuntime, StandbyInfo, StandbyKind, State,
+    SubscriptionMeta, SubscriptionStateMeta, TelegramPrefs, TelegramStateMeta, HISTORY_VERSION,
 };
 pub use subscription::{
     HttpProxyServer, Hysteria2Obfs, Hysteria2Options, Hysteria2Server, ProxyProtocol, ProxyServer,

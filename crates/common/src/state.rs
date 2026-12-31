@@ -344,8 +344,49 @@ impl Default for State {
     }
 }
 
+/// Вид warm standby кандидата (M6.0).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StandbyKind {
+    /// Запасная стратегия целиком (M6.0).
+    #[default]
+    Strategy,
+    /// Патч фрагмента стратегии (зарезервировано для M6.2).
+    FragmentPatch,
+}
+
+/// Проверенный запасной кандидат (warm standby) для быстрого переключения.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct StandbyInfo {
+    /// Вид standby.
+    pub kind: StandbyKind,
+    /// Идентификатор стратегии-кандидата.
+    pub id: String,
+    /// Время успешной проверки (RFC3339 UTC).
+    pub validated_at: String,
+    /// Оценка кандидата при проверке.
+    pub score: f64,
+}
+
+impl Default for StandbyInfo {
+    fn default() -> Self {
+        Self {
+            kind: StandbyKind::Strategy,
+            id: String::new(),
+            validated_at: String::new(),
+            score: 0.0,
+        }
+    }
+}
+
 /// Минимальная сводка здоровья для `get_state` (без лишних полей).
-#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+///
+/// Поля Health 2.0 (`canary_interval_ms`, `last_canary_at`, `standby`,
+/// `incident_count_24h`, `recovery_time_ms`, `no_internet`) аддитивны: старые
+/// JSON без них читаются с дефолтами, а при значениях по умолчанию не
+/// сериализуются.
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct HealthSummary {
     /// Здоров ли текущий активный обход по последнему циклу.
@@ -356,6 +397,32 @@ pub struct HealthSummary {
     /// Последний класс сбоя, если здоровье не в норме.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub last_failure: Option<ProbeClass>,
+    /// Текущий интервал канарейки, мс (адаптивно 5/15/30/60 с).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub canary_interval_ms: Option<u64>,
+    /// Время последней успешной/выполненной канарейки (RFC3339 UTC).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_canary_at: Option<String>,
+    /// Проверенный запасной кандидат (warm standby).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub standby: Option<StandbyInfo>,
+    /// Число инцидентов «чёрного ящика» за последние 24 часа.
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub incident_count_24h: u32,
+    /// Время восстановления после последней деградации, мс.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recovery_time_ms: Option<u64>,
+    /// Нет интернета (Direct-контроль недоступен): стратегия не штрафуется.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub no_internet: bool,
+}
+
+fn is_zero_u32(value: &u32) -> bool {
+    *value == 0
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
 }
 
 #[cfg(test)]
@@ -605,6 +672,7 @@ mod tests {
             healthy: false,
             last_check_at: Some("2026-12-27T10:00:00Z".to_owned()),
             last_failure: Some(ProbeClass::Timeout),
+            ..HealthSummary::default()
         };
         let value = serde_json::to_value(&health).unwrap();
         assert_eq!(
@@ -615,5 +683,40 @@ mod tests {
         assert_eq!(parsed, health);
         let minimal: HealthSummary = serde_json::from_str("{}").unwrap();
         assert_eq!(minimal, HealthSummary::default());
+
+        // Поля Health 2.0 аддитивны и сериализуются только при наличии.
+        let full = HealthSummary {
+            healthy: true,
+            last_check_at: Some("2026-12-27T10:00:00Z".to_owned()),
+            last_failure: None,
+            canary_interval_ms: Some(15_000),
+            last_canary_at: Some("2026-12-27T10:00:10Z".to_owned()),
+            standby: Some(StandbyInfo {
+                kind: StandbyKind::Strategy,
+                id: "beta".to_owned(),
+                validated_at: "2026-12-27T10:01:00Z".to_owned(),
+                score: 0.92,
+            }),
+            incident_count_24h: 2,
+            recovery_time_ms: Some(4200),
+            no_internet: true,
+        };
+        let value = serde_json::to_value(&full).unwrap();
+        assert_eq!(value["canary_interval_ms"], json!(15_000));
+        assert_eq!(value["standby"]["id"], json!("beta"));
+        assert_eq!(value["standby"]["kind"], json!("strategy"));
+        assert_eq!(value["incident_count_24h"], json!(2));
+        assert_eq!(value["recovery_time_ms"], json!(4200));
+        assert_eq!(value["no_internet"], json!(true));
+        let parsed: HealthSummary = serde_json::from_value(value).unwrap();
+        assert_eq!(parsed, full);
+        // Старый JSON без новых полей читается.
+        let old: HealthSummary =
+            serde_json::from_str(r#"{"healthy":true,"last_check_at":null,"last_failure":null}"#)
+                .unwrap();
+        assert_eq!(old.canary_interval_ms, None);
+        assert_eq!(old.standby, None);
+        assert_eq!(old.incident_count_24h, 0);
+        assert!(!old.no_internet);
     }
 }
