@@ -1406,3 +1406,43 @@ state, outcome?, applied_at, rollback_at?, finished_at?, error?, effect_confirme
   → `RolledBack/RolledBackByUser`; `tick(now, backend)` → по дедлайну авто-откат `RolledBack/RolledBackTimeout`;
   `recover_pending`/`recover` → откат `Applying`/`PendingKeep` после рестарта (`RolledBackTimeout`/
   `RollbackFailed`); `restore` — восстановление записи без side effects. `OptimizeActionBackend { apply, rollback }`.
+### 11.10 Оптимизатор в daemon: хранилище, IPC, события, CLI (M6.1, T6.1.7b/T6.1.8b)
+
+- **Файлы** `%ProgramData%\Perehod\optimization\`: `history.jsonl` — терминальные `OptimizeRecord` (`Kept |
+  RolledBack | RollbackFailed`), ≤ 200 записей / 30 дней (по `finished_at`/`applied_at`), ротация 2 МиБ `.1`/`.2`,
+  компактация атомарна, битые строки/дубли id пропускаются; `pending.json` — `{"schema_version":1,"record":…}`
+  (текущая `Applying`/`PendingKeep`), атомарно temp+`sync_all`+rename, удаляется при завершении/откате.
+- **IPC:** `optimize.plan {run_id?}` → `{proposals:[OptimizeProposal]}` (run по id или последний из `MetricsStore`;
+  нет замеров → `NotFound`/`BadRequest`; `PlanContext`: конфиг/активная стратегия/`best_score_v2`, профиль сети,
+  `iface_mtu`, текущий `autotuninglevel` из NetGuard-снимка/запроса); `optimize.apply {proposal_id, confirm:true}` →
+  `{record: OptimizeRecord, rollback_at?}` (SENSITIVE; `confirm=false` → `BadRequest`; proposal не из текущего
+  плана → `NotFound`; pending/валидация/идущий pick → `Conflict`; ошибки самого действия возвращаются в
+  `record.state/outcome/error`, не как IPC-ошибка); `optimize.keep {record_id}` → `{record}`;
+  `optimize.rollback {record_id}` → `{record}`; `optimize.status {}` → `{record?, pending?}`.
+  Событие `optimize.state {record}` через EventBus, тема `SubscribeTopic::Optimize` (`"optimize"`).
+- **`get_state.optimization`** (аддитивно, `skip_serializing_if`): `{active_record?, pending?, last_quality?}`
+  (`last_quality` из последнего замера `MetricsStore`).
+- **Действия/откаты:** `SetQuicPolicy` — `op_set_quic_policy` + persist config + reapply через ReapplyQueue;
+  откат — прежняя политика из `before.quic_policy`. `SetInterfaceMtu` — перед изменением пере-снимается
+  NetGuard-снимок (`netguard-snapshot.json`), применяется `netsh interface ipv4 set subinterface "<alias>"
+  mtu=<m> store=persistent`, проверяется соответствие LUID/активного интерфейса; откат — прежний MTU; при
+  `keep` снимок пере-снимается (новый MTU — эталон, не откатывается при остановке). `ResetTcpParameter` — только
+  `autotuninglevel=normal` (`netsh interface tcp set global autotuninglevel=…`), откат возвращает
+  `before.autotuninglevel` через таймер/pending-recovery (NetGuard restore autotune не расширялся).
+  `ReapplyStrategy` — через `pick_job` (`SingleCandidate` для `Some(id)` / `All` для `None`), запись `Applying`,
+  фоновый поток ждёт завершения ≤ 30 с → `PendingKeep` + валидация; провал/таймаут → откат на `before.strategy_id`.
+- **Валидация:** фоновый `quick`-замер тем же `MetricsBackend` (без событий/слота `metrics_job`, `kind=Quick`,
+  note «проверочный замер оптимизации <id>»), сохраняется в `MetricsStore`; `before_run` — из
+  `optimize.plan`/`before_run_id`; `after_run` — проверочный; `evaluate_effect` + `engine.validate`; подтверждён →
+  `PendingKeep` (`effect_confirmed=true`, `effect_summary`), нет эффекта → `RolledBack/RolledBackNoEffect` +
+  откат; ошибка/паника/таймаут замера 45 с → откат `RolledBackError`. На время применения/валидации
+  `apply/keep/rollback` → `Conflict`. Таймер: `optimize_tick(now)` (из `tick_once`, `network_tick`, старта) —
+  `now ≥ rollback_at` (60 с QUIC/Strategy, 120 с MTU/TCP) → авто-откат `RolledBack/RolledBackTimeout` или
+  `RollbackFailed`. Crash recovery в `initialize_startup`: `pending.json` → `engine.recover` (откат
+  `Applying`/`PendingKeep`) → история, очистка pending, событие/тост/лог.
+- **Отчёт:** `optimization.json` (`{"schema_version":1,"records":[…≤20]}`) включается в zip только при непустой
+  истории (redaction применяется).
+- **CLI:** `ctl optimize plan [--run <id>] [--json]`, `ctl optimize apply <proposal-id> --yes [--json]` (без
+  `--yes` → код 2), `ctl optimize keep <record-id> [--json]`, `ctl optimize rollback <record-id> [--json]`,
+  `ctl optimize status [--json]`, `ctl optimize measure --quick|--full` (ранее). Коды выхода: 0 — успех/исход в
+  записи, 1 — ошибка, 2 — аргументы/BadRequest, 3 — Conflict/нет связи, 4 — RollbackFailed/ошибка протокола.

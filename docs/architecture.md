@@ -552,4 +552,9 @@ Toolhelp32) и ищет `vgc.exe`, `vgtray.exe`, `faceitclient.exe`, `faceit.exe
   `get_state`, CLI `measure`/`ping`/`dns bench`/`optimize measure`, `last_measurements.json` в отчёте.- **T6.1.7a (`c8c5ec6`):** `common::optimize` (типы `OptimizeProposal/Action/Record/State/Outcome/EffectVerdict`),
   `core::optimize` (`PlanContext`, `plan_proposals`, `evaluate_effect` с порогами §5.3 `max(10%, 3 мс)` (AND),
   `OptimizeEngine` с `OptimizeActionBackend` и таймерами 60/120 с). Daemon-интеграция/персистентность/IPC/CLI —
-  T6.1.7b.
+  T6.1.7b.- **T6.1.7b/T6.1.8b (`2ca52b6`):** `daemon::optimize_store` (`optimization/history.jsonl` 200/30 дн/2 МиБ,
+  `pending.json`), `daemon::optimize_runtime` (планирование из `MetricsStore`, `OptimizeSystemBackend`/
+  `DaemonOptimizeBackend` для QUIC/MTU/TCP/Strategy, фоновая валидация `quick`-замером + `evaluate_effect`,
+  анти-плацебо откат, таймер 60/120 с в `optimize_tick`, crash-recovery в `initialize_startup`), IPC
+  `optimize.plan/apply/keep/rollback/status`, события `optimize.state` (тема `optimize`), `get_state.optimization`,
+  `ctl optimize …`, `optimization.json` в отчёте; `win::netguard::{set_interface_mtu, set_tcp_autotuning}`.
