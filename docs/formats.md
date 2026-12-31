@@ -1446,3 +1446,41 @@ state, outcome?, applied_at, rollback_at?, finished_at?, error?, effect_confirme
   `--yes` → код 2), `ctl optimize keep <record-id> [--json]`, `ctl optimize rollback <record-id> [--json]`,
   `ctl optimize status [--json]`, `ctl optimize measure --quick|--full` (ранее). Коды выхода: 0 — успех/исход в
   записи, 1 — ошибка, 2 — аргументы/BadRequest, 3 — Conflict/нет связи, 4 — RollbackFailed/ошибка протокола.
+## 12. Mobile Phase 0: `crates/mobile-core` и экспорт `perehod-mobile.json` (M8, T8.0.1/T8.0.2)
+
+- **Крейт `perehod-mobile-core`** (`crate-type = ["cdylib","staticlib","rlib"]`, только `perehod-common`/`perehod-core`/serde,
+  без Windows-зависимостей; лицензия GPL-3.0 — см. `crates/mobile-core/LICENSE`, `README.md`, `include/perehod_mobile.h`):
+  - `build_mobile_config(servers, &MobileOptions) -> Value` — мобильный `sing-box` JSON (шаблон проверен
+    `sing-box 1.14.11 check`): `tun` (`172.19.0.1/30`, mtu 1500, `auto_route:true`, `dns_mode:"hijack"`, без
+    `interface_name`/`strict_route`/`stack`/`mixed`), `outbounds`: серверы через `outbound_to_json` (`srv-001…`) +
+    `selector proxy` + `direct` (без `block`), WireGuard → `endpoints[]`; `dns`: `local` + `https doh-proxy`
+    (`dns.google`, `detour:"proxy"`), правила proxy-доменов → `doh-proxy`, `final:"local"`, `reverse_mapping:true`;
+    `route`: `default_domain_resolver:"local"` (без `auto_detect_interface`), правила по порядку `sniff` →
+    `hijack-dns` → `ip_is_private→direct` → direct-домены → proxy-домены → `TELEGRAM_CIDRS→proxy`, `final:"direct"`.
+    `MobileOptions { direct_domains?, proxy_domains?, custom_proxy_domains?, telegram_cidrs?, doh_server?, mtu? }`:
+    отсутствующее поле → дефолт (direct: gosuslugi/github/opencode/yandex/yandex.net/steamcommunity; proxy:
+    youtube/googlevideo/ytimg/discord/discordapp/discord.gg/twitch/instagram/cdninstagram/fbcdn/telegram.org/t.me),
+    явный список (в т.ч. пустой) заменяет дефолт, `custom_proxy_domains` добавляется к proxy; нормализация доменов
+    (lowercase, без схемы/пути/порта/`*.`/`www.`, ASCII, ≤253, TLD ≥2; `@`/не-HTTP схемы отбрасываются), лимиты
+    200 доменов/200 CIDR; без серверов → ошибка.
+  - `parse_subscription_json(input)`: `{"incy_key"}` (decode `incy://crypt1/…`), `{"incy_key","response"}`,
+    `{"response":{"url","status","headers","body"}}` (base64/plain/links/JSON/WG, заголовки `profile-title`/
+    `subscription-userinfo`), `{"links":[…]}`, `{"singbox_json":…}` → `{"ok":true,"view":…,"servers":[…]}` /
+    `{"ok":false,"error":"…"}` (сеть НЕ используется; ошибки без секретов).
+  - C ABI: `perehod_mobile_version`, `perehod_mobile_free_string`, `perehod_mobile_redact`,
+    `perehod_mobile_decode_incy`, `perehod_mobile_parse_subscription`, `perehod_mobile_build_config` (все под
+    `catch_unwind`; NULL/не-UTF-8 → JSON-ошибка; `build_config` при успехе возвращает JSON-конфиг).
+  - В `core::subscription`: аддитивная `parse_subscription_response(url, status, headers, body, updated_at) ->
+    Result<ImportResult, SubscriptionError>` (разбор заранее скачанного ответа без сети; статусы 404/410/401/403/
+    не-2xx, лимит 4 МиБ); `import_links`/`import_singbox_json` стали `pub`.
+- **IPC `mobile.export_profile {}`** → `{config_json, filename:"perehod-mobile.json", servers_count,
+  proxy_domains_count}`: читает серверы текущей подписки из DPAPI-хранилища (read-only), опции из seed (direct —
+  protected-сервисы; proxy — включённые не-protected сервисы с маршрутом ≠ direct + включённые «Мои сайты»),
+  собирает конфиг `mobile-core`; `config_json` не логируется, в `Debug` скрыт; метод в `SENSITIVE_METHODS`
+  (недоверенный клиент → `Forbidden`). Ошибки: нет подписки/повреждена → `BadRequest` с русским текстом; нет
+  proxy-admin → `NotAvailable`.
+- **CLI `perehod.exe ctl mobile export [--out <file>] [--force] [--json]`**: по умолчанию пишет
+  `perehod-mobile.json` в текущий каталог (атомарно; существующий без `--force` → ошибка, код 2); в stderr
+  предупреждение «Файл содержит секреты подписки…»; `--json` — только метаданные `{path, filename, servers_count,
+  proxy_domains_count}` (без `config_json`). Файл импортируется как локальный профиль в `sing-box for Android`
+  (SFA) и `sing-box MT` (iOS, есть в RU App Store).

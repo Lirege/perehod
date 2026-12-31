@@ -162,6 +162,8 @@ Flowseal; GitHub API показывает `Other/NOASSERTION` из-за допо
 `ring`/`zeroize`/`untrusted`/`once_cell` уже были в lock. `reqwest` в DoH-клиенте не используется (только
 `rustls` + TCP + HTTP/1.1 вручную).
 
+**M8 Phase 0 (crates/mobile-core, T8.0.1):** собственный код проекта, распространяется под **GPL-3.0** (уведомление в `crates/mobile-core/LICENSE`); будущий libbox/sing-box v1.14.11 (GPLv3 + доп. условие) в крейт не входит и появится на этапе Android/iOS-приложений.
+
 ## 3. Что не коммитим
 
 - Бинари движков (`winws2.exe`, `sing-box.exe`, `wintun.dll`, `TgWsProxy_windows.exe` и любые их архивы).

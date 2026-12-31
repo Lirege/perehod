@@ -557,4 +557,8 @@ Toolhelp32) и ищет `vgc.exe`, `vgtray.exe`, `faceitclient.exe`, `faceit.exe
   `DaemonOptimizeBackend` для QUIC/MTU/TCP/Strategy, фоновая валидация `quick`-замером + `evaluate_effect`,
   анти-плацебо откат, таймер 60/120 с в `optimize_tick`, crash-recovery в `initialize_startup`), IPC
   `optimize.plan/apply/keep/rollback/status`, события `optimize.state` (тема `optimize`), `get_state.optimization`,
-  `ctl optimize …`, `optimization.json` в отчёте; `win::netguard::{set_interface_mtu, set_tcp_autotuning}`.
+  `ctl optimize …`, `optimization.json` в отчёте; `win::netguard::{set_interface_mtu, set_tcp_autotuning}`.- **Phase 0 для мобильных (`414ae43`):** `crates/mobile-core` (общий Rust: мобильный билдер `sing-box` JSON,
+  офлайн-разбор подписки, C ABI для будущих Android/iOS-приложений), daemon `op_mobile_export_profile` (DPAPI-
+  серверы подписки + seed-сервисы + свои сайты → mobile-core → JSON), IPC `mobile.export_profile` (sensitive),
+  CLI `ctl mobile export [--out] [--force] [--json]`. Готовый `perehod-mobile.json` импортируется в официальные
+  `sing-box`-клиенты; libbox/Android/iOS-приложения — следующие этапы M8.

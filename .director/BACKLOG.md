@@ -101,8 +101,8 @@
 |---|---|---|---|---|
 | S9 | Спайк: mobile-core/libbox/сборка/FFI | — | Готово | Go с ограничениями: libbox только из тега (Go 1.26.12, gomobile fork, NDK r28, JDK 17); Phase 0 Go (шаблон JSON проверен sing-box 1.14.11); mobile-core C ABI прототип ок; Android — CI ubuntu / локально тулчейн; `docs/research/mobile-spike.md` |
 | S10 | Спайк/исследование: iOS, сторы, GPL/лицензии | — | Готово | Mac+Xcode, Apple Dev как организация (5.4 VPN, 99 $/год), entitlement packet-tunnel-provider, App Groups; каналы TestFlight/Ad Hoc/самосборка; GPLv3/App Store — юр. оценка; чек-лист в `docs/research/mobile-spike.md` |
-| T8.0.1 | `crates/mobile-core` + C ABI (INCY/crypt1 → sing-box JSON) | S9 | Todo | чистый Rust без Windows-зависимостей, golden-тесты |
-| T8.0.2 | Экспорт для телефона (Windows): `ctl mobile export` / IPC / UI | T8.0.1 | Todo | Phase 0 для iOS и Android сразу (файл с секретами — предупреждение) |
+| T8.0.1 | `crates/mobile-core` + C ABI (INCY/crypt1 → sing-box JSON) | S9 | Готово | `414ae43`: мобильный билдер (шаблон прошёл `sing-box check`), офлайн-разбор подписки (`incy_key`/`response`/`links`/`singbox_json`), C ABI 6 функций, GPL-3.0; 15 тестов; +`parse_subscription_response` в core |
+| T8.0.2 | Экспорт для телефона (Windows): `ctl mobile export` / IPC / UI | T8.0.1 | Готово | `414ae43`: IPC `mobile.export_profile` (sensitive, DPAPI-подписка + seed + свои сайты), `ctl mobile export [--out] [--force] [--json]`; UI-кнопка — позже (T6.1.10/Настройки); живой импорт в SFA/SFI — владелец |
 | T8.0.3 | Android-приложение: каркас/UI/хранение секрета | S9, T8.0.1 | Todo | Kotlin/Compose, Keystore, APK; тулчейн Android (JDK/SDK/NDK) или CI |
 | T8.0.4 | Android `VpnService` + libbox, маршруты, fail-open, per-app | T8.0.3, S9 | Todo | libbox pinned v1.14.11 (GPLv3) |
 | T8.0.5 | Android QA и релиз **0.8.0** (`v0.8.0-android`) | T8.0.4 | Todo | APK в GitHub Releases, `docs/qa/MOBILE-REPORT.md`; живой тест — владелец/устройство |
