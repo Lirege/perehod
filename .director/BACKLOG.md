@@ -74,7 +74,7 @@
 | T6.0.8 | Feed v2: Ed25519 ключи, профильные паки (фундамент) | — | В работе | субагент backend |
 | T6.0.9 | QA и релиз 0.3.0 | T6.0.1–T6.0.8 | Todo | |
 | S1 | Спайк: IPv6-обход winws2 | — | Todo | после Wave 1 |
-| S2 | Спайк: Cloudflare WARP (usque/WG) в сети владельца | — | Todo | после спайков S3/S8 или параллельно |
+| S2 | Спайк: Cloudflare WARP (usque/WG) в сети владельца | — | Готово | Go с ограничениями: usque v5.0.0 socks QUIC 53–57 Мбит/с, 100% за 6.5 мин, Instagram/Facebook 200; WG handshake не прошёл; `docs/research/m6-spike-s2-warp.md` |
 | S3/S4/S8 | Спайки: rustls офлайн, speedtest-эндпоинты, curl-тайминги | — | Готово | `docs/research/m6-spikes-short.md`: S3 Go (rustls 0.23.49+webpki-roots офлайн, DoH p50 34–119 мс), S4 Go с ограничениями (Cloudflare 10MB 39–56 Мбит/с + Cachefly fallback), S8 Go с ограничениями (reqwest офлайн нет) |
 | S5 | Спайк: MTU/TCP/QoS эффект (A/B, откат) | — | Todo | |
 | S6 | Спайк: новые профили Flowseal main + `hostlist-auto` | — | Todo | |

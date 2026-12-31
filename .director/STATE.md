@@ -462,4 +462,4 @@ M6.2 → 0.5.0, M6.3 → 0.6.0 (условно, после S2 Go), M7.0 → 0.7.
 - T6.0.1 UI-рефакторинг (`7f25e1f`), T6.0.3+T6.0.2 пробы v2/диагностика (`6da26f9`), спайки S3/S4/S8 (`5086cdf`, `docs/research/m6-spikes-short.md`).
 - Гейты после T6.0.3+T6.0.2: `scripts\check.ps1` → ALL CHECKS PASSED, **645 тестов** (было 597).
 - Запущены: T6.0.4 сетевые профили v2, T6.0.8 feed v2 (ключи + профильные паки), спайк S2 WARP.
-- Решение: для DNS-щита M6.2 одобрены `rustls 0.23.49` + `webpki-roots` (офлайн-кэш, S3 Go); speedtest — Cloudflare 10 МБ + Cachefly fallback.
+- Решение: для DNS-щита M6.2 одобрены `rustls 0.23.49` + `webpki-roots` (офлайн-кэш, S3 Go); speedtest — Cloudflare 10 МБ + Cachefly fallback.- **S2: Go с ограничениями** — WARP через `usque v5.0.0` работает при активном DPI (YouTube/Discord/Telegram/Instagram/Facebook 200, 53–57 Мбит/с, 100% успешность 6.5 мин); WG-вариант (wgcf+sing-box) handshake не прошёл. Интеграция — T6.3.1 (`engines::warp`, usque, DPAPI, pin+SHA-256); temp-артефакты с ключами — в `%LOCALAPPDATA%\Temp\perehod-diag\m6-spikes\s2-warp\` (не в репо). Отчёт: `docs/research/m6-spike-s2-warp.md`.
