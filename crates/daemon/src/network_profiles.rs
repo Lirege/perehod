@@ -726,7 +726,7 @@ mod tests {
             .apply_observation(&eth, sample_time(120), None, &BTreeMap::new(), None)
             .unwrap();
         assert!(third.is_new);
-        assert_eq!(third.profile.label, "Ethernet Ethernet");
+        assert_eq!(third.profile.label, "Ethernet");
         assert_eq!(store.profiles().len(), 2);
         assert_eq!(store.current_id(), Some(eth.profile_id().as_str()));
 

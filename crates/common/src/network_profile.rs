@@ -435,6 +435,7 @@ pub fn default_profile_label(
         },
         NetworkKind::Ethernet => match iface_alias.map(str::trim).filter(|value| !value.is_empty())
         {
+            Some(alias) if alias.to_ascii_lowercase().starts_with("ethernet") => alias.to_owned(),
             Some(alias) => format!("Ethernet {alias}"),
             None => "Ethernet".to_owned(),
         },
@@ -659,7 +660,7 @@ mod tests {
         assert_eq!(profile.history, NetworkHistory::default());
 
         let eth = ethernet_observation("10.0.0.1").to_profile(now);
-        assert_eq!(eth.label, "Ethernet Ethernet");
+        assert_eq!(eth.label, "Ethernet");
         assert_eq!(eth.ssid, None);
         assert_eq!(eth.bssid_hash, None);
 
@@ -783,7 +784,7 @@ mod tests {
         assert_eq!(obs.subnet.as_deref(), Some("10.1.2.0/24"));
         assert_eq!(obs.iface_luid_hash, iface_luid_hash(None, Some("Ethernet")));
         let profile = obs.to_profile(UNIX_EPOCH);
-        assert_eq!(profile.label, "Ethernet Ethernet");
+        assert_eq!(profile.label, "Ethernet");
         assert!(profile.id.starts_with("np-"));
 
         // Нет поднятых интерфейсов → профиль «other» всё равно строится.

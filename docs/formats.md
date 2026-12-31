@@ -578,7 +578,8 @@ temp в том же каталоге + `sync_all` + rename):
 - `NetworkObservation` (вход `NetworkProfilesStore::apply_observation`) строится из
   `win::netdiag::system_network_info()`: активный интерфейс выбирается по LUID маршрута по умолчанию → up с
   IPv4 → up Wi-Fi/Ethernet. Без WLAN API профиль всё равно строится (`kind` ethernet/other, `ssid = null`).
-- Дефолтный `label`: «Wi-Fi <ssid>» / «Ethernet <alias>» / «Сеть <id>»; переименование — IPC
+- Дефолтный `label`: «Wi-Fi <ssid>» / «Ethernet <alias>» (если alias уже начинается с `Ethernet`,
+  например `Ethernet 2`, — без дублирования: «Ethernet 2») / «Сеть <id>»; переименование — IPC
   `network_rename_profile` (trim, 1..=64 символа, без control-символов; `NotFound`/`BadRequest`).
 - Отсутствие файла → создаётся пустой; битый JSON или чужая `schema_version` → файл пересоздаётся пустым,
   пишется `warn` в лог и однократный toast (не падать).

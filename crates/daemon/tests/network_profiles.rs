@@ -662,7 +662,7 @@ fn network_change_detected_within_five_seconds_and_histories_stay_separate() {
     assert_eq!(outcome.profile_id, id_b);
     assert!(outcome.is_new);
     assert!(outcome.switched);
-    assert_eq!(outcome.label, "Ethernet Ethernet");
+    assert_eq!(outcome.label, "Ethernet");
     // Лёгкий fingerprint опрашивался несколько раз (pending-опрос), полное
     // наблюдение — только при старте и при подтверждённой смене.
     assert!(harness.source.fingerprint_calls() >= 4);
@@ -673,7 +673,7 @@ fn network_change_detected_within_five_seconds_and_histories_stay_separate() {
     let listed = harness.shared.op_network_profiles();
     assert_eq!(listed.profiles.len(), 2);
     assert_eq!(listed.current_id.as_deref(), Some(id_b.as_str()));
-    assert_eq!(listed.current_label.as_deref(), Some("Ethernet Ethernet"));
+    assert_eq!(listed.current_label.as_deref(), Some("Ethernet"));
     let profile_a = listed
         .profiles
         .iter()
