@@ -8,6 +8,7 @@
 //! - модели Telegram-моста ([`telegram`]);
 //! - манифест движков и раскладку установки ([`engine`]);
 //! - IPC-конверт, методы и события ([`ipc`]);
+//! - сценарии-пресеты и их применение к конфигурации ([`scenario`]);
 //! - модели метрик и замеров M6.1 ([`metrics`]) и оптимизатора ([`optimize`]);
 //! - цели/контракт пинг-набора M6.1 ([`ping`]) и сетевых зондов PMTU/
 //!   трассировки/Wi‑Fi ([`netprobe`]);
@@ -33,6 +34,7 @@ pub mod ping;
 pub mod probe;
 pub mod profile;
 pub mod redact;
+pub mod scenario;
 pub mod service;
 pub mod speed;
 pub mod state;
@@ -128,6 +130,14 @@ pub use profile::{
     StrategyProfile,
 };
 pub use redact::{mask_crypt1, mask_link, mask_url, redact_text, SecretString, MASK};
+pub use scenario::{
+    apply_scenario_to_config, build_scenario_preview, default_scenario_id,
+    effective_service_config, scenario_changes_effective_config, scenario_services_differ,
+    seed_scenarios, ModeChange, QuicPolicyChange, ScenarioApplyResult, ScenarioChange, ScenarioDef,
+    ScenarioIdParams, ScenarioPreview, ScenarioPreviewResult, ScenarioValidationError,
+    ScenarioView, ScenariosListResult, ScenariosManifest, DEFAULT_SCENARIO_ID, DIRECT_SCENARIO_ID,
+    SCENARIOS_FILE_NAME, SCENARIOS_SCHEMA_VERSION, SCENARIO_PRESERVED_NOTE, SEED_SCENARIOS_JSON,
+};
 pub use service::{
     is_valid_service_id, seed_services, validate_services, ProbeDef, ProbeFamily, ServiceDef,
     ServicePolicy, ServicePrefer, ServicesManifest,

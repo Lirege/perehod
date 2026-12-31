@@ -95,6 +95,8 @@ pub const PROFILES_DIR_NAME: &str = "profiles";
 pub const ENGINES_MANIFEST_FILE: &str = "engines.json";
 /// Имя файла seed-сервисов.
 pub const SERVICES_FILE: &str = "services.json";
+/// Имя файла seed-сценариев (`scenarios.json`).
+pub const SCENARIOS_FILE_NAME: &str = "scenarios.json";
 /// Имя каталога данных tg-ws-proxy внутри `%LocalAppData%\Perehod`.
 pub const TG_WS_PROXY_DIR_NAME: &str = "tg-ws-proxy";
 /// Имя portable-каталога данных tg-ws-proxy.
@@ -269,6 +271,11 @@ impl DaemonPaths {
         self.seed_dir().join(SERVICES_FILE)
     }
 
+    /// Путь к seed-сценариям (`seed\scenarios.json`).
+    pub fn seed_scenarios_file(&self) -> PathBuf {
+        self.seed_dir().join(SCENARIOS_FILE_NAME)
+    }
+
     /// Путь к seed-целям задержки (`seed\latency-targets.json`).
     pub fn seed_latency_targets_file(&self) -> PathBuf {
         self.seed_dir().join(crate::ping::LATENCY_TARGETS_FILE_NAME)
@@ -381,6 +388,10 @@ mod tests {
         assert_eq!(
             paths.seed_services_file(),
             Path::new(r"C:\PD\Perehod\seed\services.json")
+        );
+        assert_eq!(
+            paths.seed_scenarios_file(),
+            Path::new(r"C:\PD\Perehod\seed\scenarios.json")
         );
         assert_eq!(
             paths.seed_latency_targets_file(),

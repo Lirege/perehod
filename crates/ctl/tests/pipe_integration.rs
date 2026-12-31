@@ -58,6 +58,8 @@ fn sample_state() -> GetStateResult {
         pick: None,
         metrics_job: None,
         optimization: None,
+        scenario: "auto".into(),
+        previous_scenario: None,
     }
 }
 

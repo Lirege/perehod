@@ -22,9 +22,10 @@ use perehod_common::{
     HelloResult, MetricsCompareParams, MetricsHistoryParams, OkResult, OptimizeApplyParams,
     OptimizePlanParams, OptimizeRecordParams, PauseParams, PickCancelParams, PickStrategyParams,
     ProbeServiceParams, ProxyImportSubscriptionParams, ProxyRefreshSubscriptionParams,
-    ProxyRemoveSubscriptionParams, ResponseError, SetModeParams, SetQuicPolicyParams,
-    SetServiceParams, StopDaemonParams, SubscribeParams, SubscribeTopic, TelegramConnectParams,
-    TelegramDisconnectParams, TelegramGetLinkParams, TelegramStatusParams,
+    ProxyRemoveSubscriptionParams, ResponseError, ScenarioIdParams, ScenarioPreviewResult,
+    SetModeParams, SetQuicPolicyParams, SetServiceParams, StopDaemonParams, SubscribeParams,
+    SubscribeTopic, TelegramConnectParams, TelegramDisconnectParams, TelegramGetLinkParams,
+    TelegramStatusParams,
 };
 use perehod_core::orchestrator::{DpiEngine, ProbeExecutor, ProxyStub};
 use perehod_win::pipe::{
@@ -497,6 +498,17 @@ where
                 shared.op_network_rename_profile(&parsed.id, &parsed.label)
             })
         }
+        methods::SCENARIOS_LIST => {
+            with_params::<EmptyParams, _, _>(params, |_| Ok(shared.op_scenarios_list()))
+        }
+        methods::SCENARIOS_PREVIEW => with_params::<ScenarioIdParams, _, _>(params, |parsed| {
+            shared
+                .op_scenarios_preview(&parsed.id)
+                .map(|preview| ScenarioPreviewResult { preview })
+        }),
+        methods::SCENARIOS_APPLY => with_params::<ScenarioIdParams, _, _>(params, |parsed| {
+            shared.op_scenarios_apply(&parsed.id)
+        }),
         methods::METRICS_GET_STATE => {
             with_params::<EmptyParams, _, _>(params, |_| Ok(shared.op_metrics_get_state()))
         }
@@ -681,6 +693,9 @@ mod tests {
         assert!(!is_sensitive_method("hello"));
         assert!(!is_sensitive_method("get_state"));
         assert!(!is_sensitive_method("custom_sites.add"));
+        assert!(!is_sensitive_method("scenarios.list"));
+        assert!(!is_sensitive_method("scenarios.preview"));
+        assert!(!is_sensitive_method("scenarios.apply"));
         assert!(is_production_pipe_name(r"\\.\pipe\perehod-daemon-v1"));
         assert!(is_production_pipe_name("perehod-daemon-v1"));
         assert!(!is_production_pipe_name("perehod-daemon-it-test"));

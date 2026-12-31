@@ -2687,6 +2687,8 @@ mod tests {
             pick: None,
             metrics_job: None,
             optimization: None,
+            scenario: "auto".to_owned(),
+            previous_scenario: None,
         }
     }
 

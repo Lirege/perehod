@@ -46,6 +46,8 @@ pub mod proxy_runtime;
 pub mod reapply_queue;
 pub mod report;
 pub mod runtime;
+/// Seed-сценарии (`seed/scenarios.json`) с fallback на встроенный набор.
+pub mod scenarios;
 pub mod service;
 pub mod telegram_runtime;
 pub mod util;

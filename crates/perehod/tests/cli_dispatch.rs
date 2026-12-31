@@ -96,6 +96,39 @@ fn ctl_help_lists_measure_ping_dns_commands() {
 }
 
 #[test]
+fn ctl_scenario_help_and_bad_args() {
+    let help = run(&["ctl", "--help"]);
+    assert!(help.status.success(), "stderr={}", stderr(&help));
+    let text = stdout(&help);
+    for needle in [
+        "scenario list",
+        "scenario preview <id>",
+        "scenario apply <id>",
+    ] {
+        assert!(text.contains(needle), "в справке ctl нет {needle}: {text}");
+    }
+
+    for args in [
+        &["ctl", "scenario"][..],
+        &["ctl", "scenario", "bogus"][..],
+        &["ctl", "scenario", "preview"][..],
+        &["ctl", "scenario", "apply"][..],
+        &["ctl", "scenario", "preview", "Bad ID"][..],
+        &["ctl", "scenario", "list", "extra"][..],
+        &["ctl", "scenario", "apply", "auto", "extra"][..],
+    ] {
+        let out = run(args);
+        assert_eq!(
+            out.status.code(),
+            Some(2),
+            "args={args:?}; stderr={}",
+            stderr(&out)
+        );
+        assert!(!stderr(&out).trim().is_empty(), "args={args:?}");
+    }
+}
+
+#[test]
 fn ctl_measure_ping_dns_bad_args_exit_code_2() {
     for args in [
         &["ctl", "measure"][..],

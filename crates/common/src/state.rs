@@ -162,6 +162,13 @@ pub struct Config {
     pub autostart_ui: bool,
     /// Dev-настройки.
     pub dev: DevConfig,
+    /// Активный сценарий-пресет (`config.scenario`; по умолчанию `auto`,
+    /// старые `config.json` без поля читаются как `auto`).
+    #[serde(default = "crate::scenario::default_scenario_id")]
+    pub scenario: String,
+    /// Предыдущий сценарий перед «Напрямую» (для кнопки «Вернуть …»).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub previous_scenario: Option<String>,
 }
 
 impl Default for Config {
@@ -176,6 +183,8 @@ impl Default for Config {
             subscription: SubscriptionMeta::default(),
             autostart_ui: false,
             dev: DevConfig::default(),
+            scenario: crate::scenario::default_scenario_id(),
+            previous_scenario: None,
         }
     }
 }
@@ -465,6 +474,8 @@ mod tests {
         assert_eq!(config.subscription.masked_source, None);
         assert!(!config.autostart_ui);
         assert_eq!(config.dev, DevConfig::default());
+        assert_eq!(config.scenario, "auto");
+        assert_eq!(config.previous_scenario, None);
 
         let value = serde_json::to_value(&config).unwrap();
         assert_eq!(
@@ -478,7 +489,8 @@ mod tests {
                 "telegram": {"enabled": true, "port": 1443},
                 "subscription": {"configured": false, "display_name": null, "masked_source": null},
                 "autostart_ui": false,
-                "dev": {"engine_root_override": null, "console": false}
+                "dev": {"engine_root_override": null, "console": false},
+                "scenario": "auto"
             })
         );
 
@@ -524,10 +536,23 @@ mod tests {
         // Явный `false` из старого config.json уважается (не заменяется дефолтом).
         assert!(!config.telegram.enabled);
         assert_eq!(config.telegram.port, 1443);
+        // Старый config.json без scenario/previous_scenario → auto/None.
+        assert_eq!(config.scenario, "auto");
+        assert_eq!(config.previous_scenario, None);
         assert_eq!(
             serde_json::from_str::<Config>(&serde_json::to_string(&config).unwrap()).unwrap(),
             config
         );
+
+        // Сериализация previous_scenario: Some пишется, None опускается.
+        let mut with_previous = config.clone();
+        with_previous.scenario = "direct".to_owned();
+        with_previous.previous_scenario = Some("streaming".to_owned());
+        let value = serde_json::to_value(&with_previous).unwrap();
+        assert_eq!(value["scenario"], json!("direct"));
+        assert_eq!(value["previous_scenario"], json!("streaming"));
+        let back: Config = serde_json::from_value(value).unwrap();
+        assert_eq!(back, with_previous);
     }
 
     #[test]

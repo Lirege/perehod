@@ -779,6 +779,13 @@ where
         self.config.quic_policy = policy;
     }
 
+    /// Устанавливает активный и предыдущий сценарий в конфигурации
+    /// (`config.scenario`/`config.previous_scenario`).
+    pub fn set_scenario(&mut self, scenario: String, previous_scenario: Option<String>) {
+        self.config.scenario = scenario;
+        self.config.previous_scenario = previous_scenario;
+    }
+
     /// Runtime-состояние ядра.
     pub fn core_state(&self) -> &CoreState {
         &self.core_state

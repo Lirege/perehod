@@ -24,10 +24,11 @@ use perehod_common::{
     OptimizePlanParams, OptimizePlanResult, OptimizeRecord, OptimizeRecordParams,
     OptimizeRecordResult, OptimizeState, OptimizeStatusResult, PauseParams, PickCancelParams,
     PickCancelResult, PickProgress, PickProgressState, PickStrategyParams, PickStrategyResult,
-    PingSeries, ProbeResult, ProbeServiceParams, ProbeServiceResult, ServiceRoute, ServiceRuntime,
-    ServiceStateView, SetModeParams, SetServiceParams, SetServiceResult, StateResult,
-    StopDaemonParams, SubscribeParams, SubscribeTopic, SubscriptionInput, TelegramGetLinkParams,
-    TelegramGetLinkResult, PIPE_NAME,
+    PingSeries, ProbeResult, ProbeServiceParams, ProbeServiceResult, ScenarioApplyResult,
+    ScenarioIdParams, ScenarioPreview, ScenarioPreviewResult, ScenariosListResult, ServiceRoute,
+    ServiceRuntime, ServiceStateView, SetModeParams, SetServiceParams, SetServiceResult,
+    StateResult, StopDaemonParams, SubscribeParams, SubscribeTopic, SubscriptionInput,
+    TelegramGetLinkParams, TelegramGetLinkResult, PIPE_NAME,
 };
 use perehod_win::pipe::PipeClient;
 use serde::de::DeserializeOwned;
@@ -54,6 +55,9 @@ perehod-ctl — управление службой Perehod (perehod-daemon)
   mode <auto|dpi|off>           переключить режим
   service <id> [--enable|--disable] [--route auto|dpi|vpn|direct|telegram]
                                 изменить настройки сервиса
+  scenario list                 список сценариев и текущий/предыдущий
+  scenario preview <id>         предпросмотр изменений сценария
+  scenario apply <id>           применить сценарий (сервисы, режим, QUIC, Telegram)
   pick [--services a,b]         подобрать и включить стратегию (в фоне)
   cancel                        отменить активный подбор стратегии (режим не меняется)
   probe <service_id>            выполнить пробы сервиса
@@ -205,6 +209,18 @@ pub enum Command {
         enabled: Option<bool>,
         /// Новый маршрут.
         route: Option<ServiceRoute>,
+    },
+    /// `scenario list` — список сценариев и текущий/предыдущий.
+    ScenarioList,
+    /// `scenario preview <id>` — предпросмотр изменений сценария.
+    ScenarioPreview {
+        /// Идентификатор сценария.
+        id: String,
+    },
+    /// `scenario apply <id>` — применить сценарий.
+    ScenarioApply {
+        /// Идентификатор сценария.
+        id: String,
     },
     /// `pick [--services ...]`.
     Pick {
@@ -644,6 +660,47 @@ where
                 id: id.clone(),
                 enabled: service_enable,
                 route: service_route,
+            }
+        }
+        "scenario" => {
+            let Some(sub) = rest.first() else {
+                return Err(CtlError::Cli(
+                    "использование: scenario <list|preview|apply> [id]".to_owned(),
+                ));
+            };
+            let sub_args = &rest[1..];
+            match sub.as_str() {
+                "list" => {
+                    ensure_no_args(sub_args, "scenario list")?;
+                    Command::ScenarioList
+                }
+                "preview" | "apply" => {
+                    let label = if sub == "preview" {
+                        "scenario preview"
+                    } else {
+                        "scenario apply"
+                    };
+                    ensure_max_args(sub_args, 1, label)?;
+                    let Some(id) = sub_args.first() else {
+                        return Err(CtlError::Cli(format!("использование: {label} <id>")));
+                    };
+                    let id = id.trim();
+                    if !perehod_common::is_valid_service_id(id) {
+                        return Err(CtlError::Cli(format!(
+                            "{label}: некорректный id сценария «{id}» (ожидается [a-z0-9-]+)"
+                        )));
+                    }
+                    if sub == "preview" {
+                        Command::ScenarioPreview { id: id.to_owned() }
+                    } else {
+                        Command::ScenarioApply { id: id.to_owned() }
+                    }
+                }
+                other => {
+                    return Err(CtlError::Cli(format!(
+                        "scenario: неизвестная подкоманда «{other}» (list, preview, apply)"
+                    )))
+                }
             }
         }
         "pick" => {
@@ -1455,6 +1512,162 @@ fn print_status(state: &GetStateResult, out: &mut dyn Write) -> std::io::Result<
         write!(out, ", секрет сохранён")?;
     }
     writeln!(out)?;
+    Ok(())
+}
+
+fn scenario_services_text(ids: &[String]) -> String {
+    if ids.is_empty() {
+        "—".to_owned()
+    } else {
+        ids.join(", ")
+    }
+}
+
+fn quic_policy_ru(policy: perehod_common::QuicPolicy) -> &'static str {
+    match policy {
+        perehod_common::QuicPolicy::Fake => "fake (подмена)",
+        perehod_common::QuicPolicy::BlockUdp443 => "block_udp443 (блокировать UDP/443)",
+    }
+}
+
+fn scenario_name_for(list: &ScenariosListResult, id: &str) -> String {
+    list.scenarios
+        .iter()
+        .find(|scenario| scenario.id == id)
+        .map(|scenario| format!("{} ({id})", scenario.name))
+        .unwrap_or_else(|| id.to_owned())
+}
+
+fn print_scenarios_list(list: &ScenariosListResult, out: &mut dyn Write) -> std::io::Result<()> {
+    writeln!(
+        out,
+        "Текущий сценарий: {}",
+        scenario_name_for(list, &list.current)
+    )?;
+    match &list.previous {
+        Some(previous) => writeln!(
+            out,
+            "Предыдущий сценарий: {}",
+            scenario_name_for(list, previous)
+        )?,
+        None => writeln!(out, "Предыдущий сценарий: —")?,
+    }
+    writeln!(out, "Сценарии:")?;
+    if list.scenarios.is_empty() {
+        writeln!(out, "  (нет)")?;
+        return Ok(());
+    }
+    for scenario in &list.scenarios {
+        let marker = if scenario.id == list.current {
+            "*"
+        } else {
+            " "
+        };
+        writeln!(
+            out,
+            "  {marker} {} ({}) — {}",
+            scenario.name, scenario.id, scenario.description
+        )?;
+        writeln!(
+            out,
+            "     режим: {}; сервисы: {}; Telegram: {}; QUIC: {}",
+            mode_ru(scenario.mode),
+            scenario_services_text(&scenario.enabled_services),
+            if scenario.telegram_enabled {
+                "вкл"
+            } else {
+                "выкл"
+            },
+            quic_policy_ru(scenario.quic_policy)
+        )?;
+    }
+    Ok(())
+}
+
+fn print_scenario_preview_details(
+    preview: &ScenarioPreview,
+    out: &mut dyn Write,
+) -> std::io::Result<()> {
+    if let Some(change) = &preview.scenario_change {
+        writeln!(out, "Смена сценария: {} → {}", change.from, change.to)?;
+    }
+    if let Some(change) = &preview.mode_change {
+        writeln!(
+            out,
+            "Режим: {} → {}",
+            mode_ru(change.from),
+            mode_ru(change.to)
+        )?;
+    } else {
+        writeln!(out, "Режим: {}", mode_ru(preview.scenario.mode))?;
+    }
+    writeln!(
+        out,
+        "Будут включены: {}",
+        scenario_services_text(&preview.services_enable)
+    )?;
+    writeln!(
+        out,
+        "Будут выключены: {}",
+        scenario_services_text(&preview.services_disable)
+    )?;
+    let telegram = match preview.telegram_enabled_change {
+        Some(true) => "включится",
+        Some(false) => "выключится",
+        None => "без изменений",
+    };
+    writeln!(out, "Telegram: {telegram}")?;
+    let quic = match &preview.quic_policy_change {
+        Some(change) => format!(
+            "{} → {}",
+            quic_policy_ru(change.from),
+            quic_policy_ru(change.to)
+        ),
+        None => "без изменений".to_owned(),
+    };
+    writeln!(out, "QUIC: {quic}")?;
+    writeln!(out, "{}", preview.preserved_note)?;
+    for note in &preview.notes {
+        writeln!(out, "Примечание: {note}")?;
+    }
+    for recommendation in &preview.recommendations {
+        writeln!(out, "Рекомендация: {recommendation}")?;
+    }
+    Ok(())
+}
+
+fn print_scenario_preview(preview: &ScenarioPreview, out: &mut dyn Write) -> std::io::Result<()> {
+    writeln!(
+        out,
+        "Сценарий: {} ({}) — {}",
+        preview.scenario.name, preview.scenario.id, preview.scenario.description
+    )?;
+    print_scenario_preview_details(preview, out)
+}
+
+fn print_scenario_apply(applied: &ScenarioApplyResult, out: &mut dyn Write) -> std::io::Result<()> {
+    if applied.changed {
+        writeln!(
+            out,
+            "Сценарий применён: {} ({})",
+            applied.preview.scenario.name, applied.current
+        )?;
+    } else {
+        writeln!(
+            out,
+            "Сценарий уже применён: {} ({}) — изменений нет",
+            applied.preview.scenario.name, applied.current
+        )?;
+    }
+    writeln!(out, "Текущий сценарий: {}", applied.current)?;
+    match &applied.previous {
+        Some(previous) => writeln!(out, "Предыдущий сценарий: {previous}")?,
+        None => writeln!(out, "Предыдущий сценарий: —")?,
+    }
+    if applied.changed {
+        writeln!(out, "Изменения:")?;
+        print_scenario_preview_details(&applied.preview, out)?;
+    }
     Ok(())
 }
 
@@ -2414,6 +2627,15 @@ pub fn run_with_io<C: CtlTransport>(
                 route: *route,
             }),
         ),
+        Command::ScenarioList => (methods::SCENARIOS_LIST, json!(EmptyParams {})),
+        Command::ScenarioPreview { id } => (
+            methods::SCENARIOS_PREVIEW,
+            json!(ScenarioIdParams { id: id.clone() }),
+        ),
+        Command::ScenarioApply { id } => (
+            methods::SCENARIOS_APPLY,
+            json!(ScenarioIdParams { id: id.clone() }),
+        ),
         Command::Pick { services } => (
             methods::PICK_STRATEGY,
             json!(PickStrategyParams {
@@ -2572,6 +2794,18 @@ pub fn run_with_io<C: CtlTransport>(
         Command::Service { .. } => {
             let updated: SetServiceResult = from_value(result, "set_service")?;
             writeln!(out, "{}", format_service_line(&updated.service)).ok();
+        }
+        Command::ScenarioList => {
+            let list: ScenariosListResult = from_value(result, "scenarios.list")?;
+            print_scenarios_list(&list, out).ok();
+        }
+        Command::ScenarioPreview { .. } => {
+            let preview: ScenarioPreviewResult = from_value(result, "scenarios.preview")?;
+            print_scenario_preview(&preview.preview, out).ok();
+        }
+        Command::ScenarioApply { .. } => {
+            let applied: ScenarioApplyResult = from_value(result, "scenarios.apply")?;
+            print_scenario_apply(&applied, out).ok();
         }
         Command::Pick { .. } => {
             let picked: PickStrategyResult = from_value(result, "pick_strategy")?;
@@ -2946,6 +3180,8 @@ mod tests {
             pick: None,
             metrics_job: None,
             optimization: None,
+            scenario: "auto".into(),
+            previous_scenario: None,
         }
     }
 
@@ -2985,6 +3221,205 @@ mod tests {
         assert!(text.contains("DPI (general)"), "{text}");
         assert!(text.contains("не настроена"), "{text}");
         assert_eq!(transport.calls[0].0, methods::GET_STATE);
+    }
+
+    fn sample_scenario_view(id: &str, name: &str) -> perehod_common::ScenarioView {
+        perehod_common::ScenarioView {
+            id: id.to_owned(),
+            name: name.to_owned(),
+            description: "Описание сценария".to_owned(),
+            mode: if id == "direct" {
+                Mode::Off
+            } else {
+                Mode::Auto
+            },
+            enabled_services: if id == "streaming" {
+                vec!["youtube".into(), "twitch".into(), "spotify".into()]
+            } else {
+                vec!["youtube".into(), "discord".into()]
+            },
+            telegram_enabled: id != "streaming",
+            quic_policy: perehod_common::QuicPolicy::Fake,
+            is_direct: id == "direct",
+            notes: vec!["После применения проверьте скорость и буферизацию.".to_owned()],
+            recommendations: vec!["Рекомендация сценария".to_owned()],
+        }
+    }
+
+    fn sample_scenario_preview() -> perehod_common::ScenarioPreview {
+        perehod_common::ScenarioPreview {
+            scenario: sample_scenario_view("streaming", "Стриминг"),
+            mode_change: None,
+            services_enable: vec!["spotify".into(), "twitch".into()],
+            services_disable: vec!["discord".into()],
+            telegram_enabled_change: Some(false),
+            quic_policy_change: None,
+            scenario_change: Some(perehod_common::ScenarioChange {
+                from: "auto".into(),
+                to: "streaming".into(),
+            }),
+            preserved_note: perehod_common::SCENARIO_PRESERVED_NOTE.to_owned(),
+            notes: vec!["Заметка сценария".into()],
+            recommendations: vec!["Рекомендация сценария".into()],
+        }
+    }
+
+    #[test]
+    fn parse_scenario_commands_and_bad_args() {
+        assert_eq!(
+            parse(&["scenario", "list"]).unwrap().command,
+            Command::ScenarioList
+        );
+        assert_eq!(
+            parse(&["scenario", "preview", "streaming"])
+                .unwrap()
+                .command,
+            Command::ScenarioPreview {
+                id: "streaming".into()
+            }
+        );
+        assert_eq!(
+            parse(&["scenario", "apply", "direct"]).unwrap().command,
+            Command::ScenarioApply {
+                id: "direct".into()
+            }
+        );
+        assert!(USAGE.contains("scenario list"));
+        assert!(USAGE.contains("scenario preview <id>"));
+        assert!(USAGE.contains("scenario apply <id>"));
+        for args in [
+            &["scenario"][..],
+            &["scenario", "bogus"][..],
+            &["scenario", "preview"][..],
+            &["scenario", "apply"][..],
+            &["scenario", "preview", "Bad ID"][..],
+            &["scenario", "list", "extra"][..],
+            &["scenario", "apply", "auto", "extra"][..],
+            &["scenario", "preview", "auto", "extra"][..],
+        ] {
+            assert!(
+                matches!(parse(args), Err(CtlError::Cli(_))),
+                "args={args:?}"
+            );
+        }
+        // Коды ошибок: NotFound → 1, BadRequest → 2, Conflict → 3.
+        assert_eq!(
+            CtlError::Daemon {
+                code: "not_found".into(),
+                message: "сценарий «x» не найден".into(),
+                detail_code: None,
+            }
+            .exit_code(),
+            1
+        );
+        assert_eq!(
+            CtlError::Daemon {
+                code: "bad_request".into(),
+                message: "плохие параметры".into(),
+                detail_code: None,
+            }
+            .exit_code(),
+            2
+        );
+        assert_eq!(
+            CtlError::Daemon {
+                code: "conflict".into(),
+                message: "занято".into(),
+                detail_code: None,
+            }
+            .exit_code(),
+            3
+        );
+    }
+
+    #[test]
+    fn run_scenario_list_preview_apply_human_and_json() {
+        let list = perehod_common::ScenariosListResult {
+            scenarios: vec![
+                sample_scenario_view("auto", "Авто"),
+                sample_scenario_view("streaming", "Стриминг"),
+            ],
+            current: "auto".into(),
+            previous: None,
+        };
+        let mut transport = MockTransport {
+            responses: vec![Ok(serde_json::to_value(&list).unwrap())],
+            calls: vec![],
+        };
+        let options = parse(&["scenario", "list"]).unwrap();
+        let mut out = Vec::new();
+        run_with(&mut transport, &options, &mut out).unwrap();
+        let text = String::from_utf8(out).unwrap();
+        assert!(text.contains("Текущий сценарий: Авто (auto)"), "{text}");
+        assert!(text.contains("Предыдущий сценарий: —"), "{text}");
+        assert!(text.contains("* Авто (auto)"), "{text}");
+        assert!(text.contains("Стриминг (streaming)"), "{text}");
+        assert_eq!(transport.calls[0].0, methods::SCENARIOS_LIST);
+        assert_eq!(transport.calls[0].1, json!({}));
+
+        let preview = sample_scenario_preview();
+        let mut transport = MockTransport {
+            responses: vec![Ok(serde_json::to_value(
+                perehod_common::ScenarioPreviewResult {
+                    preview: preview.clone(),
+                },
+            )
+            .unwrap())],
+            calls: vec![],
+        };
+        let options = parse(&["scenario", "preview", "streaming"]).unwrap();
+        let mut out = Vec::new();
+        run_with(&mut transport, &options, &mut out).unwrap();
+        let text = String::from_utf8(out).unwrap();
+        assert!(text.contains("Сценарий: Стриминг (streaming)"), "{text}");
+        assert!(text.contains("Будут включены: spotify, twitch"), "{text}");
+        assert!(text.contains("Будут выключены: discord"), "{text}");
+        assert!(
+            text.contains("Ваши сайты, подписка и секреты не изменятся."),
+            "{text}"
+        );
+        assert!(
+            text.contains("Рекомендация: Рекомендация сценария"),
+            "{text}"
+        );
+        assert_eq!(transport.calls[0].0, methods::SCENARIOS_PREVIEW);
+        assert_eq!(transport.calls[0].1, json!({"id": "streaming"}));
+
+        let applied = perehod_common::ScenarioApplyResult {
+            current: "streaming".into(),
+            previous: None,
+            changed: true,
+            preview: preview.clone(),
+        };
+        let mut transport = MockTransport {
+            responses: vec![Ok(serde_json::to_value(&applied).unwrap())],
+            calls: vec![],
+        };
+        let options = parse(&["scenario", "apply", "streaming"]).unwrap();
+        let mut out = Vec::new();
+        run_with(&mut transport, &options, &mut out).unwrap();
+        let text = String::from_utf8(out).unwrap();
+        assert!(
+            text.contains("Сценарий применён: Стриминг (streaming)"),
+            "{text}"
+        );
+        assert!(text.contains("Текущий сценарий: streaming"), "{text}");
+        assert_eq!(transport.calls[0].0, methods::SCENARIOS_APPLY);
+        assert_eq!(transport.calls[0].1, json!({"id": "streaming"}));
+
+        // --json отдаёт полный результат как есть.
+        let mut transport = MockTransport {
+            responses: vec![Ok(serde_json::to_value(&applied).unwrap())],
+            calls: vec![],
+        };
+        let options = parse(&["--json", "scenario", "apply", "streaming"]).unwrap();
+        let mut out = Vec::new();
+        run_with(&mut transport, &options, &mut out).unwrap();
+        let parsed: Value = serde_json::from_slice(&out).unwrap();
+        assert_eq!(parsed["ok"], true);
+        assert_eq!(parsed["result"]["current"], "streaming");
+        assert_eq!(parsed["result"]["changed"], true);
+        assert_eq!(parsed["result"]["preview"]["scenario"]["id"], "streaming");
     }
 
     #[test]

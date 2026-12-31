@@ -33,6 +33,8 @@ const KNOWN_CONFIG_KEYS: &[&str] = &[
     "subscription",
     "autostart_ui",
     "dev",
+    "scenario",
+    "previous_scenario",
 ];
 
 /// Известные ключи схемы `state.json` (версия 1).

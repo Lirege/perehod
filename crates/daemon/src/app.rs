@@ -30,6 +30,10 @@ use std::time::{Duration, Instant, SystemTime};
 
 use perehod_common::ipc::events;
 use perehod_common::redact::redact_text;
+use perehod_common::scenario::{
+    apply_scenario_to_config, build_scenario_preview, scenario_changes_effective_config,
+    scenario_services_differ,
+};
 use perehod_common::{
     BackupKind, CompareResult, Config, CoreState, CustomSiteExportResult, CustomSiteImportResult,
     CustomSiteKind, CustomSitePresetsResult, CustomSiteResult, CustomSitesListResult, DaemonPaths,
@@ -42,8 +46,9 @@ use perehod_common::{
     NetworkRenameProfileResult, PickCancelResult, PickProgress, PickProgressState,
     PickStrategyResult, ProbeDef, ProbeKind, ProbeRecord, ProbeResult, ProbeResultEvent,
     ProbeServiceResult, ProxyServer, ProxySubscriptionResult, QuicPolicy, RouteSnapshot,
-    ServiceDef, ServiceRoute, SetQuicPolicyResult, SetServiceResult, State, StateEvent,
-    StateResult, StrategyProfile, SubscribeTopic, SubscriptionInput, SubscriptionStatusView,
+    ScenarioApplyResult, ScenarioDef, ScenarioPreview, ScenariosListResult, ServiceDef,
+    ServiceRoute, SetQuicPolicyResult, SetServiceResult, State, StateEvent, StateResult,
+    StrategyProfile, SubscribeTopic, SubscriptionInput, SubscriptionStatusView,
     TelegramBridgeState, TelegramGetLinkResult, TelegramStateResult, TelegramStatusView,
     ToastEvent, ToastLevel,
 };
@@ -766,6 +771,7 @@ where
     job_counter: AtomicU64,
     service_ids: Vec<String>,
     service_defs: Vec<ServiceDef>,
+    scenarios: Vec<ScenarioDef>,
     daemon_version: String,
     proxy_admin: Option<Arc<dyn ProxyAdmin>>,
     telegram_admin: Option<Arc<dyn TelegramAdmin>>,
@@ -808,6 +814,26 @@ struct ProxyProbeHealth {
 struct AntiCheatState {
     last_check: Option<Instant>,
     paused_for: Option<String>,
+}
+
+/// Действие с активной DPI-стратегией после применения сценария (вне мьютекса ядра).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ScenarioEngineAction {
+    /// Ничего не делать (direct/нет изменений движка/нет кандидатов).
+    None,
+    /// Пере-применить активную стратегию через `ReapplyQueue`.
+    Reapply,
+    /// Запустить автоподбор (стратегии нет, ядро активно).
+    Pick,
+}
+
+/// Итог применения сценария под мьютексом ядра (для побочных действий после).
+struct ScenarioApplyOutcome {
+    result: ScenarioApplyResult,
+    engine_action: ScenarioEngineAction,
+    telegram_flag_changed: bool,
+    core_state_after: CoreState,
+    mode_after: Mode,
 }
 
 /// Итог попытки выполнить отложенную очередь пере-применения после подбора.
@@ -937,6 +963,10 @@ where
         ));
         let service_ids = services.iter().map(|service| service.id.clone()).collect();
         let service_defs = services.clone();
+        let scenarios_load = crate::scenarios::load_scenarios(&init.paths, &service_defs);
+        for notice in &scenarios_load.notices {
+            tracing::warn!("{notice}");
+        }
         let preflight_provider = init
             .preflight_provider
             .unwrap_or_else(|| Arc::new(SystemPreflightProvider));
@@ -967,6 +997,7 @@ where
             job_counter: AtomicU64::new(0),
             service_ids,
             service_defs,
+            scenarios: scenarios_load.scenarios,
             daemon_version: env!("CARGO_PKG_VERSION").to_owned(),
             proxy_admin: init.proxy_admin,
             telegram_admin: init.telegram_admin,
@@ -1375,6 +1406,278 @@ where
         tracing::info!("политика QUIC: {label}");
         self.reapply_active_dpi_if_needed("set_quic_policy", ReapplyKind::QuicPolicy);
         Ok(SetQuicPolicyResult { policy })
+    }
+
+    /// `scenarios.list`: все сценарии из seed, текущий и предыдущий (`config.json`).
+    pub fn op_scenarios_list(&self) -> ScenariosListResult {
+        let state = self.cached_view_or_compute().state;
+        ScenariosListResult {
+            scenarios: self.scenarios.iter().map(ScenarioDef::view).collect(),
+            current: state.scenario,
+            previous: state.previous_scenario,
+        }
+    }
+
+    /// `scenarios.preview`: предпросмотр изменений сценария без мутации состояния.
+    ///
+    /// Неизвестный id → `NotFound`, пустой → `BadRequest`.
+    pub fn op_scenarios_preview(&self, id: &str) -> Result<ScenarioPreview, ErrorBody> {
+        let id = id.trim();
+        if id.is_empty() {
+            return Err(ErrorBody::new(
+                ErrorCode::BadRequest,
+                "укажите идентификатор сценария",
+            ));
+        }
+        let Some(def) = self.scenarios.iter().find(|scenario| scenario.id == id) else {
+            return Err(ErrorBody::new(
+                ErrorCode::NotFound,
+                format!("сценарий «{id}» не найден"),
+            ));
+        };
+        let config = {
+            let core = lock_unpoisoned(&self.core);
+            core.orchestrator.config().clone()
+        };
+        Ok(build_scenario_preview(def, &config, &self.service_defs))
+    }
+
+    /// `scenarios.apply`: применяет сценарий к сервисам/режиму/QUIC/Telegram.
+    ///
+    /// Protected-сервисы, «свои сайты», подписка и секреты не меняются.
+    /// «Напрямую» (`is_direct`) останавливает движок (`mode=off`) и запоминает
+    /// предыдущий сценарий; обычный сценарий включает `mode=auto`, очищает
+    /// `previous_scenario` и (при изменении сервисов/QUIC) пере-применяет
+    /// активную DPI-стратегию или запускает подбор. Telegram-мост и подбор
+    /// запускаются/останавливаются вне мьютекса ядра (без дедлоков).
+    pub fn op_scenarios_apply(
+        self: &Arc<Self>,
+        id: &str,
+    ) -> Result<ScenarioApplyResult, ErrorBody> {
+        let raw = id.trim();
+        if raw.is_empty() {
+            return Err(ErrorBody::new(
+                ErrorCode::BadRequest,
+                "укажите идентификатор сценария",
+            ));
+        }
+        let Some(def) = self
+            .scenarios
+            .iter()
+            .find(|scenario| scenario.id == raw)
+            .cloned()
+        else {
+            return Err(ErrorBody::new(
+                ErrorCode::NotFound,
+                format!("сценарий «{raw}» не найден"),
+            ));
+        };
+        // «Напрямую» останавливает обход: просим активный подбор отмениться до
+        // захвата мьютекса ядра (как `op_set_mode`).
+        if def.is_direct {
+            self.pick_cancel.store(true, Ordering::SeqCst);
+        }
+        let outcome = {
+            let mut core = lock_unpoisoned(&self.core);
+            let current_config = core.orchestrator.config().clone();
+            let preview = build_scenario_preview(&def, &current_config, &self.service_defs);
+            let next_config = apply_scenario_to_config(&def, &current_config, &self.service_defs);
+            let changed = scenario_changes_effective_config(
+                &current_config,
+                &next_config,
+                &self.service_defs,
+            );
+            if !changed {
+                return Ok(ScenarioApplyResult {
+                    current: current_config.scenario,
+                    previous: current_config.previous_scenario,
+                    changed: false,
+                    preview,
+                });
+            }
+            let engine_changed = current_config.mode != next_config.mode
+                || current_config.quic_policy != next_config.quic_policy
+                || scenario_services_differ(&current_config, &next_config, &self.service_defs);
+            let telegram_flag_changed =
+                current_config.telegram.enabled != next_config.telegram.enabled;
+
+            if next_config.mode != current_config.mode {
+                core.orchestrator.set_mode(next_config.mode);
+            }
+            for service in &self.service_defs {
+                if service.policy.protected {
+                    continue;
+                }
+                let Some(desired) = next_config.services.get(&service.id) else {
+                    continue;
+                };
+                if current_config.services.get(&service.id) != Some(desired) {
+                    core.orchestrator
+                        .set_service(&service.id, Some(desired.enabled), Some(desired.route))
+                        .map_err(|error| match error {
+                            OrchestratorError::UnknownService { id } => ErrorBody::new(
+                                ErrorCode::Internal,
+                                format!("сценарий: сервис «{id}» не найден"),
+                            ),
+                        })?;
+                }
+            }
+            if next_config.quic_policy != current_config.quic_policy {
+                core.orchestrator.set_quic_policy(next_config.quic_policy);
+                *lock_unpoisoned(&self.quic_policy_handle) = next_config.quic_policy;
+            }
+            if telegram_flag_changed {
+                let port = core.orchestrator.config().telegram.port;
+                let secret_configured = core.orchestrator.state().telegram.secret_configured;
+                core.orchestrator.update_telegram_meta(
+                    Some(next_config.telegram.enabled),
+                    port,
+                    secret_configured,
+                );
+            }
+            core.orchestrator.set_scenario(
+                next_config.scenario.clone(),
+                next_config.previous_scenario.clone(),
+            );
+            let now = SystemTime::now();
+            self.finish_mutation(&mut core, now, PersistFlags::STATE_AND_CONFIG);
+
+            let core_active = matches!(core.orchestrator.core_state(), CoreState::Active);
+            let active_strategy = core.orchestrator.active_strategy().map(str::to_owned);
+            let eligible = !core.orchestrator.eligible_candidates(&[]).is_empty();
+            let engine_action = if def.mode == Mode::Auto && core_active && engine_changed {
+                if active_strategy.is_some() {
+                    ScenarioEngineAction::Reapply
+                } else if eligible {
+                    ScenarioEngineAction::Pick
+                } else {
+                    ScenarioEngineAction::None
+                }
+            } else {
+                ScenarioEngineAction::None
+            };
+            ScenarioApplyOutcome {
+                result: ScenarioApplyResult {
+                    current: next_config.scenario,
+                    previous: next_config.previous_scenario,
+                    changed: true,
+                    preview,
+                },
+                engine_action,
+                telegram_flag_changed,
+                core_state_after: core.orchestrator.core_state().clone(),
+                mode_after: core.orchestrator.mode(),
+            }
+        };
+
+        tracing::info!(
+            "сценарий применён: {} ({}) — режим {}, сервисов {}, Telegram {}",
+            def.name,
+            def.id,
+            def.mode.as_str(),
+            def.enabled_services.len(),
+            if def.telegram_enabled {
+                "вкл"
+            } else {
+                "выкл"
+            }
+        );
+        // Telegram-мост запускаем/останавливаем вне мьютекса ядра: для сценария
+        // с Telegram — запустить, если мост не Running; для остальных — остановить,
+        // если он не Stopped (или флаг включённости изменился).
+        if let Some(admin) = self.telegram_admin.clone() {
+            let bridge_state = admin.status().state;
+            let running = matches!(bridge_state, TelegramBridgeState::Running { .. });
+            let stopped = matches!(bridge_state, TelegramBridgeState::Stopped);
+            let action = if def.telegram_enabled {
+                (!running).then_some(true)
+            } else if !stopped || outcome.telegram_flag_changed {
+                Some(false)
+            } else {
+                None
+            };
+            if let Some(enabled) = action {
+                let result = if enabled {
+                    admin.connect()
+                } else {
+                    admin.disconnect()
+                };
+                if let Err(error) = result {
+                    tracing::warn!(
+                        "scenarios.apply: Telegram-мост не {}: {}",
+                        if enabled {
+                            "запущен"
+                        } else {
+                            "остановлен"
+                        },
+                        redact_text(&error.to_string())
+                    );
+                }
+                if let Some(proxy) = &self.proxy_runtime {
+                    proxy.set_telegram_fallback(admin.cidr_fallback_enabled());
+                }
+            }
+        }
+        self.bus.publish_core_event(&CoreEvent::State(StateEvent {
+            core_state: outcome.core_state_after,
+            mode: outcome.mode_after,
+        }));
+        let toast_text = if def.is_direct {
+            format!("Сценарий «{}» применён — обход остановлен", def.name)
+        } else {
+            format!("Сценарий «{}» применён", def.name)
+        };
+        self.bus.publish_core_event(&CoreEvent::Toast(ToastEvent {
+            level: ToastLevel::Info,
+            text: redact_text(&toast_text),
+        }));
+        match outcome.engine_action {
+            ScenarioEngineAction::None => {
+                if def.is_direct {
+                    let cleared = lock_unpoisoned(&self.reapply_queue).clear();
+                    if !cleared.is_empty() {
+                        tracing::debug!(
+                            "сценарий {}: очередь переприменения очищена ({} запрос(ов))",
+                            def.id,
+                            cleared.len()
+                        );
+                    }
+                }
+            }
+            ScenarioEngineAction::Reapply => {
+                self.reapply_active_dpi_if_needed(
+                    "scenario",
+                    ReapplyKind::Other("scenario".to_owned()),
+                );
+            }
+            ScenarioEngineAction::Pick => {
+                let pick_free = lock_unpoisoned(&self.pick_job).is_none();
+                if pick_free {
+                    if self.auto_apply_startup_best().is_none() {
+                        match self.launch_pick_job(PickRequest::All {
+                            targets: Vec::new(),
+                        }) {
+                            Ok(result) => tracing::info!(
+                                "сценарий {}: запущен фоновый подбор стратегии ({})",
+                                def.id,
+                                result.job_id
+                            ),
+                            Err(error) => tracing::warn!(
+                                "сценарий {}: подбор стратегии не запущен: {}",
+                                def.id,
+                                redact_text(&error.message)
+                            ),
+                        }
+                    }
+                } else {
+                    tracing::debug!(
+                        "сценарий {}: подбор уже выполняется — автоподбор пропущен",
+                        def.id
+                    );
+                }
+            }
+        }
+        Ok(outcome.result)
     }
 
     /// `custom_sites.list`: список записей «Мои сайты и приложения».
@@ -3689,6 +3992,8 @@ where
         pick: None,
         metrics_job: None,
         optimization: None,
+        scenario: config.scenario.clone(),
+        previous_scenario: config.previous_scenario.clone(),
     }
 }
 

@@ -286,7 +286,7 @@ try {
     Write-Host '==> Seed-файлы'
     Copy-FileWithRetry -Source (Join-Path $SeedDir 'services.json') -Destination (Join-Path $DataRoot 'seed\services.json')
     Copy-FileWithRetry -Source (Join-Path $SeedDir 'engines.json') -Destination (Join-Path $DataRoot 'seed\engines.json')
-    foreach ($extraSeed in @('latency-targets.json', 'speedtest-endpoints.json', 'dns-providers.json')) {
+    foreach ($extraSeed in @('latency-targets.json', 'speedtest-endpoints.json', 'dns-providers.json', 'scenarios.json')) {
         $extraSeedPath = Join-Path $SeedDir $extraSeed
         if (Test-Path -LiteralPath $extraSeedPath) {
             Copy-FileWithRetry -Source $extraSeedPath -Destination (Join-Path $DataRoot "seed\$extraSeed")

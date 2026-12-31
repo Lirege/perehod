@@ -1,0 +1,100 @@
+{
+  "schema_version": 1,
+  "scenarios": [
+    {
+      "id": "auto",
+      "name": "Авто",
+      "description": "Подберём всё сами: YouTube и Discord через обход, Telegram-мост включён.",
+      "mode": "auto",
+      "enabled_services": ["youtube", "discord"],
+      "telegram_enabled": true,
+      "quic_policy": "fake",
+      "is_direct": false,
+      "notes": [
+        "Каталожные сервисы выключены, свои сайты остаются активными.",
+        "Защищённые сервисы всегда идут напрямую."
+      ],
+      "recommendations": []
+    },
+    {
+      "id": "games",
+      "name": "Игры",
+      "description": "Только Discord; игровой трафик и защищённые сервисы не трогаем.",
+      "mode": "auto",
+      "enabled_services": ["discord"],
+      "telegram_enabled": false,
+      "quic_policy": "fake",
+      "is_direct": false,
+      "notes": [
+        "Игровые процессы исключаются из обхода, античит-пауза сохраняется.",
+        "Защищённые сервисы (включая Steam) идут напрямую — пинг не затрагивается."
+      ],
+      "recommendations": [
+        "Проверьте пинг до игровых серверов после применения."
+      ]
+    },
+    {
+      "id": "streaming",
+      "name": "Стриминг",
+      "description": "YouTube, Twitch и Spotify через обход; после применения проверьте скорость.",
+      "mode": "auto",
+      "enabled_services": ["youtube", "twitch", "spotify"],
+      "telegram_enabled": false,
+      "quic_policy": "fake",
+      "is_direct": false,
+      "notes": [
+        "После применения проверьте скорость и буферизацию."
+      ],
+      "recommendations": [
+        "Если A/B-сравнение показало лучше — включите политику QUIC «Блокировать UDP/443»."
+      ]
+    },
+    {
+      "id": "telegram",
+      "name": "Telegram",
+      "description": "Telegram через мост, минимум остальных сервисов.",
+      "mode": "auto",
+      "enabled_services": ["telegram"],
+      "telegram_enabled": true,
+      "quic_policy": "fake",
+      "is_direct": false,
+      "notes": [
+        "Минимум остальных сервисов; защищённые сервисы идут напрямую."
+      ],
+      "recommendations": [
+        "После применения откройте ссылку в Telegram."
+      ]
+    },
+    {
+      "id": "work",
+      "name": "Работа",
+      "description": "OpenAI, Claude и LinkedIn; защищённые сервисы всегда напрямую.",
+      "mode": "auto",
+      "enabled_services": ["openai", "anthropic", "linkedin"],
+      "telegram_enabled": false,
+      "quic_policy": "fake",
+      "is_direct": false,
+      "notes": [
+        "Защищённые сервисы всегда идут напрямую, вмешательство минимально."
+      ],
+      "recommendations": [
+        "Рекомендуется включить DNS-щит и проверить IPv6."
+      ]
+    },
+    {
+      "id": "direct",
+      "name": "Напрямую",
+      "description": "Обход остановлен, интернет идёт напрямую.",
+      "mode": "off",
+      "enabled_services": [],
+      "telegram_enabled": false,
+      "quic_policy": "fake",
+      "is_direct": true,
+      "notes": [
+        "Обход и Telegram-мост остановлены; свои сайты, подписка и секреты не меняются.",
+        "Вернуть прошлый сценарий можно кнопкой «Вернуть»."
+      ],
+      "recommendations": []
+    }
+  ]
+}

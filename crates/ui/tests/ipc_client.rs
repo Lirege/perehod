@@ -149,6 +149,8 @@ fn sample_state() -> GetStateResult {
         pick: None,
         metrics_job: None,
         optimization: None,
+        scenario: "auto".to_owned(),
+        previous_scenario: None,
     }
 }
 

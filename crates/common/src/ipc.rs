@@ -874,6 +874,12 @@ pub struct GetStateResult {
     /// Сводка оптимизатора (M6.1, аддитивно; `None` — нет данных/записей).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub optimization: Option<GetStateOptimization>,
+    /// Текущий сценарий-пресет (`config.scenario`; старые JSON → `auto`).
+    #[serde(default = "crate::scenario::default_scenario_id")]
+    pub scenario: String,
+    /// Предыдущий сценарий перед «Напрямую» (если есть; аддитивно).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub previous_scenario: Option<String>,
 }
 
 /// Сводка оптимизатора для `get_state.optimization` (без секретов).
@@ -1487,6 +1493,12 @@ pub mod methods {
     /// `mobile.export_profile` — экспорт мобильного JSON-профиля sing-box
     /// (опасный метод: ответ содержит секреты подписки).
     pub const MOBILE_EXPORT_PROFILE: &str = "mobile.export_profile";
+    /// `scenarios.list` — список сценариев-пресетов и текущий/предыдущий.
+    pub const SCENARIOS_LIST: &str = "scenarios.list";
+    /// `scenarios.preview` — предпросмотр изменений сценария.
+    pub const SCENARIOS_PREVIEW: &str = "scenarios.preview";
+    /// `scenarios.apply` — применение сценария (сервисы/режим/QUIC/Telegram).
+    pub const SCENARIOS_APPLY: &str = "scenarios.apply";
 }
 
 /// Имена событий IPC.
@@ -1968,9 +1980,13 @@ mod tests {
             pick: None,
             metrics_job: None,
             optimization: None,
+            scenario: "auto".to_owned(),
+            previous_scenario: None,
         };
 
         let value = serde_json::to_value(&result).unwrap();
+        assert_eq!(value["scenario"], json!("auto"));
+        assert!(value.get("previous_scenario").is_none());
         assert!(value.get("pick").is_none(), "pick=None не сериализуется");
         assert!(
             value.get("metrics_job").is_none(),
@@ -2016,6 +2032,23 @@ mod tests {
 
         let back: GetStateResult = serde_json::from_value(value).unwrap();
         assert_eq!(back, result);
+
+        // Старый JSON без scenario/previous_scenario читается как auto/None.
+        let mut old = serde_json::to_value(&result).unwrap();
+        old.as_object_mut().unwrap().remove("scenario");
+        old.as_object_mut().unwrap().remove("previous_scenario");
+        let old_back: GetStateResult = serde_json::from_value(old).unwrap();
+        assert_eq!(old_back.scenario, "auto");
+        assert_eq!(old_back.previous_scenario, None);
+
+        let mut with_previous = result;
+        with_previous.scenario = "direct".to_owned();
+        with_previous.previous_scenario = Some("streaming".to_owned());
+        let value = serde_json::to_value(&with_previous).unwrap();
+        assert_eq!(value["scenario"], json!("direct"));
+        assert_eq!(value["previous_scenario"], json!("streaming"));
+        let back: GetStateResult = serde_json::from_value(value).unwrap();
+        assert_eq!(back, with_previous);
     }
 
     #[test]
@@ -2159,6 +2192,9 @@ mod tests {
         assert_eq!(methods::UPDATES_APPLY, "updates.apply");
         assert_eq!(methods::STOP_DAEMON, "stop_daemon");
         assert_eq!(methods::MOBILE_EXPORT_PROFILE, "mobile.export_profile");
+        assert_eq!(methods::SCENARIOS_LIST, "scenarios.list");
+        assert_eq!(methods::SCENARIOS_PREVIEW, "scenarios.preview");
+        assert_eq!(methods::SCENARIOS_APPLY, "scenarios.apply");
         assert_eq!(events::PROBE_RESULT, "probe_result");
     }
 
