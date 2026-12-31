@@ -95,3 +95,17 @@
 | T6.1.10 | Новая Главная + сценарии v1 (`scenarios.json`, подтверждение, маппинг) + компакт 360×132 | T6.0.1, T6.1.8 | Todo | |
 | T6.1.11 | Онбординг + «Проверка сайтов» + `ui-settings` v2 (accent/onboarding/compact) | T6.1.10, T6.0.2 | Todo | |
 | T6.1.12 | QA и релиз 0.4.0 (A/B цифры, `docs/qa/M6-REPORT.md`, zip 0.4.0) | T6.1.1–T6.1.11 | Todo | |
+## M8 «Mobile» — Android/iOS (дополнение владельца 31.12.2026) — план `.director/MOBILE_PLAN.md`
+
+| ID | Задача | Зависит | Статус | Примечание |
+|---|---|---|---|---|
+| S9 | Спайк: mobile-core/libbox/сборка/FFI | — | Todo | исследование + temp-прототип, отчёт `docs/research/mobile-spike.md` |
+| S10 | Спайк/исследование: iOS, сторы, GPL/лицензии | — | Todo | чек-лист владельцу (Mac/Xcode/Apple Dev 99$/год) |
+| T8.0.1 | `crates/mobile-core` + C ABI (INCY/crypt1 → sing-box JSON) | S9 | Todo | чистый Rust без Windows-зависимостей, golden-тесты |
+| T8.0.2 | Экспорт для телефона (Windows): `ctl mobile export` / IPC / UI | T8.0.1 | Todo | Phase 0 для iOS и Android сразу (файл с секретами — предупреждение) |
+| T8.0.3 | Android-приложение: каркас/UI/хранение секрета | S9, T8.0.1 | Todo | Kotlin/Compose, Keystore, APK; тулчейн Android (JDK/SDK/NDK) или CI |
+| T8.0.4 | Android `VpnService` + libbox, маршруты, fail-open, per-app | T8.0.3, S9 | Todo | libbox pinned v1.14.11 (GPLv3) |
+| T8.0.5 | Android QA и релиз **0.8.0** (`v0.8.0-android`) | T8.0.4 | Todo | APK в GitHub Releases, `docs/qa/MOBILE-REPORT.md`; живой тест — владелец/устройство |
+| T8.1.1 | iOS-приложение: SwiftUI + NetworkExtension + libbox, CI unsigned | S10, T8.0.1, T8.0.2 | Todo | нужен Mac/Xcode + Apple Developer для сборки/подписи; на Windows только исходники/CI |
+| T8.1.2 | iOS QA и релиз **0.9.0** (`v0.9.0-ios`) | T8.1.1, Apple Dev | Todo | TestFlight/sideload/App Store — решение владельца |
+| T8.2.1 | Паритет 1.0 (WARP, полный туннель, диагностика, EN) | M6.3, T8.0, T8.1 | Todo | M9 / 1.0.0 multi-platform |

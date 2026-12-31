@@ -484,3 +484,8 @@ M6.2 → 0.5.0, M6.3 → 0.6.0 (условно, после S2 Go), M7.0 → 0.7.
 - Отчёт: `docs/qa/M6-REPORT.md`. Не проверено вживую: reboot, UAC-отмена, клики UI/трея, реальная смена Wi‑Fi↔Ethernet/сон, WAN-off, другие сети, INCY/VPN/WARP, чужие VPN/WinDivert.
 - Следующий этап: **M6.1 (0.4.0)** — `core::metrics`, пинг-набор, скорость/bufferbloat (S4: Cachefly fallback + 429), PMTU/маршрут/Wi‑Fi, DNS-бенч на rustls (S3), score_v2, движок оптимизации (S5: только диагностика/сброс, без вредных действий), IPC/CLI, вкладка «Оптимизация», новая Главная + сценарии + онбординг.
 - Релиз **v0.3.0** опубликован на GitHub: https://github.com/Lirege/perehod/releases/tag/v0.3.0 (asset perehod-0.3.0-win64.zip, 8 964 722 байт, SHA-256 F465830D1F7F1B2269489AEA26C9A20721E6E61F327ABDCA8EAD16AE5E995FA8). Установленная служба: 0.3.0, general-mixed, Telegram Running. Начинаем M6.1 (0.4.0).
+
+### M8 Mobile — план добавлен (01.01.2027)
+- Владелец попросил добавить в план Android/iOS-версии и продолжать автономно. Создан `.director/MOBILE_PLAN.md` (архитектура, переиспользование `common`/`core::subscription`, `mobile-core` C ABI, libbox GPLv3, Phase 0 экспорт sing-box JSON, Android 0.8.0, iOS 0.9.0, M9 1.0.0, S9/S10, T8.x, риски, что нужно от владельца). Ссылки добавлены в `PLAN.md` и `M6_VISION.md` §8.
+- Окружение: на машине нет JDK/Android SDK/NDK/Go/adb/устройства и нет macOS/Xcode — S9 оценит сборку через CI/установку тулчейна; iOS native — только после Mac/Apple Dev (Phase 0 работает без этого).
+- Параллельно продолжается T6.1.1 (метрики M6.1).
