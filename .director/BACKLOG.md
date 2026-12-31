@@ -69,8 +69,8 @@
 | T6.0.3 | Пробы v2: тайминги `curl -w`, `family`, `HttpResponse.timings` | — | Готово | `6da26f9`: `ProbeFamily`, `HttpTimings`, `ProbeResult::Ok.timings`; 645 тестов, `check.ps1` зелёный |
 | T6.0.4 | Сетевые профили v2 (SSID/шлюз/DNS/MTU/iface, watcher ≤ 5 с) | T6.0.2 | Готово | `8c5dc42`: `network-profiles.json` v2, watcher 3 с + debounce 1 с, миграция истории, `network_profiles`/`network_rename_profile` IPC; +18 тестов |
 | T6.0.5 | Health 2.0, canary 15 с, warm standby, black box (`incidents/`) | T6.0.4 | Готово | канарейка tcp_connect 5/15/30/60 с + ретрай 2 с, NoInternet-пауза без штрафа, warm standby (переключение ≤10 с), `incidents/*.json` (≤20, ≤64 КиБ, redaction), backoff 300→600→1200, поля `health.*`; +21 тест (712 всего) |
-| T6.0.6 | NetGuard v2 + preflight-конфликты (чужие VPN/WinDivert) + защита опасных IPC | T6.0.2 | В работе | субагент backend |
-| T6.0.7 | Очередь reapply + Custom Sites 2.0 (update/import/export, UI после T6.0.1) | — | Todo | |
+| T6.0.6 | NetGuard v2 + preflight-конфликты (чужие VPN/WinDivert) + защита опасных IPC | T6.0.2 | Готово | `776dfcb`: NetSnapshot v2 + restore (DNS/MTU/routes/QoS/TCP), `netguard-snapshot.json` crash-recovery, preflight (`preflight_warnings`), `Forbidden` для 8 опасных методов; 748 тестов, `check.ps1` зелёный |
+| T6.0.7 | Очередь reapply + Custom Sites 2.0 (update/import/export, UI после T6.0.1) | — | В работе | субагент backend+UI |
 | T6.0.8 | Feed v2: Ed25519 ключи, профильные паки (фундамент) | — | Готово | `6de6c3e`: реальный Ed25519-ключ (приватный seed — `%LOCALAPPDATA%\Perehod\keys\feed-ed25519.seed`), `--feed-keygen/--sign-feed/--apply-profile-pack/--rollback-profile-pack`, `FeedPayload` v2 + `ProfilePackStore` A/B, `load_seed` мержит активный пак |
 | T6.0.9 | QA и релиз 0.3.0 | T6.0.1–T6.0.8 | Todo | |
 | S1 | Спайк: IPv6-обход winws2 | — | Готово | Go с ограничениями: в сети владельца IPv6 не работает; `--filter-l3=ipv6` ок, `--wf-l3` no-op; `docs/research/m6-spikes-ipv6-applist.md` |

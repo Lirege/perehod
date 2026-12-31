@@ -573,6 +573,54 @@ temp в том же каталоге + `sync_all` + rename):
 - Аддитивные поля `NetInterface` (`win::netdiag`): `luid`, `ipv4_prefix_lengths`; `SystemNetworkInfo`:
   `gateway_oui_v4`, `default_route_luid_v4` (старые JSON валидны).
 
+### 5.4 NetGuard v2 (`netguard-snapshot.json`, M6.0 / T6.0.6)
+
+Снапшот снимается перед включением обхода/изменениями сети и восстанавливается на всех путях выхода.
+`NetSnapshot` расширен аддитивно (`#[serde(default)]`; `schema_version: 2` у новых, у старых v1 без поля — `0`,
+читаются с дефолтными значениями):
+
+```json
+{
+  "schema_version": 2,
+  "tcp_timestamps_enabled": true,
+  "win_divert_services": [{"name": "WinDivert", "state": "running"}],
+  "hosts_hash": "<sha256 hex>",
+  "default_route": "0.0.0.0/0 via 192.168.1.1 (if 12)",
+  "dns_servers": ["192.168.1.1"],
+  "dns_by_interface": [{"luid": 12, "name": "Wi-Fi", "servers_v4": ["192.168.1.1"], "servers_v6": []}],
+  "mtu_by_interface": [{"luid": 12, "name": "Wi-Fi", "mtu_v4": 1500, "mtu_v6": 1500}],
+  "default_routes_v4": ["0.0.0.0/0 via 192.168.1.1 (if Wi-Fi, metric 0)"],
+  "default_routes_v6": [],
+  "tcp_globals": {
+    "autotuninglevel": "normal", "rss": "enabled", "timestamps": "enabled",
+    "ecn": "disabled", "heuristics": "disabled", "chimney": "disabled"
+  },
+  "qos_policies_owned": ["Perehod-Games"]
+}
+```
+
+- `tcp_globals` — `Option<TcpGlobals>` (парсинг `netsh interface tcp show global`, RU/EN; ошибка/мусор → `null`).
+- `qos_policies_owned` — только политики с префиксом `Perehod-`; чужие политики не перечисляются и не трогаются.
+- Восстановление (`restore_snapshot`/`restore_system_snapshot` → `RestoreReport { timestamps_restored,
+  qos_removed, dns_restored, mtu_restored, routes_removed, routes_added, errors }`) идемпотентно: меняется
+  только отличающееся от снапшота; timestamps — как раньше; удаляются только `Perehod-*` политики,
+  отсутствовавшие в снапшоте; DNS/MTU/маршруты по умолчанию возвращаются к значениям снапшота по
+  интерфейсам/семействам; нестандартные маршруты и чужие интерфейсы не затрагиваются; ошибки отдельных шагов
+  копятся в `errors` (не прерывают остальные). Старые v1-снапшоты восстанавливают только timestamps (и
+  очистку WinDivert в `SystemNetGuard`).
+- **Персистентность/crash-recovery:** `%ProgramData%\Perehod\run\netguard-snapshot.json` (атомарно: temp +
+  `sync_all` + rename; ACL каталога `run`). Сохраняется при снятии снапшота, удаляется после успешного restore.
+  При старте службы (`initialize_startup`) до нового capture проверяется файл прошлого запуска: найден —
+  восстанавливается (`NetGuard: восстановлен снапшот прошлого запуска` в логе), файл удаляется; битый JSON —
+  warning, файл удаляется, служба продолжает работу; файла нет — no-op.
+- **Preflight-конфликты** (`win::preflight::PreflightReport { warnings, foreign_adapters,
+  foreign_processes, foreign_windivert }`): чужие активные VPN-адаптеры (Wintun/TAP/TUN/WireGuard/OpenVPN/
+  Radmin VPN/ZeroTier/Tailscale, кроме наших), чужие VPN-процессы (`wireguard.exe`, `openvpn*.exe`,
+  `warp-svc.exe`, `cloudflared.exe`, `tailscaled.exe`, `zerotier*`, `radminvpn*` и т.п.), активные чужие
+  службы `WinDivert*` (кроме управляемых `WinDivert`/`WinDivert14` и появившихся после снапшота). Ничего не
+  изменяется; предупреждения с русским текстом пишутся в лог (дедуп), один toast `Warn` при старте,
+  `DiagnosticsResult.preflight_warnings: Vec<String>` (`#[serde(default)]`, также в `diagnostics.json` отчёта).
+
 ## 6. Seed/feed движков (`engines.json`)
 
 Файл: `assets/seed/engines.json` (`schema_version: 1`, `updated_at: YYYY-MM-DD`, `engines: [...]`).
@@ -928,7 +976,7 @@ DPAPI: `CryptProtectData` с `CRYPTPROTECT_LOCAL_MACHINE | CRYPTPROTECT_UI_FORBI
 | `network_profiles` | `{}` | `{profiles:[NetworkProfile...], current_id?, current_label?}` (см. §5.3) | M6.0 |
 | `network_rename_profile` | `{id, label}` (trim 1..=64, без control-символов) | `{profile:NetworkProfile}` (persist + toast; `NotFound`/`BadRequest`) | M6.0 |
 | `pause` | `{minutes: 0\|30\|60\|...}` | `{state}` | ★ |
-| `get_diagnostics` | `{}` | `{last_probes:[...], engine_status, netguard_snapshot_summary}` | ★ |
+| `get_diagnostics` | `{}` | `{last_probes:[...], engine_status, netguard_snapshot_summary, preflight_warnings?:[...]}` (поле `preflight_warnings` — M6.0, `#[serde(default)]`) | ★ |
 | `export_report` | `{}` | `{path}` (zip в reports, без секретов) | ★ |
 | `telegram.connect` / `telegram.disconnect` | `{}` | `{state}` | ☆ |
 | `telegram.get_link` | `{}` | `{link, port, state}` (только UI, не логируется) | ☆ |
@@ -955,7 +1003,20 @@ DPAPI: `CryptProtectData` с `CRYPTPROTECT_LOCAL_MACHINE | CRYPTPROTECT_UI_FORBI
 - События (`evt`): `state {core_state, mode}`, `service_status {id, runtime, strategy_id?, reason?}`,
   `probe_result {service_id, probe, result}`, `log {level, target, message}` (после redaction), `toast {level, text}`.
 - Коды ошибок: `BadRequest`, `UnknownMethod`, `NotFound`, `NotAvailable` (этап/служба не готова),
-  `Conflict` (транзакция идёт), `EngineError{code}`, `SubscriptionError{code}`, `Internal`.
+  `Conflict` (транзакция идёт), `EngineError{code}`, `SubscriptionError{code}`, `Forbidden`, `Internal`.
+- **Защита опасных методов (M6.0, T6.0.6):** `ErrorCode::Forbidden` (serde `forbidden`, текст «Команда доступна
+  только из Perehod, запущенного в вашей сессии»). Опасные методы (`SENSITIVE_METHODS`): `optimize.apply`,
+  `updates.apply`, `warp.register`, `warp.enable`, `warp.forget`, `dns.enable`, `dns.disable`,
+  `custom_sites.import`. Проверка выполняется до диспетчеризации метода (даже для ещё не реализованных — тогда
+  доверенный клиент получает `UnknownMethod`/`NotAvailable`, недоверенный — `Forbidden`). Идентичность клиента
+  берётся из named pipe: `ClientIdentity { pid, session_id, image_path }`
+  (`GetNamedPipeClientProcessId`/`GetNamedPipeClientSessionId`/`QueryFullProcessImageNameW`).
+  Клиент доверенный, если: путь = `%ProgramData%\Perehod\bin\perehod.exe` (нормализация регистра/слэшей/`\\?\`)
+  **или** dev-режим (канал ≠ `\\.\pipe\perehod-daemon-v1` либо env `PEREHOD_ALLOW_DEV_IPC=1`) с путём
+  `current_exe()`; **и** `session_id` = активная интерактивная сессия (в dev — текущая сессия процесса);
+  PID 0 / session 0 / чужой путь / чужая сессия → `Forbidden`. UI и `ctl` используют один `perehod.exe` в
+  ProgramData и проходят проверку; в тестах провайдер идентичности инъецируется через
+  `DaemonInit.client_identity_provider`.
 - Секреты: `proxy.import_subscription` принимает секрет только внутрь; обратно — `SubscriptionView` (маска).
   `telegram.get_link` — единственный метод, возвращающий `tg://`-ссылку (UI); в события/логи она не попадает.
 

@@ -499,4 +499,17 @@ Toolhelp32) и ищет `vgc.exe`, `vgtray.exe`, `faceitclient.exe`, `faceit.exe
   базовых id) и `ProfilePackStore` (A/B-слоты, staging/activate/rollback, сверка meta/sha256/size),
   `runtime::load_seed` подмешивает активный пак к 9 базовым профилям (при ошибке — предупреждение и пропуск).
   CLI: `daemon --feed-keygen`, `daemon --sign-feed`, `daemon --apply-profile-pack`, `--rollback-profile-pack`
-  (сеть/загрузка по URL — M7.0).
+  (сеть/загрузка по URL — M7.0).- **NetGuard v2 + preflight + IPC guard (T6.0.6):** `NetSnapshot` v2 (`schema_version: 2`, аддитивно:
+  `dns_by_interface`, `mtu_by_interface`, `default_routes_v4/v6`, `tcp_globals`, `qos_policies_owned` только
+  `Perehod-*`), идемпотентный `restore_snapshot`/`restore_system_snapshot` (меняет только отличающееся,
+  чужие политики/маршруты не трогает, ошибки в `RestoreReport.errors`), персистентность
+  `%ProgramData%\Perehod\run\netguard-snapshot.json` и crash-recovery при старте (`initialize_startup` →
+  restore до нового capture, битый файл → warning + удаление). `win::preflight::detect_conflicts` —
+  read-only предупреждения о чужих VPN-адаптерах/процессах/активных службах `WinDivert*` (наши исключены),
+  лог с дедупом + один toast `Warn` + `DiagnosticsResult.preflight_warnings` (и `diagnostics.json`).
+  Защита опасных IPC: `ClientIdentity` из named pipe (`GetNamedPipeClientProcessId/SessionId`,
+  `QueryFullProcessImageNameW`) в `pipe`/`process`/`session`; `SENSITIVE_METHODS` (`optimize.apply`,
+  `updates.apply`, `warp.register/enable/forget`, `dns.enable/disable`, `custom_sites.import`); чистая
+  `is_trusted_client` (ProgramData `perehod.exe` или dev-канал/`PEREHOD_ALLOW_DEV_IPC=1` + `current_exe()`,
+  активная интерактивная сессия; PID 0/session 0 → отказ) и `ErrorCode::Forbidden` до диспетчеризации;
+  провайдер идентичности инъецируется через `DaemonInit`.
