@@ -92,9 +92,9 @@
 | T6.1.7 | Движок оптимизации (proposal/plan/apply/keep/rollback, 120 с авто-откат; S5: только диагностика/сброс, MTU при PMTU<MTU, QUIC/стратегия) | T6.0.6, T6.1.4, T6.1.6 | Готово | `c8c5ec6`+`2ca52b6`: core планировщик/эффект/engine + daemon runtime/actions/валидация quick/авто-откат/таймер 60/120 с/crash-recovery/optimize store/`ctl optimize`; 1039 тестов |
 | T6.1.8 | IPC/CLI оптимизации и метрик (`metrics.run`+события+runtime, `optimize.*`, `ctl measure/ping/dns bench/optimize`) | T6.1.1–T6.1.7 | Готово | `52f91dc` (runtime замеров/CLI) + `2ca52b6` (`optimize.*`/события/`ctl optimize plan/apply/keep/rollback/status`); 1039 тестов |
 | T6.1.9 | UI-вкладка «Оптимизация» (сводка, пинг/скорость/DNS/стратегия/серверы/рекомендации/история, Painter-графики) | T6.0.1, T6.1.8 | Готово | `55a2645`: 6-й раздел, все блоки §5.6, Painter-графики, apply/keep/rollback/таймер, история/compare, монитор 60 с; +58 тестов (1097) |
-| T6.1.10 | Новая Главная + сценарии v1 (`scenarios.json`, подтверждение, маппинг) + компакт 360×132 | T6.0.1, T6.1.8 | В работе | T6.1.10a backend сценариев готов; UI новой Главной/сценариев/онбординга/«Проверки сайтов»/ui-settings v2 — субагент UI |
-| T6.1.11 | Онбординг + «Проверка сайтов» + `ui-settings` v2 (accent/onboarding/compact) | T6.1.10, T6.0.2 | Todo | |
-| T6.1.12 | QA и релиз 0.4.0 (A/B цифры, `docs/qa/M6-REPORT.md`, zip 0.4.0) | T6.1.1–T6.1.11 | Todo | |
+| T6.1.10 | Новая Главная + сценарии v1 (`scenarios.json`, подтверждение, маппинг) + компакт 360×132 | T6.0.1, T6.1.8 | Готово | `1f6f609`+`ba6c22d`: backend сценариев (preview/apply/protected/direct-return), UI hero-тумблер, чипы сценариев/сервисов, лента событий, компакт 360×132, трей «Проверить связь/YouTube» |
+| T6.1.11 | Онбординг + «Проверка сайтов» + `ui-settings` v2 (accent/onboarding/compact) | T6.1.10, T6.0.2 | Готово | `1f6f609`: мастер 6 шагов (diagnose, сценарий, первый запуск, Telegram), «Проверка сайтов» на Главной/Диагностике, ui-settings schema 2 + 4 акцента + миграция, кнопка «Экспорт для телефона» |
+| T6.1.12 | QA и релиз 0.4.0 (A/B цифры, `docs/qa/M6-REPORT.md`, zip 0.4.0) | T6.1.1–T6.1.11 | Готово | 1148 тестов; live-QA 0.4.0; `docs/qa/M6-METRICS.md` + `M6-REPORT.md`; исправлен B5 (ложная «подмена DNS»); GitHub release v0.4.0 |
 ## M8 «Mobile» — Android/iOS (дополнение владельца 31.12.2026) — план `.director/MOBILE_PLAN.md`
 
 | ID | Задача | Зависит | Статус | Примечание |

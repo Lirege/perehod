@@ -161,3 +161,50 @@
 Direct-фолбэк по лимиту рестартов **4.6 с**, `diagnose` < 2 с, канарейка 15→30 с, 4 баги найдены и исправлены
 до релиза. Следующий этап — M6.1 (0.4.0): `core::metrics`, пинг/скорость/bufferbloat/PMTU/DNS-бенч,
 вкладка «Оптимизация», новая Главная, сценарии, онбординг (см. `.director/M6_VISION.md`).
+
+---
+
+# M6.1 (0.4.0) — QA-отчёт (часть M6.1)
+
+Дата: 31.12.2026/01.01.2027. Сборка `perehod 0.4.0 (by Lirege)` установлена поверх 0.3.0 (`install.ps1 -NoUi`),
+служба Running, `seed` 19 сервисов / 9 профилей / сценарии, конфиг/состояние/секрет Telegram/движки сохранены;
+`--tray` поднят. Гейт `scripts\check.ps1` → **ALL CHECKS PASSED, 1148 тестов** (+377 к 0.3.0).
+
+## Что проверено вживую
+1. **Сценарии** (`ctl scenario list/preview/apply`): 6 сценариев; preview streaming показывает включаемые/выключаемые
+   сервисы, Telegram, QUIC и preserved-note; apply streaming → 0 с, сервисы/Telegram переключены, стратегия
+   переприменена; apply direct → 4.5 с, режим off, DPI и Telegram-мост остановлены, `previous=streaming`; возврат
+   streaming → 0 с, `previous` очищен, подбор запущен; apply auto → активен auto, `general-mixed` восстановлен
+   (score 0.926, score_v2 0.489–0.502). Protected/свои сайты/подписка не изменились.
+2. **Замеры** (`ctl measure quick|full`, `ctl ping`, `ctl dns bench`): quick 18.7 с (≤25 с), quality 7.6/10;
+   full 27.6 с (≤60 с), quality 7.35/10, down 61.68 Мбит/с, up 8.8 Мбит/с, bufferbloat +2.33 мс (grade A),
+   PMTU iface 1500 → recommended 1389, trace 10 хопов; `ctl ping 1.1.1.1 --count 5` p50 30.0 мс, jitter 0.8,
+   loss 0%; DNS-бенч 1.9 с: system 0.3 мс OK, Google/Cloudflare DoH 31–39 мс OK (mismatch — CDN), Quad9 505.
+   Подробные цифры — `docs/qa/M6-METRICS.md`.
+3. **A/B QUIC** (живой прогон quick): `block_udp443` — quality 8.06, YouTube p50 43.43 мс; `fake` — 7.57/45.68 мс
+   (Δ p50 −4.9% < порога 10% — устойчивого выигрыша нет, политика возвращена на `fake`).
+4. **Оптимизатор**: `optimize measure --quick` + `optimize plan` → proposals [] (всё в порядке); `optimize plan
+   --run <full>` → 1 предложение MTU 1389 (Medium, confirm=true, before 1500); `optimize apply prop-nope` →
+   `not_found` (код 1). Живое применение действий не выполнялось (см. ограничения).
+5. **Диагностика/отчёт/экспорт**: `ctl diagnose youtube` → ok_direct; `ctl report` → zip с `last_measurements.json`
+   и без секретов (`proxy.log`/TgWsProxy/`incy://`/`tg://proxy?secret=`/32-hex секретов — 0);
+   `ctl mobile export` без подписки → `bad_request` (код 2, файл не создан).
+6. **Найден и исправлен баг B5**: DNS-бенчмарк помечал системный DNS как «подмена?» при легитимном расхождении с
+   DoH (CDN/ECS). Исправлено: `spoof_suspect` только при bogus/sinkhole IP; расхождение остаётся `mismatch`;
+   вживую system OK без ложной тревоги.
+
+## Не проверено вживую (ограничения M6.1)
+- Живые клики/скриншоты UI (новая Главная со сценариями/чипами/событиями, онбординг, «Проверка сайтов», компакт
+  360×132, вкладка «Оптимизация», выбор акцентов, кнопка «Экспорт для телефона») — покрыто 156 unit + 21
+  integration тестами `perehod-ui`; сценарии — `docs/manual-smoke.md` §10.
+- Живое `optimize.apply/keep/rollback` с реальным изменением QUIC/MTU/autotune и таймером 60/120 с — mock/IPC-тесты
+  (`daemon/tests/optimize.rs`); на сети владельца не применялось (MTU 1389 при S5-выводе о шуме — рискованно,
+  QUIC-предложения не было, autotune уже normal).
+- Экспорт `perehod-mobile.json` с реальной подпиской и импорт в SFA/`sing-box MT` — нужен ключ INCY/телефон
+  владельца; формат проверен `sing-box check 1.14.11`.
+- Reboot, UAC-отмена, Wi‑Fi↔Ethernet/сон, WAN-off, другие сети — за владельцем.
+
+**Итог M6.1:** backend и UI «Оптимизации»/новой Главной/сценариев/онбординга готовы, гейты зелёные (1148 тестов),
+релиз **0.4.0** собран, установлен и проверен на сети владельца. Следующий этап — M6.2 (0.5.0): конструктор
+стратегий и библиотека фрагментов, IPv6/AAAA-политика, DNS-щит на rustls, интернет-паспорт, per-app/игры,
+Центр диагностики и Telegram Smart.

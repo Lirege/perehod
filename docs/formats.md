@@ -400,6 +400,8 @@ Scoring кандидата: до 2 прогонов (`SCORING_RUNS = 2`); пер
   "telegram": {"enabled": true, "port": 1443},
   "subscription": {"configured": false, "display_name": null, "masked_source": null},
   "autostart_ui": false,
+  "scenario": "auto",
+  "previous_scenario": null,
   "dev": {"engine_root_override": null, "console": false}
 }
 ```
@@ -409,6 +411,8 @@ Scoring кандидата: до 2 прогонов (`SCORING_RUNS = 2`); пер
 - `autostart_ui` — устаревшее поле (оставлено для совместимости, не используется); автозапуск UI в 0.2.0 —
   запись `HKCU\Software\Microsoft\Windows\CurrentVersion\Run\Perehod` = `"<путь к perehod.exe>" --tray` (см. §5.2);
 - `subscription` — только метаданные (факт наличия, имя, маска), сам секрет — в §7.
+- `scenario` (M6.1, по умолчанию `"auto"`) и `previous_scenario` (опционально; запоминается при переходе в
+  «Напрямую» для кнопки «Вернуть …», очищается при применении любого non-direct сценария) — см. §11.11.
 - `dev.engine_root_override` — путь для разработки (вместо `%ProgramData%\Perehod\engines`).
 - Миграции: по `config_version` (пока 1); неизвестные поля сохраняются/игнорируются с предупреждением.
 
@@ -508,11 +512,17 @@ temp в том же каталоге + `sync_all` + rename):
 `%LocalAppData%\Perehod\ui-settings.json` (пользовательский файл, без секретов; запись атомарная):
 
 ```json
-{ "schema_version": 1, "theme": "dark" }
+{ "schema_version": 2, "theme": "dark", "accent": "teal", "onboarding_version": 1, "onboarding_done": false }
 ```
 
 - `theme` ∈ `"dark" | "light" | "system"`; по умолчанию `dark`. Отсутствие файла, битый JSON или неизвестное
-  значение → тема `dark` (без падения). Неизвестные поля игнорируются; `schema_version: 0` трактуется как 1.
+  значение → тема `dark` (без падения). Неизвестные поля игнорируются.
+- `accent` ∈ `"teal" | "violet" | "blue" | "amber"` (M6.1, по умолчанию `teal`; палитры для тёмной/светлой темы,
+  контраст текста ≥ 4.5:1); `onboarding_version` (текущая 1), `onboarding_done` (показывать ли мастер первого
+  запуска; «Пропустить»/завершение ставят `true`; «Мастер настройки» в Настройках открывает заново).
+- Миграция: `schema_version` 0/1 (только `theme`) → тема сохраняется, `schema_version: 2`, `accent: "teal"`,
+  `onboarding_version: 1`, `onboarding_done: true` (существующим пользователям мастер не навязывается); новый
+  файл/отсутствие файла → `onboarding_done: false` (мастер показывается один раз).
 - «Системная» определяет тему Windows по значению `AppsUseLightTheme` в ключе
   `HKCU\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize` (`0` — тёмная, иначе светлая; при ошибке —
   тёмная) и опрашивает её раз в 2 с; тема заголовка окна синхронизируется `ViewportCommand::SetTheme(Light|Dark)`.

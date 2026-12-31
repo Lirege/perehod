@@ -2974,7 +2974,7 @@ checksum = "9b4f627cb1b25917193a259e49bdad08f671f8d9708acfd5fe0a8c1455d87220"
 
 [[package]]
 name = "perehod"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "perehod-common",
  "perehod-ctl",
@@ -2985,7 +2985,7 @@ dependencies = [
 
 [[package]]
 name = "perehod-common"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "hex",
  "serde",
@@ -2996,7 +2996,7 @@ dependencies = [
 
 [[package]]
 name = "perehod-core"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "hex",
  "perehod-common",
@@ -3010,7 +3010,7 @@ dependencies = [
 
 [[package]]
 name = "perehod-ctl"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "anyhow",
  "perehod-common",
@@ -3022,7 +3022,7 @@ dependencies = [
 
 [[package]]
 name = "perehod-daemon"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "anyhow",
  "perehod-common",
@@ -3043,7 +3043,7 @@ dependencies = [
 
 [[package]]
 name = "perehod-engines"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "hex",
  "perehod-common",
@@ -3058,7 +3058,7 @@ dependencies = [
 
 [[package]]
 name = "perehod-mobile-core"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "perehod-common",
  "perehod-core",
@@ -3069,7 +3069,7 @@ dependencies = [
 
 [[package]]
 name = "perehod-ui"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "anyhow",
  "eframe",
@@ -3085,7 +3085,7 @@ dependencies = [
 
 [[package]]
 name = "perehod-win"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "hex",
  "perehod-common",
