@@ -568,6 +568,39 @@ pub fn descendant_pids(root_pid: u32) -> Result<Vec<u32>, ProcessError> {
     Ok(descendants_from_entries(&entries, root_pid))
 }
 
+/// Возвращает полный путь к исполняемому файлу процесса по PID
+/// (`QueryFullProcessImageNameW`, без учёта коротких имён).
+///
+/// `None`, если PID равен 0, процесс недоступен или уже завершился.
+pub fn process_image_path(pid: u32) -> Option<String> {
+    use windows::Win32::System::Threading::{QueryFullProcessImageNameW, PROCESS_NAME_WIN32};
+
+    if pid == 0 {
+        return None;
+    }
+    // SAFETY: OpenProcess открывает handle с минимальным правом на запрос пути;
+    // handle закрывается через OwnedHandle.
+    let raw = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) }.ok()?;
+    let handle = owned_from_handle(raw)?;
+    let mut buffer = [0u16; 1024];
+    let mut len = buffer.len() as u32;
+    // SAFETY: буфер валиден и достаточен (до 1024 UTF-16); API пишет длину в len.
+    let ok = unsafe {
+        QueryFullProcessImageNameW(
+            handle_of(&handle),
+            PROCESS_NAME_WIN32,
+            PWSTR(buffer.as_mut_ptr()),
+            &mut len,
+        )
+    }
+    .is_ok();
+    if !ok || len == 0 {
+        return None;
+    }
+    let used = (len as usize).min(buffer.len());
+    Some(String::from_utf16_lossy(&buffer[..used]))
+}
+
 /// Возвращает PID процессов, чей полный путь к исполняемому файлу совпадает с
 /// `exe_path` (без учёта регистра; префикс `\\?\` игнорируется).
 ///
@@ -1240,6 +1273,19 @@ mod tests {
         assert!(descendant_pids(0).is_err());
         // Для текущего процесса вызов не падает (потомков может не быть).
         assert!(descendant_pids(std::process::id()).is_ok());
+    }
+
+    #[test]
+    fn process_image_path_returns_current_exe() {
+        assert_eq!(process_image_path(0), None);
+        let exe = std::env::current_exe().expect("current_exe");
+        let path = process_image_path(std::process::id()).expect("путь текущего процесса");
+        let expected = exe
+            .to_string_lossy()
+            .trim_start_matches(r"\\?\")
+            .replace('/', "\\")
+            .to_lowercase();
+        assert_eq!(path.replace('/', "\\").to_lowercase(), expected);
     }
 
     #[test]

@@ -9,6 +9,7 @@
 //! События (`evt`) отправляются только подписанным на тему клиентам через
 //! [`perehod_win::pipe::PipeServerHandle::send_to`].
 
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -24,13 +25,117 @@ use perehod_common::{
     TelegramConnectParams, TelegramDisconnectParams, TelegramGetLinkParams, TelegramStatusParams,
 };
 use perehod_core::orchestrator::{DpiEngine, ProbeExecutor, ProxyStub};
-use perehod_win::pipe::{ClientId, PipeError, PipeEvent, PipeServer, PipeServerHandle};
+use perehod_win::pipe::{
+    ClientId, ClientIdentity, PipeError, PipeEvent, PipeServer, PipeServerHandle,
+};
 use serde::de::DeserializeOwned;
 use serde::Serialize;
 use serde_json::Value;
 
 use crate::app::{DaemonShared, STOP_DAEMON_DELAY};
 use crate::runtime::DpiEngineDiagnostics;
+
+/// Опасные IPC-методы: доступны только доверенному клиенту (Perehod.exe
+/// активной сессии пользователя). Список — единая константа для daemon/тестов.
+pub const SENSITIVE_METHODS: &[&str] = &[
+    "optimize.apply",
+    "updates.apply",
+    "warp.register",
+    "warp.enable",
+    "warp.forget",
+    "dns.enable",
+    "dns.disable",
+    "custom_sites.import",
+];
+
+/// Относится ли метод к опасным (требует проверки доверия клиента).
+pub fn is_sensitive_method(name: &str) -> bool {
+    SENSITIVE_METHODS.contains(&name)
+}
+
+/// Является ли имя канала production-каналом службы (`\\.\pipe\perehod-daemon-v1`).
+pub fn is_production_pipe_name(name: &str) -> bool {
+    let bare = name
+        .strip_prefix(r"\\.\pipe\")
+        .or_else(|| name.strip_prefix(r"\\?\pipe\"))
+        .unwrap_or(name);
+    bare.eq_ignore_ascii_case("perehod-daemon-v1")
+}
+
+/// Политика доверия для опасных IPC-методов.
+#[derive(Debug, Clone)]
+pub struct ClientTrustPolicy {
+    /// Канал — production (`\\.\pipe\perehod-daemon-v1`).
+    pub production_pipe: bool,
+    /// Установлена env `PEREHOD_ALLOW_DEV_IPC=1` (разрешает dev-исключение).
+    pub allow_dev_ipc_env: bool,
+    /// Ожидаемый путь установленного `perehod.exe` (`%ProgramData%\Perehod\bin\perehod.exe`).
+    pub program_data_exe: PathBuf,
+    /// Путь текущего исполняемого файла (`std::env::current_exe()`).
+    pub current_exe: Option<PathBuf>,
+    /// Id активной интерактивной сессии пользователя (`WTSGetActiveConsoleSessionId`).
+    pub active_session_id: Option<u32>,
+    /// Id сессии текущего процесса (fallback для dev-режима/тестов).
+    pub current_process_session_id: Option<u32>,
+}
+
+fn normalize_windows_path(path: &str) -> String {
+    let mut text = path
+        .trim()
+        .trim_start_matches(r"\\?\")
+        .replace('/', "\\")
+        .to_ascii_lowercase();
+    while text.len() > 3 && text.ends_with('\\') {
+        text.pop();
+    }
+    text
+}
+
+fn paths_equal(left: &Path, right: &Path) -> bool {
+    normalize_windows_path(&left.to_string_lossy())
+        == normalize_windows_path(&right.to_string_lossy())
+}
+
+/// Чистое правило доверия клиента для опасных IPC-методов.
+///
+/// Клиент доверенный, если:
+/// - есть идентичность с ненулевыми PID и сессией (SYSTEM/Session 0 — отказ);
+/// - путь процесса равен `%ProgramData%\Perehod\bin\perehod.exe` **или** это
+///   dev-режим (канал не production либо `PEREHOD_ALLOW_DEV_IPC=1`) и путь
+///   равен `std::env::current_exe()`;
+/// - сессия клиента совпадает с активной интерактивной сессией пользователя
+///   (в dev-режиме допускается совпадение с сессией текущего процесса).
+pub fn is_trusted_client(identity: Option<&ClientIdentity>, policy: &ClientTrustPolicy) -> bool {
+    let Some(identity) = identity else {
+        return false;
+    };
+    if identity.pid == 0 || identity.session_id == 0 {
+        return false;
+    }
+    let dev_mode = !policy.production_pipe || policy.allow_dev_ipc_env;
+    let Some(image_path) = identity.image_path.as_deref() else {
+        return false;
+    };
+    let image = Path::new(image_path);
+    let matches_program_data = paths_equal(image, &policy.program_data_exe);
+    let matches_current = policy
+        .current_exe
+        .as_deref()
+        .is_some_and(|current| paths_equal(image, current));
+    let image_ok = matches_program_data || (dev_mode && matches_current);
+    if !image_ok {
+        return false;
+    }
+    policy.active_session_id == Some(identity.session_id)
+        || (dev_mode && policy.current_process_session_id == Some(identity.session_id))
+}
+
+fn forbidden_body() -> ErrorBody {
+    ErrorBody::new(
+        ErrorCode::Forbidden,
+        "Команда доступна только из Perehod, запущенного в вашей сессии",
+    )
+}
 
 /// Запускает IPC-сервер на `pipe_name` и привязывает его ручку к шине событий.
 pub fn start_ipc_server<D, P, X>(
@@ -182,7 +287,21 @@ fn handle_line<D, P, X>(
 {
     let (id, method, outcome) = match parse_command(line) {
         Ok(envelope) => {
-            let outcome = dispatch(shared, client, &envelope);
+            let outcome = if is_sensitive_method(&envelope.method) {
+                let policy = shared.client_trust_policy();
+                let identity = shared.client_identity(client, handle);
+                if is_trusted_client(identity.as_ref(), &policy) {
+                    dispatch(shared, client, &envelope)
+                } else {
+                    tracing::warn!(
+                        "IPC: опасный метод {} отклонён для клиента {client}: недоверенный клиент",
+                        redact_text(&envelope.method)
+                    );
+                    DispatchOutcome::err(forbidden_body())
+                }
+            } else {
+                dispatch(shared, client, &envelope)
+            };
             (envelope.id.clone(), envelope.method.clone(), outcome)
         }
         Err((id, method, body)) => {
@@ -464,5 +583,122 @@ mod tests {
         let envelope = parse_command(line).expect("валидный конверт");
         assert_eq!(envelope.id, "req-3");
         assert_eq!(envelope.method, "get_state");
+    }
+
+    fn base_policy() -> ClientTrustPolicy {
+        ClientTrustPolicy {
+            production_pipe: true,
+            allow_dev_ipc_env: false,
+            program_data_exe: PathBuf::from(r"C:\ProgramData\Perehod\bin\perehod.exe"),
+            current_exe: Some(PathBuf::from(r"C:\dev\perehod\target\debug\perehod.exe")),
+            active_session_id: Some(1),
+            current_process_session_id: Some(1),
+        }
+    }
+
+    fn identity(path: &str, session_id: u32) -> ClientIdentity {
+        ClientIdentity {
+            pid: 4242,
+            session_id,
+            image_path: Some(path.to_string()),
+        }
+    }
+
+    #[test]
+    fn sensitive_methods_list_is_complete() {
+        for method in [
+            "optimize.apply",
+            "updates.apply",
+            "warp.register",
+            "warp.enable",
+            "warp.forget",
+            "dns.enable",
+            "dns.disable",
+            "custom_sites.import",
+        ] {
+            assert!(is_sensitive_method(method), "{method} должен быть опасным");
+        }
+        assert!(!is_sensitive_method("hello"));
+        assert!(!is_sensitive_method("get_state"));
+        assert!(!is_sensitive_method("custom_sites.add"));
+        assert!(is_production_pipe_name(r"\\.\pipe\perehod-daemon-v1"));
+        assert!(is_production_pipe_name("perehod-daemon-v1"));
+        assert!(!is_production_pipe_name("perehod-daemon-it-test"));
+    }
+
+    #[test]
+    fn trust_allows_programdata_exe_in_active_session() {
+        let policy = base_policy();
+        assert!(is_trusted_client(
+            Some(&identity(r"C:\ProgramData\Perehod\bin\perehod.exe", 1)),
+            &policy
+        ));
+        // Нормализация: регистр, прямые слэши, префикс \\?\.
+        assert!(is_trusted_client(
+            Some(&identity(r"\\?\C:/PROGRAMDATA/Perehod/BIN/Perehod.EXE", 1)),
+            &policy
+        ));
+        // Неактивная сессия/чужой путь — отказ.
+        assert!(!is_trusted_client(
+            Some(&identity(r"C:\ProgramData\Perehod\bin\perehod.exe", 2)),
+            &policy
+        ));
+        assert!(!is_trusted_client(
+            Some(&identity(r"C:\Temp\evil.exe", 1)),
+            &policy
+        ));
+        assert!(!is_trusted_client(None, &policy));
+        let mut no_path = identity(r"C:\ProgramData\Perehod\bin\perehod.exe", 1);
+        no_path.image_path = None;
+        assert!(!is_trusted_client(Some(&no_path), &policy));
+        let mut zero_pid = identity(r"C:\ProgramData\Perehod\bin\perehod.exe", 1);
+        zero_pid.pid = 0;
+        assert!(!is_trusted_client(Some(&zero_pid), &policy));
+    }
+
+    #[test]
+    fn trust_denies_system_session_zero() {
+        let policy = base_policy();
+        assert!(!is_trusted_client(
+            Some(&identity(r"C:\ProgramData\Perehod\bin\perehod.exe", 0)),
+            &policy
+        ));
+        let mut dev_policy = base_policy();
+        dev_policy.production_pipe = false;
+        dev_policy.current_process_session_id = Some(0);
+        assert!(!is_trusted_client(
+            Some(&identity(r"C:\dev\perehod\target\debug\perehod.exe", 0)),
+            &dev_policy
+        ));
+    }
+
+    #[test]
+    fn trust_dev_pipe_allows_current_exe_but_prod_pipe_does_not() {
+        let dev_identity = identity(r"C:\dev\perehod\target\debug\perehod.exe", 1);
+        let mut dev_policy = base_policy();
+        dev_policy.production_pipe = false;
+        assert!(is_trusted_client(Some(&dev_identity), &dev_policy));
+
+        // Dev-режим: текущая сессия процесса, даже если активная консольная иная.
+        dev_policy.active_session_id = Some(7);
+        dev_policy.current_process_session_id = Some(1);
+        assert!(is_trusted_client(Some(&dev_identity), &dev_policy));
+
+        // Production-канал + current_exe → отказ (без env-исключения).
+        let prod = base_policy();
+        assert!(!is_trusted_client(Some(&dev_identity), &prod));
+
+        // PEREHOD_ALLOW_DEV_IPC=1 разрешает current_exe и в production-канале.
+        let mut allow_env = base_policy();
+        allow_env.allow_dev_ipc_env = true;
+        assert!(is_trusted_client(Some(&dev_identity), &allow_env));
+
+        // Без активной сессии и не dev — отказ.
+        let mut no_active = base_policy();
+        no_active.active_session_id = None;
+        assert!(!is_trusted_client(
+            Some(&identity(r"C:\ProgramData\Perehod\bin\perehod.exe", 1)),
+            &no_active
+        ));
     }
 }

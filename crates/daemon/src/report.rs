@@ -97,6 +97,7 @@ struct DiagnosticsReport<'a> {
     engine_status: &'a EngineStatus,
     last_probes: &'a [ProbeRecord],
     netguard_snapshot_summary: Option<&'a str>,
+    preflight_warnings: &'a [String],
     engines: &'a [EngineReportEntry],
     incidents: &'a [IncidentSummary],
 }
@@ -174,6 +175,7 @@ pub fn write_report(
         engine_status: &data.diagnostics.engine_status,
         last_probes: &data.diagnostics.last_probes,
         netguard_snapshot_summary: data.diagnostics.netguard_snapshot_summary.as_deref(),
+        preflight_warnings: &data.diagnostics.preflight_warnings,
         engines: &data.engines,
         incidents: &data.incidents,
     };
@@ -285,6 +287,7 @@ mod tests {
                     telegram: None,
                 },
                 netguard_snapshot_summary: None,
+                preflight_warnings: Vec::new(),
             },
             engines: vec![EngineReportEntry {
                 id: "zapret".to_owned(),

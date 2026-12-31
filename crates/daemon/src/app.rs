@@ -51,9 +51,10 @@ use perehod_core::SCORING_RUNS;
 use perehod_win::mutex::{AcquireError, SingleInstance};
 use perehod_win::netguard::{
     capture_default_route, capture_dns_servers, capture_system_snapshot, cleanup_our_windivert,
-    restore_timestamps, NetSnapshot,
+    read_snapshot_file, remove_snapshot_file, restore_snapshot, save_snapshot_file, NetSnapshot,
 };
-use perehod_win::pipe::{ClientId, PipeServerHandle};
+use perehod_win::pipe::{ClientId, ClientIdentity, PipeServerHandle};
+use perehod_win::preflight::{detect_conflicts_system, PreflightReport};
 use perehod_win::process::SystemCommandRunner;
 use serde_json::{Map, Value};
 use thiserror::Error;
@@ -247,16 +248,41 @@ impl NetGuardBackend for SystemNetGuard {
 
     fn restore(&mut self, snapshot: &NetSnapshot) -> Result<(), String> {
         let runner = SystemCommandRunner::new(Duration::from_secs(10));
+        let report = restore_snapshot(&runner, snapshot);
+        if report.timestamps_restored {
+            tracing::info!("NetGuard: TCP timestamps восстановлены по снапшоту");
+        } else {
+            tracing::debug!("NetGuard: TCP timestamps уже соответствуют снапшоту");
+        }
+        if !report.qos_removed.is_empty() {
+            tracing::info!(
+                "NetGuard: удалены наши QoS-политики: {}",
+                report.qos_removed.join(", ")
+            );
+        }
+        if !report.dns_restored.is_empty() {
+            tracing::info!(
+                "NetGuard: восстановлены DNS интерфейсов: {}",
+                report.dns_restored.join(", ")
+            );
+        }
+        if !report.mtu_restored.is_empty() {
+            tracing::info!(
+                "NetGuard: восстановлен MTU интерфейсов: {}",
+                report.mtu_restored.join(", ")
+            );
+        }
+        if !report.routes_removed.is_empty() || !report.routes_added.is_empty() {
+            tracing::info!(
+                "NetGuard: восстановлены маршруты по умолчанию (удалено {}, добавлено {})",
+                report.routes_removed.len(),
+                report.routes_added.len()
+            );
+        }
         let mut errors: Vec<String> = Vec::new();
-        match restore_timestamps(&runner, snapshot) {
-            Ok(true) => tracing::info!("NetGuard: TCP timestamps восстановлены по снапшоту"),
-            Ok(false) => {
-                tracing::debug!("NetGuard: TCP timestamps уже соответствуют снапшоту");
-            }
-            Err(error) => {
-                tracing::warn!("NetGuard: не удалось восстановить TCP timestamps: {error}");
-                errors.push(format!("timestamps: {error}"));
-            }
+        for error in &report.errors {
+            tracing::warn!("NetGuard: ошибка восстановления: {error}");
+            errors.push(error.clone());
         }
         match cleanup_our_windivert(&runner, snapshot, true) {
             Ok(report) => {
@@ -281,6 +307,33 @@ impl NetGuardBackend for SystemNetGuard {
             Err(errors.join("; "))
         }
     }
+}
+
+/// Провайдер preflight-проверки конфликтов (инъектируется для тестов).
+pub trait PreflightProvider: Send + Sync {
+    /// Выполняет проверку и возвращает отчёт (без изменения системы).
+    fn detect(&self) -> PreflightReport;
+}
+
+/// Системный провайдер preflight (`perehod_win::preflight::detect_conflicts_system`).
+#[derive(Debug, Default, Clone, Copy)]
+pub struct SystemPreflightProvider;
+
+impl PreflightProvider for SystemPreflightProvider {
+    fn detect(&self) -> PreflightReport {
+        detect_conflicts_system()
+    }
+}
+
+/// Провайдер идентичности IPC-клиента (по умолчанию — из handle named pipe).
+pub type ClientIdentityProvider =
+    Arc<dyn Fn(ClientId, &PipeServerHandle) -> Option<ClientIdentity> + Send + Sync>;
+
+/// Состояние preflight-проверки демона (отчёт + дедупликация уведомлений).
+#[derive(Default)]
+struct PreflightState {
+    report: Option<PreflightReport>,
+    notified: HashSet<String>,
 }
 
 /// Человекочитаемая сводка снапшота NetGuard (без секретов).
@@ -527,6 +580,10 @@ pub struct DaemonInit {
     pub diagnose_runner: Option<Arc<dyn DiagnoseRunner>>,
     /// Источник наблюдений сети (`None` — системный read-only WinAPI).
     pub network_source: Option<Arc<dyn NetworkSource>>,
+    /// Провайдер preflight-проверки конфликтов (`None` — системный).
+    pub preflight_provider: Option<Arc<dyn PreflightProvider>>,
+    /// Провайдер идентичности IPC-клиентов (`None` — `PipeServerHandle::client_identity`).
+    pub client_identity_provider: Option<ClientIdentityProvider>,
 }
 
 impl fmt::Debug for DaemonInit {
@@ -541,6 +598,11 @@ impl fmt::Debug for DaemonInit {
             .field("quic_policy_handle", &self.quic_policy_handle.is_some())
             .field("diagnose_runner", &self.diagnose_runner.is_some())
             .field("network_source", &self.network_source.is_some())
+            .field("preflight_provider", &self.preflight_provider.is_some())
+            .field(
+                "client_identity_provider",
+                &self.client_identity_provider.is_some(),
+            )
             .finish_non_exhaustive()
     }
 }
@@ -562,6 +624,8 @@ impl DaemonInit {
             quic_policy_handle: None,
             diagnose_runner: None,
             network_source: None,
+            preflight_provider: None,
+            client_identity_provider: None,
         }
     }
 
@@ -682,6 +746,9 @@ where
     standby_job: AtomicBool,
     log_ring: Mutex<VecDeque<String>>,
     last_incident: Mutex<Option<(String, SystemTime)>>,
+    preflight_provider: Arc<dyn PreflightProvider>,
+    preflight: Mutex<PreflightState>,
+    client_identity_provider: ClientIdentityProvider,
 }
 
 #[derive(Default)]
@@ -803,6 +870,12 @@ where
             SystemTime::now(),
         ));
         let service_ids = services.iter().map(|service| service.id.clone()).collect();
+        let preflight_provider = init
+            .preflight_provider
+            .unwrap_or_else(|| Arc::new(SystemPreflightProvider));
+        let client_identity_provider: ClientIdentityProvider = init
+            .client_identity_provider
+            .unwrap_or_else(|| Arc::new(|client, handle| handle.client_identity(client)));
         Arc::new(Self {
             core: Mutex::new(DaemonCore {
                 orchestrator,
@@ -847,12 +920,38 @@ where
             standby_job: AtomicBool::new(false),
             log_ring: Mutex::new(VecDeque::new()),
             last_incident: Mutex::new(None),
+            preflight_provider,
+            preflight: Mutex::new(PreflightState::default()),
+            client_identity_provider,
         })
     }
 
     /// Пути службы.
     pub fn paths(&self) -> &DaemonPaths {
         &self.paths
+    }
+
+    /// Идентичность IPC-клиента (через инъецируемый провайдер).
+    pub fn client_identity(
+        &self,
+        client: ClientId,
+        handle: &PipeServerHandle,
+    ) -> Option<ClientIdentity> {
+        (self.client_identity_provider)(client, handle)
+    }
+
+    /// Политика доверия для опасных IPC-методов (текущий pipe, пути, сессии).
+    pub fn client_trust_policy(&self) -> crate::ipc_handler::ClientTrustPolicy {
+        crate::ipc_handler::ClientTrustPolicy {
+            production_pipe: crate::ipc_handler::is_production_pipe_name(&self.pipe_name),
+            allow_dev_ipc_env: std::env::var("PEREHOD_ALLOW_DEV_IPC")
+                .map(|value| value == "1")
+                .unwrap_or(false),
+            program_data_exe: self.paths.program_data().join("bin").join("perehod.exe"),
+            current_exe: std::env::current_exe().ok(),
+            active_session_id: perehod_win::session::active_console_session_id(),
+            current_process_session_id: perehod_win::session::current_session_id(),
+        }
     }
 
     /// Имя IPC-канала.
@@ -885,15 +984,64 @@ where
         self.cached_view_or_compute().state
     }
 
-    /// Диагностика: последние пробы, статус движка, сводка NetGuard.
+    /// Диагностика: последние пробы, статус движка, сводка NetGuard, preflight.
     pub fn op_get_diagnostics(&self) -> DiagnosticsResult {
         let last_probes = lock_unpoisoned(&self.probe_log).snapshot();
         let view = self.cached_view_or_compute();
+        let preflight_warnings = self.preflight_warnings();
         DiagnosticsResult {
             last_probes,
             engine_status: view.engine_status,
             netguard_snapshot_summary: view.netguard_summary,
+            preflight_warnings,
         }
+    }
+
+    /// Выполняет preflight один раз (при старте/первом запросе диагностики):
+    /// пишет `warn!` на каждый новый вид/имя и один toast-Warn (дедуп).
+    fn run_preflight_once(&self) {
+        if lock_unpoisoned(&self.preflight).report.is_some() {
+            return;
+        }
+        let report = self.preflight_provider.detect();
+        let mut state = lock_unpoisoned(&self.preflight);
+        if state.report.is_some() {
+            return;
+        }
+        let mut new_messages: Vec<String> = Vec::new();
+        for warning in &report.warnings {
+            let key = format!("{}:{}", warning.kind, warning.message_ru);
+            if state.notified.insert(key) {
+                tracing::warn!("preflight: {}", warning.message_ru);
+                new_messages.push(warning.message_ru.clone());
+            }
+        }
+        state.report = Some(report);
+        drop(state);
+        if !new_messages.is_empty() {
+            let text = redact_text(&format!(
+                "Обнаружены сторонние VPN/драйверы: {}",
+                new_messages.join("; ")
+            ));
+            lock_unpoisoned(&self.startup_notices).push(text);
+        }
+    }
+
+    /// Предупреждения preflight для `get_diagnostics`/отчёта (без повторного детекта).
+    pub fn preflight_warnings(&self) -> Vec<String> {
+        if let Some(messages) = lock_unpoisoned(&self.preflight)
+            .report
+            .as_ref()
+            .map(PreflightReport::warning_messages)
+        {
+            return messages;
+        }
+        self.run_preflight_once();
+        lock_unpoisoned(&self.preflight)
+            .report
+            .as_ref()
+            .map(PreflightReport::warning_messages)
+            .unwrap_or_default()
     }
 
     /// `set_mode`: меняет режим, выполняет NetGuard-действия, сохраняет state/config.
@@ -1677,6 +1825,7 @@ where
                 last_probes: lock_unpoisoned(&self.probe_log).snapshot(),
                 engine_status: view.engine_status,
                 netguard_snapshot_summary: view.netguard_summary,
+                preflight_warnings: self.preflight_warnings(),
             };
             let engines = engine_report_entries(
                 core.engines_manifest.as_ref(),
@@ -1897,6 +2046,9 @@ where
     pub fn initialize_startup(&self, legacy_fingerprint: Option<&str>) {
         let now = SystemTime::now();
         let mut core = lock_unpoisoned(&self.core);
+        // Crash-recovery: если прошлый запуск упал с активным снапшотом,
+        // сначала восстанавливаем сеть по нему, и только потом продолжаем.
+        self.recover_persisted_netguard(&mut core);
         core.orchestrator
             .set_incident_count_24h(count_incidents_24h(&self.paths.incidents_dir(), now));
         if let Some(admin) = &self.proxy_admin {
@@ -1940,6 +2092,37 @@ where
         self.flush_events(&mut core, now);
         self.persist_state(&core);
         self.refresh_cached_state(&core);
+        drop(core);
+        self.run_preflight_once();
+    }
+
+    /// Восстанавливает сеть по персистентному снапшоту прошлого запуска.
+    fn recover_persisted_netguard(&self, core: &mut DaemonCore<D, P, X>) {
+        let path = self.paths.netguard_snapshot_file();
+        match read_snapshot_file(&path) {
+            Ok(None) => {}
+            Ok(Some(snapshot)) => match core.netguard.restore(&snapshot) {
+                Ok(()) => {
+                    tracing::info!("NetGuard: восстановлен снапшот прошлого запуска");
+                    if let Err(error) = remove_snapshot_file(&path) {
+                        tracing::warn!("NetGuard: {error}");
+                    }
+                }
+                Err(error) => {
+                    tracing::warn!(
+                        "NetGuard: не удалось восстановить снапшот прошлого запуска: {error}"
+                    );
+                }
+            },
+            Err(error) => {
+                tracing::warn!(
+                    "NetGuard: файл снапшота прошлого запуска повреждён ({error}) — удалён"
+                );
+                if let Err(remove_error) = remove_snapshot_file(&path) {
+                    tracing::warn!("NetGuard: {remove_error}");
+                }
+            }
+        }
     }
 
     /// Применяет наблюдение сети к профилям и оркестратору (вызывается с
@@ -2689,6 +2872,15 @@ where
         match core.netguard.capture() {
             Ok(snapshot) => {
                 tracing::info!("NetGuard: снапшот снят ({})", summarize_netguard(&snapshot));
+                let path = self.paths.netguard_snapshot_file();
+                match save_snapshot_file(&path, &snapshot) {
+                    Ok(()) => {
+                        tracing::debug!("NetGuard: снапшот сохранён на диск ({})", path.display())
+                    }
+                    Err(error) => {
+                        tracing::warn!("NetGuard: не удалось сохранить снапшот на диск: {error}");
+                    }
+                }
                 core.netguard_snapshot = Some(snapshot);
             }
             Err(error) => {
@@ -2710,7 +2902,13 @@ where
                 }
                 NetGuardAction::Restore => match core.netguard_snapshot.take() {
                     Some(snapshot) => match core.netguard.restore(&snapshot) {
-                        Ok(()) => tracing::info!("NetGuard: состояние сети восстановлено"),
+                        Ok(()) => {
+                            tracing::info!("NetGuard: состояние сети восстановлено");
+                            let path = self.paths.netguard_snapshot_file();
+                            if let Err(error) = remove_snapshot_file(&path) {
+                                tracing::warn!("NetGuard: {error}");
+                            }
+                        }
                         Err(error) => {
                             tracing::warn!(
                                 "NetGuard: восстановление завершилось с ошибками: {error}"
@@ -3003,6 +3201,8 @@ pub fn run_daemon(
         quic_policy_handle: Some(quic_policy_handle),
         diagnose_runner: None,
         network_source: None,
+        preflight_provider: None,
+        client_identity_provider: None,
     };
     let shared = DaemonShared::new(
         init,
@@ -3175,6 +3375,7 @@ mod tests {
             hosts_hash: Some("abcdef0123456789".to_owned()),
             default_route: Some("0.0.0.0/0 via 192.168.1.1".to_owned()),
             dns_servers: vec!["1.1.1.1".to_owned()],
+            ..NetSnapshot::default()
         };
         let summary = summarize_netguard(&snapshot);
         assert!(summary.contains("timestamps=disabled"));

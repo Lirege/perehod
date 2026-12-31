@@ -862,6 +862,7 @@ mod tests {
                 ..Default::default()
             },
             netguard_snapshot_summary: Some("ok".to_owned()),
+            preflight_warnings: Vec::new(),
         });
         assert_eq!(model.last_probes.len(), 1);
         assert_eq!(model.last_probes[0].service_id, "discord");

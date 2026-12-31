@@ -148,6 +148,7 @@ impl NetGuardBackend for MockNetGuard {
             hosts_hash: Some("abcdef0123456789".to_owned()),
             default_route: Some("0.0.0.0/0 via 192.168.1.1".to_owned()),
             dns_servers: vec!["1.1.1.1".to_owned()],
+            ..NetSnapshot::default()
         })
     }
 

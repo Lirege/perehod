@@ -1833,6 +1833,7 @@ mod tests {
                 last_probes: vec![],
                 engine_status: perehod_common::EngineStatus::default(),
                 netguard_snapshot_summary: Some("timestamps=enabled".into()),
+                preflight_warnings: Vec::new(),
             })
             .unwrap())],
             calls: vec![],

@@ -28,6 +28,7 @@ pub mod mutex;
 pub mod netdiag;
 pub mod netguard;
 pub mod pipe;
+pub mod preflight;
 pub mod process;
 pub mod secrets;
 pub mod session;
@@ -43,20 +44,27 @@ pub use netdiag::{
 };
 pub use netguard::{
     capture_snapshot, cleanup_our_windivert, diff_summary, parse_sc_state, parse_tcp_timestamps,
-    restore_timestamps, CleanupAction, CleanupEntry, CleanupReport, NetSnapshot, NetguardError,
-    ScState, ServiceSnapshot, WINDIVERT_SERVICE_NAMES,
+    read_snapshot_file, remove_snapshot_file, restore_default_routes, restore_dns_servers,
+    restore_mtu, restore_qos_policies, restore_snapshot, restore_system_snapshot,
+    restore_timestamps, save_snapshot_file, DefaultRouteSpec, IfaceDns, IfaceMtu, NetSnapshot,
+    NetguardError, RestoreReport, ScState, ServiceSnapshot, TcpGlobals, NETGUARD_SNAPSHOT_FILE,
+    NET_SNAPSHOT_SCHEMA_VERSION, QOS_POLICY_PREFIX, WINDIVERT_SERVICE_NAMES,
 };
 pub use pipe::{
-    encode_line, ClientId, FrameDecoder, FrameError, PipeClient, PipeError, PipeEvent, PipeServer,
-    PipeServerHandle, PIPE_SECURITY_SDDL,
+    encode_line, ClientId, ClientIdentity, FrameDecoder, FrameError, PipeClient, PipeError,
+    PipeEvent, PipeServer, PipeServerHandle, PIPE_SECURITY_SDDL,
+};
+pub use preflight::{
+    detect_conflicts, detect_conflicts_system, is_foreign_vpn_adapter, is_foreign_vpn_process,
+    is_foreign_windivert_service, PreflightReport, PreflightWarning,
 };
 pub use process::{
-    decode_console_output, is_process_alive, kill_pid, quote_windows_arg, run_capture,
-    running_process_names, spawn_process, CommandError, CommandOutput, CommandRunner, ProcessError,
-    ProcessHandle, ProcessSpec, SystemCommandRunner, WaitStatus,
+    decode_console_output, is_process_alive, kill_pid, process_image_path, quote_windows_arg,
+    run_capture, running_process_names, spawn_process, CommandError, CommandOutput, CommandRunner,
+    ProcessError, ProcessHandle, ProcessSpec, SystemCommandRunner, WaitStatus,
 };
 pub use secrets::{LoadedSecrets, SecretStore, SecretsError};
 pub use session::{
-    active_user_local_app_data_dir, active_user_profile_dir, launch_in_active_user_session,
-    SessionError, SessionProcess,
+    active_console_session_id, active_user_local_app_data_dir, active_user_profile_dir,
+    current_session_id, launch_in_active_user_session, SessionError, SessionProcess,
 };

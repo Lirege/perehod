@@ -89,6 +89,8 @@ pub const TG_WS_PROXY_DATA_DIR_NAME: &str = "TgWsProxy_data";
 pub const UI_LOG_FILE: &str = "ui.log";
 /// Имя файла лога службы.
 pub const DAEMON_LOG_FILE: &str = "daemon.log";
+/// Имя персистентного снапшота NetGuard (`run\netguard-snapshot.json`).
+pub const NETGUARD_SNAPSHOT_FILE: &str = "netguard-snapshot.json";
 
 /// Каталог данных службы: `<ProgramData>\Perehod`.
 pub fn perehod_program_data_dir(program_data_base: &Path) -> PathBuf {
@@ -171,6 +173,11 @@ impl DaemonPaths {
     /// Каталог временных конфигов запущенных движков (`run`).
     pub fn run_dir(&self) -> PathBuf {
         self.program_data.join(RUN_DIR_NAME)
+    }
+
+    /// Путь к персистентному снапшоту NetGuard (`run\netguard-snapshot.json`).
+    pub fn netguard_snapshot_file(&self) -> PathBuf {
+        self.run_dir().join(NETGUARD_SNAPSHOT_FILE)
     }
 
     /// Каталог пользовательских списков (`data\lists`).

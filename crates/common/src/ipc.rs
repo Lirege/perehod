@@ -148,6 +148,8 @@ pub enum ErrorCode {
     NotAvailable,
     /// Конфликт (например, идёт транзакция).
     Conflict,
+    /// Команда запрещена: клиент не прошёл проверку доверия (опасные методы).
+    Forbidden,
     /// Ошибка движка/установки/Telegram-адаптера.
     EngineError,
     /// Ошибка подписки.
@@ -165,6 +167,7 @@ impl ErrorCode {
             Self::NotFound => "not_found",
             Self::NotAvailable => "not_available",
             Self::Conflict => "conflict",
+            Self::Forbidden => "forbidden",
             Self::EngineError => "engine_error",
             Self::SubscriptionError => "subscription_error",
             Self::Internal => "internal",
@@ -644,6 +647,9 @@ pub struct DiagnosticsResult {
     pub engine_status: EngineStatus,
     /// Краткая сводка снапшота NetGuard (без секретов).
     pub netguard_snapshot_summary: Option<String>,
+    /// Предупреждения preflight-проверки конфликтов (сторонние VPN/WinDivert; без секретов).
+    #[serde(default)]
+    pub preflight_warnings: Vec<String>,
 }
 
 /// Результат `export_report`.
@@ -1166,6 +1172,7 @@ mod tests {
             (ErrorCode::NotFound, "not_found"),
             (ErrorCode::NotAvailable, "not_available"),
             (ErrorCode::Conflict, "conflict"),
+            (ErrorCode::Forbidden, "forbidden"),
             (ErrorCode::EngineError, "engine_error"),
             (ErrorCode::SubscriptionError, "subscription_error"),
             (ErrorCode::Internal, "internal"),
@@ -1325,6 +1332,7 @@ mod tests {
                 telegram: None,
             },
             netguard_snapshot_summary: Some("ok".to_owned()),
+            preflight_warnings: vec!["сторонний адаптер".to_owned()],
         };
         let value = serde_json::to_value(&diagnostics).unwrap();
         assert_eq!(
@@ -1339,7 +1347,8 @@ mod tests {
                 "engine_status": {
                     "dpi": {"running": true, "pid": 1234, "version": "2.0.0"}
                 },
-                "netguard_snapshot_summary": "ok"
+                "netguard_snapshot_summary": "ok",
+                "preflight_warnings": ["сторонний адаптер"]
             })
         );
         let back: DiagnosticsResult = serde_json::from_value(value).unwrap();

@@ -31,7 +31,9 @@ use windows::Win32::Security::{
     DuplicateTokenEx, SecurityImpersonation, TokenPrimary, TOKEN_ALL_ACCESS,
 };
 use windows::Win32::System::Environment::{CreateEnvironmentBlock, DestroyEnvironmentBlock};
-use windows::Win32::System::RemoteDesktop::{WTSGetActiveConsoleSessionId, WTSQueryUserToken};
+use windows::Win32::System::RemoteDesktop::{
+    ProcessIdToSessionId, WTSGetActiveConsoleSessionId, WTSQueryUserToken,
+};
 use windows::Win32::System::Threading::{
     CreateProcessAsUserW, CREATE_NO_WINDOW, CREATE_UNICODE_ENVIRONMENT, PROCESS_CREATION_FLAGS,
     PROCESS_INFORMATION, STARTUPINFOW,
@@ -151,7 +153,7 @@ pub fn launch_in_active_user_session(
     if exe.as_os_str().is_empty() {
         return Err(SessionError::InvalidArgument("пустой путь к программе"));
     }
-    let session_id = active_console_session_id()?;
+    let session_id = active_console_session_id_or_err()?;
     let token = query_user_token(session_id)?;
     let primary = duplicate_primary_token(&token)?;
 
@@ -263,7 +265,7 @@ pub fn launch_in_active_user_session(
 /// Под обычным пользователем возвращает [`SessionError::SessionUnavailable`]
 /// или [`SessionError::AccessDenied`] без паники.
 pub fn active_user_profile_dir() -> Result<PathBuf, SessionError> {
-    let session_id = active_console_session_id()?;
+    let session_id = active_console_session_id_or_err()?;
     let token = query_user_token(session_id)?;
     let primary = duplicate_primary_token(&token)?;
 
@@ -316,15 +318,35 @@ pub fn active_user_local_app_data_dir() -> Result<PathBuf, SessionError> {
     Ok(active_user_profile_dir()?.join("AppData").join("Local"))
 }
 
-/// Возвращает id активной консольной сессии или [`SessionError::NoActiveSession`].
-fn active_console_session_id() -> Result<u32, SessionError> {
+/// Возвращает id активной консольной сессии Windows или `None`, если активной
+/// консольной сессии нет (`WTSGetActiveConsoleSessionId` вернул `0xFFFFFFFF`).
+pub fn active_console_session_id() -> Option<u32> {
     // SAFETY: функция не имеет предусловий; возвращает id активной
     // консольной сессии или 0xFFFFFFFF, если сессии нет.
     let session_id = unsafe { WTSGetActiveConsoleSessionId() };
     if session_id == u32::MAX {
-        return Err(SessionError::NoActiveSession);
+        None
+    } else {
+        Some(session_id)
     }
-    Ok(session_id)
+}
+
+/// Возвращает id сессии текущего процесса (0 — системная/служебная сессия).
+pub fn current_session_id() -> Option<u32> {
+    let mut session_id = 0u32;
+    // SAFETY: буфер session_id валиден; ProcessIdToSessionId пишет id сессии
+    // для указанного PID текущего процесса.
+    let ok = unsafe { ProcessIdToSessionId(std::process::id(), &mut session_id) }.is_ok();
+    if ok {
+        Some(session_id)
+    } else {
+        None
+    }
+}
+
+/// Возвращает id активной консольной сессии или [`SessionError::NoActiveSession`].
+fn active_console_session_id_or_err() -> Result<u32, SessionError> {
+    active_console_session_id().ok_or(SessionError::NoActiveSession)
 }
 
 /// Запрашивает токен пользователя активной консольной сессии (`WTSQueryUserToken`).

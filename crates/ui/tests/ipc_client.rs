@@ -253,6 +253,7 @@ fn build_reply(state: &MockState, envelope: &Envelope) -> Result<Envelope, serde
                     ..Default::default()
                 },
                 netguard_snapshot_summary: Some("ok".to_owned()),
+                preflight_warnings: Vec::new(),
             };
             let result = serde_json::to_value(diagnostics)?;
             Envelope::response_ok(id, method, &result)

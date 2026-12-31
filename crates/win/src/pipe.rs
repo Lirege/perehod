@@ -47,8 +47,9 @@ use windows::Win32::Storage::FileSystem::{
     FILE_WRITE_DATA, FILE_WRITE_EA, OPEN_EXISTING, PIPE_ACCESS_DUPLEX,
 };
 use windows::Win32::System::Pipes::{
-    ConnectNamedPipe, CreateNamedPipeW, WaitNamedPipeW, NAMED_PIPE_MODE, PIPE_READMODE_BYTE,
-    PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE, PIPE_UNLIMITED_INSTANCES, PIPE_WAIT,
+    ConnectNamedPipe, CreateNamedPipeW, GetNamedPipeClientProcessId, GetNamedPipeClientSessionId,
+    WaitNamedPipeW, NAMED_PIPE_MODE, PIPE_READMODE_BYTE, PIPE_REJECT_REMOTE_CLIENTS,
+    PIPE_TYPE_BYTE, PIPE_UNLIMITED_INSTANCES, PIPE_WAIT,
 };
 use windows::Win32::System::Threading::{
     GetCurrentProcess, OpenProcessToken, WaitForMultipleObjects, WaitForSingleObject, INFINITE,
@@ -95,6 +96,39 @@ impl fmt::Display for ClientId {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "client-{}", self.0)
     }
+}
+
+/// Идентичность клиента named pipe, снятая при подключении
+/// (`GetNamedPipeClientProcessId`/`GetNamedPipeClientSessionId` + путь процесса).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClientIdentity {
+    /// PID процесса-клиента.
+    pub pid: u32,
+    /// Id сессии Windows процесса-клиента (0 — системная сессия).
+    pub session_id: u32,
+    /// Полный путь к исполняемому файлу клиента (если удалось получить).
+    pub image_path: Option<String>,
+}
+
+/// Снимает идентичность клиента с подключённого экземпляра pipe.
+fn query_client_identity(pipe: HANDLE) -> Option<ClientIdentity> {
+    let mut pid = 0u32;
+    // SAFETY: pipe — валидный handle серверного экземпляра подключённого канала;
+    // API пишет PID клиента в pid.
+    if unsafe { GetNamedPipeClientProcessId(pipe, &mut pid) }.is_err() || pid == 0 {
+        return None;
+    }
+    let mut session_id = 0u32;
+    // SAFETY: pipe валиден; API пишет id сессии клиента (при ошибке остаётся 0).
+    if unsafe { GetNamedPipeClientSessionId(pipe, &mut session_id) }.is_err() {
+        session_id = 0;
+    }
+    let image_path = crate::process::process_image_path(pid);
+    Some(ClientIdentity {
+        pid,
+        session_id,
+        image_path,
+    })
 }
 
 /// Ошибка фрейминга JSON-lines.
@@ -304,6 +338,7 @@ struct ServerInner {
 struct ClientSink {
     queue: Mutex<ClientQueue>,
     data_event: OwnedEvent,
+    identity: Option<ClientIdentity>,
 }
 
 struct ClientQueue {
@@ -318,7 +353,7 @@ enum PushError {
 }
 
 impl ClientSink {
-    fn new() -> Result<Self, u32> {
+    fn new(identity: Option<ClientIdentity>) -> Result<Self, u32> {
         Ok(Self {
             queue: Mutex::new(ClientQueue {
                 items: VecDeque::new(),
@@ -329,6 +364,7 @@ impl ClientSink {
             // только в `pop_line`, когда очередь опустела (автосброс терял
             // сигнал, если в очереди оставались ещё строки).
             data_event: OwnedEvent::new(true, false)?,
+            identity,
         })
     }
 
@@ -432,6 +468,12 @@ impl PipeServerHandle {
     pub fn client_count(&self) -> usize {
         let map = lock_unpoisoned(&self.inner.clients);
         map.len()
+    }
+
+    /// Идентичность клиента (PID/сессия/путь процесса), снятая при подключении.
+    pub fn client_identity(&self, client: ClientId) -> Option<ClientIdentity> {
+        let map = lock_unpoisoned(&self.inner.clients);
+        map.get(&client.0).and_then(|sink| sink.identity.clone())
     }
 }
 
@@ -780,7 +822,8 @@ fn accept_loop(
         }
 
         let id = inner.next_id.fetch_add(1, Ordering::SeqCst);
-        let sink = match ClientSink::new() {
+        let identity = query_client_identity(handle_of(&pipe));
+        let sink = match ClientSink::new(identity) {
             Ok(sink) => Arc::new(sink),
             Err(_) => continue,
         };
@@ -1532,6 +1575,49 @@ mod tests {
             }
             std::thread::sleep(Duration::from_millis(10));
         }
+    }
+
+    #[test]
+    fn client_identity_reports_current_process() {
+        let name = unique_pipe_name("identity");
+        let captured: Arc<Mutex<Option<ClientIdentity>>> = Arc::new(Mutex::new(None));
+        let captured_handler = captured.clone();
+        let server = PipeServer::start(&name, move |event, handle| {
+            if let PipeEvent::Connected(client) = event {
+                if let Some(identity) = handle.client_identity(client) {
+                    *captured_handler.lock().unwrap_or_else(|e| e.into_inner()) = Some(identity);
+                }
+            }
+        })
+        .expect("запуск сервера");
+        let mut client = PipeClient::connect(&name).expect("подключение клиента");
+        client.send_line("hello").expect("send");
+        assert!(wait_until(Duration::from_secs(5), || {
+            captured.lock().unwrap_or_else(|e| e.into_inner()).is_some()
+        }));
+        let identity = captured
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+            .expect("идентичность клиента");
+        assert_eq!(identity.pid, std::process::id());
+        if let Some(expected_session) = crate::session::current_session_id() {
+            assert_eq!(identity.session_id, expected_session);
+        }
+        let image = identity.image_path.expect("путь клиента");
+        let current = std::env::current_exe().expect("current_exe");
+        assert_eq!(
+            image
+                .trim_start_matches(r"\\?\")
+                .replace('/', "\\")
+                .to_lowercase(),
+            current
+                .to_string_lossy()
+                .trim_start_matches(r"\\?\")
+                .replace('/', "\\")
+                .to_lowercase()
+        );
+        drop(server);
     }
 
     #[test]
