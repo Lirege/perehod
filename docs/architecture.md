@@ -546,4 +546,7 @@ Toolhelp32) и ищет `vgc.exe`, `vgtray.exe`, `faceitclient.exe`, `faceit.exe
   `core::metrics::score_v2`), топ-2 прошедших кандидата (`PICK_MAX_PASSED_CANDIDATES=2`,
   `PICK_SECOND_CANDIDATE_MIN_REMAINING_MS=7000`), бюджет `PICK_BUDGET_MS=20000` с сужением таймаутов проб
   (`PICK_PROBE_MIN_REMAINING_MS=500`, `PICK_COMMIT_RESERVE_MS=500`), `ServiceHistory.best_score_v2`, поля
-  `score_v2` в `PickProgress`/`PickOutcome`.
+  `score_v2` в `PickProgress`/`PickOutcome`.- **T6.1.8a (`52f91dc`):** `daemon::metrics_runtime` (`MetricsBackend`/`SystemMetricsBackend`, поток
+  `perehod-metrics`, один job, этапы/бюджеты quick 24 с soft / full 60 с soft, `SpeedtestState` cooldown,
+  A/B baseline), события `metrics.progress/result/error` и тема `SubscribeTopic::Metrics`, `metrics_job` в
+  `get_state`, CLI `measure`/`ping`/`dns bench`/`optimize measure`, `last_measurements.json` в отчёте.

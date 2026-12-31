@@ -1006,6 +1006,7 @@ DPAPI: `CryptProtectData` с `CRYPTPROTECT_LOCAL_MACHINE | CRYPTPROTECT_UI_FORBI
 | `metrics.get_state` | `{}` | `{latest: MeasurementRunSummary?, quality: QualityScore?}` (последний замер из `metrics/latest.json`; оценка сохранённая или `quality_score_v2`) | M6.1 |
 | `metrics.history` | `{kind?: MeasurementKind, limit?: u32}` (`limit` 1..=500, default 50, `0` → `BadRequest`) | `{runs:[MeasurementRunSummary...]}` (свежие первыми; `kind`: `quick\|full\|ping_only\|speed_only\|dns_only\|route_only\|ab_compare`) | M6.1 |
 | `metrics.compare` | `{a, b}` (id запусков или `"latest"`) | `CompareResult {delta: CompareDelta, verdict: "better"\|"worse"\|"same", summary}` (`BadRequest` пустой id, `NotFound` неизвестный) | M6.1 |
+| `metrics.run` | `{suite:"quick"\|"full"\|"ping"\|"speed"\|"dns"\|"route"\|"ab", targets?:[string], samples?:u32}` | `{job_id}`; один job за раз (`Conflict`); `targets` ≤ 10 только для `ping`/`route`, `samples` 1..=20 только для `ping`; события `metrics.progress {job_id, stage, percent}`, `metrics.result {run}`, `metrics.error {job_id, message}` (тема `metrics`) | M6.1 |
 | `pause` | `{minutes: 0\|30\|60\|...}` | `{state}` | ★ |
 | `get_diagnostics` | `{}` | `{last_probes:[...], engine_status, netguard_snapshot_summary, preflight_warnings?:[...]}` (поле `preflight_warnings` — M6.0, `#[serde(default)]`) | ★ |
 | `export_report` | `{}` | `{path}` (zip в reports, без секретов) | ★ |
@@ -1328,3 +1329,26 @@ multicast/`240/4`) при публичных A хотя бы у одного DoH
   кандидатов не сканирует.
 - Примечание: из-за `f64` в `ServiceHistory` снят derive `Eq` у `ServiceHistory`/`NetworkHistory`/
   `NetworkProfile`/`NetworkState`/`State` и зависимых IPC-структур (остался `PartialEq`), JSON совместим.
+### 11.8 Runtime замеров `metrics.run` и CLI (M6.1, T6.1.8a)
+
+- `daemon::metrics_runtime`: `MetricsBackend` (mockable) / `SystemMetricsBackend` (`SystemPingBackend`,
+  `SystemSpeedtestBackend` + `Mutex<SpeedtestState>` cooldown 429, `LiveDnsBenchBackend`/`SystemDnsBackend`,
+  `SystemPmtuBackend`, `SystemTracerouteBackend`, `wifi_info`, `iface_mtu`), поток `perehod-metrics`, один job
+  (`Conflict`), события `metrics.progress {job_id, stage, percent}` (этапы `ping|speed|dns|mtu|route|quality|done`,
+  ≤ 4 Гц), `metrics.result {run}`, `metrics.error {job_id, message}`; тема `SubscribeTopic::Metrics` (`"metrics"`).
+- `get_state.metrics_job?: {job_id, state:"running"|"done"|"failed", suite, stage?, percent, started_at,
+  finished_at?, message?}` (аддитивно, остаётся последний job).
+- Наборы: `ping` (seed + custom targets/custom-1.., 10 замеров или `samples`, бюджет 20 с), `quick` (ping 4 целей
+  `quick()` 6 замеров/9 с + DNS 3 домена/1.5 с/бюджет 8 с + PMTU 1 цель + trace 8 хопов, **без скорости**,
+  мягкий бюджет 24 с, `kind=Quick`), `full` (все 6 целей 10 замеров/15 с + скорость default + DNS default/12 с
+  + PMTU 2 цели + trace 12 хопов + Wi‑Fi + quality, мягкий бюджет 60 с, `kind=Full`), `speed`/`dns`/`route`
+  (`SpeedOnly`/`DnsOnly`/`RouteOnly`), `ab` (quick-набор + сравнение с `baselines/<profile>.json`: есть эталон →
+  `compare_runs` в `notes`; нет → эталон сохраняется, `kind=AbCompare`). `quality = quality_score_v2(&run)` для
+  quick/full/ab/ping/speed. Заметки санитизируются/дедуплицируются (≤ 8×200), `route_snapshot` фиксируется на
+  старте job, `network_profile_id` — текущий профиль. Seed при отсутствии/битом файле — встроенный fallback + note.
+- CLI: `ctl measure <quick|full|ping|speed|dns|route|ab> [--json] [--timeout N]`, `ctl optimize measure
+  --quick|--full [--json]` (алиас), `ctl ping <host> [--port N] [--count N] [--json]` (→ `metrics.run ping`,
+  печать первой серии; прогон сохраняется в историю), `ctl dns bench [--json]` (→ `metrics.run dns`).
+  `CtlTransport` получил аддитивные `wait_event`/`clear_pending_events` (очередь ранних событий).
+- `export_report`: в zip добавляется `last_measurements.json` (`MeasurementSnapshot`, ≤ 256 КиБ, только если
+  latest существует).
