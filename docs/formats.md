@@ -1221,3 +1221,35 @@ rename; ≤ 64 КиБ на файл с обрезкой хвоста/сообщ�
 `perehod.exe ctl metrics [state]` — последний замер (оценка/компоненты, пинги, скорость/bufferbloat, DNS, MTU,
 маршрут, заметки); `ctl metrics history [N]` / `--history [N]`; `ctl metrics compare <a> <b>` (id или `latest`) /
 `--compare <a> <b>`; глобальный `--json`.
+### 11.4 Пинг-набор, PMTU, трассировка и Wi‑Fi (M6.1, T6.1.2/T6.1.4)
+
+**Seed `assets/seed/latency-targets.json`** (`schema_version: 1`): `gateway` (host `gateway`, ICMP, шлюз
+автоматически), `dns` (1.1.1.1:443), `youtube`, `discord`, `twitch`, `steam` (TCP 443, включены), `google`,
+`cloudflare` (TCP 443, выключены). Поля цели: `id` (`[a-z0-9][a-z0-9_-]*`, ≤ 32), `name` (≤ 64), `host`,
+`port?`, `method` (`icmp|tcp|http`), `family` (`any|v4|v6`), `category` (`gateway|dns|service|custom`),
+`enabled`, `description?`. Лимиты: всего ≤ 32 целей, `custom` ≤ 10, уникальные id, один gateway; URL для `http`
+без `user:pass@`, `?`, `#`. Файл копируется установщиком в `%ProgramData%\Perehod\seed\`; seed также встроен
+в бинарь (`common::ping::seed_latency_targets`).
+
+**Пинг (`common::ping`, `core::ping`, `win::netdiag::SystemPingBackend`):**
+- `PingOptions`: samples 10 (quick 6), interval 150 мс (quick 100), timeout 1200 мс (quick 1000), budget 9000 мс
+  для quick; лимиты samples 1..=20, interval 50..=1000, timeout 100..=5000, budget 0.5..=120 с.
+- `run_ping_targets(backend, targets, options) -> Vec<PingSeries>`: `target = id`, `kind` = фактический транспорт
+  (`icmp`/`tcp`/`http`); для не-шлюза после 2 первых `Ok(None)` ICMP (недоступен) — fallback на TCP (порт цели
+  или 443) с заметкой в `PingTargetOutcome.notes`; шлюз не резолвится → пустая серия `sent=0`; IPv6 не
+  резолвится → `sent=N, recv=0, loss=100`; таймауты/ошибки = потери; бюджет режет таймаут текущего замера и
+  останавливает серию. Формулы — `core::metrics::{ping_stats, build_ping_series, loss_pct}`.
+- `win::netdiag`: `icmp_ping_rtt`, `resolve_host_family`, `tcp_connect_rtt` (общий дедлайн), `http_probe_rtt`
+  (`curl.exe -sS [-4|-6] --noproxy * -o NUL -w '__PEREHOD_PING__|%{http_code}|…|%{time_starttransfer}|…'`,
+  TTFB мс, любой HTTP 100..=599 = достижимость).
+
+**PMTU/трассировка/Wi‑Fi (`common::netprobe`, `core::netprobe`, `win::netdiag`):**
+- `run_mtu_probe(backend, iface_mtu, targets, timeout) -> MtuResult`: PMTU = payload + 28 (IPv4-only);
+  `ping.exe -f -l <payload>`; сначала проба max (`iface_mtu`) и min (1280), затем бинарный поиск;
+  `recommended = Some(min_pmtu)` только если `1280 ≤ min_pmtu < iface_mtu`, иначе `None` (S5).
+- `run_traceroute(backend, target, max_hops, timeout) -> RouteResult` (`TraceHop { ttl, addr?, rtt_ms?,
+  loss_pct? }`): `tracert.exe -d -h <h> -w <ms> -4`; парсер RU/EN (`<N ms` → N/2, `<1 ms` → 0.5, среднее по
+  ответившим, `* * *` → `addr=None, rtt=None, loss=100`, 0% → `loss=None`, дедуп TTL, сортировка, ≤ 32).
+- `WifiInfo { ssid?, bssid_hash?, signal_percent?, band_ghz?, channel?, link_speed_mbps? }` — `wlanapi`
+  (`WlanQueryInterface`, `WlanGetNetworkBssList`); частота (МГц) → диапазон/канал: 2412→2.4/1, 2437→2.4/6,
+  2484→2.4/14, 5180→5/36, 5745→5/149, 5955→6/1, 5925→6/1; при недоступности Wi‑Fi/API → `None`.

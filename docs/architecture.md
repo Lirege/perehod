@@ -533,4 +533,8 @@ Toolhelp32) и ищет `vgc.exe`, `vgtray.exe`, `faceitclient.exe`, `faceit.exe
   компактация, `latest.json` ≤ 256 КиБ атомарно, `baselines\<profile>.json` ≤ 128 КиБ), `DaemonShared.metrics_store`
   (отдельный мьютекс, не под мьютексом ядра; `record_metrics_run`; flush при shutdown), IPC `metrics.get_state`,
   `metrics.history`, `metrics.compare` и CLI `ctl metrics …`. `get_state`/health/pick не менялись; события
-  `metrics.progress/result`, `metrics.run` и рантайм замеров — следующие задачи (T6.1.2–T6.1.8).
+  `metrics.progress/result`, `metrics.run` и рантайм замеров — следующие задачи (T6.1.2–T6.1.8).- **T6.1.2/T6.1.4 (`ping`/`netprobe`):** контракты `common::ping` (`PingTarget`, `PingOptions`, `PingBackend`)
+  и `common::netprobe` (`PmtuBackend`, `TracerouteBackend`, `WifiInfo`); алгоритмы `core::ping::run_ping_targets`
+  (ICMP→TCP fallback, бюджет quick 9 с) и `core::netprobe` (`probe_pmtu`/`run_mtu_probe`, `parse_tracert_output`/
+  `run_traceroute`); системные примитивы и бэкенды `win::netdiag` (`SystemPingBackend`, `SystemPmtuBackend`,
+  `SystemTracerouteBackend`, `wifi_info`, `http_probe_rtt`). Runtime-вызовы и `metrics.run` — T6.1.8.
