@@ -320,3 +320,43 @@ YouTube/Discord/Telegram):
    (~10 с), без полного перебора.
 5. Если `best_strategy` перестала проходить (устарела/сменилась сеть) — после провала автоматически
    запускается полный подбор; при недоступном интернете контрольные пробы прерывают подбор без штрафов истории.
+## 9. M6.0 (0.3.0): диагностика, сетевые профили, Health 2.0, feed v2
+
+Установить 0.3.0 из `dist\perehod-0.3.0-win64.zip` (UI закрыть, служба перезапускается установщиком).
+Проверять из обычного PowerShell (`C:\ProgramData\Perehod\bin\perehod.exe`), секреты в отчёт не писать.
+
+1. **Диагностика `diagnose`:** `perehod.exe ctl diagnose youtube --json` (и `perehod.exe diagnose discord`,
+   `perehod.exe ctl diagnose https://example.com/`). Ожидаемо: шаги L0–L8, вердикт `ok_direct`/`ok_via_dpi`
+   и т.п., общее время ≤ 15 с, в `timings` — dns/connect/tls/ttfb/total; при выключенном DPI на YouTube —
+   `sni_timeout`/`sni_reset` с рекомендацией «включить обход». Проверить `probes` в `get_state`/событиях:
+   у http-проб появились `timings`. Секретов/URL с query в отчёте нет.
+2. **Сетевые профили:** `ctl netdiag` (если доступно) или IPC `network_profiles` — профиль текущей сети с
+   `label`, `kind`, `ssid`, `bssid_hash` (не открытый MAC), `gateway_oui`, `subnet`, `dns_v4/v6`, `mtu`,
+   `capabilities`. После правки сети/переподключения Wi‑Fi (или переключения Wi‑Fi↔Ethernet): новый профиль
+   появляется ≤ 5 с, в `daemon.log` — смена сети, `pick_cancel` при активном подборе, авто-применение
+   `best_strategy` нового профиля или полный подбор. `network_rename_profile` (или будущая UI) переименовывает
+   профиль и сохраняется после перезапуска службы. Битый `network-profiles.json` (остановить службу, испортить
+   JSON, запустить) → файл пересоздаётся, в логе warning + toast, служба работает. Старый `state.json` с
+   `network.fingerprint = gw-oui:…` и `history.best_strategy` мигрирует в профиль (best/bad сохранены).
+3. **Health 2.0 (канарейка/standby):** в `daemon.log` каждые ~15 с (после стабильности 30/60 с) — канарейка
+   `tcp_connect` по активным целям + контроль (без `youtube_video`); `get_state.health.canary_interval_ms`
+   = 15000/30000/60000, `last_canary_at` обновляется. Через ≥ 60 с стабильности — `health.standby` заполнен
+   (id проверенного кандидата), активная стратегия и history не изменились.
+4. **Быстрое восстановление:** `Stop-Process -Name winws2 -Force` при активном DPI. Ожидаемо: ≤ 1 с тик
+   замечает потерю движка, восстановление ≤ 10 с (переключение на standby или перезапуск активной/полный
+   подбор), `health.recovery_time_ms ≤ 10000`, запись в `incidents\`. Повторный kill в течение 60 с → Direct +
+   инцидент `engine_lost/direct`, затем автоподбор по backoff (300→600→1200 с). Все пробы после
+   восстановления — OK.
+5. **Нет интернета без штрафа:** временно отключить WAN/выключить Wi‑Fi на 1–2 мин (или отключить роутер).
+   Ожидаемо: после 2 провалов канарейки и Direct-контроля `health.no_internet = true`, runtime Direct,
+   `bad_strategies` не пополняются, инцидент `no_internet`; вернуть сеть → стратегия восстанавливается или
+   подбирается, `no_internet = false`, инцидент `recovery/restored`.
+6. **«Чёрный ящик»:** `%ProgramData%\Perehod\incidents\` — файлы `incident-*.json` (≤ 20, ≤ 64 КиБ), в
+   `log_tail` нет секретов/`tg://proxy?secret=`/`token=`; `ctl report` → `diagnostics.json.incidents` содержит
+   сводки без хвоста лога.
+7. **Feed v2:** `perehod.exe daemon --help` (или help `perehod.exe --help`) содержит `--feed-keygen`,
+   `--sign-feed`, `--apply-profile-pack`, `--rollback-profile-pack`; приватный seed владельца лежит в
+   `%LOCALAPPDATA%\Perehod\keys\feed-ed25519.seed` (ACL только владелец), в репо/логах его нет; публичный ключ
+   в `FEED_PUBLIC_KEY_HEX` не совпадает с демо-ключом (`ea4a6c…`). `--feed-keygen` на существующий файл без
+   `--force` отказывает; `--sign-feed` подписывает payload и самопроверяет подпись. В `daemon.log` при старте —
+   `seed: сервисов 19, профилей 9` (без активного пака).
