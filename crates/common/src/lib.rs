@@ -8,6 +8,7 @@
 //! - модели Telegram-моста ([`telegram`]);
 //! - манифест движков и раскладку установки ([`engine`]);
 //! - IPC-конверт, методы и события ([`ipc`]);
+//! - модели метрик и замеров M6.1 ([`metrics`]);
 //! - типизированные ошибки ([`error`]) и редакцию секретов ([`redact`]).
 
 #![forbid(unsafe_code)]
@@ -18,6 +19,7 @@ pub mod engine;
 pub mod error;
 pub mod incidents;
 pub mod ipc;
+pub mod metrics;
 pub mod network_profile;
 pub mod paths;
 pub mod probe;
@@ -48,18 +50,29 @@ pub use ipc::{
     CustomSitesParams, DiagnoseParams, DiagnoseResult, DiagnosticsResult, EmptyParams,
     EngineProcessStatus, EngineStatus, Envelope, EnvelopeKind, ErrorBody, ErrorCode,
     ExportReportResult, GetDiagnosticsParams, GetStateParams, GetStateResult, HelloParams,
-    HelloResult, LogEvent, LogLevel, NetworkProfilesParams, NetworkProfilesResult,
-    NetworkRenameProfileParams, NetworkRenameProfileResult, OkResult, PauseParams,
-    PickCancelParams, PickCancelResult, PickProgress, PickProgressState, PickStrategyParams,
-    PickStrategyResult, ProbeRecord, ProbeResultEvent, ProbeServiceParams, ProbeServiceResult,
-    ProxyImportSubscriptionParams, ProxyRefreshSubscriptionParams, ProxyRemoveSubscriptionParams,
-    ProxySubscriptionResult, ResponseError, ResponseOk, ServiceStateView, ServiceStatusEvent,
-    SetModeParams, SetQuicPolicyParams, SetQuicPolicyResult, SetServiceParams, SetServiceResult,
-    StateEvent, StateResult, StopDaemonParams, SubscribeParams, SubscribeTopic,
-    SubscriptionStatusView, TelegramClientStats, TelegramConnectParams, TelegramDisconnectParams,
-    TelegramGetLinkParams, TelegramGetLinkResult, TelegramStateResult, TelegramStatusParams,
-    TelegramStatusView, ToastEvent, ToastLevel, UpdatesApplyParams, UpdatesCheckParams,
-    UpdatesCheckResult,
+    HelloResult, LogEvent, LogLevel, MetricsCompareParams, MetricsCompareResult,
+    MetricsGetStateParams, MetricsGetStateResult, MetricsHistoryParams, MetricsHistoryResult,
+    NetworkProfilesParams, NetworkProfilesResult, NetworkRenameProfileParams,
+    NetworkRenameProfileResult, OkResult, PauseParams, PickCancelParams, PickCancelResult,
+    PickProgress, PickProgressState, PickStrategyParams, PickStrategyResult, ProbeRecord,
+    ProbeResultEvent, ProbeServiceParams, ProbeServiceResult, ProxyImportSubscriptionParams,
+    ProxyRefreshSubscriptionParams, ProxyRemoveSubscriptionParams, ProxySubscriptionResult,
+    ResponseError, ResponseOk, ServiceStateView, ServiceStatusEvent, SetModeParams,
+    SetQuicPolicyParams, SetQuicPolicyResult, SetServiceParams, SetServiceResult, StateEvent,
+    StateResult, StopDaemonParams, SubscribeParams, SubscribeTopic, SubscriptionStatusView,
+    TelegramClientStats, TelegramConnectParams, TelegramDisconnectParams, TelegramGetLinkParams,
+    TelegramGetLinkResult, TelegramStateResult, TelegramStatusParams, TelegramStatusView,
+    ToastEvent, ToastLevel, UpdatesApplyParams, UpdatesCheckParams, UpdatesCheckResult,
+};
+pub use metrics::{
+    BackupKind, BufferbloatGrade, CompareDelta, CompareResult, CompareVerdict, DnsBenchEntry,
+    DnsResolverKind, MeasurementKind, MeasurementRunSummary, MeasurementSnapshot, MtuResult,
+    PingRtt, PingSeries, QualityComponents, QualityScore, RouteResult,
+    RouteSnapshot as MetricsRouteSnapshot, SpeedResult, TraceHop, DEFAULT_HISTORY_LIMIT,
+    MAX_BASELINE_SNAPSHOT_BYTES, MAX_DNS_ENTRIES, MAX_HISTORY_LIMIT, MAX_LATEST_SNAPSHOT_BYTES,
+    MAX_MTU_TARGETS, MAX_NOTES, MAX_NOTE_CHARS, MAX_PING_SERIES, MAX_RUN_SUMMARY_BYTES,
+    MAX_TEXT_CHARS, MAX_TRACE_HOPS, METRICS_SCHEMA_VERSION, PING_BUCKET_COUNT,
+    PING_BUCKET_UPPER_MS,
 };
 pub use network_profile::{
     default_profile_label, iface_luid_hash, ipv4_subnet, is_ipv6_global, NetworkCapabilities,
@@ -69,8 +82,10 @@ pub use network_profile::{
 pub use paths::{
     DaemonPaths, ARGV_MAX_LEN, CONFIG_VERSION, DEFAULT_TELEGRAM_HOST, DEFAULT_TELEGRAM_PORT,
     ENVELOPE_VERSION, INCIDENTS_DIR_NAME, IPC_MAX_MESSAGE_BYTES, IPC_PROTOCOL_VERSION,
-    LOG_MAX_FILES, LOG_MAX_FILE_BYTES, NETWORK_PROFILES_FILE_NAME, PIPE_NAME, PROFILE_MAX_FILTERS,
-    SCHEMA_VERSION, STATE_VERSION, SUBSCRIPTION_MAX_BYTES, SUBSCRIPTION_MAX_SERVERS,
+    LOG_MAX_FILES, LOG_MAX_FILE_BYTES, METRICS_BASELINES_DIR_NAME, METRICS_DIR_NAME,
+    METRICS_LATEST_FILE, METRICS_RUNS_FILE, NETWORK_PROFILES_FILE_NAME, PIPE_NAME,
+    PROFILE_MAX_FILTERS, SCHEMA_VERSION, STATE_VERSION, SUBSCRIPTION_MAX_BYTES,
+    SUBSCRIPTION_MAX_SERVERS,
 };
 pub use probe::{HttpTimings, ProbeClass, ProbeKind, ProbeResult};
 pub use profile::{

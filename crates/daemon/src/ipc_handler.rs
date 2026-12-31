@@ -19,11 +19,11 @@ use perehod_common::{
     validate_envelope, CustomSiteAddParams, CustomSiteImportParams, CustomSiteParams,
     CustomSiteSetEnabledParams, CustomSiteUpdateParams, CustomSitesParams, DiagnoseParams,
     EmptyParams, Envelope, EnvelopeKind, ErrorBody, ErrorCode, GetDiagnosticsParams, HelloParams,
-    HelloResult, OkResult, PauseParams, PickCancelParams, PickStrategyParams, ProbeServiceParams,
-    ProxyImportSubscriptionParams, ProxyRefreshSubscriptionParams, ProxyRemoveSubscriptionParams,
-    ResponseError, SetModeParams, SetQuicPolicyParams, SetServiceParams, StopDaemonParams,
-    SubscribeParams, SubscribeTopic, TelegramConnectParams, TelegramDisconnectParams,
-    TelegramGetLinkParams, TelegramStatusParams,
+    HelloResult, MetricsCompareParams, MetricsHistoryParams, OkResult, PauseParams,
+    PickCancelParams, PickStrategyParams, ProbeServiceParams, ProxyImportSubscriptionParams,
+    ProxyRefreshSubscriptionParams, ProxyRemoveSubscriptionParams, ResponseError, SetModeParams,
+    SetQuicPolicyParams, SetServiceParams, StopDaemonParams, SubscribeParams, SubscribeTopic,
+    TelegramConnectParams, TelegramDisconnectParams, TelegramGetLinkParams, TelegramStatusParams,
 };
 use perehod_core::orchestrator::{DpiEngine, ProbeExecutor, ProxyStub};
 use perehod_win::pipe::{
@@ -495,6 +495,15 @@ where
                 shared.op_network_rename_profile(&parsed.id, &parsed.label)
             })
         }
+        methods::METRICS_GET_STATE => {
+            with_params::<EmptyParams, _, _>(params, |_| Ok(shared.op_metrics_get_state()))
+        }
+        methods::METRICS_HISTORY => with_params::<MetricsHistoryParams, _, _>(params, |parsed| {
+            shared.op_metrics_history(parsed.kind, parsed.limit)
+        }),
+        methods::METRICS_COMPARE => with_params::<MetricsCompareParams, _, _>(params, |parsed| {
+            shared.op_metrics_compare(&parsed.a, &parsed.b)
+        }),
         methods::PAUSE => {
             with_params::<PauseParams, _, _>(params, |parsed| Ok(shared.op_pause(parsed.minutes)))
         }

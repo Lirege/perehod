@@ -73,6 +73,14 @@ pub const LOGS_DIR_NAME: &str = "logs";
 pub const REPORTS_DIR_NAME: &str = "reports";
 /// Имя каталога «чёрного ящика» инцидентов.
 pub const INCIDENTS_DIR_NAME: &str = "incidents";
+/// Имя каталога замеров (`metrics`).
+pub const METRICS_DIR_NAME: &str = "metrics";
+/// Имя файла истории запусков (`runs.jsonl`).
+pub const METRICS_RUNS_FILE: &str = "runs.jsonl";
+/// Имя файла последнего снимка замеров (`latest.json`).
+pub const METRICS_LATEST_FILE: &str = "latest.json";
+/// Имя подкаталога эталонов «до» для A/B (`baselines`).
+pub const METRICS_BASELINES_DIR_NAME: &str = "baselines";
 /// Имя каталога seed-файлов.
 pub const SEED_DIR_NAME: &str = "seed";
 /// Имя каталога seed-профилей внутри `seed`.
@@ -205,6 +213,26 @@ impl DaemonPaths {
         self.program_data.join(INCIDENTS_DIR_NAME)
     }
 
+    /// Каталог замеров (`metrics`).
+    pub fn metrics_dir(&self) -> PathBuf {
+        self.program_data.join(METRICS_DIR_NAME)
+    }
+
+    /// Путь к истории запусков (`metrics\runs.jsonl`).
+    pub fn metrics_runs_file(&self) -> PathBuf {
+        self.metrics_dir().join(METRICS_RUNS_FILE)
+    }
+
+    /// Путь к снимку последнего замера (`metrics\latest.json`).
+    pub fn metrics_latest_file(&self) -> PathBuf {
+        self.metrics_dir().join(METRICS_LATEST_FILE)
+    }
+
+    /// Каталог эталонов «до» для A/B (`metrics\baselines`).
+    pub fn metrics_baselines_dir(&self) -> PathBuf {
+        self.metrics_dir().join(METRICS_BASELINES_DIR_NAME)
+    }
+
     /// Каталог seed-файлов (`seed`).
     pub fn seed_dir(&self) -> PathBuf {
         self.program_data.join(SEED_DIR_NAME)
@@ -294,6 +322,19 @@ mod tests {
         assert_eq!(paths.logs_dir(), Path::new(r"C:\PD\Perehod\logs"));
         assert_eq!(paths.reports_dir(), Path::new(r"C:\PD\Perehod\reports"));
         assert_eq!(paths.incidents_dir(), Path::new(r"C:\PD\Perehod\incidents"));
+        assert_eq!(paths.metrics_dir(), Path::new(r"C:\PD\Perehod\metrics"));
+        assert_eq!(
+            paths.metrics_runs_file(),
+            Path::new(r"C:\PD\Perehod\metrics\runs.jsonl")
+        );
+        assert_eq!(
+            paths.metrics_latest_file(),
+            Path::new(r"C:\PD\Perehod\metrics\latest.json")
+        );
+        assert_eq!(
+            paths.metrics_baselines_dir(),
+            Path::new(r"C:\PD\Perehod\metrics\baselines")
+        );
         assert_eq!(paths.seed_dir(), Path::new(r"C:\PD\Perehod\seed"));
         assert_eq!(
             paths.seed_engines_manifest(),

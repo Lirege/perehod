@@ -12,13 +12,14 @@ use std::time::Duration;
 use perehod_common::ipc::methods;
 use perehod_common::redact::redact_text;
 use perehod_common::{
-    ClientKind, CoreState, DiagnoseParams, DiagnosisReport, DiagnosticsResult, EmptyParams,
-    Envelope, EnvelopeKind, ErrorBody, ExportReportResult, GetStateResult, HelloParams,
-    HelloResult, Mode, OkResult, PauseParams, PickCancelParams, PickCancelResult, PickProgress,
-    PickProgressState, PickStrategyParams, PickStrategyResult, ProbeResult, ProbeServiceParams,
-    ProbeServiceResult, ServiceRoute, ServiceRuntime, ServiceStateView, SetModeParams,
-    SetServiceParams, SetServiceResult, StateResult, StopDaemonParams, SubscriptionInput,
-    TelegramGetLinkParams, TelegramGetLinkResult, PIPE_NAME,
+    ClientKind, CompareResult, CoreState, DiagnoseParams, DiagnosisReport, DiagnosticsResult,
+    EmptyParams, Envelope, EnvelopeKind, ErrorBody, ExportReportResult, GetStateResult,
+    HelloParams, HelloResult, MeasurementKind, MetricsCompareParams, MetricsGetStateResult,
+    MetricsHistoryParams, MetricsHistoryResult, Mode, OkResult, PauseParams, PickCancelParams,
+    PickCancelResult, PickProgress, PickProgressState, PickStrategyParams, PickStrategyResult,
+    ProbeResult, ProbeServiceParams, ProbeServiceResult, ServiceRoute, ServiceRuntime,
+    ServiceStateView, SetModeParams, SetServiceParams, SetServiceResult, StateResult,
+    StopDaemonParams, SubscriptionInput, TelegramGetLinkParams, TelegramGetLinkResult, PIPE_NAME,
 };
 use perehod_win::pipe::PipeClient;
 use serde::de::DeserializeOwned;
@@ -48,6 +49,8 @@ perehod-ctl — управление службой Perehod (perehod-daemon)
   cancel                        отменить активный подбор стратегии (режим не меняется)
   probe <service_id>            выполнить пробы сервиса
   diagnose <service|url>        пошаговая диагностика «Почему не работает» (L0–L8)
+  metrics [state|history [N]|compare <a> <b>]  (или --history [N] / --compare <a> <b>)
+                                замеры: последний, история, сравнение «до/после»
   pause <minutes>               пауза (0 — снять паузу)
   diag                          диагностика (движки, последние пробы)
   report                        собрать отчёт (zip) и показать путь
@@ -173,6 +176,20 @@ pub enum Command {
         /// Идентификатор сервиса или URL (`http://`/`https://`).
         target: String,
     },
+    /// `metrics [state]` — последний замер и оценка качества.
+    MetricsState,
+    /// `metrics history [N]` — история замеров.
+    MetricsHistory {
+        /// Лимит последних запусков (1..=500; `None` — по умолчанию 50).
+        limit: Option<u32>,
+    },
+    /// `metrics compare <a> <b>` — сравнение двух замеров.
+    MetricsCompare {
+        /// Первый запуск (id или `latest`).
+        a: String,
+        /// Второй запуск (id или `latest`).
+        b: String,
+    },
     /// `pause <minutes>`.
     Pause(u32),
     /// `diag`.
@@ -277,6 +294,8 @@ where
     let mut pick_services: Option<Vec<String>> = None;
     let mut import_file: Option<PathBuf> = None;
     let mut import_literal: Option<String> = None;
+    let mut metrics_history_flag = false;
+    let mut metrics_compare_flag = false;
 
     while let Some(arg) = iter.next() {
         let (flag, inline) = match arg.split_once('=') {
@@ -364,6 +383,22 @@ where
                     None => require_value(&mut iter, "--literal")?,
                 };
                 import_literal = Some(value);
+            }
+            "--history" => {
+                if inline.is_some() {
+                    return Err(CtlError::Cli(
+                        "--history не принимает значения: лимит указывается аргументом (metrics --history 10)".to_owned(),
+                    ));
+                }
+                metrics_history_flag = true;
+            }
+            "--compare" => {
+                if inline.is_some() {
+                    return Err(CtlError::Cli(
+                        "--compare не принимает значения: укажите id двумя аргументами (metrics --compare a b)".to_owned(),
+                    ));
+                }
+                metrics_compare_flag = true;
             }
             "--version" | "-V" => {
                 options.command = Command::Version;
@@ -472,6 +507,44 @@ where
             }
             Command::Diagnose {
                 target: trimmed.to_owned(),
+            }
+        }
+        "metrics" => {
+            if metrics_history_flag && metrics_compare_flag {
+                return Err(CtlError::Cli(
+                    "metrics: укажите что-то одно — --history или --compare".to_owned(),
+                ));
+            }
+            if metrics_history_flag {
+                ensure_max_args(&rest, 1, "metrics --history")?;
+                let limit = parse_metrics_history_limit(rest.first().map(String::as_str))?;
+                Command::MetricsHistory { limit }
+            } else if metrics_compare_flag {
+                let (a, b) = parse_metrics_compare_args(&rest, "metrics --compare")?;
+                Command::MetricsCompare { a, b }
+            } else {
+                match rest.first().map(String::as_str) {
+                    None => Command::MetricsState,
+                    Some("state") => {
+                        ensure_no_args(&rest[1..], "metrics state")?;
+                        Command::MetricsState
+                    }
+                    Some("history") => {
+                        let args = &rest[1..];
+                        ensure_max_args(args, 1, "metrics history")?;
+                        let limit = parse_metrics_history_limit(args.first().map(String::as_str))?;
+                        Command::MetricsHistory { limit }
+                    }
+                    Some("compare") => {
+                        let (a, b) = parse_metrics_compare_args(&rest[1..], "metrics compare")?;
+                        Command::MetricsCompare { a, b }
+                    }
+                    Some(other) => {
+                        return Err(CtlError::Cli(format!(
+                            "metrics: неизвестная подкоманда «{other}» (state, history, compare)"
+                        )))
+                    }
+                }
             }
         }
         "pause" => {
@@ -616,6 +689,40 @@ fn ensure_max_args(rest: &[String], max: usize, command: &str) -> Result<(), Ctl
         )));
     }
     Ok(())
+}
+
+fn parse_metrics_history_limit(raw: Option<&str>) -> Result<Option<u32>, CtlError> {
+    let Some(raw) = raw else {
+        return Ok(None);
+    };
+    let value: u32 = raw.parse().map_err(|_| {
+        CtlError::Cli(format!(
+            "metrics history: ожидается целое число 1..=500, получено «{raw}»"
+        ))
+    })?;
+    if !(1..=500).contains(&value) {
+        return Err(CtlError::Cli(
+            "metrics history: лимит должен быть в диапазоне 1..=500".to_owned(),
+        ));
+    }
+    Ok(Some(value))
+}
+
+fn parse_metrics_compare_args(
+    args: &[String],
+    command: &str,
+) -> Result<(String, String), CtlError> {
+    if args.len() != 2 {
+        return Err(CtlError::Cli(format!(
+            "использование: {command} <a> <b> (id запусков или latest)"
+        )));
+    }
+    if args.iter().any(|value| value.trim().is_empty()) {
+        return Err(CtlError::Cli(
+            "metrics compare: идентификаторы не должны быть пустыми".to_owned(),
+        ));
+    }
+    Ok((args[0].clone(), args[1].clone()))
 }
 
 /// Классифицирует введённый пользователем текст подписки.
@@ -1089,6 +1196,236 @@ fn print_diagnose(report: &DiagnosisReport, out: &mut dyn Write) -> std::io::Res
     Ok(())
 }
 
+fn measurement_kind_ru(kind: MeasurementKind) -> &'static str {
+    match kind {
+        MeasurementKind::Quick => "быстрая проверка",
+        MeasurementKind::Full => "полная",
+        MeasurementKind::PingOnly => "только пинг",
+        MeasurementKind::SpeedOnly => "только скорость",
+        MeasurementKind::DnsOnly => "только DNS",
+        MeasurementKind::RouteOnly => "только маршрут",
+        MeasurementKind::AbCompare => "сравнение A/B",
+    }
+}
+
+fn print_metrics_state(state: &MetricsGetStateResult, out: &mut dyn Write) -> std::io::Result<()> {
+    let Some(run) = &state.latest else {
+        writeln!(out, "Замеров пока нет")?;
+        return Ok(());
+    };
+    writeln!(
+        out,
+        "Последний замер: {} ({}, {})",
+        run.id,
+        run.at,
+        measurement_kind_ru(run.kind)
+    )?;
+    let quality = state.quality.as_ref().or(run.quality.as_ref());
+    if let Some(quality) = quality {
+        writeln!(out, "Оценка качества: {:.1}/10", quality.total)?;
+        let c = &quality.components;
+        let mut parts: Vec<String> = Vec::new();
+        if let Some(value) = c.ping {
+            parts.push(format!("пинг {:.0}%", value * 100.0));
+        }
+        if let Some(value) = c.jitter {
+            parts.push(format!("джиттер {:.0}%", value * 100.0));
+        }
+        if let Some(value) = c.speed {
+            parts.push(format!("скорость {:.0}%", value * 100.0));
+        }
+        if let Some(value) = c.stability {
+            parts.push(format!("стабильность {:.0}%", value * 100.0));
+        }
+        if !parts.is_empty() {
+            writeln!(out, "  Составляющие: {}", parts.join(", "))?;
+        }
+    }
+    if !run.ping.is_empty() {
+        writeln!(out, "Пинг ({}):", run.ping.len())?;
+        for series in &run.ping {
+            writeln!(
+                out,
+                "  {:<20} {:<3} p50 {:.1} мс, avg {:.1} мс, p95 {:.1} мс, джиттер {:.1} мс, потери {:.1}% ({}/{})",
+                series.target,
+                series.family.as_str(),
+                series.rtt_ms.p50,
+                series.rtt_ms.avg,
+                series.rtt_ms.p95,
+                series.jitter_ms,
+                series.loss_pct,
+                series.recv,
+                series.sent
+            )?;
+        }
+    }
+    if let Some(speed) = &run.speed {
+        let up = speed
+            .up_mbps
+            .map(|value| format!("{value:.1}"))
+            .unwrap_or_else(|| "—".to_owned());
+        if speed.endpoint.is_empty() {
+            writeln!(
+                out,
+                "Скорость: ↓ {:.1} Мбит/с, ↑ {} Мбит/с",
+                speed.down_mbps, up
+            )?;
+        } else {
+            writeln!(
+                out,
+                "Скорость: ↓ {:.1} Мбит/с, ↑ {} Мбит/с (эндпоинт: {})",
+                speed.down_mbps, up, speed.endpoint
+            )?;
+        }
+        if let Some(delta) = speed.bufferbloat_delta_ms {
+            let grade = speed
+                .grade
+                .map(|grade| format!(", grade {}", grade.as_str()))
+                .unwrap_or_default();
+            writeln!(out, "  Bufferbloat: {delta:+.1} мс{grade}")?;
+        }
+    }
+    if !run.dns.is_empty() {
+        writeln!(out, "DNS ({}):", run.dns.len())?;
+        for entry in &run.dns {
+            let p50 = entry
+                .p50_ms
+                .map(|value| format!("{value:.1} мс"))
+                .unwrap_or_else(|| "—".to_owned());
+            let status = if entry.ok { "OK" } else { "FAIL" };
+            let mut flags: Vec<&str> = Vec::new();
+            if entry.mismatch {
+                flags.push("не совпадает");
+            }
+            if entry.spoof_suspect {
+                flags.push("подмена?");
+            }
+            if let Some(error) = entry.error.as_deref() {
+                flags.push(error);
+            }
+            let flags = if flags.is_empty() {
+                String::new()
+            } else {
+                format!(" [{}]", flags.join("; "))
+            };
+            writeln!(
+                out,
+                "  {:<24} {:<6} {:<4} p50 {}{flags}",
+                entry.resolver,
+                entry.kind.as_str(),
+                status,
+                p50
+            )?;
+        }
+    }
+    if let Some(mtu) = &run.mtu {
+        let iface = mtu
+            .iface_mtu
+            .map(|value| value.to_string())
+            .unwrap_or_else(|| "—".to_owned());
+        let recommended = mtu
+            .recommended
+            .map(|value| value.to_string())
+            .unwrap_or_else(|| "—".to_owned());
+        writeln!(out, "MTU: интерфейс {iface}, рекомендуется {recommended}")?;
+        for (target, pmtu) in &mtu.pmtu_by_target {
+            writeln!(out, "  {target}: {pmtu}")?;
+        }
+    }
+    if let Some(trace) = &run.trace {
+        writeln!(
+            out,
+            "Маршрут до {} ({} хопов)",
+            trace.target,
+            trace.hops.len()
+        )?;
+        if let Some(note) = &trace.note {
+            writeln!(out, "  {note}")?;
+        }
+        for hop in trace.hops.iter().take(32) {
+            let addr = hop.addr.as_deref().unwrap_or("*");
+            let rtt = hop
+                .rtt_ms
+                .map(|value| format!("{value:.1} мс"))
+                .unwrap_or_else(|| "—".to_owned());
+            writeln!(out, "  {:>3}  {:<16} {}", hop.ttl, addr, rtt)?;
+        }
+    }
+    for note in &run.notes {
+        writeln!(out, "  ! {note}")?;
+    }
+    Ok(())
+}
+
+fn print_metrics_history(
+    history: &MetricsHistoryResult,
+    out: &mut dyn Write,
+) -> std::io::Result<()> {
+    if history.runs.is_empty() {
+        writeln!(out, "Замеров нет")?;
+        return Ok(());
+    }
+    writeln!(out, "История замеров ({}):", history.runs.len())?;
+    for run in &history.runs {
+        let mut parts: Vec<String> = vec![
+            run.id.clone(),
+            run.at.clone(),
+            measurement_kind_ru(run.kind).to_owned(),
+        ];
+        if let Some(quality) = &run.quality {
+            parts.push(format!("оценка {:.1}/10", quality.total));
+        }
+        if let Some(series) = run.ping.first() {
+            parts.push(format!("пинг p50 {:.1} мс", series.rtt_ms.p50));
+        }
+        if let Some(speed) = &run.speed {
+            parts.push(format!("скорость ↓ {:.1} Мбит/с", speed.down_mbps));
+        }
+        writeln!(out, "  {}", parts.join(" | "))?;
+    }
+    Ok(())
+}
+
+fn print_metrics_compare(result: &CompareResult, out: &mut dyn Write) -> std::io::Result<()> {
+    writeln!(
+        out,
+        "Вердикт: {} ({})",
+        result.verdict.title_ru(),
+        result.verdict.as_str()
+    )?;
+    writeln!(out, "{}", result.summary)?;
+    let delta = &result.delta;
+    let mut rows: Vec<String> = Vec::new();
+    if let Some(value) = delta.ping_p50_ms {
+        rows.push(format!("пинг p50 {value:+.1} мс"));
+    }
+    if let Some(value) = delta.ping_p95_ms {
+        rows.push(format!("пинг p95 {value:+.1} мс"));
+    }
+    if let Some(value) = delta.jitter_ms {
+        rows.push(format!("джиттер {value:+.1} мс"));
+    }
+    if let Some(value) = delta.loss_pct {
+        rows.push(format!("потери {value:+.1} п.п."));
+    }
+    if let Some(value) = delta.down_mbps {
+        rows.push(format!("скорость ↓ {value:+.1} Мбит/с"));
+    }
+    if let Some(value) = delta.up_mbps {
+        rows.push(format!("скорость ↑ {value:+.1} Мбит/с"));
+    }
+    if let Some(value) = delta.bufferbloat_delta_ms {
+        rows.push(format!("bufferbloat {value:+.1} мс"));
+    }
+    if let Some(value) = delta.quality {
+        rows.push(format!("оценка {value:+.2}"));
+    }
+    if !rows.is_empty() {
+        writeln!(out, "Изменения (b − a): {}", rows.join(", "))?;
+    }
+    Ok(())
+}
+
 fn command_timeout(options: &Options) -> Duration {
     if let Some(timeout) = options.timeout {
         return timeout;
@@ -1166,6 +1503,21 @@ pub fn run_with<C: CtlTransport>(
             };
             (methods::DIAGNOSE, json!(params))
         }
+        Command::MetricsState => (methods::METRICS_GET_STATE, json!(EmptyParams {})),
+        Command::MetricsHistory { limit } => (
+            methods::METRICS_HISTORY,
+            json!(MetricsHistoryParams {
+                kind: None,
+                limit: *limit,
+            }),
+        ),
+        Command::MetricsCompare { a, b } => (
+            methods::METRICS_COMPARE,
+            json!(MetricsCompareParams {
+                a: a.clone(),
+                b: b.clone(),
+            }),
+        ),
         Command::Pause(minutes) => (methods::PAUSE, json!(PauseParams { minutes: *minutes })),
         Command::Diag => (methods::GET_DIAGNOSTICS, json!(EmptyParams {})),
         Command::Report => (methods::EXPORT_REPORT, json!(EmptyParams {})),
@@ -1268,6 +1620,18 @@ pub fn run_with<C: CtlTransport>(
         Command::Diagnose { .. } => {
             let report: DiagnosisReport = from_value(result, "diagnose")?;
             print_diagnose(&report, out).ok();
+        }
+        Command::MetricsState => {
+            let state: MetricsGetStateResult = from_value(result, "metrics.get_state")?;
+            print_metrics_state(&state, out).ok();
+        }
+        Command::MetricsHistory { .. } => {
+            let history: MetricsHistoryResult = from_value(result, "metrics.history")?;
+            print_metrics_history(&history, out).ok();
+        }
+        Command::MetricsCompare { .. } => {
+            let comparison: CompareResult = from_value(result, "metrics.compare")?;
+            print_metrics_compare(&comparison, out).ok();
         }
         Command::Diag => {
             let diag: DiagnosticsResult = from_value(result, "get_diagnostics")?;
@@ -1385,6 +1749,7 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+    use perehod_common::MeasurementRunSummary;
 
     fn parse(args: &[&str]) -> Result<Options, CtlError> {
         parse_args(args.iter().map(OsString::from))
@@ -1949,6 +2314,184 @@ mod tests {
         let parsed: Value = serde_json::from_str(&text).unwrap();
         assert_eq!(parsed["ok"], true);
         assert_eq!(parsed["result"]["verdict"], "ok_direct");
+    }
+
+    #[test]
+    fn parse_metrics_commands() {
+        assert_eq!(parse(&["metrics"]).unwrap().command, Command::MetricsState);
+        assert_eq!(
+            parse(&["metrics", "state"]).unwrap().command,
+            Command::MetricsState
+        );
+        assert_eq!(
+            parse(&["metrics", "history"]).unwrap().command,
+            Command::MetricsHistory { limit: None }
+        );
+        assert_eq!(
+            parse(&["metrics", "history", "10"]).unwrap().command,
+            Command::MetricsHistory { limit: Some(10) }
+        );
+        assert_eq!(
+            parse(&["metrics", "compare", "run-1", "latest"])
+                .unwrap()
+                .command,
+            Command::MetricsCompare {
+                a: "run-1".into(),
+                b: "latest".into(),
+            }
+        );
+        assert!(parse(&["metrics", "history", "0"]).is_err());
+        assert!(parse(&["metrics", "history", "501"]).is_err());
+        assert!(parse(&["metrics", "history", "abc"]).is_err());
+        assert!(parse(&["metrics", "history", "1", "extra"]).is_err());
+        assert!(parse(&["metrics", "compare", "run-1"]).is_err());
+        assert!(parse(&["metrics", "compare", "run-1", "run-2", "extra"]).is_err());
+        assert!(parse(&["metrics", "compare", " ", "latest"]).is_err());
+        assert!(parse(&["metrics", "state", "extra"]).is_err());
+        assert!(parse(&["metrics", "bad"]).is_err());
+        assert!(USAGE.contains("metrics"));
+
+        // Флаговый вариант: metrics --history [N] / metrics --compare a b.
+        assert_eq!(
+            parse(&["metrics", "--history"]).unwrap().command,
+            Command::MetricsHistory { limit: None }
+        );
+        assert_eq!(
+            parse(&["metrics", "--history", "7"]).unwrap().command,
+            Command::MetricsHistory { limit: Some(7) }
+        );
+        assert_eq!(
+            parse(&["--json", "metrics", "--compare", "a", "b"])
+                .unwrap()
+                .command,
+            Command::MetricsCompare {
+                a: "a".into(),
+                b: "b".into(),
+            }
+        );
+        assert!(parse(&["metrics", "--history", "0"]).is_err());
+        assert!(parse(&["metrics", "--history", "--compare"]).is_err());
+        assert!(parse(&["metrics", "--history=5"]).is_err());
+        assert!(parse(&["metrics", "--compare", "a"]).is_err());
+        assert!(parse(&["metrics", "--compare=", "a"]).is_err());
+    }
+
+    fn sample_metrics_run() -> MeasurementRunSummary {
+        let mut run =
+            MeasurementRunSummary::new(MeasurementKind::Full, "2026-12-31T10:00:00Z", "np-1");
+        run.id = "run-1".into();
+        run.ping.push(perehod_common::PingSeries {
+            target: "youtube.com".into(),
+            family: perehod_common::ProbeFamily::V4,
+            sent: 10,
+            recv: 10,
+            loss_pct: 0.0,
+            rtt_ms: perehod_common::PingRtt {
+                min: 20.0,
+                avg: 27.0,
+                p50: 26.0,
+                p95: 35.0,
+                max: 40.0,
+            },
+            jitter_ms: 2.5,
+            buckets_ms: Vec::new(),
+            ..perehod_common::PingSeries::default()
+        });
+        run.speed = Some(perehod_common::SpeedResult {
+            down_mbps: 62.5,
+            up_mbps: Some(12.0),
+            bufferbloat_delta_ms: Some(2.0),
+            grade: Some(perehod_common::BufferbloatGrade::A),
+            endpoint: "speed.cloudflare.com".into(),
+            ..perehod_common::SpeedResult::default()
+        });
+        run.quality = Some(perehod_common::QualityScore {
+            total: 7.8,
+            components: perehod_common::QualityComponents {
+                ping: Some(0.74),
+                jitter: Some(0.9167),
+                speed: Some(0.625),
+                stability: Some(1.0),
+            },
+        });
+        run
+    }
+
+    #[test]
+    fn run_metrics_state_history_and_compare() {
+        let run = sample_metrics_run();
+        let state = MetricsGetStateResult {
+            latest: Some(run.clone()),
+            quality: run.quality.clone(),
+        };
+        let mut transport = MockTransport {
+            responses: vec![Ok(serde_json::to_value(&state).unwrap())],
+            calls: vec![],
+        };
+        let options = parse(&["metrics"]).unwrap();
+        let mut out = Vec::new();
+        run_with(&mut transport, &options, &mut out).unwrap();
+        let text = String::from_utf8(out).unwrap();
+        assert!(text.contains("Последний замер: run-1"), "{text}");
+        assert!(text.contains("Оценка качества: 7.8/10"), "{text}");
+        assert!(text.contains("youtube.com"), "{text}");
+        assert!(text.contains("Скорость: ↓ 62.5 Мбит/с"), "{text}");
+        assert!(text.contains("Bufferbloat: +2.0 мс, grade A"), "{text}");
+        assert_eq!(transport.calls[0].0, methods::METRICS_GET_STATE);
+        assert_eq!(transport.calls[0].1, json!({}));
+
+        // Пустое состояние.
+        let mut transport = MockTransport {
+            responses: vec![Ok(
+                serde_json::to_value(MetricsGetStateResult::default()).unwrap()
+            )],
+            calls: vec![],
+        };
+        let options = parse(&["metrics", "state"]).unwrap();
+        let mut out = Vec::new();
+        run_with(&mut transport, &options, &mut out).unwrap();
+        assert!(String::from_utf8(out).unwrap().contains("Замеров пока нет"));
+
+        // История с лимитом.
+        let history = MetricsHistoryResult { runs: vec![run] };
+        let mut transport = MockTransport {
+            responses: vec![Ok(serde_json::to_value(&history).unwrap())],
+            calls: vec![],
+        };
+        let options = parse(&["metrics", "history", "5"]).unwrap();
+        let mut out = Vec::new();
+        run_with(&mut transport, &options, &mut out).unwrap();
+        let text = String::from_utf8(out).unwrap();
+        assert!(text.contains("История замеров (1)"), "{text}");
+        assert!(text.contains("run-1"), "{text}");
+        assert!(text.contains("оценка 7.8/10"), "{text}");
+        assert_eq!(transport.calls[0].0, methods::METRICS_HISTORY);
+        assert_eq!(transport.calls[0].1["limit"], 5);
+        assert!(transport.calls[0].1.get("kind").is_none());
+
+        // Сравнение.
+        let comparison = CompareResult {
+            delta: perehod_common::CompareDelta {
+                ping_p50_ms: Some(-8.0),
+                down_mbps: Some(15.0),
+                ..perehod_common::CompareDelta::default()
+            },
+            verdict: perehod_common::CompareVerdict::Better,
+            summary: "Стало лучше: пинг p50 -8.0 мс.".into(),
+        };
+        let mut transport = MockTransport {
+            responses: vec![Ok(serde_json::to_value(&comparison).unwrap())],
+            calls: vec![],
+        };
+        let options = parse(&["metrics", "compare", "run-1", "latest"]).unwrap();
+        let mut out = Vec::new();
+        run_with(&mut transport, &options, &mut out).unwrap();
+        let text = String::from_utf8(out).unwrap();
+        assert!(text.contains("Вердикт: стало лучше (better)"), "{text}");
+        assert!(text.contains("Стало лучше: пинг p50 -8.0 мс."), "{text}");
+        assert!(text.contains("пинг p50 -8.0 мс"), "{text}");
+        assert_eq!(transport.calls[0].0, methods::METRICS_COMPARE);
+        assert_eq!(transport.calls[0].1, json!({"a": "run-1", "b": "latest"}));
     }
 
     #[test]

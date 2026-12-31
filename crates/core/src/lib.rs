@@ -6,6 +6,7 @@
 
 pub mod diagnose;
 pub mod dpi;
+pub mod metrics;
 pub mod orchestrator;
 pub mod policy;
 pub mod probes;
@@ -16,6 +17,15 @@ pub use diagnose::{
     classify_steps, resolve_reference_doh, run_diagnosis, DiagnoseError, DiagnoseLimits,
     DiagnoseTarget, DiagnoseTransport, HttpProbeOutcome, NetDiagProvider, SystemDiagnoseTransport,
     UdpProbeOutcome, CONTROL_URL, DIAG_HTTP_MAX_BYTES, DOH_JSON_ENDPOINTS,
+};
+pub use metrics::{
+    bufferbloat_delta_ms, bufferbloat_grade, build_ping_series, clamp01, compare_runs,
+    connection_quality, fit_run_summary, fit_run_summary_to, loss_pct, parse_rfc3339_utc_seconds,
+    ping_bucket_index, ping_stats, quality_score_v2, run_ping_aggregate, run_quality_score,
+    score_v2, speed_grade, FitOutcome, PingAggregate, PingStats, ScoreV2, ScoreV2Input,
+    BUFFERBLOAT_THRESHOLDS_MS, COMPARE_QUALITY_FLOOR, QUALITY_WEIGHT_JITTER, QUALITY_WEIGHT_PING,
+    QUALITY_WEIGHT_SPEED, QUALITY_WEIGHT_STABILITY, SCORE_V2_WEIGHT_JITTER,
+    SCORE_V2_WEIGHT_LATENCY, SCORE_V2_WEIGHT_STABILITY, SCORE_V2_WEIGHT_THROUGHPUT,
 };
 pub use orchestrator::{
     CoreEvent, DpiEngine, EngineError, HealthTickResult, NetGuardAction, Orchestrator,

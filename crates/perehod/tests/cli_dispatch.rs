@@ -70,6 +70,7 @@ fn ctl_help_and_version_use_ctl_cli() {
     assert!(text.contains("perehod-ctl"), "stdout={text}");
     assert!(text.contains("--json"), "stdout={text}");
     assert!(text.contains("status"), "stdout={text}");
+    assert!(text.contains("metrics"), "stdout={text}");
 
     let version = run(&["ctl", "--version"]);
     assert!(version.status.success(), "stderr={}", stderr(&version));
@@ -88,6 +89,15 @@ fn ctl_without_args_prints_help_and_bad_command_is_code_2() {
     let bad = run(&["ctl", "--definitely-unknown"]);
     assert_eq!(bad.status.code(), Some(2), "stderr={}", stderr(&bad));
     assert!(stderr(&bad).contains("неизвестная опция"));
+
+    let bad_metrics = run(&["ctl", "metrics", "bad"]);
+    assert_eq!(
+        bad_metrics.status.code(),
+        Some(2),
+        "stderr={}",
+        stderr(&bad_metrics)
+    );
+    assert!(stderr(&bad_metrics).contains("metrics"));
 }
 
 #[test]

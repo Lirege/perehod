@@ -31,6 +31,8 @@ pub mod incidents;
 pub mod install_engines;
 pub mod ipc_handler;
 pub mod logging;
+/// Хранилище замеров M6.1 (`metrics/runs.jsonl`, `latest.json`, `baselines/`).
+pub mod metrics_store;
 /// Сетевые профили v2 (`network-profiles.json`), watcher и источник сети.
 pub mod network_profiles;
 pub mod proxy_runtime;

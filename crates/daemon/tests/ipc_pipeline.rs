@@ -10,16 +10,18 @@ use std::time::{Duration, Instant};
 
 use perehod_common::ipc::methods;
 use perehod_common::{
-    seed_services, BlockerClass, ClientKind, Config, CoreState, CustomSiteExportResult,
-    CustomSiteImportResult, CustomSiteKind, CustomSitePresetsResult, CustomSiteResult,
-    CustomSitesListResult, DaemonPaths, DiagnosisReport, DiagnosisStep, DiagnosticsResult,
-    EngineProcessStatus, Envelope, EnvelopeKind, ExportReportResult, GetStateResult, HelloParams,
-    HelloResult, HttpTimings, Mode, NetworkCapabilities, NetworkKind, NetworkObservation,
-    NetworkProfilesResult, NetworkRenameProfileResult, PauseParams, PickCancelResult,
-    PickProgressState, PickStrategyParams, PickStrategyResult, ProbeDef, ProbeKind, ProbeResult,
-    ProbeResultEvent, ProbeServiceParams, ProbeServiceResult, QuicPolicy, RouteSnapshot,
-    ServiceRoute, ServiceRuntime, SetModeParams, SetQuicPolicyResult, SetServiceParams,
-    SetServiceResult, State, StateResult, StepStatus, StopDaemonParams, StrategyProfile,
+    seed_services, BlockerClass, ClientKind, CompareResult, CompareVerdict, Config, CoreState,
+    CustomSiteExportResult, CustomSiteImportResult, CustomSiteKind, CustomSitePresetsResult,
+    CustomSiteResult, CustomSitesListResult, DaemonPaths, DiagnosisReport, DiagnosisStep,
+    DiagnosticsResult, EngineProcessStatus, Envelope, EnvelopeKind, ExportReportResult,
+    GetStateResult, HelloParams, HelloResult, HttpTimings, MeasurementKind, MeasurementRunSummary,
+    MetricsGetStateResult, MetricsHistoryResult, Mode, NetworkCapabilities, NetworkKind,
+    NetworkObservation, NetworkProfilesResult, NetworkRenameProfileResult, PauseParams,
+    PickCancelResult, PickProgressState, PickStrategyParams, PickStrategyResult, PingRtt,
+    PingSeries, ProbeDef, ProbeFamily, ProbeKind, ProbeResult, ProbeResultEvent,
+    ProbeServiceParams, ProbeServiceResult, QuicPolicy, RouteSnapshot, ServiceRoute,
+    ServiceRuntime, SetModeParams, SetQuicPolicyResult, SetServiceParams, SetServiceResult,
+    SpeedResult, State, StateResult, StepStatus, StopDaemonParams, StrategyProfile,
     SubscribeParams, SubscribeTopic,
 };
 use perehod_core::diagnose::DiagnoseTarget;
@@ -3301,5 +3303,268 @@ fn probe_result_timings_reach_probe_service_events_and_diagnostics() {
             timings: None
         }
     );
+    env.shared.shutdown();
+}
+
+fn sample_metrics_run(
+    kind: MeasurementKind,
+    p50: f64,
+    p95: f64,
+    jitter: f64,
+    sent: u32,
+    recv: u32,
+    down: Option<f64>,
+) -> MeasurementRunSummary {
+    // `at` пустой — хранилище подставит текущее время (не зависит от даты прогона тестов).
+    let mut run = MeasurementRunSummary::new(kind, "", "np-test");
+    run.ping.push(PingSeries {
+        target: "1.1.1.1".into(),
+        kind: Some("icmp".into()),
+        family: ProbeFamily::V4,
+        sent,
+        recv,
+        loss_pct: perehod_core::metrics::loss_pct(sent, recv),
+        rtt_ms: PingRtt {
+            min: p50,
+            avg: p50,
+            p50,
+            p95,
+            max: p95,
+        },
+        jitter_ms: jitter,
+        buckets_ms: Vec::new(),
+    });
+    run.speed = down.map(|down| SpeedResult {
+        down_mbps: down,
+        ..SpeedResult::default()
+    });
+    run
+}
+
+#[test]
+fn metrics_ipc_state_history_compare_and_corrupt_latest() {
+    let env = TestEnv::start(
+        "metrics-ipc",
+        Mode::Off,
+        Vec::new(),
+        MockProbes::new(ProbeResult::Unknown),
+        false,
+    );
+    let mut client = env.client();
+
+    // Пустое состояние: latest/quality отсутствуют, история пуста.
+    let empty: MetricsGetStateResult = serde_json::from_value(ok_result(&client.request(
+        "m0",
+        methods::METRICS_GET_STATE,
+        json!({}),
+    )))
+    .unwrap();
+    assert!(empty.latest.is_none());
+    assert!(empty.quality.is_none());
+    let history: MetricsHistoryResult = serde_json::from_value(ok_result(&client.request(
+        "m1",
+        methods::METRICS_HISTORY,
+        json!({}),
+    )))
+    .unwrap();
+    assert!(history.runs.is_empty());
+
+    // Валидация параметров и NotFound.
+    for (id, params) in [
+        ("m2", json!({"kind": "bad_kind"})),
+        ("m3", json!({"limit": 0})),
+    ] {
+        let response = client.request(id, methods::METRICS_HISTORY, params);
+        assert_eq!(err_code(&response), "bad_request", "id={id}");
+    }
+    let not_found = client.request(
+        "m4",
+        methods::METRICS_COMPARE,
+        json!({"a": "run-none", "b": "latest"}),
+    );
+    assert_eq!(err_code(&not_found), "not_found");
+    let bad_compare = client.request(
+        "m5",
+        methods::METRICS_COMPARE,
+        json!({"a": " ", "b": "latest"}),
+    );
+    assert_eq!(err_code(&bad_compare), "bad_request");
+
+    // Записываем замеры через shared (как это будет делать metrics_runtime).
+    let slow = env
+        .shared
+        .record_metrics_run(sample_metrics_run(
+            MeasurementKind::PingOnly,
+            40.0,
+            60.0,
+            5.0,
+            10,
+            10,
+            None,
+        ))
+        .expect("запись первого замера");
+    assert!(slow.id.starts_with("run-"), "id={}", slow.id);
+    assert!(!slow.at.is_empty());
+
+    let mut fast = sample_metrics_run(MeasurementKind::Full, 30.0, 55.0, 4.0, 10, 10, Some(60.0));
+    fast.quality = Some(perehod_common::QualityScore {
+        total: 7.5,
+        ..perehod_common::QualityScore::default()
+    });
+    let fast = env
+        .shared
+        .record_metrics_run(fast)
+        .expect("запись второго замера");
+
+    // Последний замер без сохранённой quality → get_state вычисляет её fallback-ом.
+    let latest = env
+        .shared
+        .record_metrics_run(sample_metrics_run(
+            MeasurementKind::PingOnly,
+            41.0,
+            60.0,
+            5.0,
+            10,
+            10,
+            None,
+        ))
+        .expect("запись третьего замера");
+    let state: MetricsGetStateResult = serde_json::from_value(ok_result(&client.request(
+        "m6",
+        methods::METRICS_GET_STATE,
+        json!({}),
+    )))
+    .unwrap();
+    let state_latest = state.latest.expect("latest в get_state");
+    assert_eq!(state_latest.id, latest.id);
+    assert!(state_latest.quality.is_none());
+    let expected_quality = perehod_core::metrics::quality_score_v2(&latest).unwrap();
+    assert_eq!(state.quality.as_ref(), Some(&expected_quality));
+
+    // История: свежие первыми, фильтр kind, limit и ограничение сверху.
+    let all: MetricsHistoryResult = serde_json::from_value(ok_result(&client.request(
+        "m7",
+        methods::METRICS_HISTORY,
+        json!({}),
+    )))
+    .unwrap();
+    let ids: Vec<&str> = all.runs.iter().map(|run| run.id.as_str()).collect();
+    assert_eq!(
+        ids,
+        vec![latest.id.as_str(), fast.id.as_str(), slow.id.as_str()]
+    );
+
+    let ping_only: MetricsHistoryResult = serde_json::from_value(ok_result(&client.request(
+        "m8",
+        methods::METRICS_HISTORY,
+        json!({"kind": "ping_only"}),
+    )))
+    .unwrap();
+    let ids: Vec<&str> = ping_only.runs.iter().map(|run| run.id.as_str()).collect();
+    assert_eq!(ids, vec![latest.id.as_str(), slow.id.as_str()]);
+
+    let limited: MetricsHistoryResult = serde_json::from_value(ok_result(&client.request(
+        "m9",
+        methods::METRICS_HISTORY,
+        json!({"limit": 1}),
+    )))
+    .unwrap();
+    assert_eq!(limited.runs.len(), 1);
+    assert_eq!(limited.runs[0].id, latest.id);
+
+    let clamped: MetricsHistoryResult = serde_json::from_value(ok_result(&client.request(
+        "m10",
+        methods::METRICS_HISTORY,
+        json!({"limit": 9999}),
+    )))
+    .unwrap();
+    assert_eq!(clamped.runs.len(), 3);
+
+    // Сравнение: better / worse / same / latest.
+    let better: CompareResult = serde_json::from_value(ok_result(&client.request(
+        "m11",
+        methods::METRICS_COMPARE,
+        json!({"a": slow.id, "b": fast.id}),
+    )))
+    .unwrap();
+    assert_eq!(better.verdict, CompareVerdict::Better);
+    assert_eq!(better.delta.ping_p50_ms, Some(-10.0));
+    // У первого замера скорость не измерялась → дельта скорости отсутствует.
+    assert_eq!(better.delta.down_mbps, None);
+    assert!(better.delta.quality.is_some());
+    assert!(better.summary.contains("Стало лучше"), "{}", better.summary);
+
+    let worse: CompareResult = serde_json::from_value(ok_result(&client.request(
+        "m12",
+        methods::METRICS_COMPARE,
+        json!({"a": fast.id, "b": slow.id}),
+    )))
+    .unwrap();
+    assert_eq!(worse.verdict, CompareVerdict::Worse);
+    assert!(worse.summary.contains("Стало хуже"), "{}", worse.summary);
+
+    let same: CompareResult = serde_json::from_value(ok_result(&client.request(
+        "m13",
+        methods::METRICS_COMPARE,
+        json!({"a": slow.id, "b": latest.id}),
+    )))
+    .unwrap();
+    assert_eq!(same.verdict, CompareVerdict::Same);
+    assert_eq!(same.delta.ping_p50_ms, Some(1.0));
+
+    // "latest" как бонусный идентификатор: latest (p50=41) vs slow (p50=40) → same.
+    let latest_alias: CompareResult = serde_json::from_value(ok_result(&client.request(
+        "m14",
+        methods::METRICS_COMPARE,
+        json!({"a": "latest", "b": slow.id}),
+    )))
+    .unwrap();
+    assert_eq!(latest_alias.verdict, CompareVerdict::Same);
+
+    // Битый latest.json → get_state отдаёт None без падения, история цела.
+    let latest_file = env._dir.paths().metrics_latest_file();
+    fs::write(&latest_file, "{broken").unwrap();
+    let broken: MetricsGetStateResult = serde_json::from_value(ok_result(&client.request(
+        "m15",
+        methods::METRICS_GET_STATE,
+        json!({}),
+    )))
+    .unwrap();
+    assert!(broken.latest.is_none());
+    assert!(broken.quality.is_none());
+    let missing_latest = client.request(
+        "m16",
+        methods::METRICS_COMPARE,
+        json!({"a": "latest", "b": slow.id}),
+    );
+    assert_eq!(err_code(&missing_latest), "not_found");
+    let history_after: MetricsHistoryResult = serde_json::from_value(ok_result(&client.request(
+        "m17",
+        methods::METRICS_HISTORY,
+        json!({}),
+    )))
+    .unwrap();
+    assert_eq!(history_after.runs.len(), 3);
+
+    // Новая запись восстанавливает latest.json.
+    let recovered = env
+        .shared
+        .record_metrics_run(sample_metrics_run(
+            MeasurementKind::Quick,
+            35.0,
+            50.0,
+            2.0,
+            10,
+            10,
+            None,
+        ))
+        .expect("запись после битого latest");
+    let restored: MetricsGetStateResult = serde_json::from_value(ok_result(&client.request(
+        "m18",
+        methods::METRICS_GET_STATE,
+        json!({}),
+    )))
+    .unwrap();
+    assert_eq!(restored.latest.unwrap().id, recovered.id);
     env.shared.shutdown();
 }

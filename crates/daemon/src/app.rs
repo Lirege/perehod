@@ -30,17 +30,18 @@ use std::time::{Duration, Instant, SystemTime};
 
 use perehod_common::redact::redact_text;
 use perehod_common::{
-    Config, CoreState, CustomSiteExportResult, CustomSiteImportResult, CustomSiteKind,
-    CustomSitePresetsResult, CustomSiteResult, CustomSitesListResult, DaemonPaths, DiagnosisReport,
-    DiagnosticsResult, EngineManifest, EngineProcessStatus, EngineStatus, Envelope, ErrorBody,
-    ErrorCode, ExportReportResult, GetStateResult, LogEvent, LogLevel, Mode, NetworkObservation,
-    NetworkProfilesResult, NetworkRenameProfileResult, PickCancelResult, PickProgress,
-    PickProgressState, PickStrategyResult, ProbeDef, ProbeKind, ProbeRecord, ProbeResult,
-    ProbeResultEvent, ProbeServiceResult, ProxySubscriptionResult, QuicPolicy, RouteSnapshot,
-    ServiceDef, ServiceRoute, SetQuicPolicyResult, SetServiceResult, State, StateEvent,
-    StateResult, StrategyProfile, SubscribeTopic, SubscriptionInput, SubscriptionStatusView,
-    TelegramBridgeState, TelegramGetLinkResult, TelegramStateResult, TelegramStatusView,
-    ToastEvent, ToastLevel,
+    CompareResult, Config, CoreState, CustomSiteExportResult, CustomSiteImportResult,
+    CustomSiteKind, CustomSitePresetsResult, CustomSiteResult, CustomSitesListResult, DaemonPaths,
+    DiagnosisReport, DiagnosticsResult, EngineManifest, EngineProcessStatus, EngineStatus,
+    Envelope, ErrorBody, ErrorCode, ExportReportResult, GetStateResult, LogEvent, LogLevel,
+    MeasurementKind, MeasurementRunSummary, MetricsGetStateResult, MetricsHistoryResult, Mode,
+    NetworkObservation, NetworkProfilesResult, NetworkRenameProfileResult, PickCancelResult,
+    PickProgress, PickProgressState, PickStrategyResult, ProbeDef, ProbeKind, ProbeRecord,
+    ProbeResult, ProbeResultEvent, ProbeServiceResult, ProxySubscriptionResult, QuicPolicy,
+    RouteSnapshot, ServiceDef, ServiceRoute, SetQuicPolicyResult, SetServiceResult, State,
+    StateEvent, StateResult, StrategyProfile, SubscribeTopic, SubscriptionInput,
+    SubscriptionStatusView, TelegramBridgeState, TelegramGetLinkResult, TelegramStateResult,
+    TelegramStatusView, ToastEvent, ToastLevel,
 };
 use perehod_core::orchestrator::{
     CanaryTickResult, CoreEvent, DpiEngine, HealthTickResult, NetGuardAction, Orchestrator,
@@ -67,6 +68,7 @@ use crate::custom_sites::{custom_site_presets_result, CustomSitesStore, UserList
 use crate::diagnose_runtime::{DiagnoseRunner, SystemDiagnoseRunner};
 use crate::incidents::{count_incidents_24h, recent_incident_summaries, write_incident};
 use crate::logging::{init_logging, parse_log_level, read_log_tail, LOG_LEVEL_ENV};
+use crate::metrics_store::MetricsStore;
 use crate::network_profiles::{
     NetworkProfilesStore, NetworkSource, NetworkWatch, SystemNetworkSource, WatchOutcome,
 };
@@ -740,6 +742,7 @@ where
     custom_sites: Mutex<CustomSitesStore>,
     quic_policy_handle: Arc<Mutex<QuicPolicy>>,
     diagnose_runner: Arc<dyn DiagnoseRunner>,
+    metrics_store: Mutex<MetricsStore>,
     network_profiles: Mutex<NetworkProfilesStore>,
     network_source: Arc<dyn NetworkSource>,
     network_watch: Mutex<NetworkWatch>,
@@ -850,6 +853,7 @@ where
             tracing::warn!("{notice}");
         }
         let network_profiles = NetworkProfilesStore::open(&init.paths);
+        let metrics_store = MetricsStore::open(&init.paths);
         let mut startup_notices: Vec<String> = Vec::new();
         for notice in network_profiles.notices() {
             startup_notices.push(notice.clone());
@@ -929,6 +933,7 @@ where
             diagnose_runner: init
                 .diagnose_runner
                 .unwrap_or_else(|| Arc::new(SystemDiagnoseRunner::new())),
+            metrics_store: Mutex::new(metrics_store),
             network_profiles: Mutex::new(network_profiles),
             network_source: init
                 .network_source
@@ -1484,6 +1489,88 @@ where
             text: redact_text(&format!("Сеть переименована: {}", profile.label)),
         }));
         Ok(NetworkRenameProfileResult { profile })
+    }
+
+    /// Записывает замер в хранилище метрик (для `metrics_runtime`/тестов).
+    pub fn record_metrics_run(
+        &self,
+        run: MeasurementRunSummary,
+    ) -> Result<MeasurementRunSummary, ErrorBody> {
+        let mut store = lock_unpoisoned(&self.metrics_store);
+        match store.record_run(run) {
+            Ok(saved) => {
+                tracing::info!("metrics: записан замер {}", saved.id);
+                Ok(saved)
+            }
+            Err(error) => {
+                tracing::warn!("metrics: не удалось записать замер: {error}");
+                Err(error.to_error_body())
+            }
+        }
+    }
+
+    /// `metrics.get_state`: последний сохранённый замер и оценка качества
+    /// (сохранённая в замере или вычисленная `quality_score_v2`).
+    pub fn op_metrics_get_state(&self) -> MetricsGetStateResult {
+        let mut store = lock_unpoisoned(&self.metrics_store);
+        let latest = store.latest().map(|snapshot| snapshot.latest);
+        let quality = latest.as_ref().and_then(|run| {
+            run.quality
+                .clone()
+                .or_else(|| perehod_core::metrics::quality_score_v2(run))
+        });
+        MetricsGetStateResult { latest, quality }
+    }
+
+    /// `metrics.history`: история запусков (свежие первыми), фильтр по `kind`
+    /// и лимит `1..=500` (по умолчанию 50; `0` → `BadRequest`, `> 500` → 500).
+    pub fn op_metrics_history(
+        &self,
+        kind: Option<MeasurementKind>,
+        limit: Option<u32>,
+    ) -> Result<MetricsHistoryResult, ErrorBody> {
+        if limit == Some(0) {
+            return Err(ErrorBody::new(
+                ErrorCode::BadRequest,
+                "limit должен быть в диапазоне 1..=500",
+            ));
+        }
+        let max_limit = u32::try_from(perehod_common::MAX_HISTORY_LIMIT).unwrap_or(u32::MAX);
+        let limit = limit.map(|value| (value.min(max_limit)) as usize);
+        let runs = lock_unpoisoned(&self.metrics_store).history(kind, limit);
+        Ok(MetricsHistoryResult { runs })
+    }
+
+    /// `metrics.compare`: сравнение двух запусков по id (`"latest"` — последний
+    /// сохранённый замер). Неизвестный id → `NotFound`.
+    pub fn op_metrics_compare(&self, a: &str, b: &str) -> Result<CompareResult, ErrorBody> {
+        let a = a.trim();
+        let b = b.trim();
+        if a.is_empty() || b.is_empty() {
+            return Err(ErrorBody::new(
+                ErrorCode::BadRequest,
+                "укажите идентификаторы запусков a и b (или latest)",
+            ));
+        }
+        let mut store = lock_unpoisoned(&self.metrics_store);
+        let resolve =
+            |store: &mut MetricsStore, id: &str| -> Result<MeasurementRunSummary, ErrorBody> {
+                if id.eq_ignore_ascii_case("latest") {
+                    store
+                        .latest()
+                        .map(|snapshot| snapshot.latest)
+                        .ok_or_else(|| {
+                            ErrorBody::new(ErrorCode::NotFound, "последний замер ещё не сохранён")
+                        })
+                } else {
+                    store.get_run(id).ok_or_else(|| {
+                        ErrorBody::new(ErrorCode::NotFound, format!("замер «{id}» не найден"))
+                    })
+                }
+            };
+        let run_a = resolve(&mut store, a)?;
+        let run_b = resolve(&mut store, b)?;
+        Ok(perehod_core::metrics::compare_runs(&run_a, &run_b))
     }
 
     /// Отправляет клиенту предупреждения о пересоздании `network-profiles.json`
@@ -2647,6 +2734,9 @@ where
         self.process_netguard_actions(&mut core);
         self.flush_events(&mut core, now);
         self.persist_state(&core);
+        if let Err(error) = lock_unpoisoned(&self.metrics_store).flush() {
+            tracing::warn!("metrics: не удалось синхронизировать runs.jsonl при выходе: {error}");
+        }
         self.refresh_cached_state(&core);
     }
 

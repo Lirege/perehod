@@ -8,6 +8,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::error::{InstallError, IpcValidationError, SubscriptionError, TelegramError};
+use crate::metrics::{CompareResult, MeasurementKind, MeasurementRunSummary, QualityScore};
 use crate::network_profile::NetworkProfile;
 use crate::paths::{ENVELOPE_VERSION, IPC_MAX_MESSAGE_BYTES, IPC_PROTOCOL_VERSION};
 use crate::probe::ProbeResult;
@@ -951,6 +952,53 @@ pub struct NetworkRenameProfileResult {
     pub profile: NetworkProfile,
 }
 
+/// Параметры `metrics.get_state` (`{}`).
+pub type MetricsGetStateParams = EmptyParams;
+
+/// Результат `metrics.get_state`: последний замер и оценка качества.
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct MetricsGetStateResult {
+    /// Последний сохранённый замер (из `latest.json`), если есть.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub latest: Option<MeasurementRunSummary>,
+    /// Оценка качества последнего замера (сохранённая или вычисленная).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub quality: Option<QualityScore>,
+}
+
+/// Параметры `metrics.history`.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct MetricsHistoryParams {
+    /// Фильтр по виду замера (если не задан — все виды).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub kind: Option<MeasurementKind>,
+    /// Сколько последних запусков вернуть (1..=500, по умолчанию 50).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub limit: Option<u32>,
+}
+
+/// Результат `metrics.history`: запуски от свежих к старым.
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct MetricsHistoryResult {
+    /// Найденные запуски (свежие первыми).
+    pub runs: Vec<MeasurementRunSummary>,
+}
+
+/// Параметры `metrics.compare`: идентификаторы двух запусков (`"latest"` допустим).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MetricsCompareParams {
+    /// Первый (обычно «до») запуск: id или `"latest"`.
+    pub a: String,
+    /// Второй (обычно «после») запуск: id или `"latest"`.
+    pub b: String,
+}
+
+/// Результат `metrics.compare` (`{delta, verdict, summary}`).
+pub type MetricsCompareResult = CompareResult;
+
 /// Параметры `get_state` (`{}`).
 pub type GetStateParams = EmptyParams;
 /// Параметры `get_diagnostics` (`{}`).
@@ -1116,6 +1164,12 @@ pub mod methods {
     pub const NETWORK_PROFILES: &str = "network_profiles";
     /// `network_rename_profile` — переименование сетевого профиля.
     pub const NETWORK_RENAME_PROFILE: &str = "network_rename_profile";
+    /// `metrics.get_state` — последний замер и оценка качества.
+    pub const METRICS_GET_STATE: &str = "metrics.get_state";
+    /// `metrics.history` — история замеров (фильтр kind/limit).
+    pub const METRICS_HISTORY: &str = "metrics.history";
+    /// `metrics.compare` — сравнение двух замеров «до/после».
+    pub const METRICS_COMPARE: &str = "metrics.compare";
 }
 
 /// Имена событий IPC.
@@ -2161,5 +2215,55 @@ mod tests {
         let back: CustomSitePresetsResult =
             serde_json::from_value(serde_json::to_value(&presets).unwrap()).unwrap();
         assert_eq!(back, presets);
+    }
+
+    #[test]
+    fn metrics_params_and_results_serde() {
+        assert_eq!(methods::METRICS_GET_STATE, "metrics.get_state");
+        assert_eq!(methods::METRICS_HISTORY, "metrics.history");
+        assert_eq!(methods::METRICS_COMPARE, "metrics.compare");
+        assert_eq!(
+            serde_json::to_value(MetricsGetStateParams {}).unwrap(),
+            json!({})
+        );
+        assert_eq!(
+            serde_json::to_value(MetricsGetStateResult::default()).unwrap(),
+            json!({})
+        );
+
+        let history = MetricsHistoryParams {
+            kind: Some(MeasurementKind::PingOnly),
+            limit: Some(10),
+        };
+        assert_eq!(
+            serde_json::to_value(&history).unwrap(),
+            json!({"kind": "ping_only", "limit": 10})
+        );
+        assert_eq!(
+            serde_json::to_value(MetricsHistoryParams::default()).unwrap(),
+            json!({})
+        );
+        assert_eq!(
+            serde_json::to_value(MetricsHistoryResult::default()).unwrap(),
+            json!({"runs": []})
+        );
+        assert!(serde_json::from_value::<MetricsHistoryParams>(json!({"kind": "bad"})).is_err());
+
+        let compare = MetricsCompareParams {
+            a: "run-1".into(),
+            b: "latest".into(),
+        };
+        assert_eq!(
+            serde_json::to_value(&compare).unwrap(),
+            json!({"a": "run-1", "b": "latest"})
+        );
+        let result = CompareResult {
+            delta: crate::metrics::CompareDelta::default(),
+            verdict: crate::metrics::CompareVerdict::Same,
+            summary: "Без существенных изменений".into(),
+        };
+        let value = serde_json::to_value(&result).unwrap();
+        assert_eq!(value["verdict"], "same");
+        assert_eq!(value["delta"], json!({}));
     }
 }
