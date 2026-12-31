@@ -88,7 +88,7 @@
 | T6.1.3 | Скорость и bufferbloat (curl -w, Cloudflare 10MB + Cachefly fallback, 429/Retry-After, idle/loaded) | T6.1.1, S4 | Готово | `e72472a`: seed `speedtest-endpoints.json`, `common::speed`/`core::speed`/`SystemSpeedtestBackend`, 429→cooldown+Cachefly, quick 1MB/4s, bufferbloat grade; +тесты (926 всего) |
 | T6.1.4 | Маршрут, PMTU, Wi‑Fi (traceroute, PMTU binary search, MTU, signal/band/channel, read-only) | T6.0.2 | Готово | `netprobe`: `run_mtu_probe` (рекомендация только при PMTU<MTU), `tracert` парсер RU/EN, `wifi_info` (signal/band/channel/link); live — в QA |
 | T6.1.5 | DNS-бенчмарк (системный vs DoH на rustls+webpki-roots; p50, успех, подмена; без изменений системы) | T6.1.1, S3 | Готово | `e72472a`: seed `dns-providers.json`, wire-парсер, `DohClient` (rustls 0.23.49+webpki-roots 1.0.12, keep-alive), `run_dns_benchmark` (mismatch/spoof/бюджет 12 с); +5 пакетов lock |
-| T6.1.6 | Качество стратегии v2 (pass + RTT/джиттер/throughput, 2-й кандидат в бюджете, score_v2, pick ≤ 20 с) | T6.1.2, T6.1.3 | Todo | |
+| T6.1.6 | Качество стратегии v2 (pass + RTT/джиттер/throughput, 2-й кандидат в бюджете, score_v2, pick ≤ 20 с) | T6.1.2, T6.1.3 | В работе | субагент core/orchestrator |
 | T6.1.7 | Движок оптимизации (proposal/plan/apply/keep/rollback, 120 с авто-откат; S5: только диагностика/сброс, MTU при PMTU<MTU, QUIC/стратегия) | T6.0.6, T6.1.4, T6.1.6 | Todo | |
 | T6.1.8 | IPC/CLI оптимизации и метрик (`metrics.*`, `optimize.*`, события, `ctl ping/optimize/compare`) | T6.1.1–T6.1.7 | Todo | |
 | T6.1.9 | UI-вкладка «Оптимизация» (сводка, пинг/скорость/DNS/стратегия/серверы/рекомендации/история, Painter-графики) | T6.0.1, T6.1.8 | Todo | |
