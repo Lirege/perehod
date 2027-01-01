@@ -25,7 +25,7 @@ env:
 jobs:
   mobile-core-ios:
     name: mobile-core (iOS device + simulator staticlibs)
-    runs-on: macos-26
+    runs-on: macos-26-intel
     steps:
       - name: Checkout
         uses: actions/checkout@v5
@@ -74,7 +74,7 @@ jobs:
 
   libbox-xcframework:
     name: Libbox.xcframework (sing-box v1.14.11, device + simulator)
-    runs-on: macos-26
+    runs-on: macos-26-intel
     timeout-minutes: 120
     steps:
       - name: Checkout Perehod
@@ -162,7 +162,7 @@ jobs:
     needs:
       - mobile-core-ios
       - libbox-xcframework
-    runs-on: macos-26
+    runs-on: macos-26-intel
     timeout-minutes: 45
     steps:
       - name: Checkout
@@ -218,7 +218,7 @@ jobs:
             -destination 'generic/platform=iOS Simulator' \
             -derivedDataPath build/DerivedData \
             ARCHS=arm64 \
-            ONLY_ACTIVE_ARCH=YES \
+            ONLY_ACTIVE_ARCH=NO \
             CODE_SIGNING_ALLOWED=NO \
             CODE_SIGNING_REQUIRED=NO \
             build 2>&1 | tee build/xcodebuild.log
