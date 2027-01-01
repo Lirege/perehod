@@ -113,8 +113,8 @@
 
 | ID | Задача | Зависит | Статус | Примечание |
 |---|---|---|---|---|
-| T6.2.1 | Схема/компилятор/валидатор v2 (`l3`, `app_filter`, `ip_ttl`/`ip6_ttl`, golden argv) | S1/S7, T6.0.3 | В работе | субагент core (вместе с T6.2.2) |
-| T6.2.2 | Библиотека фрагментов `assets/seed/fragments/*.json` (9 профилей + курируемые main) | T6.2.1, S6 | В работе | субагент core |
+| T6.2.1 | Схема/компилятор/валидатор v2 (`l3`, `app_filter`, `ip_ttl`/`ip6_ttl`, golden argv) | S1/S7, T6.0.3 | Готово | `9101570`: l3→`--filter-l3` (v6 раньше any), ip_ttl/ip6_ttl, app_filter (exclude/only/unknown), sld/midhost/tcp_md5/zero256/quic_upgrade; golden 9 профилей без диффа; applist только в компиляторе (на 2.0.0 runtime заблокирован) |
+| T6.2.2 | Библиотека фрагментов `assets/seed/fragments/*.json` (9 профилей + курируемые main) | T6.2.1, S6 | Готово | 30 фрагментов (`FragmentDef`, provenance/priority/tags), загрузчик `core::fragments`, все валидны/компилируемы; +20 тестов (1168) |
 | T6.2.3 | Конструктор стратегий + микро-подбор (`strategy/*`, `compose_recipe`, `history_version=3`, preview/recompose, бюджет ≤20 с) | T6.2.2, T6.1.6, T6.0.5 | Todo | |
 | T6.2.4 | IPv6 end-to-end (v6-фрагменты, family-пробы, `prefer_ipv4`, UI-статус) | T6.2.1, S1, T6.2.5 | Todo | в сети владельца IPv6 не работает |
 | T6.2.5 | DNS-щит (DoH rustls, локальный резолвер, кэш, fallback, poison-check, AAAA-политика, NetGuard, watchdog, `dns.*`, UI) | T6.0.6, S3 | Todo | |
