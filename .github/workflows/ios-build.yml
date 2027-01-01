@@ -1,0 +1,229 @@
+name: iOS Build (Perehod Mobile MVP, unsigned)
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - "mobile/ios/**"
+      - ".github/workflows/ios-build.yml"
+      - "crates/mobile-core/**"
+
+concurrency:
+  group: ios-build-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  SING_BOX_TAG: v1.14.11
+  SING_BOX_COMMIT: dd41fd809165ededc39f55d8017713cc7a223b30
+  GO_VERSION: "1.26.12"
+  GOMOBILE_VERSION: "v0.1.13"
+  APP_VERSION_NAME: "0.9.0-dev"
+
+jobs:
+  mobile-core-ios:
+    name: mobile-core (iOS device + simulator staticlibs)
+    runs-on: macos-15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v5
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Add iOS Rust targets
+        run: rustup target add aarch64-apple-ios aarch64-apple-ios-sim
+
+      - name: Cache Cargo (iOS)
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: cargo-ios-${{ hashFiles('Cargo.lock') }}
+          restore-keys: cargo-ios-
+
+      - name: Build libperehod_mobile_core.a (device + simulator)
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo build --locked --release --target aarch64-apple-ios -p perehod-mobile-core
+          cargo build --locked --release --target aarch64-apple-ios-sim -p perehod-mobile-core
+          nm -gU target/aarch64-apple-ios/release/libperehod_mobile_core.a \
+            | grep -E "_perehod_mobile_(version|free_string|decode_incy|parse_subscription|build_config|redact)$"
+          mkdir -p dist
+          xcodebuild -create-xcframework \
+            -library target/aarch64-apple-ios/release/libperehod_mobile_core.a \
+            -library target/aarch64-apple-ios-sim/release/libperehod_mobile_core.a \
+            -output dist/PerehodMobileCore.xcframework
+          find dist/PerehodMobileCore.xcframework -maxdepth 4 -type f | sort
+
+      - name: Upload mobile-core xcframework
+        uses: actions/upload-artifact@v4
+        with:
+          name: mobile-core-ios
+          path: dist/PerehodMobileCore.xcframework
+          retention-days: 7
+
+  libbox-xcframework:
+    name: Libbox.xcframework (sing-box v1.14.11, device + simulator)
+    runs-on: macos-15
+    timeout-minutes: 120
+    steps:
+      - name: Checkout Perehod
+        uses: actions/checkout@v5
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: ${{ env.GO_VERSION }}
+          cache: false
+
+      - name: Checkout sing-box ${{ env.SING_BOX_TAG }} (pinned commit)
+        shell: bash
+        run: |
+          set -euo pipefail
+          git init sing-box
+          cd sing-box
+          git remote add origin https://github.com/SagerNet/sing-box.git
+          git fetch --depth 1 origin "refs/tags/${SING_BOX_TAG}"
+          git checkout --detach FETCH_HEAD
+          ACTUAL_COMMIT="$(git rev-parse HEAD)"
+          echo "sing-box commit: ${ACTUAL_COMMIT}"
+          if [ "${ACTUAL_COMMIT}" != "${SING_BOX_COMMIT}" ]; then
+            echo "::error::Ожидался commit ${SING_BOX_COMMIT}, получен ${ACTUAL_COMMIT}"
+            exit 1
+          fi
+          git tag -f "${SING_BOX_TAG}"
+
+      - name: Patch Go for iOS (internal/cpu)
+        shell: bash
+        env:
+          GOTOOLCHAIN: local
+        run: bash sing-box/.github/patch_go_for_ios.sh
+
+      - name: Cache Go modules and build cache
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/go/pkg/mod
+            ~/Library/Caches/go-build
+          key: go-libbox-apple-${{ env.SING_BOX_TAG }}-${{ hashFiles('Cargo.lock') }}
+          restore-keys: |
+            go-libbox-apple-${{ env.SING_BOX_TAG }}-
+
+      - name: Install gomobile (sagernet fork ${{ env.GOMOBILE_VERSION }})
+        shell: bash
+        run: |
+          set -euo pipefail
+          go install -v github.com/sagernet/gomobile/cmd/gomobile@${GOMOBILE_VERSION}
+          go install -v github.com/sagernet/gomobile/cmd/gobind@${GOMOBILE_VERSION}
+          echo "$(go env GOPATH)/bin" >> "$GITHUB_PATH"
+
+      - name: Build Libbox.xcframework (ios/arm64 + iossimulator/arm64)
+        working-directory: sing-box
+        shell: bash
+        env:
+          GOTOOLCHAIN: local
+        run: |
+          set -euo pipefail
+          export PATH="$PATH:$(go env GOPATH)/bin"
+          mkdir -p ../dist/device ../dist/simulator
+          go run ./cmd/internal/build_libbox -target apple -platform ios/arm64
+          mv Libbox.xcframework ../dist/device/Libbox.xcframework
+          go run ./cmd/internal/build_libbox -target apple -platform iossimulator/arm64
+          mv Libbox.xcframework ../dist/simulator/Libbox.xcframework
+          go run ./cmd/internal/merge_apple_xcframework \
+            -output ../dist/Libbox.xcframework \
+            ../dist/device/Libbox.xcframework \
+            ../dist/simulator/Libbox.xcframework
+          rm -rf ../dist/device ../dist/simulator
+          find ../dist/Libbox.xcframework -maxdepth 4 -type f | sort
+          du -sh ../dist/Libbox.xcframework
+
+      - name: Upload Libbox.xcframework
+        uses: actions/upload-artifact@v4
+        with:
+          name: libbox-xcframework
+          path: dist/Libbox.xcframework
+          retention-days: 7
+
+  ios-unsigned:
+    name: iOS unsigned build (simulator, no signing)
+    needs:
+      - mobile-core-ios
+      - libbox-xcframework
+    runs-on: macos-15
+    timeout-minutes: 45
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v5
+
+      - name: Install XcodeGen
+        shell: bash
+        run: |
+          set -euo pipefail
+          brew install xcodegen
+          xcodegen --version
+
+      - name: Download PerehodMobileCore.xcframework
+        uses: actions/download-artifact@v4
+        with:
+          name: mobile-core-ios
+          path: mobile/ios/vendor
+
+      - name: Download Libbox.xcframework
+        uses: actions/download-artifact@v4
+        with:
+          name: libbox-xcframework
+          path: mobile/ios/vendor
+
+      - name: Verify vendor frameworks
+        shell: bash
+        run: |
+          set -euo pipefail
+          ls -la mobile/ios/vendor
+          test -d mobile/ios/vendor/PerehodMobileCore.xcframework
+          test -d mobile/ios/vendor/Libbox.xcframework
+
+      - name: Generate Xcode project (XcodeGen)
+        working-directory: mobile/ios
+        shell: bash
+        run: |
+          set -euo pipefail
+          xcodegen generate --spec project.yml
+          ls -la
+
+      - name: Build unsigned (iOS Simulator, arm64)
+        working-directory: mobile/ios
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p build
+          set -o pipefail
+          xcodebuild \
+            -project Perehod.xcodeproj \
+            -scheme PerehodApp \
+            -configuration Debug \
+            -sdk iphonesimulator \
+            -destination 'generic/platform=iOS Simulator' \
+            -derivedDataPath build/DerivedData \
+            ARCHS=arm64 \
+            ONLY_ACTIVE_ARCH=YES \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            build 2>&1 | tee build/xcodebuild.log
+          test -d build/DerivedData/Build/Products/Debug-iphonesimulator/Perehod.app
+          test -d build/DerivedData/Build/Products/Debug-iphonesimulator/Perehod.app/PlugIns/PerehodTunnel.appex
+
+      - name: Upload build log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ios-build-log
+          path: mobile/ios/build/xcodebuild.log
+          if-no-files-found: ignore
+          retention-days: 7

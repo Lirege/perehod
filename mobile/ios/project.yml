@@ -1,0 +1,107 @@
+# XcodeGen-спецификация проекта Perehod для iOS (M8.1 / T8.1.1).
+#
+# Генерация:  cd mobile/ios && xcodegen generate
+#
+# Перед генерацией должны существовать (в git не коммитятся, см. .gitignore):
+#   vendor/PerehodMobileCore.xcframework  — из crates/mobile-core (Rust, device + simulator)
+#   vendor/Libbox.xcframework             — из sing-box v1.14.11 (libbox, ios/arm64 + iossimulator/arm64)
+# Как их собрать — см. mobile/ios/README.md.
+#
+# Bundle ID / App Group / команда разработчика настраиваются здесь и в
+# Config/*.entitlements + Shared/AppGroup.swift (значения должны совпадать).
+name: Perehod
+
+options:
+  createIntermediateGroups: true
+  deploymentTarget:
+    iOS: "15.0"
+  groupSortPosition: top
+
+settings:
+  base:
+    SWIFT_VERSION: "5.0"
+    IPHONEOS_DEPLOYMENT_TARGET: "15.0"
+    CODE_SIGN_STYLE: Automatic
+    MARKETING_VERSION: "0.9.0"
+    CURRENT_PROJECT_VERSION: "1"
+    TARGETED_DEVICE_FAMILY: "1,2"
+    ENABLE_BITCODE: NO
+    SWIFT_STRICT_CONCURRENCY: minimal
+    # libbox (Go c-archive) и perehod-mobile-core (Rust ring): системные
+    # библиотеки, которые не подтягиваются autolink'ом из static-библиотек.
+    OTHER_LDFLAGS:
+      - "$(inherited)"
+      - "-lresolv"
+      - "-framework"
+      - "SystemConfiguration"
+      - "-framework"
+      - "Security"
+      - "-framework"
+      - "CoreFoundation"
+    # Для подписи владельцем: укажите Team ID (или выберите Team в Xcode).
+    # DEVELOPMENT_TEAM: XXXXXXXXXX
+
+targets:
+  PerehodApp:
+    type: application
+    platform: iOS
+    deploymentTarget: "15.0"
+    sources:
+      - path: PerehodApp
+        excludes:
+          - "PerehodMobileCore-Bridging-Header.h"
+      - path: Shared
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.lirege.perehod
+        PRODUCT_NAME: Perehod
+        INFOPLIST_FILE: Config/PerehodApp-Info.plist
+        CODE_SIGN_ENTITLEMENTS: Config/PerehodApp.entitlements
+        SWIFT_OBJC_BRIDGING_HEADER: PerehodApp/PerehodMobileCore-Bridging-Header.h
+        HEADER_SEARCH_PATHS:
+          - "$(inherited)"
+          - "$(SRCROOT)/../../crates/mobile-core/include"
+        GENERATE_INFOPLIST_FILE: NO
+    dependencies:
+      - target: PerehodTunnel
+        embed: true
+      - framework: vendor/PerehodMobileCore.xcframework
+        embed: false
+
+  PerehodTunnel:
+    type: app-extension
+    platform: iOS
+    deploymentTarget: "15.0"
+    sources:
+      - path: PerehodTunnel
+        excludes:
+          - "PerehodMobileCore-Bridging-Header.h"
+      - path: Shared
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.lirege.perehod.tunnel
+        PRODUCT_NAME: PerehodTunnel
+        INFOPLIST_FILE: Config/PerehodTunnel-Info.plist
+        CODE_SIGN_ENTITLEMENTS: Config/PerehodTunnel.entitlements
+        SWIFT_OBJC_BRIDGING_HEADER: PerehodTunnel/PerehodMobileCore-Bridging-Header.h
+        HEADER_SEARCH_PATHS:
+          - "$(inherited)"
+          - "$(SRCROOT)/../../crates/mobile-core/include"
+        APPLICATION_EXTENSION_API_ONLY: YES
+        GENERATE_INFOPLIST_FILE: NO
+    dependencies:
+      - framework: vendor/PerehodMobileCore.xcframework
+        embed: false
+      - framework: vendor/Libbox.xcframework
+        embed: false
+
+schemes:
+  PerehodApp:
+    build:
+      targets:
+        PerehodApp: all
+        PerehodTunnel: all
+    run:
+      config: Debug
+    archive:
+      config: Release
