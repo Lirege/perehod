@@ -36,6 +36,7 @@ const KNOWN_CONFIG_KEYS: &[&str] = &[
     "scenario",
     "previous_scenario",
     "dns_guard",
+    "ipv6_policy",
 ];
 
 /// Известные ключи схемы `state.json` (версия 1).
@@ -615,6 +616,36 @@ mod tests {
             perehod_common::DnsGuardConfig::default()
         );
         assert!(!old.config.dns_guard.enabled);
+        assert!(old.notices.is_empty(), "{:?}", old.notices);
+    }
+
+    #[test]
+    fn ipv6_policy_is_known_key_and_roundtrips() {
+        let dir = TempDir::new("ipv6-policy");
+        let store = store(&dir);
+        let mut config = Config::default();
+        config.ipv6_policy.mode = perehod_common::Ipv6Mode::PreferIpv4;
+        config.ipv6_policy.domains = vec!["youtube.com".to_owned()];
+        config.ipv6_policy.auto_on_broken = false;
+        store
+            .save_config(&config, &Map::new())
+            .expect("save config");
+        let loaded = store.load_config();
+        assert_eq!(loaded.config, config);
+        assert!(
+            !loaded.extras.contains_key("ipv6_policy"),
+            "ipv6_policy не должен попадать в extras: {:?}",
+            loaded.extras
+        );
+        assert!(loaded.notices.iter().all(|n| !n.contains("ipv6_policy")));
+        // Старый config без ipv6_policy читается с дефолтом auto без предупреждений.
+        fs::write(store.paths().config_file(), br#"{"mode":"dpi"}"#).unwrap();
+        let old = store.load_config();
+        assert_eq!(
+            old.config.ipv6_policy,
+            perehod_common::Ipv6PolicyConfig::default()
+        );
+        assert_eq!(old.config.ipv6_policy.mode, perehod_common::Ipv6Mode::Auto);
         assert!(old.notices.is_empty(), "{:?}", old.notices);
     }
 

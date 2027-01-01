@@ -156,6 +156,7 @@ impl MockState {
                 prefer_ipv4_domains: Vec::new(),
                 poison: None,
                 last_error: None,
+                ipv6_mode: None,
             }),
             dns_fail: AtomicBool::new(false),
             passport_report: Mutex::new(None),
@@ -241,6 +242,7 @@ fn sample_state() -> GetStateResult {
         strategy_composition: None,
         dns_guard: None,
         passport_job: None,
+        ipv6: None,
     }
 }
 
@@ -1596,7 +1598,8 @@ fn connects_handshakes_and_applies_events() {
                 "metrics",
                 "optimize",
                 "dns",
-                "passport"
+                "passport",
+                "ipv6"
             ]
         })
     );

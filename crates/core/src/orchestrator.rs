@@ -833,6 +833,11 @@ where
         self.config.dns_guard = dns_guard;
     }
 
+    /// Устанавливает IPv6-политику в конфигурации (`config.ipv6_policy`, M6.2).
+    pub fn set_ipv6_policy(&mut self, policy: perehod_common::Ipv6PolicyConfig) {
+        self.config.ipv6_policy = policy;
+    }
+
     /// Устанавливает активный и предыдущий сценарий в конфигурации
     /// (`config.scenario`/`config.previous_scenario`).
     pub fn set_scenario(&mut self, scenario: String, previous_scenario: Option<String>) {
@@ -981,6 +986,21 @@ where
         self.compose_context = Some(ComposeContext::new(validation));
         self.fragments = fragments;
         self.composed.clear();
+    }
+
+    /// Разрешает/запрещает экспериментальные IPv6-фрагменты в микроподборе по
+    /// результату определения IPv6 в сети (`ipv6_working`). Возвращает `true`,
+    /// если флаг контекста композиции изменился.
+    pub fn set_ipv6_working(&mut self, working: Option<bool>) -> bool {
+        let allow = working == Some(true);
+        match &mut self.compose_context {
+            Some(ctx) => {
+                let changed = ctx.allow_experimental_ipv6 != allow;
+                ctx.allow_experimental_ipv6 = allow;
+                changed
+            }
+            None => false,
+        }
     }
 
     /// Библиотека фрагментов (для IPC `strategy.fragments`).

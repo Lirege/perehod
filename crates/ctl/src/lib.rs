@@ -19,22 +19,22 @@ use perehod_common::{
     DnsBenchmarkParams, DnsBenchmarkResult, DnsDisableParams, DnsEnableParams, DnsFlushParams,
     DnsFlushResult, DnsPoisonCheckParams, DnsPoisonCheckResult, DnsStatusResult, DnsStatusView,
     EmptyParams, Envelope, EnvelopeKind, ErrorBody, ExportReportResult, GetStateResult,
-    HelloParams, HelloResult, MeasurementKind, MeasurementRunSummary, MetricsCompareParams,
-    MetricsErrorEvent, MetricsGetStateResult, MetricsHistoryParams, MetricsHistoryResult,
-    MetricsProgressEvent, MetricsResultEvent, MetricsRunParams, MetricsRunResult, MetricsSuite,
-    MobileExportResult, Mode, OkResult, OptimizeApplyParams, OptimizeApplyResult, OptimizeOutcome,
-    OptimizePlanParams, OptimizePlanResult, OptimizeRecord, OptimizeRecordParams,
-    OptimizeRecordResult, OptimizeState, OptimizeStatusResult, PassportErrorEvent,
-    PassportExportFormat, PassportExportParams, PassportExportResult, PassportGetResult,
-    PassportProgressEvent, PassportResultEvent, PassportScanParams, PassportScanResult,
-    PauseParams, PickCancelParams, PickCancelResult, PickProgress, PickProgressState,
-    PickStrategyParams, PickStrategyResult, PingSeries, ProbeResult, ProbeServiceParams,
-    ProbeServiceResult, ScenarioApplyResult, ScenarioIdParams, ScenarioPreview,
-    ScenarioPreviewResult, ScenariosListResult, ServiceRoute, ServiceRuntime, ServiceStateView,
-    SetModeParams, SetServiceParams, SetServiceResult, StateResult, StopDaemonParams,
-    StrategyFragmentsResult, StrategyPreviewParams, StrategyPreviewResult, StrategyRecipe,
-    StrategyRecomposeParams, StrategyRecomposeResult, SubscribeParams, SubscribeTopic,
-    SubscriptionInput, TelegramGetLinkParams, TelegramGetLinkResult, PIPE_NAME,
+    HelloParams, HelloResult, Ipv6Mode, Ipv6SetPolicyParams, Ipv6StatusView, MeasurementKind,
+    MeasurementRunSummary, MetricsCompareParams, MetricsErrorEvent, MetricsGetStateResult,
+    MetricsHistoryParams, MetricsHistoryResult, MetricsProgressEvent, MetricsResultEvent,
+    MetricsRunParams, MetricsRunResult, MetricsSuite, MobileExportResult, Mode, OkResult,
+    OptimizeApplyParams, OptimizeApplyResult, OptimizeOutcome, OptimizePlanParams,
+    OptimizePlanResult, OptimizeRecord, OptimizeRecordParams, OptimizeRecordResult, OptimizeState,
+    OptimizeStatusResult, PassportErrorEvent, PassportExportFormat, PassportExportParams,
+    PassportExportResult, PassportGetResult, PassportProgressEvent, PassportResultEvent,
+    PassportScanParams, PassportScanResult, PauseParams, PickCancelParams, PickCancelResult,
+    PickProgress, PickProgressState, PickStrategyParams, PickStrategyResult, PingSeries,
+    ProbeResult, ProbeServiceParams, ProbeServiceResult, ScenarioApplyResult, ScenarioIdParams,
+    ScenarioPreview, ScenarioPreviewResult, ScenariosListResult, ServiceRoute, ServiceRuntime,
+    ServiceStateView, SetModeParams, SetServiceParams, SetServiceResult, StateResult,
+    StopDaemonParams, StrategyFragmentsResult, StrategyPreviewParams, StrategyPreviewResult,
+    StrategyRecipe, StrategyRecomposeParams, StrategyRecomposeResult, SubscribeParams,
+    SubscribeTopic, SubscriptionInput, TelegramGetLinkParams, TelegramGetLinkResult, PIPE_NAME,
 };
 use perehod_win::pipe::PipeClient;
 use serde::de::DeserializeOwned;
@@ -96,6 +96,9 @@ perehod-ctl — управление службой Perehod (perehod-daemon)
   dns flush                     очистить кэш DNS-щита
   dns poison-check              проверить подмену DNS (системный vs DoH)
   dns benchmark                 DNS-бенчмарк через службу (dns.benchmark)
+  ipv6 status                   статус IPv6 в сети и политики AAAA (ipv6.status)
+  ipv6 policy <auto|system|prefer-ipv4> [--domains a,b]
+                                задать IPv6-политику (prefer_ipv4 — через DNS-щит)
   passport scan [--fast] [--include-custom]
                                 построить «Интернет-паспорт» сети и дождаться итога
   passport show                 последний паспорт текущей сети (отчёт и история)
@@ -344,6 +347,15 @@ pub enum Command {
     DnsPoisonCheck,
     /// `dns benchmark` — синхронный DNS-бенчмарк через `dns.benchmark`.
     DnsBenchmark,
+    /// `ipv6 status` — статус IPv6 и политики AAAA.
+    Ipv6Status,
+    /// `ipv6 policy <auto|system|prefer-ipv4> [--domains a,b]`.
+    Ipv6SetPolicy {
+        /// Новый режим политики.
+        mode: Ipv6Mode,
+        /// Доп. домены для prefer_ipv4 (`None` — не менять).
+        domains: Option<Vec<String>>,
+    },
     /// `passport scan [--fast] [--include-custom]`.
     PassportScan {
         /// Быстрый режим (сокращённый набор целей/таймауты).
@@ -487,6 +499,7 @@ where
     let mut strategy_targets: Option<Vec<String>> = None;
     let mut dns_upstreams: Option<Vec<String>> = None;
     let mut dns_prefer_ipv4: Option<Vec<String>> = None;
+    let mut ipv6_domains: Option<Vec<String>> = None;
 
     while let Some(arg) = iter.next() {
         let (flag, inline) = match arg.split_once('=') {
@@ -680,6 +693,13 @@ where
                     None => require_value(&mut iter, "--prefer-ipv4")?,
                 };
                 dns_prefer_ipv4 = Some(parse_dns_domains(&value, "--prefer-ipv4")?);
+            }
+            "--domains" => {
+                let value = match inline {
+                    Some(value) => value,
+                    None => require_value(&mut iter, "--domains")?,
+                };
+                ipv6_domains = Some(parse_ipv6_domains(&value, "--domains")?);
             }
             "--fast" => {
                 if inline.is_some() {
@@ -1111,6 +1131,43 @@ where
                 }
             }
         }
+        "ipv6" => {
+            let Some(sub) = rest.first() else {
+                return Err(CtlError::Cli(
+                    "использование: ipv6 <status|policy>".to_owned(),
+                ));
+            };
+            match sub.as_str() {
+                "status" => {
+                    ensure_no_args(&rest[1..], "ipv6 status")?;
+                    if ipv6_domains.is_some() {
+                        return Err(CtlError::Cli(
+                            "опция --domains допустима только для ipv6 policy".to_owned(),
+                        ));
+                    }
+                    Command::Ipv6Status
+                }
+                "policy" => {
+                    ensure_max_args(&rest[1..], 1, "ipv6 policy")?;
+                    let Some(raw_mode) = rest.get(1) else {
+                        return Err(CtlError::Cli(
+                            "использование: ipv6 policy <auto|system|prefer-ipv4> [--domains a,b]"
+                                .to_owned(),
+                        ));
+                    };
+                    let mode = parse_ipv6_mode(raw_mode)?;
+                    Command::Ipv6SetPolicy {
+                        mode,
+                        domains: ipv6_domains.take(),
+                    }
+                }
+                other => {
+                    return Err(CtlError::Cli(format!(
+                        "ipv6: неизвестная подкоманда «{other}» (status, policy)"
+                    )))
+                }
+            }
+        }
         "passport" => {
             let Some(sub) = rest.first() else {
                 return Err(CtlError::Cli(
@@ -1347,8 +1404,31 @@ where
             "опции --upstreams и --prefer-ipv4 допустимы только для dns enable".to_owned(),
         ));
     }
+    if ipv6_domains.is_some() && !matches!(command, Command::Ipv6SetPolicy { .. }) {
+        return Err(CtlError::Cli(
+            "опция --domains допустима только для ipv6 policy".to_owned(),
+        ));
+    }
     options.command = command;
     Ok(options)
+}
+
+fn parse_ipv6_mode(value: &str) -> Result<Ipv6Mode, CtlError> {
+    match value.trim().to_ascii_lowercase().as_str() {
+        "auto" => Ok(Ipv6Mode::Auto),
+        "system" => Ok(Ipv6Mode::System),
+        "prefer-ipv4" | "prefer_ipv4" => Ok(Ipv6Mode::PreferIpv4),
+        other => Err(CtlError::Cli(format!(
+            "ipv6 policy: неизвестный режим «{other}» (ожидается auto, system или prefer-ipv4)"
+        ))),
+    }
+}
+
+fn parse_ipv6_domains(value: &str, flag: &str) -> Result<Vec<String>, CtlError> {
+    if value.trim().is_empty() {
+        return Ok(Vec::new());
+    }
+    parse_dns_domains(value, flag)
 }
 
 fn parse_dns_upstreams(value: &str) -> Result<Vec<String>, CtlError> {
@@ -1839,6 +1919,20 @@ fn print_status(state: &GetStateResult, out: &mut dyn Write) -> std::io::Result<
         write!(out, ", секрет сохранён")?;
     }
     writeln!(out)?;
+    if let Some(ipv6) = &state.ipv6 {
+        writeln!(
+            out,
+            "IPv6: {} · политика: {} (через DNS-щит: {}) · домены: {}",
+            ipv6_working_ru(ipv6.working),
+            ipv6_effective_mode_ru(ipv6.effective_mode),
+            if ipv6.dns_shield_enabled {
+                "вкл"
+            } else {
+                "выкл"
+            },
+            ipv6.prefer_ipv4_domains.len()
+        )?;
+    }
     Ok(())
 }
 
@@ -2791,6 +2885,67 @@ fn dns_state_ru(state: perehod_common::DnsShieldState) -> &'static str {
     }
 }
 
+fn ipv6_mode_ru(mode: Ipv6Mode) -> &'static str {
+    match mode {
+        Ipv6Mode::Auto => "авто",
+        Ipv6Mode::System => "системный",
+        Ipv6Mode::PreferIpv4 => "prefer_ipv4",
+    }
+}
+
+fn ipv6_effective_mode_ru(mode: perehod_common::Ipv6EffectiveMode) -> &'static str {
+    match mode {
+        perehod_common::Ipv6EffectiveMode::System => "system",
+        perehod_common::Ipv6EffectiveMode::PreferIpv4 => "prefer_ipv4",
+    }
+}
+
+fn ipv6_working_ru(working: Option<bool>) -> &'static str {
+    match working {
+        Some(true) => "работает",
+        Some(false) => "сломан (Teredo/global без связи)",
+        None => "не обнаружен / не проверялся",
+    }
+}
+
+fn print_ipv6_status(status: &Ipv6StatusView, out: &mut dyn Write) -> std::io::Result<()> {
+    writeln!(
+        out,
+        "IPv6 в сети: {} (глобальный адрес: {})",
+        ipv6_working_ru(status.working),
+        if status.global { "есть" } else { "нет" }
+    )?;
+    writeln!(
+        out,
+        "Политика: {} (эффективно: {})",
+        ipv6_mode_ru(status.mode),
+        ipv6_effective_mode_ru(status.effective_mode)
+    )?;
+    writeln!(
+        out,
+        "DNS-щит: {}",
+        if status.dns_shield_enabled {
+            "включён"
+        } else {
+            "выключен"
+        }
+    )?;
+    if status.prefer_ipv4_domains.is_empty() {
+        writeln!(out, "Домены AAAA-политики: —")?;
+    } else {
+        writeln!(
+            out,
+            "Домены AAAA-политики ({}): {}",
+            status.prefer_ipv4_domains.len(),
+            status.prefer_ipv4_domains.join(", ")
+        )?;
+    }
+    if let Some(hint) = &status.hint {
+        writeln!(out, "Подсказка: {hint}")?;
+    }
+    Ok(())
+}
+
 fn print_dns_status(status: &DnsStatusView, out: &mut dyn Write) -> std::io::Result<()> {
     writeln!(
         out,
@@ -3636,6 +3791,14 @@ pub fn run_with_io<C: CtlTransport>(
             methods::PROXY_REMOVE_SUBSCRIPTION,
             json!(perehod_common::ProxyRemoveSubscriptionParams { id: id.clone() }),
         ),
+        Command::Ipv6Status => (methods::IPV6_STATUS, json!(EmptyParams {})),
+        Command::Ipv6SetPolicy { mode, domains } => (
+            methods::IPV6_SET_POLICY,
+            json!(Ipv6SetPolicyParams {
+                mode: *mode,
+                domains: domains.clone(),
+            }),
+        ),
         Command::DnsStatus => (methods::DNS_STATUS, json!(EmptyParams {})),
         Command::DnsEnable {
             upstreams,
@@ -3836,6 +3999,14 @@ pub fn run_with_io<C: CtlTransport>(
         Command::ProxyRemove(_) => {
             let ok: OkResult = from_value(result, "proxy.remove_subscription")?;
             writeln!(out, "Подписка удалена: {}", ok.ok).ok();
+        }
+        Command::Ipv6Status => {
+            let status: Ipv6StatusView = from_value(result, "ipv6.status")?;
+            print_ipv6_status(&status, out).ok();
+        }
+        Command::Ipv6SetPolicy { .. } => {
+            let status: Ipv6StatusView = from_value(result, "ipv6.set_policy")?;
+            print_ipv6_status(&status, out).ok();
         }
         Command::DnsStatus => {
             let status: DnsStatusView = from_value(result, "dns.status")?;
@@ -4134,6 +4305,7 @@ mod tests {
             strategy_composition: None,
             dns_guard: None,
             passport_job: None,
+            ipv6: None,
         }
     }
 
@@ -4987,6 +5159,7 @@ mod tests {
                 error: None,
             }),
             last_error: None,
+            ipv6_mode: None,
         }
     }
 
@@ -6752,5 +6925,148 @@ mod tests {
         assert_eq!(transport.calls[0].0, methods::PASSPORT_EXPORT);
         assert_eq!(transport.calls[0].1, json!({"format": "json"}));
         let _ = fs::remove_file(&target);
+    }
+
+    fn sample_ipv6_status() -> Ipv6StatusView {
+        Ipv6StatusView {
+            global: true,
+            working: Some(false),
+            mode: Ipv6Mode::Auto,
+            effective_mode: perehod_common::Ipv6EffectiveMode::PreferIpv4,
+            prefer_ipv4_domains: vec!["youtube.com".into(), "discord.com".into()],
+            dns_shield_enabled: false,
+            hint: Some(perehod_common::IPV6_DNS_SHIELD_HINT.to_owned()),
+        }
+    }
+
+    #[test]
+    fn parse_and_run_ipv6_commands() {
+        assert_eq!(
+            parse(&["ipv6", "status"]).unwrap().command,
+            Command::Ipv6Status
+        );
+        assert_eq!(
+            parse(&["ipv6", "policy", "auto"]).unwrap().command,
+            Command::Ipv6SetPolicy {
+                mode: Ipv6Mode::Auto,
+                domains: None
+            }
+        );
+        assert_eq!(
+            parse(&[
+                "ipv6",
+                "policy",
+                "prefer-ipv4",
+                "--domains",
+                "YouTube.com, discord.com"
+            ])
+            .unwrap()
+            .command,
+            Command::Ipv6SetPolicy {
+                mode: Ipv6Mode::PreferIpv4,
+                domains: Some(vec!["youtube.com".into(), "discord.com".into()]),
+            }
+        );
+        assert_eq!(
+            parse(&["ipv6", "policy", "prefer_ipv4"]).unwrap().command,
+            Command::Ipv6SetPolicy {
+                mode: Ipv6Mode::PreferIpv4,
+                domains: None
+            }
+        );
+        assert_eq!(
+            parse(&["ipv6", "policy", "system", "--domains", ""])
+                .unwrap()
+                .command,
+            Command::Ipv6SetPolicy {
+                mode: Ipv6Mode::System,
+                domains: Some(vec![]),
+            }
+        );
+        for bad in [
+            &["ipv6"][..],
+            &["ipv6", "bogus"][..],
+            &["ipv6", "status", "extra"][..],
+            &["ipv6", "status", "--domains", "youtube.com"][..],
+            &["ipv6", "policy"][..],
+            &["ipv6", "policy", "bogus"][..],
+            &["ipv6", "policy", "auto", "--domains", "1.1.1.1"][..],
+            &["ipv6", "policy", "auto", "--domains", "bad domain"][..],
+            &["ipv6", "policy", "auto", "extra"][..],
+            &["status", "--domains", "youtube.com"][..],
+        ] {
+            assert!(matches!(parse(bad), Err(CtlError::Cli(_))), "args={bad:?}");
+        }
+        for needle in [
+            "ipv6 status",
+            "ipv6 policy <auto|system|prefer-ipv4> [--domains a,b]",
+        ] {
+            assert!(USAGE.contains(needle), "нет строки {needle}");
+        }
+
+        // ipv6 status (human).
+        let mut transport = MockTransport {
+            responses: vec![Ok(serde_json::to_value(sample_ipv6_status()).unwrap())],
+            calls: vec![],
+        };
+        let options = parse(&["ipv6", "status"]).unwrap();
+        let mut out = Vec::new();
+        run_with(&mut transport, &options, &mut out).unwrap();
+        let text = String::from_utf8_lossy(&out).to_string();
+        assert!(text.contains("IPv6 в сети: сломан"), "{text}");
+        assert!(
+            text.contains("Политика: авто (эффективно: prefer_ipv4)"),
+            "{text}"
+        );
+        assert!(text.contains("DNS-щит: выключен"), "{text}");
+        assert!(
+            text.contains("Домены AAAA-политики (2): youtube.com, discord.com"),
+            "{text}"
+        );
+        assert!(
+            text.contains(perehod_common::IPV6_DNS_SHIELD_HINT),
+            "{text}"
+        );
+        assert_eq!(transport.calls[0].0, methods::IPV6_STATUS);
+        assert_eq!(transport.calls[0].1, json!({}));
+
+        // ipv6 policy --json.
+        let mut transport = MockTransport {
+            responses: vec![Ok(serde_json::to_value(sample_ipv6_status()).unwrap())],
+            calls: vec![],
+        };
+        let options = parse(&[
+            "--json",
+            "ipv6",
+            "policy",
+            "prefer-ipv4",
+            "--domains",
+            "youtube.com",
+        ])
+        .unwrap();
+        let mut out = Vec::new();
+        run_with(&mut transport, &options, &mut out).unwrap();
+        let parsed: Value = serde_json::from_slice(&out).unwrap();
+        assert_eq!(parsed["ok"], true);
+        assert_eq!(parsed["result"]["effective_mode"], json!("prefer_ipv4"));
+        assert_eq!(transport.calls[0].0, methods::IPV6_SET_POLICY);
+        assert_eq!(
+            transport.calls[0].1,
+            json!({"mode": "prefer_ipv4", "domains": ["youtube.com"]})
+        );
+
+        // Ошибка BadRequest → код 2.
+        let mut transport = MockTransport {
+            responses: vec![Err(CtlError::Daemon {
+                code: "bad_request".into(),
+                message: "некорректный домен".into(),
+                detail_code: None,
+            })],
+            calls: vec![],
+        };
+        let options = parse(&["ipv6", "policy", "system"]).unwrap();
+        let mut out = Vec::new();
+        let error = run_with(&mut transport, &options, &mut out).unwrap_err();
+        assert_eq!(error.exit_code(), 2);
     }
 }

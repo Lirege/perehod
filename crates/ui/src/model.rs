@@ -11,18 +11,19 @@ use perehod_common::{
     BlockerClass, CompareResult, CoreState, CustomSiteExportResult, CustomSiteImportSkip,
     CustomSiteKind, CustomSitePreset, CustomSiteView, DiagnosisReport, DiagnosticsResult,
     DnsStatusView, EngineStatus, ExportReportResult, FragmentRef, FragmentView, GetStateDnsGuard,
-    GetStateOptimization, GetStateResult, HealthSummary, HelloResult, LogEvent, LogLevel,
-    MeasurementRunSummary, MetricsErrorEvent, MetricsGetStateResult, MetricsHistoryResult,
-    MetricsJobState, MetricsJobView, MetricsProgressEvent, MetricsSuite, Mode, NetworkKind,
-    NetworkProfilesResult, OptimizeApplyResult, OptimizePlanResult, OptimizeProposal,
-    OptimizeRecord, OptimizeState, OptimizeStatusResult, PassportErrorEvent, PassportExportFormat,
-    PassportExportResult, PassportGetResult, PassportHistoryEntry, PassportJobState,
-    PassportJobView, PassportProgressEvent, PassportReport, PassportScanResult, PickCancelResult,
-    PickProgress, PickProgressState, PoisonCheckResult, ProbeRecord, ProbeResult, ProbeResultEvent,
-    QualityScore, QuicPolicy, RiskLevel, ScenarioApplyResult, ScenarioPreview, ScenariosListResult,
-    ServiceRoute, ServiceRuntime, ServiceStateView, ServiceStatusEvent, StateEvent,
-    StrategyFragmentsResult, StrategyPreviewResult, StrategyRecipe, StrategyRecomposeResult,
-    TelegramBridgeState, TelegramStatusView, ToastEvent, ToastLevel, DEFAULT_TELEGRAM_PORT,
+    GetStateOptimization, GetStateResult, HealthSummary, HelloResult, Ipv6StatusView, LogEvent,
+    LogLevel, MeasurementRunSummary, MetricsErrorEvent, MetricsGetStateResult,
+    MetricsHistoryResult, MetricsJobState, MetricsJobView, MetricsProgressEvent, MetricsSuite,
+    Mode, NetworkKind, NetworkProfilesResult, OptimizeApplyResult, OptimizePlanResult,
+    OptimizeProposal, OptimizeRecord, OptimizeState, OptimizeStatusResult, PassportErrorEvent,
+    PassportExportFormat, PassportExportResult, PassportGetResult, PassportHistoryEntry,
+    PassportJobState, PassportJobView, PassportProgressEvent, PassportReport, PassportScanResult,
+    PickCancelResult, PickProgress, PickProgressState, PoisonCheckResult, ProbeRecord, ProbeResult,
+    ProbeResultEvent, QualityScore, QuicPolicy, RiskLevel, ScenarioApplyResult, ScenarioPreview,
+    ScenariosListResult, ServiceRoute, ServiceRuntime, ServiceStateView, ServiceStatusEvent,
+    StateEvent, StrategyFragmentsResult, StrategyPreviewResult, StrategyRecipe,
+    StrategyRecomposeResult, TelegramBridgeState, TelegramStatusView, ToastEvent, ToastLevel,
+    DEFAULT_TELEGRAM_PORT,
 };
 
 pub use crate::home_model::{
@@ -1961,6 +1962,14 @@ pub struct UiModel {
     pub mobile_export: MobileExportUi,
     /// Секция «Паспорт сети» вкладки «Диагностика» (M6.2).
     pub passport: PassportUi,
+    /// Статус IPv6 и политики AAAA (`get_state.ipv6`/`ipv6.status`/`ipv6.state`).
+    pub ipv6_status: Option<Ipv6StatusView>,
+    /// Идёт запрос `ipv6.status`.
+    pub ipv6_loading: bool,
+    /// Идёт команда `ipv6.set_policy`.
+    pub ipv6_pending: bool,
+    /// Ошибка IPv6-политики (inline в Диагностике).
+    pub ipv6_error: Option<String>,
     next_toast_id: u64,
 }
 
@@ -2021,6 +2030,10 @@ impl Default for UiModel {
             onboarding: OnboardingUi::default(),
             mobile_export: MobileExportUi::default(),
             passport: PassportUi::default(),
+            ipv6_status: None,
+            ipv6_loading: false,
+            ipv6_pending: false,
+            ipv6_error: None,
             next_toast_id: 1,
         }
     }
@@ -2070,6 +2083,10 @@ impl UiModel {
             self.passport.on_disconnected();
             self.onboarding.on_disconnected();
             self.optimize.on_disconnected();
+            self.ipv6_status = None;
+            self.ipv6_loading = false;
+            self.ipv6_pending = false;
+            self.ipv6_error = None;
             if let Some(snapshot) = &mut self.snapshot {
                 snapshot.pick = None;
                 // Статистика клиента Telegram живёт только при связи со службой.
@@ -2124,6 +2141,8 @@ impl UiModel {
         self.passport.reset_transient();
         self.onboarding.apply_in_flight = false;
         self.optimize.reset_transient();
+        self.ipv6_loading = false;
+        self.ipv6_pending = false;
     }
 
     /// Применяет результат `hello`.
@@ -2154,6 +2173,7 @@ impl UiModel {
             self.optimize.sync_optimization(optimization);
         }
         self.optimize.sync_dns_guard(state.dns_guard.clone());
+        self.sync_ipv6(state.ipv6.clone());
         // Актуальный прогресс всегда синхронизирован с полем `pick`.
         state.pick = self.pick.clone();
         self.home
@@ -2951,6 +2971,7 @@ impl UiModel {
                     strategy_composition: None,
                     dns_guard: None,
                     passport_job: None,
+                    ipv6: None,
                 });
             }
         }
@@ -2960,6 +2981,33 @@ impl UiModel {
                 crate::view_model::state_change_event(&old_core, old_mode, &new_core, new_mode),
             );
         }
+    }
+
+    /// Применяет статус IPv6/политики (`ipv6.status`, `ipv6.set_policy`,
+    /// событие `ipv6.state`, `get_state.ipv6`).
+    pub fn apply_ipv6_status(&mut self, status: Ipv6StatusView) {
+        self.ipv6_status = Some(status);
+        self.ipv6_loading = false;
+        self.ipv6_pending = false;
+        self.ipv6_error = None;
+    }
+
+    /// Применяет ошибку IPv6-политики (inline в Диагностике).
+    pub fn apply_ipv6_error(&mut self, message: String) {
+        self.ipv6_loading = false;
+        self.ipv6_pending = false;
+        self.ipv6_error = Some(message);
+    }
+
+    /// Синхронизирует статус IPv6 из `get_state.ipv6` (если служба его отдала).
+    pub fn sync_ipv6(&mut self, status: Option<Ipv6StatusView>) {
+        let Some(status) = status else {
+            return;
+        };
+        self.ipv6_status = Some(status);
+        self.ipv6_loading = false;
+        self.ipv6_pending = false;
+        self.ipv6_error = None;
     }
 
     /// Применяет обновлённое состояние сервиса (ответ `set_service`).
@@ -3358,6 +3406,7 @@ mod tests {
             strategy_composition: None,
             dns_guard: None,
             passport_job: None,
+            ipv6: None,
         }
     }
 
@@ -5082,6 +5131,7 @@ mod home_integration_tests {
             strategy_composition: None,
             dns_guard: None,
             passport_job: None,
+            ipv6: None,
         }
     }
 
@@ -6172,5 +6222,63 @@ mod home_integration_tests {
         assert!(!model.passport.loaded);
         assert!(model.passport.job.is_none());
         assert!(!model.passport.is_scanning());
+    }
+
+    #[test]
+    fn ipv6_status_syncs_from_state_status_event_and_resets_on_disconnect() {
+        use perehod_common::{Ipv6EffectiveMode, Ipv6Mode, Ipv6StatusView};
+        let mut model = connected();
+        let broken = Ipv6StatusView {
+            global: true,
+            working: Some(false),
+            mode: Ipv6Mode::Auto,
+            effective_mode: Ipv6EffectiveMode::PreferIpv4,
+            prefer_ipv4_domains: vec!["youtube.com".to_owned(), "discord.com".to_owned()],
+            dns_shield_enabled: false,
+            hint: Some(perehod_common::IPV6_DNS_SHIELD_HINT.to_owned()),
+        };
+        let mut state = state_with(CoreState::Off, Mode::Auto);
+        state.ipv6 = Some(broken.clone());
+        model.apply_state(state);
+        let synced = model.ipv6_status.as_ref().expect("ipv6 из get_state");
+        assert_eq!(synced.effective_mode, Ipv6EffectiveMode::PreferIpv4);
+        assert_eq!(synced.prefer_ipv4_domains.len(), 2);
+        assert_eq!(
+            synced.hint.as_deref(),
+            Some(perehod_common::IPV6_DNS_SHIELD_HINT)
+        );
+
+        // Статус ipv6.status/ipv6.state перезаписывает и снимает pending/ошибку.
+        model.ipv6_pending = true;
+        model.ipv6_error = Some("старая ошибка".to_owned());
+        let fixed = Ipv6StatusView {
+            working: Some(true),
+            effective_mode: Ipv6EffectiveMode::System,
+            prefer_ipv4_domains: Vec::new(),
+            dns_shield_enabled: true,
+            hint: None,
+            ..broken.clone()
+        };
+        model.apply_ipv6_status(fixed.clone());
+        assert_eq!(model.ipv6_status.as_ref(), Some(&fixed));
+        assert!(!model.ipv6_pending);
+        assert!(model.ipv6_error.is_none());
+        // Ошибка команды выставляется и не стирает последний статус.
+        model.apply_ipv6_error("некорректный домен".to_owned());
+        assert_eq!(model.ipv6_error.as_deref(), Some("некорректный домен"));
+        assert!(!model.ipv6_loading);
+        assert!(!model.ipv6_pending);
+        assert!(model.ipv6_status.is_some());
+        // get_state без ipv6 (старый демон) не стирает известный статус.
+        model.apply_state(state_with(CoreState::Off, Mode::Auto));
+        assert!(model.ipv6_status.is_some());
+        // Обрыв связи сбрасывает статус/ошибки.
+        model.set_connection(ConnectionState::Disconnected {
+            reason: "служба остановлена".to_owned(),
+        });
+        assert!(model.ipv6_status.is_none());
+        assert!(model.ipv6_error.is_none());
+        assert!(!model.ipv6_loading);
+        assert!(!model.ipv6_pending);
     }
 }

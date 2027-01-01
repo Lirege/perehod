@@ -201,6 +201,9 @@ pub struct Config {
     /// Настройки DNS-щита (M6.2; старые `config.json` читаются с дефолтами).
     #[serde(default)]
     pub dns_guard: DnsGuardConfig,
+    /// Настройки IPv6-политики (M6.2; старые `config.json` читаются с `auto`).
+    #[serde(default)]
+    pub ipv6_policy: crate::ipv6::Ipv6PolicyConfig,
 }
 
 impl Default for Config {
@@ -218,6 +221,7 @@ impl Default for Config {
             scenario: crate::scenario::default_scenario_id(),
             previous_scenario: None,
             dns_guard: DnsGuardConfig::default(),
+            ipv6_policy: crate::ipv6::Ipv6PolicyConfig::default(),
         }
     }
 }
@@ -540,6 +544,10 @@ mod tests {
         );
         assert!(config.dns_guard.prefer_ipv4_domains.is_empty());
         assert_eq!(config.dns_guard.listen_port, 53);
+        assert_eq!(config.ipv6_policy, crate::ipv6::Ipv6PolicyConfig::default());
+        assert_eq!(config.ipv6_policy.mode, crate::ipv6::Ipv6Mode::Auto);
+        assert!(config.ipv6_policy.domains.is_empty());
+        assert!(config.ipv6_policy.auto_on_broken);
 
         let value = serde_json::to_value(&config).unwrap();
         assert_eq!(
@@ -560,6 +568,11 @@ mod tests {
                     "upstreams": ["google", "cloudflare"],
                     "prefer_ipv4_domains": [],
                     "listen_port": 53
+                },
+                "ipv6_policy": {
+                    "mode": "auto",
+                    "domains": [],
+                    "auto_on_broken": true
                 }
             })
         );
@@ -611,6 +624,25 @@ mod tests {
         assert_eq!(config.scenario, "auto");
         assert_eq!(config.previous_scenario, None);
         assert_eq!(config.dns_guard, DnsGuardConfig::default());
+        assert_eq!(config.ipv6_policy, crate::ipv6::Ipv6PolicyConfig::default());
+
+        // Явный ipv6_policy читается и переживает roundtrip; частичный — с дефолтами.
+        let with_ipv6: Config = serde_json::from_str(
+            r#"{"ipv6_policy":{"mode":"prefer_ipv4","domains":["youtube.com"]}}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            with_ipv6.ipv6_policy.mode,
+            crate::ipv6::Ipv6Mode::PreferIpv4
+        );
+        assert_eq!(
+            with_ipv6.ipv6_policy.domains,
+            vec!["youtube.com".to_owned()]
+        );
+        assert!(with_ipv6.ipv6_policy.auto_on_broken);
+        let roundtrip: Config =
+            serde_json::from_str(&serde_json::to_string(&with_ipv6).unwrap()).unwrap();
+        assert_eq!(roundtrip, with_ipv6);
 
         // Явный dns_guard читается и переживает roundtrip; частичный — с дефолтами.
         let with_dns: Config = serde_json::from_str(

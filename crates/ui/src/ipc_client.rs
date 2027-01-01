@@ -24,9 +24,10 @@ use perehod_common::{
     CustomSitesParams, DiagnoseParams, DiagnosisReport, DiagnosticsResult, DnsEnableParams,
     DnsFlushResult, DnsPoisonCheckResult, DnsStateEvent, DnsStatusResult, DnsStatusView,
     EmptyParams, Envelope, EnvelopeKind, ErrorBody, ErrorCode, ExportReportResult, GetStateResult,
-    HelloParams, HelloResult, MeasurementKind, MetricsCompareParams, MetricsErrorEvent,
-    MetricsGetStateResult, MetricsHistoryParams, MetricsHistoryResult, MetricsProgressEvent,
-    MetricsResultEvent, MetricsRunParams, MetricsRunResult, MetricsSuite, MobileExportResult, Mode,
+    HelloParams, HelloResult, Ipv6Mode, Ipv6SetPolicyParams, Ipv6StateEvent, Ipv6StatusView,
+    MeasurementKind, MetricsCompareParams, MetricsErrorEvent, MetricsGetStateResult,
+    MetricsHistoryParams, MetricsHistoryResult, MetricsProgressEvent, MetricsResultEvent,
+    MetricsRunParams, MetricsRunResult, MetricsSuite, MobileExportResult, Mode,
     NetworkProfilesResult, OkResult, OptimizeApplyParams, OptimizeApplyResult, OptimizePlanParams,
     OptimizePlanResult, OptimizeRecordParams, OptimizeRecordResult, OptimizeStateEvent,
     OptimizeStatusResult, PassportErrorEvent, PassportExportFormat, PassportExportParams,
@@ -256,6 +257,15 @@ pub enum IpcCommand {
     DnsFlush,
     /// `dns.poison_check {}` — проверить подмену DNS.
     DnsPoisonCheck,
+    /// `ipv6.status {}` — статус IPv6 и политики AAAA.
+    Ipv6Status,
+    /// `ipv6.set_policy { mode, domains? }` — сменить IPv6-политику.
+    Ipv6SetPolicy {
+        /// Новый режим политики.
+        mode: Ipv6Mode,
+        /// Доп. домены (`None` — не менять).
+        domains: Option<Vec<String>>,
+    },
     /// `passport.get {}` — последний паспорт текущей сети и история.
     PassportGet,
     /// `passport.scan { fast, include_custom }` — запуск паспорта в фоне.
@@ -328,6 +338,8 @@ impl IpcCommand {
             Self::DnsDisable => methods::DNS_DISABLE,
             Self::DnsFlush => methods::DNS_FLUSH,
             Self::DnsPoisonCheck => methods::DNS_POISON_CHECK,
+            Self::Ipv6Status => methods::IPV6_STATUS,
+            Self::Ipv6SetPolicy { .. } => methods::IPV6_SET_POLICY,
             Self::PassportGet => methods::PASSPORT_GET,
             Self::PassportScan { .. } => methods::PASSPORT_SCAN,
             Self::PassportExport { .. } => methods::PASSPORT_EXPORT,
@@ -388,6 +400,8 @@ impl IpcCommand {
             Self::DnsDisable => "выключение DNS-щита",
             Self::DnsFlush => "очистка кэша DNS-щита",
             Self::DnsPoisonCheck => "проверка подмены DNS",
+            Self::Ipv6Status => "запрос статуса IPv6",
+            Self::Ipv6SetPolicy { .. } => "смена политики IPv6",
             Self::PassportGet => "загрузка паспорта сети",
             Self::PassportScan { .. } => "построение паспорта сети",
             Self::PassportExport { .. } => "экспорт паспорта сети",
@@ -426,8 +440,13 @@ impl IpcCommand {
             | Self::DnsDisable
             | Self::DnsFlush
             | Self::DnsPoisonCheck
+            | Self::Ipv6Status
             | Self::PassportGet
             | Self::PassportInvalidate => serde_json::to_value(EmptyParams {}),
+            Self::Ipv6SetPolicy { mode, domains } => serde_json::to_value(Ipv6SetPolicyParams {
+                mode: *mode,
+                domains: domains.clone(),
+            }),
             Self::PassportScan {
                 fast,
                 include_custom,
@@ -657,6 +676,7 @@ impl Default for IpcClientConfig {
                 SubscribeTopic::Optimize,
                 SubscribeTopic::Dns,
                 SubscribeTopic::Passport,
+                SubscribeTopic::Ipv6,
             ],
             client_version: env!("CARGO_PKG_VERSION").to_owned(),
             on_telegram_link: None,
@@ -937,6 +957,11 @@ pub(crate) fn mark_command_sent(model: &mut UiModel, command: &IpcCommand) {
         | IpcCommand::DnsDisable
         | IpcCommand::DnsFlush
         | IpcCommand::DnsPoisonCheck => model.optimize.mark_dns_action_sent(),
+        IpcCommand::Ipv6Status => model.ipv6_loading = true,
+        IpcCommand::Ipv6SetPolicy { .. } => {
+            model.ipv6_pending = true;
+            model.ipv6_error = None;
+        }
         IpcCommand::PassportGet => model.passport.mark_get_sent(),
         IpcCommand::PassportScan {
             fast,
@@ -997,6 +1022,8 @@ pub(crate) fn clear_command_pending(model: &mut UiModel, command: &IpcCommand) {
         | IpcCommand::DnsDisable
         | IpcCommand::DnsFlush
         | IpcCommand::DnsPoisonCheck => model.optimize.dns_pending = false,
+        IpcCommand::Ipv6Status => model.ipv6_loading = false,
+        IpcCommand::Ipv6SetPolicy { .. } => model.ipv6_pending = false,
         IpcCommand::PassportGet => model.passport.loading = false,
         IpcCommand::PassportScan { .. } => model.passport.scan_pending = false,
         IpcCommand::PassportExport { .. } => model.passport.export_pending = None,
@@ -1484,6 +1511,22 @@ fn handle_command_failure(
                 state.push_command_error(command.label_ru(), message);
             });
         }
+        IpcCommand::Ipv6Status => {
+            let unsupported = code == Some(ErrorCode::UnknownMethod);
+            ctx.update(|state| {
+                clear_command_pending(state, command);
+                if !unsupported {
+                    state.apply_ipv6_error(message.to_owned());
+                }
+            });
+        }
+        IpcCommand::Ipv6SetPolicy { .. } => {
+            ctx.update(|state| {
+                clear_command_pending(state, command);
+                state.apply_ipv6_error(message.to_owned());
+                state.push_command_error(command.label_ru(), message);
+            });
+        }
         IpcCommand::PassportGet => {
             ctx.update(|state| {
                 state.apply_passport_get_error(message);
@@ -1719,6 +1762,19 @@ fn handle_command_timeout(command: &IpcCommand, ctx: &SessionContext<'_>) {
             ctx.update(|state| {
                 clear_command_pending(state, command);
                 state.optimize.apply_dns_error(text.clone());
+                state.push_notice(ToastLevel::Error, text);
+            });
+        }
+        IpcCommand::Ipv6Status => {
+            ctx.update(|state| {
+                clear_command_pending(state, command);
+                state.ipv6_loading = false;
+            });
+        }
+        IpcCommand::Ipv6SetPolicy { .. } => {
+            ctx.update(|state| {
+                clear_command_pending(state, command);
+                state.apply_ipv6_error(text.clone());
                 state.push_notice(ToastLevel::Error, text);
             });
         }
@@ -2095,6 +2151,11 @@ fn handle_event(envelope: &Envelope, ctx: &mut SessionContext<'_>) {
         events::DNS_STATE => {
             if let Ok(event) = serde_json::from_value::<DnsStateEvent>(envelope.params.clone()) {
                 ctx.update(|state| state.apply_dns_status(event.status));
+            }
+        }
+        events::IPV6_STATE => {
+            if let Ok(event) = serde_json::from_value::<Ipv6StateEvent>(envelope.params.clone()) {
+                ctx.update(|state| state.apply_ipv6_status(event.status));
             }
         }
         events::PASSPORT_PROGRESS => {
@@ -2684,6 +2745,26 @@ fn apply_command_result(
                     state
                         .optimize
                         .apply_dns_error(format!("некорректный ответ службы: {err}"));
+                }),
+            }
+        }
+        IpcCommand::Ipv6Status => match serde_json::from_value::<Ipv6StatusView>(result) {
+            Ok(status) => ctx.update(|state| state.apply_ipv6_status(status)),
+            Err(err) => ctx.update(|state| {
+                state.apply_ipv6_error(format!("некорректный ответ службы: {err}"));
+            }),
+        },
+        IpcCommand::Ipv6SetPolicy { .. } => {
+            match serde_json::from_value::<Ipv6StatusView>(result) {
+                Ok(status) => {
+                    let notice = crate::view_model::ipv6_policy_changed_notice(&status);
+                    ctx.update(|state| {
+                        state.apply_ipv6_status(status);
+                        state.push_notice(ToastLevel::Info, notice);
+                    });
+                }
+                Err(err) => ctx.update(|state| {
+                    state.apply_ipv6_error(format!("некорректный ответ службы: {err}"));
                 }),
             }
         }

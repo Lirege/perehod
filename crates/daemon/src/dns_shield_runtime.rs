@@ -437,7 +437,27 @@ impl DnsShieldRuntime {
             prefer_ipv4_domains: self.inner.prefer_ipv4_domains.clone(),
             poison: self.inner.poison.clone(),
             last_error: self.inner.last_error.clone(),
+            ipv6_mode: None,
         }
+    }
+
+    /// Обновляет эффективную AAAA-политику (домены/апстримы) без перезапуска
+    /// резолвера: при активном щите движок получает новый список сразу; при
+    /// выключенном — сохраняется для следующего `enable`/`startup`. Возвращает
+    /// `true`, если список/апстримы изменились.
+    pub fn update_policy(&mut self, upstreams: &[String], prefer_ipv4_domains: &[String]) -> bool {
+        let upstreams = normalize_upstreams(upstreams);
+        let prefer = normalize_domains(prefer_ipv4_domains);
+        if self.inner.upstreams == upstreams && self.inner.prefer_ipv4_domains == prefer {
+            return false;
+        }
+        self.inner.upstreams = upstreams.clone();
+        self.inner.prefer_ipv4_domains = prefer.clone();
+        if let Some(engine) = self.inner.engine.as_mut() {
+            engine.update_config(&upstreams, &prefer);
+            engine.flush_cache();
+        }
+        true
     }
 
     /// Активен ли щит (state running/degraded и движок запущен).

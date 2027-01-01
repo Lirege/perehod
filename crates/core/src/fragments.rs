@@ -123,6 +123,10 @@ const SEED_FRAGMENT_SOURCES: &[(&str, &str)] = &[
         include_str!("../../../assets/seed/fragments/general-tls-ozon-tcp-md5.json"),
     ),
     (
+        "general-ipv6-tls-fake",
+        include_str!("../../../assets/seed/fragments/general-ipv6-tls-fake.json"),
+    ),
+    (
         "general-tls-simple-fake",
         include_str!("../../../assets/seed/fragments/general-tls-simple-fake.json"),
     ),
@@ -205,6 +209,10 @@ const SEED_FRAGMENT_SOURCES: &[(&str, &str)] = &[
     (
         "youtube-tcp-seq-simple-fake-alt",
         include_str!("../../../assets/seed/fragments/youtube-tcp-seq-simple-fake-alt.json"),
+    ),
+    (
+        "youtube-ipv6-tls-fake",
+        include_str!("../../../assets/seed/fragments/youtube-ipv6-tls-fake.json"),
     ),
     (
         "youtube-tls-multisplit-pos1",

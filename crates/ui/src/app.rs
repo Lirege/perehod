@@ -813,6 +813,8 @@ impl PerehodApp {
                             model.passport.error = None;
                             drop(model);
                             let _ = self.client.send(IpcCommand::GetDiagnostics);
+                            let _ = self.client.send(IpcCommand::Ipv6Status);
+                            let _ = self.client.send(IpcCommand::DnsStatus);
                         }
                     }
                     self.tab = tab;

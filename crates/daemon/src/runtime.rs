@@ -1084,7 +1084,7 @@ mod tests {
         let dir = TempDir::new("fragments-builtin");
         let paths = dir.paths();
         let (fragments, validation, notices) = load_fragment_library(&paths, None, false);
-        assert_eq!(fragments.len(), 30);
+        assert_eq!(fragments.len(), 32);
         assert!(notices.is_empty(), "{notices:?}");
         assert!(fragments
             .iter()
@@ -1101,14 +1101,14 @@ mod tests {
         let paths = dir.paths();
         copy_asset_fragments(&paths);
         let (fragments, _validation, notices) = load_fragment_library(&paths, None, false);
-        assert_eq!(fragments.len(), 30);
+        assert_eq!(fragments.len(), 32);
         assert!(notices.is_empty(), "{notices:?}");
 
         // Битый файл в каталоге → откат на встроенные фрагменты + уведомление.
         let broken = paths.seed_dir().join("fragments").join("broken.json");
         fs::write(&broken, "{not json").unwrap();
         let (fragments, _validation, notices) = load_fragment_library(&paths, None, false);
-        assert_eq!(fragments.len(), 30);
+        assert_eq!(fragments.len(), 32);
         assert!(
             notices
                 .iter()

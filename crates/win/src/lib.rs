@@ -43,13 +43,15 @@ pub use dpapi::{protect_machine, unprotect_machine, DpapiError};
 pub use job::{JobError, JobSupervisor, ManagedProcess, KILL_TREE_TIMEOUT};
 pub use mutex::{AcquireError, SingleInstance};
 pub use netdiag::{
-    bssid_hash_from_mac, default_gateways, http_probe_rtt, icmp_ping, icmp_ping_rtt,
-    parse_ping_reply, ping_df_payload, ping_ip, resolve_host_family, ssid_to_string,
-    system_network_info, tcp_connect_rtt, traceroute, traceroute_with_runner, tracert_raw,
-    wifi_current_connection, wifi_info, NetDiagBackend, PingReply, SystemNetDiag,
-    SystemPingBackend, SystemPmtuBackend, SystemTracerouteBackend, TracerouteHop, WifiConnection,
-    DEFAULT_TRACEROUTE_HOP_TIMEOUT, DEFAULT_TRACEROUTE_MAX_HOPS, DEFAULT_TRACEROUTE_TOTAL_TIMEOUT,
-    DEFAULT_TRACERT_HOP_TIMEOUT_MS, DEFAULT_TRACERT_MAX_HOPS, DEFAULT_TRACERT_TOTAL_TIMEOUT,
+    bssid_hash_from_mac, classify_ipv6_working, default_gateways, detect_ipv6_working,
+    http_probe_rtt, icmp_ping, icmp_ping_rtt, ipv6_reachable, parse_ping_reply, ping_df_payload,
+    ping_ip, resolve_host_family, ssid_to_string, system_network_info, tcp_connect_rtt, traceroute,
+    traceroute_with_runner, tracert_raw, wifi_current_connection, wifi_info, NetDiagBackend,
+    PingReply, SystemNetDiag, SystemPingBackend, SystemPmtuBackend, SystemTracerouteBackend,
+    TracerouteHop, WifiConnection, DEFAULT_TRACEROUTE_HOP_TIMEOUT, DEFAULT_TRACEROUTE_MAX_HOPS,
+    DEFAULT_TRACEROUTE_TOTAL_TIMEOUT, DEFAULT_TRACERT_HOP_TIMEOUT_MS, DEFAULT_TRACERT_MAX_HOPS,
+    DEFAULT_TRACERT_TOTAL_TIMEOUT, IPV6_PROBE_ICMP_TARGET, IPV6_PROBE_ICMP_TIMEOUT,
+    IPV6_PROBE_TCP_HOST, IPV6_PROBE_TCP_PORT, IPV6_PROBE_TCP_TIMEOUT,
 };
 pub use netguard::{
     apply_interface_dns, capture_snapshot, cleanup_our_windivert, diff_summary, flush_dns_cache,

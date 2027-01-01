@@ -26,6 +26,7 @@ pub mod error;
 pub mod fragment;
 pub mod incidents;
 pub mod ipc;
+pub mod ipv6;
 pub mod metrics;
 pub mod netprobe;
 pub mod network_profile;
@@ -78,20 +79,21 @@ pub use ipc::{
     DnsPoisonCheckParams, DnsPoisonCheckResult, DnsShieldState, DnsStateEvent, DnsStatusResult,
     DnsStatusView, EmptyParams, EngineProcessStatus, EngineStatus, Envelope, EnvelopeKind,
     ErrorBody, ErrorCode, ExportReportResult, FragmentView, GetDiagnosticsParams, GetStateDnsGuard,
-    GetStateOptimization, GetStateParams, GetStateResult, HelloParams, HelloResult, LogEvent,
-    LogLevel, MetricsCompareParams, MetricsCompareResult, MetricsErrorEvent, MetricsGetStateParams,
-    MetricsGetStateResult, MetricsHistoryParams, MetricsHistoryResult, MetricsJobState,
-    MetricsJobView, MetricsProgressEvent, MetricsResultEvent, MetricsRunParams, MetricsRunResult,
-    MetricsSuite, MobileExportParams, MobileExportResult, NetworkProfilesParams,
-    NetworkProfilesResult, NetworkRenameProfileParams, NetworkRenameProfileResult, OkResult,
-    OptimizeApplyParams, OptimizeApplyResult, OptimizePlanParams, OptimizePlanResult,
-    OptimizeRecordParams, OptimizeRecordResult, OptimizeStateEvent, OptimizeStatusParams,
-    OptimizeStatusResult, PassportErrorEvent, PassportExportParams, PassportExportResult,
-    PassportGetParams, PassportGetResult, PassportInvalidateParams, PassportInvalidateResult,
-    PassportJobState, PassportJobView, PassportProgressEvent, PassportResultEvent,
-    PassportScanParams, PassportScanResult, PauseParams, PickCancelParams, PickCancelResult,
-    PickProgress, PickProgressState, PickStrategyParams, PickStrategyResult, ProbeRecord,
-    ProbeResultEvent, ProbeServiceParams, ProbeServiceResult, ProxyImportSubscriptionParams,
+    GetStateOptimization, GetStateParams, GetStateResult, HelloParams, HelloResult,
+    Ipv6SetPolicyParams, Ipv6StateEvent, Ipv6StatusView, LogEvent, LogLevel, MetricsCompareParams,
+    MetricsCompareResult, MetricsErrorEvent, MetricsGetStateParams, MetricsGetStateResult,
+    MetricsHistoryParams, MetricsHistoryResult, MetricsJobState, MetricsJobView,
+    MetricsProgressEvent, MetricsResultEvent, MetricsRunParams, MetricsRunResult, MetricsSuite,
+    MobileExportParams, MobileExportResult, NetworkProfilesParams, NetworkProfilesResult,
+    NetworkRenameProfileParams, NetworkRenameProfileResult, OkResult, OptimizeApplyParams,
+    OptimizeApplyResult, OptimizePlanParams, OptimizePlanResult, OptimizeRecordParams,
+    OptimizeRecordResult, OptimizeStateEvent, OptimizeStatusParams, OptimizeStatusResult,
+    PassportErrorEvent, PassportExportParams, PassportExportResult, PassportGetParams,
+    PassportGetResult, PassportInvalidateParams, PassportInvalidateResult, PassportJobState,
+    PassportJobView, PassportProgressEvent, PassportResultEvent, PassportScanParams,
+    PassportScanResult, PauseParams, PickCancelParams, PickCancelResult, PickProgress,
+    PickProgressState, PickStrategyParams, PickStrategyResult, ProbeRecord, ProbeResultEvent,
+    ProbeServiceParams, ProbeServiceResult, ProxyImportSubscriptionParams,
     ProxyRefreshSubscriptionParams, ProxyRemoveSubscriptionParams, ProxySubscriptionResult,
     ResponseError, ResponseOk, ServiceStateView, ServiceStatusEvent, SetModeParams,
     SetQuicPolicyParams, SetQuicPolicyResult, SetServiceParams, SetServiceResult, StateEvent,
@@ -102,6 +104,11 @@ pub use ipc::{
     TelegramGetLinkResult, TelegramStateResult, TelegramStatusParams, TelegramStatusView,
     ToastEvent, ToastLevel, UpdatesApplyParams, UpdatesCheckParams, UpdatesCheckResult,
     MAX_METRICS_TARGETS,
+};
+pub use ipv6::{
+    effective_ipv6_mode, effective_prefer_ipv4_domains, ipv6_status_hint, ipv6_target_domains,
+    validate_ipv6_policy_domains, Ipv6EffectiveMode, Ipv6Mode, Ipv6PolicyConfig,
+    IPV6_DNS_SHIELD_HINT, MAX_IPV6_POLICY_DOMAINS,
 };
 pub use metrics::{
     BackupKind, BufferbloatGrade, CompareDelta, CompareResult, CompareVerdict, DnsBenchEntry,
@@ -118,9 +125,9 @@ pub use netprobe::{
     IPV4_PMTU_OVERHEAD, MAX_PMTU_BYTES, MIN_PMTU_BYTES,
 };
 pub use network_profile::{
-    default_profile_label, iface_luid_hash, ipv4_subnet, is_ipv6_global, NetworkCapabilities,
-    NetworkHistory, NetworkKind, NetworkObservation, NetworkProfile, MAX_PROFILE_LABEL_CHARS,
-    NETWORK_PROFILES_SCHEMA_VERSION,
+    default_profile_label, iface_luid_hash, ipv4_subnet, ipv6_global_present, ipv6_working_status,
+    is_ipv6_global, NetworkCapabilities, NetworkHistory, NetworkKind, NetworkObservation,
+    NetworkProfile, MAX_PROFILE_LABEL_CHARS, NETWORK_PROFILES_SCHEMA_VERSION,
 };
 pub use optimize::{
     EffectVerdict, OptimizeAction, OptimizeOutcome, OptimizeProposal, OptimizeProposalKind,

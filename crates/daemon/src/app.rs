@@ -35,15 +35,17 @@ use perehod_common::scenario::{
     scenario_services_differ,
 };
 use perehod_common::{
-    BackupKind, CompareResult, Config, CoreState, CustomSiteExportResult, CustomSiteImportResult,
-    CustomSiteKind, CustomSitePresetsResult, CustomSiteResult, CustomSitesListResult, DaemonPaths,
-    DiagnosisReport, DiagnosticsResult, DnsBenchmarkResult, DnsEnableParams, DnsFlushResult,
-    DnsGuardConfig, DnsPoisonCheckResult, DnsStateEvent, DnsStatusResult, DnsStatusView,
-    EngineManifest, EngineProcessStatus, EngineStatus, Envelope, ErrorBody, ErrorCode,
-    ExportReportResult, FragmentView, GetStateDnsGuard, GetStateResult, LogEvent, LogLevel,
-    MeasurementKind, MeasurementRunSummary, MeasurementSnapshot, MetricsErrorEvent,
-    MetricsGetStateResult, MetricsHistoryResult, MetricsJobState, MetricsJobView,
-    MetricsProgressEvent, MetricsResultEvent, MetricsRunParams, MetricsRunResult,
+    effective_ipv6_mode, effective_prefer_ipv4_domains, ipv6_status_hint, ipv6_target_domains,
+    validate_ipv6_policy_domains, BackupKind, CompareResult, Config, CoreState,
+    CustomSiteExportResult, CustomSiteImportResult, CustomSiteKind, CustomSitePresetsResult,
+    CustomSiteResult, CustomSitesListResult, DaemonPaths, DiagnosisReport, DiagnosticsResult,
+    DnsBenchmarkResult, DnsEnableParams, DnsFlushResult, DnsGuardConfig, DnsPoisonCheckResult,
+    DnsStateEvent, DnsStatusResult, DnsStatusView, EngineManifest, EngineProcessStatus,
+    EngineStatus, Envelope, ErrorBody, ErrorCode, ExportReportResult, FragmentView,
+    GetStateDnsGuard, GetStateResult, Ipv6SetPolicyParams, Ipv6StateEvent, Ipv6StatusView,
+    LogEvent, LogLevel, MeasurementKind, MeasurementRunSummary, MeasurementSnapshot,
+    MetricsErrorEvent, MetricsGetStateResult, MetricsHistoryResult, MetricsJobState,
+    MetricsJobView, MetricsProgressEvent, MetricsResultEvent, MetricsRunParams, MetricsRunResult,
     MobileExportResult, Mode, NetworkObservation, NetworkProfilesResult,
     NetworkRenameProfileResult, PassportCustomTarget, PassportErrorEvent, PassportExportParams,
     PassportExportResult, PassportGetResult, PassportInvalidateResult, PassportJobState,
@@ -96,7 +98,8 @@ use crate::metrics_runtime::{
 };
 use crate::metrics_store::MetricsStore;
 use crate::network_profiles::{
-    NetworkProfilesStore, NetworkSource, NetworkWatch, SystemNetworkSource, WatchOutcome,
+    system_ipv6_probe, Ipv6Probe, Ipv6ProbeOutcome, NetworkProfilesStore, NetworkSource,
+    NetworkWatch, SystemNetworkSource, WatchOutcome,
 };
 use crate::optimize_runtime::{OptimizeRuntime, OptimizeSystemBackend, SystemOptimizeBackend};
 use crate::passport_runtime::{
@@ -122,6 +125,15 @@ pub const PROXY_HEALTH_INTERVAL_SECS: u64 = 45;
 pub const PROXY_HEALTH_VIDEO_EVERY: u32 = 3;
 /// Интервал проверки процессов античитов (сек).
 pub const ANTICHEAT_CHECK_INTERVAL_SECS: u64 = 5;
+/// Период перепроверки рабочего IPv6 в сети (сек, не чаще 60–120 с).
+pub const IPV6_PROBE_INTERVAL_SECS: u64 = 90;
+
+/// Последний известный результат определения IPv6 в сети (in-memory).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct Ipv6DetectedState {
+    global: bool,
+    working: Option<bool>,
+}
 /// Список процессов античитов/игровых защит (нижний регистр): при обнаружении
 /// обход автоматически приостанавливается (Direct).
 pub const ANTICHEAT_PROCESSES: &[&str] = &[
@@ -647,6 +659,8 @@ pub struct DaemonInit {
     pub dns_shield_engine_factory: Option<Arc<dyn ShieldEngineFactory>>,
     /// Бэкенд «Интернет-паспорта» (`None` — системная диагностика, M6.2).
     pub passport_backend: Option<Arc<dyn PassportBackend>>,
+    /// Зонд IPv6 (M6.2; `None` — без зонда в тестах/по умолчанию).
+    pub ipv6_probe: Option<Ipv6Probe>,
 }
 
 impl fmt::Debug for DaemonInit {
@@ -675,6 +689,7 @@ impl fmt::Debug for DaemonInit {
                 &self.dns_shield_engine_factory.is_some(),
             )
             .field("passport_backend", &self.passport_backend.is_some())
+            .field("ipv6_probe", &self.ipv6_probe.is_some())
             .finish_non_exhaustive()
     }
 }
@@ -704,6 +719,7 @@ impl DaemonInit {
             dns_shield_backend: None,
             dns_shield_engine_factory: None,
             passport_backend: None,
+            ipv6_probe: None,
         }
     }
 
@@ -844,6 +860,10 @@ where
     pub(crate) passport_store: Mutex<PassportStore>,
     passport_backend: Arc<dyn PassportBackend>,
     passport_job: Mutex<Option<PassportJobView>>,
+    ipv6_probe: Option<Ipv6Probe>,
+    ipv6_state: Mutex<Ipv6DetectedState>,
+    ipv6_last_probe_at: Mutex<Option<SystemTime>>,
+    ipv6_probe_in_progress: AtomicBool,
 }
 
 #[derive(Default)]
@@ -1105,6 +1125,10 @@ where
                 .passport_backend
                 .unwrap_or_else(|| Arc::new(SystemPassportBackend::new())),
             passport_job: Mutex::new(None),
+            ipv6_probe: init.ipv6_probe,
+            ipv6_state: Mutex::new(Ipv6DetectedState::default()),
+            ipv6_last_probe_at: Mutex::new(None),
+            ipv6_probe_in_progress: AtomicBool::new(false),
         })
     }
 
@@ -1210,6 +1234,325 @@ where
         self.bus.publish(SubscribeTopic::Dns, &envelope);
     }
 
+    /// Публикует событие `ipv6.state` подписчикам темы `Ipv6`.
+    fn publish_ipv6_state(&self, status: &Ipv6StatusView) {
+        let payload = match serde_json::to_value(Ipv6StateEvent {
+            status: status.clone(),
+        }) {
+            Ok(payload) => payload,
+            Err(error) => {
+                tracing::error!("IPC: ошибка сериализации события ipv6.state: {error}");
+                return;
+            }
+        };
+        let envelope = Envelope::event(self.bus.next_event_id(), events::IPV6_STATE, payload);
+        self.bus.publish(SubscribeTopic::Ipv6, &envelope);
+    }
+
+    /// Текущий известный результат определения IPv6 в сети.
+    fn current_ipv6_detected(&self) -> Ipv6DetectedState {
+        *lock_unpoisoned(&self.ipv6_state)
+    }
+
+    /// Эффективный `DnsGuardConfig` с учётом IPv6-политики (ручные домены
+    /// `dns_guard.prefer_ipv4_domains` + домены политики/целей при prefer_ipv4).
+    fn effective_dns_guard_for(&self, config: &Config, services: &[ServiceDef]) -> DnsGuardConfig {
+        let custom_domains = lock_unpoisoned(&self.custom_sites).enabled_domains();
+        let targets = ipv6_target_domains(config, services, &custom_domains);
+        let detected = self.current_ipv6_detected();
+        let effective = effective_prefer_ipv4_domains(
+            &config.dns_guard.prefer_ipv4_domains,
+            &config.ipv6_policy,
+            detected.working,
+            &targets,
+        );
+        DnsGuardConfig {
+            enabled: config.dns_guard.enabled,
+            upstreams: config.dns_guard.upstreams.clone(),
+            prefer_ipv4_domains: effective,
+            listen_port: config.dns_guard.listen_port,
+        }
+    }
+
+    /// Статус IPv6 по снимку конфига/сервисов (без захвата мьютекса ядра,
+    /// поэтому безопасно вызывать при уже удерживаемом core).
+    fn ipv6_status_from_config(&self, config: &Config, services: &[ServiceDef]) -> Ipv6StatusView {
+        let detected = self.current_ipv6_detected();
+        let custom_domains = lock_unpoisoned(&self.custom_sites).enabled_domains();
+        let targets = ipv6_target_domains(config, services, &custom_domains);
+        let effective_mode = effective_ipv6_mode(&config.ipv6_policy, detected.working);
+        let effective_domains = effective_prefer_ipv4_domains(
+            &config.dns_guard.prefer_ipv4_domains,
+            &config.ipv6_policy,
+            detected.working,
+            &targets,
+        );
+        let dns_shield_enabled = lock_unpoisoned(&self.dns_shield).status().enabled;
+        let hint = ipv6_status_hint(&effective_domains, dns_shield_enabled);
+        Ipv6StatusView {
+            global: detected.global,
+            working: detected.working,
+            mode: config.ipv6_policy.mode,
+            effective_mode,
+            prefer_ipv4_domains: effective_domains,
+            dns_shield_enabled,
+            hint,
+        }
+    }
+
+    /// Текущий статус IPv6/политики (`get_state.ipv6`, `ipv6.status`).
+    pub fn ipv6_status_view(&self) -> Ipv6StatusView {
+        let (config, services) = {
+            let core = lock_unpoisoned(&self.core);
+            (core.orchestrator.config().clone(), core.services.clone())
+        };
+        self.ipv6_status_from_config(&config, &services)
+    }
+
+    /// `ipv6.status`: статус IPv6 и применённой политики.
+    pub fn op_ipv6_status(&self) -> Ipv6StatusView {
+        self.ipv6_status_view()
+    }
+
+    /// `ipv6.set_policy`: сохраняет `config.ipv6_policy`, пересчитывает
+    /// эффективные домены AAAA-политики/DNS-щит, публикует `ipv6.state` и
+    /// возвращает новый статус. Ошибки валидации доменов — `BadRequest`.
+    pub fn op_ipv6_set_policy(
+        &self,
+        params: Ipv6SetPolicyParams,
+    ) -> Result<Ipv6StatusView, ErrorBody> {
+        let domains = match params.domains {
+            Some(list) => Some(
+                validate_ipv6_policy_domains(&list)
+                    .map_err(|message| ErrorBody::new(ErrorCode::BadRequest, message))?,
+            ),
+            None => None,
+        };
+        {
+            let mut core = lock_unpoisoned(&self.core);
+            let mut policy = core.orchestrator.config().ipv6_policy.clone();
+            policy.mode = params.mode;
+            if let Some(domains) = domains {
+                policy.domains = domains;
+            }
+            core.orchestrator.set_ipv6_policy(policy);
+            let now = SystemTime::now();
+            self.finish_mutation(&mut core, now, PersistFlags::CONFIG);
+        }
+        tracing::info!("IPv6-политика: режим {}", params.mode.as_str());
+        let status = self.sync_ipv6_dns_policy();
+        self.publish_ipv6_state(&status);
+        Ok(status)
+    }
+
+    /// Пересчитывает эффективные домены AAAA-политики и обновляет DNS-щит
+    /// (без публикации события). Возвращает актуальный статус IPv6.
+    fn sync_ipv6_dns_policy(&self) -> Ipv6StatusView {
+        let (config, services) = {
+            let core = lock_unpoisoned(&self.core);
+            (core.orchestrator.config().clone(), core.services.clone())
+        };
+        self.sync_ipv6_dns_policy_for(&config, &services)
+    }
+
+    fn sync_ipv6_dns_policy_for(&self, config: &Config, services: &[ServiceDef]) -> Ipv6StatusView {
+        let guard = self.effective_dns_guard_for(config, services);
+        let changed = {
+            let mut runtime = lock_unpoisoned(&self.dns_shield);
+            runtime.update_policy(&guard.upstreams, &guard.prefer_ipv4_domains)
+        };
+        let status = self.ipv6_status_from_config(config, services);
+        if changed && status.dns_shield_enabled {
+            let dns_status = self.dns_status_full();
+            self.publish_dns_state(&dns_status);
+        }
+        status
+    }
+
+    /// Best-effort пересчёт AAAA-политики после изменения целей (свои сайты,
+    /// маршруты сервисов) БЕЗ блокировки на занятом ядре (например, во время
+    /// активного подбора): если core занят — пропускаем, список пересчитается
+    /// при следующем штатном событии (смена сети/политики/dns.enable).
+    fn try_sync_ipv6_policy(&self) {
+        let Ok(core) = self.core.try_lock() else {
+            return;
+        };
+        let guard = self.effective_dns_guard_for(core.orchestrator.config(), &core.services);
+        let (changed, status) = {
+            let mut runtime = lock_unpoisoned(&self.dns_shield);
+            let changed = runtime.update_policy(&guard.upstreams, &guard.prefer_ipv4_domains);
+            (changed, runtime.status())
+        };
+        if changed && status.enabled {
+            self.publish_dns_state(&status);
+        }
+    }
+
+    /// Заполняет `DnsStatusView.ipv6_mode` по текущей политике и статусу IPv6
+    /// (не вызывать с удерживаемым мьютексом ядра).
+    fn fill_dns_ipv6_mode(&self, mut status: DnsStatusView) -> DnsStatusView {
+        let detected = self.current_ipv6_detected();
+        let policy = {
+            let core = lock_unpoisoned(&self.core);
+            core.orchestrator.config().ipv6_policy.clone()
+        };
+        status.ipv6_mode = Some(effective_ipv6_mode(&policy, detected.working));
+        status
+    }
+
+    /// Статус DNS-щита с заполненным `ipv6_mode` (не вызывать с удерживаемым
+    /// мьютексом ядра: берёт core/ipv6_state кратко).
+    pub fn dns_status_full(&self) -> DnsStatusView {
+        let status = self.dns_status();
+        self.fill_dns_ipv6_mode(status)
+    }
+
+    /// Запускает зонд IPv6 через инъектированный провайдер (без паник).
+    fn run_ipv6_probe(&self) -> Ipv6ProbeOutcome {
+        let Some(probe) = &self.ipv6_probe else {
+            return Ipv6ProbeOutcome::default();
+        };
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| probe())).unwrap_or_default()
+    }
+
+    /// Применяет результат зонда IPv6 к профилю сети/контексту композитора/
+    /// памяти (вызывается с удерживаемым мьютексом ядра). Возвращает `true`,
+    /// если статус IPv6 изменился.
+    fn apply_ipv6_outcome_locked(
+        &self,
+        core: &mut DaemonCore<D, P, X>,
+        outcome: Ipv6ProbeOutcome,
+    ) -> bool {
+        let before = self.current_ipv6_detected();
+        {
+            let mut state = lock_unpoisoned(&self.ipv6_state);
+            *state = Ipv6DetectedState {
+                global: outcome.global,
+                working: outcome.working,
+            };
+        }
+        if let Err(error) = lock_unpoisoned(&self.network_profiles)
+            .update_current_ipv6(outcome.global, outcome.working)
+        {
+            tracing::warn!("сеть: не удалось сохранить статус IPv6 в профиле: {error}");
+        }
+        let ctx_changed = core.orchestrator.set_ipv6_working(outcome.working);
+        let changed =
+            before.global != outcome.global || before.working != outcome.working || ctx_changed;
+        if changed {
+            let label = ipv6_working_label_ru(outcome.working);
+            tracing::info!(
+                "IPv6 в сети: {label} (глобальный адрес: {}, экспериментальные v6-фрагменты: {})",
+                if outcome.global { "есть" } else { "нет" },
+                if outcome.working == Some(true) {
+                    "разрешены"
+                } else {
+                    "выключены"
+                }
+            );
+        }
+        changed
+    }
+
+    /// Применяет результат зонда IPv6, пересчитывает DNS-политику и публикует
+    /// `ipv6.state`/`dns.state` при изменении статуса. Возвращает новый статус.
+    pub fn apply_ipv6_probe(&self, outcome: Ipv6ProbeOutcome, _now: SystemTime) -> Ipv6StatusView {
+        self.apply_ipv6_probe_inner(outcome).0
+    }
+
+    /// Применяет результат зонда без публикации события `ipv6.state`.
+    fn apply_ipv6_probe_values(&self, outcome: Ipv6ProbeOutcome) -> Ipv6StatusView {
+        {
+            let mut core = lock_unpoisoned(&self.core);
+            self.apply_ipv6_outcome_locked(&mut core, outcome);
+        }
+        self.sync_ipv6_dns_policy()
+    }
+
+    fn apply_ipv6_probe_inner(&self, outcome: Ipv6ProbeOutcome) -> (Ipv6StatusView, bool) {
+        let before = self.ipv6_status_view();
+        let after = self.apply_ipv6_probe_values(outcome);
+        let changed = after != before;
+        if changed {
+            self.publish_ipv6_state(&after);
+        }
+        (after, changed)
+    }
+
+    /// Пора ли выполнить периодическую проверку IPv6 (не чаще 90 с).
+    fn ipv6_probe_due(&self, now: SystemTime) -> bool {
+        let last = *lock_unpoisoned(&self.ipv6_last_probe_at);
+        match last {
+            None => true,
+            Some(last) => now
+                .duration_since(last)
+                .map(|elapsed| elapsed.as_secs() >= IPV6_PROBE_INTERVAL_SECS)
+                .unwrap_or(true),
+        }
+    }
+
+    /// Синхронно запускает зонд IPv6 (если настроен и срок пришёл или `force`),
+    /// применяет результат и возвращает статус.
+    pub fn refresh_ipv6_detection(&self, now: SystemTime, force: bool) -> Ipv6StatusView {
+        self.refresh_ipv6_detection_inner(now, force, true)
+    }
+
+    fn refresh_ipv6_detection_inner(
+        &self,
+        now: SystemTime,
+        force: bool,
+        publish: bool,
+    ) -> Ipv6StatusView {
+        if self.ipv6_probe.is_none() {
+            return self.ipv6_status_view();
+        }
+        if !force && !self.ipv6_probe_due(now) {
+            return self.ipv6_status_view();
+        }
+        if self
+            .ipv6_probe_in_progress
+            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+            .is_err()
+        {
+            return self.ipv6_status_view();
+        }
+        *lock_unpoisoned(&self.ipv6_last_probe_at) = Some(now);
+        let outcome = self.run_ipv6_probe();
+        let status = if publish {
+            self.apply_ipv6_probe_inner(outcome).0
+        } else {
+            self.apply_ipv6_probe_values(outcome)
+        };
+        self.ipv6_probe_in_progress.store(false, Ordering::SeqCst);
+        status
+    }
+
+    /// Фоновая периодическая проверка IPv6 (раз в ~90 с, не блокирует тик).
+    fn maybe_spawn_periodic_ipv6_probe(self: &Arc<Self>, now: SystemTime) {
+        if self.ipv6_probe.is_none() || !self.ipv6_probe_due(now) {
+            return;
+        }
+        if self
+            .ipv6_probe_in_progress
+            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+            .is_err()
+        {
+            return;
+        }
+        let shared = Arc::clone(self);
+        let spawn = thread::Builder::new()
+            .name("perehod-ipv6-probe".to_owned())
+            .spawn(move || {
+                *lock_unpoisoned(&shared.ipv6_last_probe_at) = Some(SystemTime::now());
+                let outcome = shared.run_ipv6_probe();
+                let _ = shared.apply_ipv6_probe_inner(outcome);
+                shared.ipv6_probe_in_progress.store(false, Ordering::SeqCst);
+            });
+        if spawn.is_err() {
+            self.ipv6_probe_in_progress.store(false, Ordering::SeqCst);
+        }
+    }
+
     /// Обновляет `config.dns_guard` (enabled/upstreams/prefer) и сохраняет
     /// `config.json` (без удержания мьютекса DNS-рантайма).
     fn persist_dns_guard(&self, guard: DnsGuardConfig) {
@@ -1221,7 +1564,7 @@ where
 
     /// `dns.status`: статус DNS-щита.
     pub fn op_dns_status(&self) -> DnsStatusView {
-        self.dns_status()
+        self.dns_status_full()
     }
 
     /// `dns.enable`: валидирует параметры, включает DNS-щит (смена DNS на
@@ -1229,11 +1572,11 @@ where
     /// `config.dns_guard`, публикует событие `dns.state`. При ошибке откатывает
     /// DNS и возвращает ошибку.
     pub fn op_dns_enable(&self, params: DnsEnableParams) -> Result<DnsStatusResult, ErrorBody> {
-        let current = {
+        let (config, services) = {
             let core = lock_unpoisoned(&self.core);
-            core.orchestrator.config().dns_guard.clone()
+            (core.orchestrator.config().clone(), core.services.clone())
         };
-        let mut next = current.clone();
+        let mut next = config.dns_guard.clone();
         if let Some(upstreams) = params.upstreams {
             let seed = perehod_common::seed_dns_providers().map_err(|error| {
                 ErrorBody::new(
@@ -1252,20 +1595,42 @@ where
             return Err(ErrorBody::new(ErrorCode::BadRequest, message));
         }
         next.enabled = true;
+        // В DNS-щит передаём эффективный список: ручные домены + домены
+        // IPv6-политики (proxy/custom/domains) при эффективном prefer_ipv4.
+        let custom_domains = lock_unpoisoned(&self.custom_sites).enabled_domains();
+        let targets = ipv6_target_domains(&config, &services, &custom_domains);
+        let detected = self.current_ipv6_detected();
+        let effective_domains = effective_prefer_ipv4_domains(
+            &next.prefer_ipv4_domains,
+            &config.ipv6_policy,
+            detected.working,
+            &targets,
+        );
+        let effective_guard = DnsGuardConfig {
+            enabled: true,
+            upstreams: next.upstreams.clone(),
+            prefer_ipv4_domains: effective_domains,
+            listen_port: next.listen_port,
+        };
         let result = {
             let mut runtime = lock_unpoisoned(&self.dns_shield);
-            runtime.enable(&next)
+            runtime.enable(&effective_guard)
         };
         match result {
             Ok(status) => {
+                // В config.json сохраняем ручной список (без доменов политики),
+                // чтобы смена сети/режима не закрепляла вычисленные домены.
                 let persisted = DnsGuardConfig {
                     enabled: true,
                     upstreams: status.upstreams.clone(),
-                    prefer_ipv4_domains: status.prefer_ipv4_domains.clone(),
+                    prefer_ipv4_domains: next.prefer_ipv4_domains.clone(),
                     listen_port: next.listen_port,
                 };
                 self.persist_dns_guard(persisted);
+                let status = self.fill_dns_ipv6_mode(status);
                 self.publish_dns_state(&status);
+                let ipv6 = self.ipv6_status_view();
+                self.publish_ipv6_state(&ipv6);
                 tracing::info!(
                     "dns.enable: DNS-щит включён (апстримы [{}])",
                     status.upstreams.join(", ")
@@ -1273,7 +1638,7 @@ where
                 Ok(DnsStatusResult { status })
             }
             Err(message) => {
-                let status = self.dns_status();
+                let status = self.dns_status_full();
                 self.publish_dns_state(&status);
                 tracing::warn!("dns.enable: не удалось включить DNS-щит: {message}");
                 Err(ErrorBody::new(ErrorCode::Internal, message))
@@ -1296,22 +1661,25 @@ where
                 let guard = DnsGuardConfig {
                     enabled: false,
                     upstreams: status.upstreams.clone(),
-                    prefer_ipv4_domains: status.prefer_ipv4_domains.clone(),
+                    prefer_ipv4_domains: current.prefer_ipv4_domains.clone(),
                     listen_port: current.listen_port,
                 };
                 self.persist_dns_guard(guard);
+                let status = self.fill_dns_ipv6_mode(status);
                 self.publish_dns_state(&status);
+                let ipv6 = self.ipv6_status_view();
+                self.publish_ipv6_state(&ipv6);
                 tracing::info!("dns.disable: DNS-щит выключен");
                 Ok(DnsStatusResult { status })
             }
             Err(message) => {
                 // Пользователь выключил щит: фиксируем enabled=false, даже если
                 // вернуть DNS не удалось (статус error, файл состояния остаётся).
-                let status = self.dns_status();
+                let status = self.dns_status_full();
                 self.persist_dns_guard(DnsGuardConfig {
                     enabled: false,
                     upstreams: status.upstreams.clone(),
-                    prefer_ipv4_domains: status.prefer_ipv4_domains.clone(),
+                    prefer_ipv4_domains: current.prefer_ipv4_domains.clone(),
                     listen_port: current.listen_port,
                 });
                 self.publish_dns_state(&status);
@@ -1327,7 +1695,7 @@ where
             let mut runtime = lock_unpoisoned(&self.dns_shield);
             runtime.flush()
         };
-        let status = self.dns_status();
+        let status = self.dns_status_full();
         self.publish_dns_state(&status);
         DnsFlushResult { cleared }
     }
@@ -1339,7 +1707,7 @@ where
             let mut runtime = lock_unpoisoned(&self.dns_shield);
             runtime.poison_check()
         };
-        let status = self.dns_status();
+        let status = self.dns_status_full();
         self.publish_dns_state(&status);
         DnsPoisonCheckResult { result }
     }
@@ -1473,7 +1841,10 @@ where
                 })?;
         let now = SystemTime::now();
         self.finish_mutation(&mut core, now, PersistFlags::STATE_AND_CONFIG);
-        Ok(SetServiceResult { service })
+        let result = SetServiceResult { service };
+        drop(core);
+        self.try_sync_ipv6_policy();
+        Ok(result)
     }
 
     /// `pause`: ставит/снимает паузу (`minutes = 0` — снять).
@@ -1815,6 +2186,7 @@ where
             }
         };
 
+        self.try_sync_ipv6_policy();
         tracing::info!(
             "сценарий применён: {} ({}) — режим {}, сервисов {}, Telegram {}",
             def.name,
@@ -1953,6 +2325,7 @@ where
             result.site.id,
             result.site.domains.len()
         );
+        self.try_sync_ipv6_policy();
         self.reapply_active_dpi_if_needed("custom_sites.add", ReapplyKind::CustomSites);
         Ok(result)
     }
@@ -1984,6 +2357,7 @@ where
                 outcome.result.site.id,
                 outcome.result.site.domains.len()
             );
+            self.try_sync_ipv6_policy();
             self.reapply_active_dpi_if_needed("custom_sites.update", ReapplyKind::CustomSites);
         } else {
             tracing::debug!("custom_sites: update {id} без изменений");
@@ -2014,6 +2388,7 @@ where
                 result.added,
                 result.added + result.skipped
             );
+            self.try_sync_ipv6_policy();
             self.reapply_active_dpi_if_needed("custom_sites.import", ReapplyKind::CustomSites);
         }
         Ok(result)
@@ -2034,6 +2409,7 @@ where
             store.remove(id).map_err(|error| error.to_error_body())?
         };
         tracing::info!("custom_sites: удалена запись «{id}»");
+        self.try_sync_ipv6_policy();
         self.reapply_active_dpi_if_needed("custom_sites.remove", ReapplyKind::CustomSites);
         Ok(result)
     }
@@ -2058,6 +2434,7 @@ where
                 "выключена"
             }
         );
+        self.try_sync_ipv6_policy();
         self.reapply_active_dpi_if_needed("custom_sites.set_enabled", ReapplyKind::CustomSites);
         Ok(result)
     }
@@ -3695,6 +4072,14 @@ where
     /// запуск службы), сброс событий в лог, сохранение state и заполнение кэша.
     pub fn initialize_startup(self: &Arc<Self>, legacy_fingerprint: Option<&str>) {
         let now = SystemTime::now();
+        // Read-only зонд IPv6 до захвата мьютекса ядра (≤ ~2 с), чтобы не
+        // блокировать IPC/ядро на время сетевой проверки.
+        let ipv6_probe_outcome = if self.ipv6_probe.is_some() {
+            *lock_unpoisoned(&self.ipv6_last_probe_at) = Some(now);
+            Some(self.run_ipv6_probe())
+        } else {
+            None
+        };
         let mut core = lock_unpoisoned(&self.core);
         // Crash-recovery: если прошлый запуск упал с активным снапшотом,
         // сначала восстанавливаем сеть по нему, и только потом продолжаем.
@@ -3739,10 +4124,14 @@ where
             }
         }
         self.process_netguard_actions(&mut core);
+        if let Some(outcome) = ipv6_probe_outcome {
+            self.apply_ipv6_outcome_locked(&mut core, outcome);
+        }
         // DNS-щит при старте: если осталось состояние от краша — вернуть
         // прежние DNS (fail-open); затем, если config.dns_guard.enabled,
-        // запустить щит заново.
-        let dns_guard = core.orchestrator.config().dns_guard.clone();
+        // запустить щит заново с эффективным списком AAAA-политики.
+        let dns_guard = self.effective_dns_guard_for(core.orchestrator.config(), &core.services);
+        let dns_enabled = core.orchestrator.config().dns_guard.enabled;
         let dns_outcome = {
             let mut runtime = lock_unpoisoned(&self.dns_shield);
             runtime.startup(&dns_guard)
@@ -3752,8 +4141,8 @@ where
             tracing::warn!("{notice}");
             lock_unpoisoned(&self.startup_notices).push(notice.clone());
         }
-        if dns_outcome.start_failed && dns_guard.enabled {
-            let mut next = dns_guard.clone();
+        if dns_outcome.start_failed && dns_enabled {
+            let mut next = core.orchestrator.config().dns_guard.clone();
             next.enabled = false;
             core.orchestrator.set_dns_guard(next);
             dns_config_changed = true;
@@ -3817,7 +4206,15 @@ where
         } else {
             Some(previous_fingerprint.as_str())
         };
-        let (profile_id, label, is_new, history_migrated, profile_history) = {
+        let (
+            profile_id,
+            label,
+            is_new,
+            history_migrated,
+            profile_history,
+            ipv6_global,
+            ipv6_working,
+        ) = {
             let mut store = lock_unpoisoned(&self.network_profiles);
             let applied = store.apply_observation(
                 observation,
@@ -3833,8 +4230,18 @@ where
                 applied.is_new,
                 applied.history_migrated,
                 history,
+                applied.profile.capabilities.ipv6_global,
+                applied.profile.capabilities.ipv6_working,
             )
         };
+        {
+            let mut state = lock_unpoisoned(&self.ipv6_state);
+            *state = Ipv6DetectedState {
+                global: ipv6_global,
+                working: ipv6_working,
+            };
+        }
+        core.orchestrator.set_ipv6_working(ipv6_working);
         let switched = previous_fingerprint != profile_id;
         if switched || core.orchestrator.state().network.history != profile_history {
             core.orchestrator
@@ -3896,6 +4303,7 @@ where
         }
         let observation = self.network_source.observation();
         let extra_legacy = self.network_source.legacy_fingerprint();
+        let before_ipv6 = self.ipv6_status_view();
         let applied = {
             let mut core = lock_unpoisoned(&self.core);
             match self.apply_observation_locked(
@@ -3917,6 +4325,17 @@ where
         match applied {
             Ok(outcome) => {
                 lock_unpoisoned(&self.network_watch).mark_applied(&fingerprint);
+                // Сеть подтверждена/сменилась: пересчитать IPv6-политику и,
+                // если настроен зонд, сразу перепроверить рабочий IPv6.
+                if self.ipv6_probe.is_some() {
+                    let _ = self.refresh_ipv6_detection_inner(now, true, false);
+                } else {
+                    self.sync_ipv6_dns_policy();
+                }
+                let after_ipv6 = self.ipv6_status_view();
+                if after_ipv6 != before_ipv6 {
+                    self.publish_ipv6_state(&after_ipv6);
+                }
                 if outcome.switched {
                     self.trigger_network_auto_pick();
                 }
@@ -4081,6 +4500,7 @@ where
             self.spawn_standby_validation(now);
         }
         self.maybe_spawn_periodic_dns_poison_check(now);
+        self.maybe_spawn_periodic_ipv6_probe(now);
     }
 
     /// Запускает фоновую периодическую проверку подмены DNS (не чаще раза в
@@ -4224,12 +4644,20 @@ where
         let mut view = match self.core.try_lock() {
             Ok(core) => {
                 let telegram_view = self.telegram_view(&core);
-                build_cached_view(&core, proxy_status, telegram_view, telegram_engine)
+                let mut view =
+                    build_cached_view(&core, proxy_status, telegram_view, telegram_engine);
+                view.state.ipv6 =
+                    Some(self.ipv6_status_from_config(core.orchestrator.config(), &core.services));
+                view
             }
             Err(TryLockError::Poisoned(poisoned)) => {
                 let core = poisoned.into_inner();
                 let telegram_view = self.telegram_view(&core);
-                build_cached_view(&core, proxy_status, telegram_view, telegram_engine)
+                let mut view =
+                    build_cached_view(&core, proxy_status, telegram_view, telegram_engine);
+                view.state.ipv6 =
+                    Some(self.ipv6_status_from_config(core.orchestrator.config(), &core.services));
+                view
             }
             Err(TryLockError::WouldBlock) => {
                 if let Some(mut cached) = lock_unpoisoned(&self.cached).clone() {
@@ -4244,7 +4672,11 @@ where
                 }
                 let core = lock_unpoisoned(&self.core);
                 let telegram_view = self.telegram_view(&core);
-                build_cached_view(&core, proxy_status, telegram_view, telegram_engine)
+                let mut view =
+                    build_cached_view(&core, proxy_status, telegram_view, telegram_engine);
+                view.state.ipv6 =
+                    Some(self.ipv6_status_from_config(core.orchestrator.config(), &core.services));
+                view
             }
         };
         view.state.pick = self.pick_progress_snapshot();
@@ -4304,6 +4736,8 @@ where
         view.state.optimization = self.optimization_snapshot();
         view.state.dns_guard = Some(self.dns_guard_summary());
         view.state.passport_job = self.passport_job_snapshot();
+        view.state.ipv6 =
+            Some(self.ipv6_status_from_config(core.orchestrator.config(), &core.services));
         *lock_unpoisoned(&self.cached) = Some(view);
     }
 
@@ -4745,6 +5179,7 @@ where
         strategy_composition: core.orchestrator.strategy_composition(),
         dns_guard: None,
         passport_job: None,
+        ipv6: None,
     }
 }
 
@@ -4793,6 +5228,15 @@ pub fn merge_probe_results(previous: ProbeResult, next: ProbeResult) -> ProbeRes
         previous
     } else {
         next
+    }
+}
+
+/// Человеческая подпись статуса рабочего IPv6 (для логов/статуса).
+fn ipv6_working_label_ru(working: Option<bool>) -> &'static str {
+    match working {
+        Some(true) => "работает",
+        Some(false) => "сломан (глобальный адрес без связи)",
+        None => "не обнаружен",
     }
 }
 
@@ -5031,6 +5475,7 @@ pub fn run_daemon(
         dns_shield_backend: None,
         dns_shield_engine_factory: None,
         passport_backend: None,
+        ipv6_probe: Some(system_ipv6_probe()),
     };
     let shared = DaemonShared::new(
         init,

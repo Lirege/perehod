@@ -148,6 +148,61 @@ pub fn system_network_info() -> SystemNetworkInfo {
     collect_system_network_info()
 }
 
+/// Хост быстрой TCP-проверки рабочего IPv6.
+pub const IPV6_PROBE_TCP_HOST: &str = "ipv6.google.com";
+/// Порт быстрой TCP-проверки рабочего IPv6.
+pub const IPV6_PROBE_TCP_PORT: u16 = 443;
+/// Адрес быстрой ICMPv6-проверки рабочего IPv6 (Cloudflare DNS).
+pub const IPV6_PROBE_ICMP_TARGET: &str = "2606:4700:4700::1111";
+/// Таймаут TCP-зонда IPv6 (1.2 с).
+pub const IPV6_PROBE_TCP_TIMEOUT: Duration = Duration::from_millis(1_200);
+/// Таймаут ICMPv6-зонда (0.8 с).
+pub const IPV6_PROBE_ICMP_TIMEOUT: Duration = Duration::from_millis(800);
+
+/// Быстрый read-only зонд рабочего IPv6: TCP v6 до `ipv6.google.com:443`,
+/// затем ICMPv6 echo до `2606:4700:4700::1111` (~2 с суммарно). Не меняет
+/// систему и не требует прав администратора.
+pub fn ipv6_reachable() -> bool {
+    if tcp_connect_rtt(
+        IPV6_PROBE_TCP_HOST,
+        IPV6_PROBE_TCP_PORT,
+        ProbeFamily::V6,
+        IPV6_PROBE_TCP_TIMEOUT,
+    )
+    .is_ok()
+    {
+        return true;
+    }
+    match IPV6_PROBE_ICMP_TARGET.parse::<IpAddr>() {
+        Ok(ip) => ping_ip(ip, IPV6_PROBE_ICMP_TIMEOUT).is_some(),
+        Err(_) => false,
+    }
+}
+
+/// Чистая (тестируемая) оценка: глобальный IPv6 есть → выполняем зонд
+/// (`Some(reachable)`), иначе `None` (IPv6 отсутствует/не проверялся).
+pub fn classify_ipv6_working<F>(info: &SystemNetworkInfo, reachable: F) -> Option<bool>
+where
+    F: FnOnce() -> bool,
+{
+    if perehod_common::ipv6_global_present(info) {
+        Some(reachable())
+    } else {
+        None
+    }
+}
+
+/// Read-only определение рабочего IPv6 в текущей сети: `(global, working)`.
+/// `global` — есть глобальный адрес (2000::/3) на поднятом интерфейсе (включая
+/// Teredo/туннели); `working` — `None` без глобального IPv6, `Some(true/false)`
+/// по быстрому TCP/ICMPv6 зонду. Система не изменяется.
+pub fn detect_ipv6_working() -> (bool, Option<bool>) {
+    let info = system_network_info();
+    let global = perehod_common::ipv6_global_present(&info);
+    let working = classify_ipv6_working(&info, ipv6_reachable);
+    (global, working)
+}
+
 /// ICMP ping до хоста/IP (v4 или v6) с таймаутом; RTT в миллисекундах.
 ///
 /// `None` — таймаут, ошибка или ICMP недоступен. Функция не требует прав
@@ -2045,5 +2100,30 @@ mod tests {
         }
         let _ = wifi_current_connection();
         assert!(started.elapsed() < Duration::from_secs(5));
+    }
+
+    #[test]
+    fn classify_ipv6_working_skips_probe_without_global_address() {
+        // Нет глобального IPv6 → None, зонд не вызывается.
+        let mut called = false;
+        let working = classify_ipv6_working(&perehod_common::SystemNetworkInfo::default(), || {
+            called = true;
+            true
+        });
+        assert_eq!(working, None);
+        assert!(!called);
+        // Глобальный адрес на поднятом интерфейсе (в т.ч. Teredo/туннель) → зонд.
+        let info = perehod_common::SystemNetworkInfo {
+            interfaces: vec![perehod_common::NetInterface {
+                name: "Teredo Tunneling Pseudo-Interface".to_owned(),
+                kind: perehod_common::InterfaceKind::Other,
+                up: true,
+                ipv6: vec!["2001:0:14c9:d804::1".to_owned()],
+                ..perehod_common::NetInterface::default()
+            }],
+            ..perehod_common::SystemNetworkInfo::default()
+        };
+        assert_eq!(classify_ipv6_working(&info, || false), Some(false));
+        assert_eq!(classify_ipv6_working(&info, || true), Some(true));
     }
 }

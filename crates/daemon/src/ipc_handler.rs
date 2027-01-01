@@ -662,6 +662,14 @@ where
         methods::PASSPORT_INVALIDATE => {
             with_params::<EmptyParams, _, _>(params, |_| shared.op_passport_invalidate())
         }
+        methods::IPV6_STATUS => {
+            with_params::<EmptyParams, _, _>(params, |_| Ok(shared.op_ipv6_status()))
+        }
+        methods::IPV6_SET_POLICY => {
+            with_params::<perehod_common::Ipv6SetPolicyParams, _, _>(params, |parsed| {
+                shared.op_ipv6_set_policy(parsed)
+            })
+        }
         methods::UPDATES_CHECK | methods::UPDATES_APPLY => DispatchOutcome::err(ErrorBody::new(
             ErrorCode::NotAvailable,
             "обновления будут доступны начиная с M3",

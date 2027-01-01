@@ -386,6 +386,7 @@ mod tests {
             strategy_composition: None,
             dns_guard: None,
             passport_job: None,
+            ipv6: None,
         });
         model.telegram_link = Some(format!(
             "tg://proxy?server=127.0.0.1&port=1443&secret={}",

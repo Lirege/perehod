@@ -19,6 +19,8 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime};
 
+use std::sync::Arc;
+
 use perehod_common::{
     DaemonPaths, ErrorBody, ErrorCode, NetworkObservation, NetworkProfile, NetworkProfilesResult,
     ServiceHistory, MAX_PROFILE_LABEL_CHARS, NETWORK_PROFILES_SCHEMA_VERSION,
@@ -91,6 +93,26 @@ struct StoredNetworkProfiles {
     schema_version: u32,
     #[serde(default)]
     profiles: Vec<NetworkProfile>,
+}
+
+/// Результат read-only проверки IPv6 в сети (глобальный адрес + зонд).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Ipv6ProbeOutcome {
+    /// Есть ли глобальный IPv6-адрес (2000::/3, включая Teredo/туннели).
+    pub global: bool,
+    /// Работает ли IPv6: `None` — нет глобального адреса/не проверялось.
+    pub working: Option<bool>,
+}
+
+/// Инъектируемый зонд IPv6 (в проде — системный `detect_ipv6_working`).
+pub type Ipv6Probe = Arc<dyn Fn() -> Ipv6ProbeOutcome + Send + Sync>;
+
+/// Системный зонд IPv6 (read-only WinAPI + быстрый TCP/ICMPv6).
+pub fn system_ipv6_probe() -> Ipv6Probe {
+    Arc::new(|| {
+        let (global, working) = perehod_win::detect_ipv6_working();
+        Ipv6ProbeOutcome { global, working }
+    })
 }
 
 /// Результат применения наблюдения сети к хранилищу.
@@ -339,6 +361,35 @@ impl NetworkProfilesStore {
             return Err(error);
         }
         Ok(updated)
+    }
+
+    /// Обновляет `capabilities.ipv6_global`/`ipv6_working` текущего профиля
+    /// сети (если он есть) и сохраняет `network-profiles.json` при изменении.
+    /// Возвращает `true`, если профиль изменён.
+    pub fn update_current_ipv6(
+        &mut self,
+        ipv6_global: bool,
+        ipv6_working: Option<bool>,
+    ) -> Result<bool, NetworkProfilesError> {
+        let Some(id) = self.current_id.clone() else {
+            return Ok(false);
+        };
+        let Some(index) = self.profiles.iter().position(|profile| profile.id == id) else {
+            return Ok(false);
+        };
+        let old = self.profiles[index].clone();
+        let mut updated = old.clone();
+        updated.capabilities.ipv6_global = ipv6_global;
+        updated.capabilities.ipv6_working = ipv6_working;
+        if updated == old {
+            return Ok(false);
+        }
+        self.profiles[index] = updated;
+        if let Err(error) = self.persist() {
+            self.profiles[index] = old;
+            return Err(error);
+        }
+        Ok(true)
     }
 
     /// Синхронизирует историю профиля с `state.network.history` (сохраняет файл
@@ -1111,5 +1162,38 @@ mod tests {
             Some("192.168.1.0/24")
         );
         assert!(iface_luid_hash(Some(1), None).is_some());
+    }
+
+    #[test]
+    fn update_current_ipv6_persists_and_reports_changes() {
+        let dir = TempDir::new("ipv6-status");
+        let mut store = dir.store();
+        let obs = wifi_obs("HomeNet", "192.168.1.1");
+        store
+            .apply_observation(&obs, sample_time(0), None, &BTreeMap::new(), None)
+            .unwrap();
+        // Нет изменений — false.
+        assert!(!store.update_current_ipv6(false, None).unwrap());
+        // Глобальный IPv6 есть, но зонд не прошёл → Some(false) сохраняется.
+        assert!(store.update_current_ipv6(true, Some(false)).unwrap());
+        let loaded = dir.store();
+        let profile = loaded.profiles().first().expect("профиль сохранён");
+        assert!(profile.capabilities.ipv6_global);
+        assert_eq!(profile.capabilities.ipv6_working, Some(false));
+        // Повторное применение того же — false; обновление до Some(true) — true.
+        assert!(!store.update_current_ipv6(true, Some(false)).unwrap());
+        assert!(store.update_current_ipv6(true, Some(true)).unwrap());
+        // Новое наблюдение без результата зонда сохраняет ipv6_working
+        // (глобальный IPv6 в наблюдении есть).
+        let mut refreshed = obs;
+        refreshed.capabilities.ipv6_global = true;
+        refreshed.mtu = Some(1400);
+        store
+            .apply_observation(&refreshed, sample_time(5), None, &BTreeMap::new(), None)
+            .unwrap();
+        assert_eq!(store.profiles()[0].capabilities.ipv6_working, Some(true));
+        // Нет текущего профиля — false без ошибки.
+        let mut empty = NetworkProfilesStore::open_at(dir.path.join("empty.json"));
+        assert!(!empty.update_current_ipv6(true, Some(false)).unwrap());
     }
 }

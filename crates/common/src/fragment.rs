@@ -88,6 +88,15 @@ pub struct FragmentDef {
     /// Дополнительные заметки (опционально).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub notes: Option<String>,
+    /// Экспериментальный IPv6-фрагмент (`l3: "ipv6"`): не включается в
+    /// микроподбор по умолчанию, пока в сети не подтверждён рабочий IPv6
+    /// (`ipv6_working == Some(true)`).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub experimental_ipv6: bool,
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
 }
 
 #[cfg(test)]
@@ -121,5 +130,32 @@ mod tests {
             "raw_args": ["--wf-tcp-out=443"]
         });
         assert!(serde_json::from_value::<FragmentDef>(value).is_err());
+
+        // experimental_ipv6 аддитивно: старые JSON читаются как false, поле
+        // опускается при сериализации, если false.
+        let mut valid = json!({
+            "schema_version": 2,
+            "id": "x",
+            "title": "Тест",
+            "description": "Описание",
+            "provenance": "test",
+            "priority": "normal",
+            "tags": ["general"],
+            "for_services": ["general"],
+            "filters": []
+        });
+        let parsed: FragmentDef = serde_json::from_value(valid.clone()).unwrap();
+        assert!(!parsed.experimental_ipv6);
+        assert!(serde_json::to_value(&parsed)
+            .unwrap()
+            .get("experimental_ipv6")
+            .is_none());
+        valid["experimental_ipv6"] = json!(true);
+        let parsed: FragmentDef = serde_json::from_value(valid).unwrap();
+        assert!(parsed.experimental_ipv6);
+        assert_eq!(
+            serde_json::to_value(&parsed).unwrap()["experimental_ipv6"],
+            json!(true)
+        );
     }
 }

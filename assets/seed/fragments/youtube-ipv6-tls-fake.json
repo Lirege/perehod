@@ -1,0 +1,37 @@
+{
+  "schema_version": 2,
+  "id": "youtube-ipv6-tls-fake",
+  "title": "YouTube IPv6: fake TLS + multidisorder (list-google, эксперимент)",
+  "description": "Экспериментальный IPv6-фрагмент по спайку S1: TCP/443, list-google, l3=ipv6, fake_default_tls (sni=www.google.com) + multidisorder pos=1,midsld с ip6_ttl=3 без ip_id/ip_ttl. В микроподбор попадает только при подтверждённом рабочем IPv6 (ipv6_working=true).",
+  "provenance": "spike S1 (Flowseal zapret 2.0.0, docs/research/m6-spikes-ipv6-applist.md); экспериментальный IPv6",
+  "priority": "high",
+  "tags": ["youtube", "tls", "ipv6", "experimental"],
+  "for_services": ["youtube", "general"],
+  "filters": [
+    {
+      "proto": "tcp",
+      "ports": [443],
+      "hostlist": ["lists/list-google.txt"],
+      "hostlist_domains": null,
+      "hostlist_exclude": ["lists/list-exclude.txt"],
+      "filter_l7": null,
+      "ipset": null,
+      "payload": ["tls_client_hello"],
+      "desync": [
+        {
+          "type": "fake",
+          "opts": {
+            "blob": "fake_default_tls",
+            "tls_mod": "rnd,dupsid,sni=www.google.com",
+            "ip6_ttl": 3,
+            "repeats": 5
+          }
+        },
+        { "type": "multidisorder", "opts": { "pos": [1, "midsld"], "ip6_ttl": 3 } }
+      ],
+      "l3": "ipv6"
+    }
+  ],
+  "notes": "Экспериментальный IPv6-фрагмент (S1): включается в микроподбор только при ipv6_working=true; на сети без рабочего IPv6 не проверялся вживую.",
+  "experimental_ipv6": true
+}

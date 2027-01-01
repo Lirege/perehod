@@ -3653,7 +3653,7 @@ fn strategy_fragments_preview_and_recompose_ipc() {
         json!({}),
     )))
     .unwrap();
-    assert_eq!(fragments.fragments.len(), 30);
+    assert_eq!(fragments.fragments.len(), 32);
     assert!(fragments.fragments.iter().any(|fragment| {
         fragment.id == "youtube-tls-zero-multidisorder"
             && !fragment.title.is_empty()

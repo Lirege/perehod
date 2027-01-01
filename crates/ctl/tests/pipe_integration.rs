@@ -63,6 +63,7 @@ fn sample_state() -> GetStateResult {
         strategy_composition: None,
         dns_guard: None,
         passport_job: None,
+        ipv6: None,
     }
 }
 

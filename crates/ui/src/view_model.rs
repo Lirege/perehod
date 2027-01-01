@@ -7,15 +7,15 @@ use perehod_common::{
     BlockerClass, BufferbloatGrade, CompareDelta, CompareVerdict, CoreState, CustomSiteKind,
     CustomSitePreset, DiagnosisReport, DnsBenchEntry, DnsResolverKind, DnsShieldState,
     DnsStatusView, EngineProcessStatus, EngineStatus, FragmentPriority, FragmentView,
-    GetStateResult, HealthSummary, LogLevel, MeasurementKind, MeasurementRunSummary,
-    MetricsJobState, MetricsJobView, MetricsRouteSnapshot, MetricsSuite, Mode, OptimizeOutcome,
-    OptimizeProposal, OptimizeProposalKind, OptimizeRecord, OptimizeState, PickProgress,
-    PickProgressState, PingSeries, PoisonCheckResult, ProbeClass, ProbeFamily, ProbeRecord,
-    ProbeResult, QualityScore, QuicPolicy, RiskLevel, ScenarioApplyResult, ScenarioPreview,
-    ScenarioView, ServiceRoute, ServiceRuntime, ServiceStateView, SpeedResult, StepStatus,
-    StrategyCompositionView, StrategyPreviewResult, SubscriptionStatusView, TelegramBridgeState,
-    TelegramClientStats, TelegramStatusView, ToastLevel, TraceHop, MAX_METRICS_TARGETS,
-    PING_BUCKET_COUNT, PING_BUCKET_UPPER_MS,
+    GetStateResult, HealthSummary, Ipv6EffectiveMode, Ipv6Mode, Ipv6StatusView, LogLevel,
+    MeasurementKind, MeasurementRunSummary, MetricsJobState, MetricsJobView, MetricsRouteSnapshot,
+    MetricsSuite, Mode, OptimizeOutcome, OptimizeProposal, OptimizeProposalKind, OptimizeRecord,
+    OptimizeState, PickProgress, PickProgressState, PingSeries, PoisonCheckResult, ProbeClass,
+    ProbeFamily, ProbeRecord, ProbeResult, QualityScore, QuicPolicy, RiskLevel,
+    ScenarioApplyResult, ScenarioPreview, ScenarioView, ServiceRoute, ServiceRuntime,
+    ServiceStateView, SpeedResult, StepStatus, StrategyCompositionView, StrategyPreviewResult,
+    SubscriptionStatusView, TelegramBridgeState, TelegramClientStats, TelegramStatusView,
+    ToastLevel, TraceHop, MAX_METRICS_TARGETS, PING_BUCKET_COUNT, PING_BUCKET_UPPER_MS,
 };
 
 use crate::home_model::{CheckStatus, OnboardingProbeResult, SiteCheckState};
@@ -1889,6 +1889,100 @@ pub fn dns_poison_line(result: &PoisonCheckResult) -> (String, StatusColor) {
             StatusColor::Green,
         )
     }
+}
+
+/// Подсказка про DNS-щит для AAAA-политики IPv6.
+pub const IPV6_DNS_HINT: &str = perehod_common::IPV6_DNS_SHIELD_HINT;
+
+/// Название режима IPv6-политики для переключателя (Авто/Системный/Prefer IPv4).
+pub fn ipv6_mode_label(mode: Ipv6Mode) -> &'static str {
+    match mode {
+        Ipv6Mode::Auto => "Авто",
+        Ipv6Mode::System => "Системный",
+        Ipv6Mode::PreferIpv4 => "Prefer IPv4",
+    }
+}
+
+/// Строковое имя эффективного IPv6-режима (`system`/`prefer_ipv4`).
+pub fn ipv6_effective_mode_label(mode: Ipv6EffectiveMode) -> &'static str {
+    mode.as_str()
+}
+
+/// Человеческое описание состояния IPv6 в сети.
+pub fn ipv6_working_label(status: &Ipv6StatusView) -> &'static str {
+    match status.working {
+        Some(true) => "работает",
+        Some(false) => "сломан (Teredo/global без связи)",
+        None if status.global => "не проверялся",
+        None => "не обнаружен",
+    }
+}
+
+/// Иконка статуса IPv6 (иконка + текст, не только цвет).
+pub fn ipv6_status_icon(status: Option<&Ipv6StatusView>) -> &'static str {
+    match status {
+        Some(status) if status.working == Some(true) => "✓",
+        Some(status) if status.working == Some(false) => "⚠",
+        Some(_) => "•",
+        None => "?",
+    }
+}
+
+/// Цвет статуса IPv6.
+pub fn ipv6_status_color(status: Option<&Ipv6StatusView>) -> StatusColor {
+    match status {
+        Some(status) if status.working == Some(true) => StatusColor::Green,
+        Some(status) if status.working == Some(false) => StatusColor::Yellow,
+        _ => StatusColor::Gray,
+    }
+}
+
+/// Компактная строка статуса IPv6:
+/// «IPv6: сломан (Teredo/global без связи) · политика: prefer_ipv4
+/// (через DNS-щит: выкл) · домены: N».
+pub fn ipv6_status_line(status: Option<&Ipv6StatusView>) -> String {
+    let Some(status) = status else {
+        return "IPv6: данные не загружены — нажмите «Обновить».".to_owned();
+    };
+    format!(
+        "IPv6: {} · политика: {} (через DNS-щит: {}) · домены: {}",
+        ipv6_working_label(status),
+        ipv6_effective_mode_label(status.effective_mode),
+        if status.dns_shield_enabled {
+            "вкл"
+        } else {
+            "выкл"
+        },
+        status.prefer_ipv4_domains.len()
+    )
+}
+
+/// Пилюля статуса IPv6: иконка + текст (не только цвет).
+pub fn ipv6_status_pill(status: Option<&Ipv6StatusView>) -> (String, StatusColor) {
+    let icon = ipv6_status_icon(status);
+    let label = match status {
+        Some(status) => ipv6_working_label(status),
+        None => "нет данных",
+    };
+    (format!("{icon} {label}"), ipv6_status_color(status))
+}
+
+/// Подсказка для блока IPv6: из статуса или «включите DNS-щит…», когда
+/// AAAA-политика активна, а DNS-щит выключен.
+pub fn ipv6_hint_line(status: &Ipv6StatusView) -> Option<String> {
+    status.hint.clone().or_else(|| {
+        (!status.dns_shield_enabled && !status.prefer_ipv4_domains.is_empty())
+            .then(|| IPV6_DNS_HINT.to_owned())
+    })
+}
+
+/// Текст тоста после смены IPv6-политики.
+pub fn ipv6_policy_changed_notice(status: &Ipv6StatusView) -> String {
+    format!(
+        "Политика IPv6: {} (эффективно: {})",
+        ipv6_mode_label(status.mode),
+        ipv6_effective_mode_label(status.effective_mode)
+    )
 }
 
 /// Итог проверки подмены DNS по данным бенчмарка.
@@ -3994,6 +4088,7 @@ mod tests {
             strategy_composition: None,
             dns_guard: None,
             passport_job: None,
+            ipv6: None,
         }
     }
 
@@ -5577,6 +5672,7 @@ mod tests {
             prefer_ipv4_domains: vec!["youtube.com".to_owned()],
             poison: None,
             last_error: None,
+            ipv6_mode: None,
         };
         let (pill, color) = dns_shield_pill(Some(&status));
         assert!(pill.contains("DNS-щит: Google, Cloudflare"), "{pill}");
@@ -5706,6 +5802,7 @@ mod tests {
                 poison_spoofed: Some(false),
             }),
             passport_job: None,
+            ipv6: None,
         };
         model.apply_state(state);
         let dns = model.optimize.dns_status.as_ref().expect("dns статус");
@@ -5731,6 +5828,75 @@ mod tests {
         assert!(!model.optimize.dns_confirm_open);
         assert!(!model.optimize.dns_pending);
         assert_eq!(model.optimize.dns_error.as_deref(), Some("ошибка DNS"));
+    }
+
+    #[test]
+    fn ipv6_status_helpers_cover_states_policy_and_hint() {
+        use perehod_common::{Ipv6EffectiveMode, Ipv6Mode, Ipv6StatusView};
+        let broken = Ipv6StatusView {
+            global: true,
+            working: Some(false),
+            mode: Ipv6Mode::Auto,
+            effective_mode: Ipv6EffectiveMode::PreferIpv4,
+            prefer_ipv4_domains: vec!["youtube.com".to_owned(), "discord.com".to_owned()],
+            dns_shield_enabled: false,
+            hint: Some(perehod_common::IPV6_DNS_SHIELD_HINT.to_owned()),
+        };
+        assert_eq!(ipv6_mode_label(Ipv6Mode::Auto), "Авто");
+        assert_eq!(ipv6_mode_label(Ipv6Mode::System), "Системный");
+        assert_eq!(ipv6_mode_label(Ipv6Mode::PreferIpv4), "Prefer IPv4");
+        assert_eq!(
+            ipv6_effective_mode_label(Ipv6EffectiveMode::PreferIpv4),
+            "prefer_ipv4"
+        );
+        let (pill, color) = ipv6_status_pill(Some(&broken));
+        assert!(pill.starts_with('⚠'), "{pill}");
+        assert!(pill.contains("сломан (Teredo/global без связи)"), "{pill}");
+        assert_eq!(color, StatusColor::Yellow);
+        let line = ipv6_status_line(Some(&broken));
+        assert!(
+            line.contains("IPv6: сломан (Teredo/global без связи)"),
+            "{line}"
+        );
+        assert!(line.contains("политика: prefer_ipv4"), "{line}");
+        assert!(line.contains("через DNS-щит: выкл"), "{line}");
+        assert!(line.contains("домены: 2"), "{line}");
+        assert_eq!(ipv6_hint_line(&broken).as_deref(), Some(IPV6_DNS_HINT));
+        assert_eq!(
+            ipv6_policy_changed_notice(&broken),
+            "Политика IPv6: Авто (эффективно: prefer_ipv4)"
+        );
+
+        let ok = Ipv6StatusView {
+            global: true,
+            working: Some(true),
+            mode: Ipv6Mode::System,
+            effective_mode: Ipv6EffectiveMode::System,
+            prefer_ipv4_domains: Vec::new(),
+            dns_shield_enabled: true,
+            hint: None,
+        };
+        let (pill, color) = ipv6_status_pill(Some(&ok));
+        assert!(pill.starts_with('✓') && pill.contains("работает"), "{pill}");
+        assert_eq!(color, StatusColor::Green);
+        assert_eq!(ipv6_hint_line(&ok), None);
+        let line = ipv6_status_line(Some(&ok));
+        assert!(line.contains("через DNS-щит: вкл"), "{line}");
+        let not_detected = Ipv6StatusView {
+            global: false,
+            working: None,
+            ..ok.clone()
+        };
+        assert!(ipv6_status_line(Some(&not_detected)).contains("не обнаружен"));
+        let not_checked = Ipv6StatusView {
+            global: true,
+            working: None,
+            ..ok
+        };
+        assert!(ipv6_status_line(Some(&not_checked)).contains("не проверялся"));
+        assert!(ipv6_status_line(None).contains("не загружены"));
+        assert_eq!(ipv6_status_icon(None), "?");
+        assert_eq!(ipv6_status_color(None), StatusColor::Gray);
     }
 
     #[test]
@@ -6384,6 +6550,7 @@ mod home_view_tests {
             strategy_composition: None,
             dns_guard: None,
             passport_job: None,
+            ipv6: None,
         }
     }
 

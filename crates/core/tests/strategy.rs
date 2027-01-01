@@ -69,6 +69,7 @@ fn fragment_with_filters(
         for_services: vec![service.to_owned()],
         filters,
         notes: None,
+        experimental_ipv6: false,
     }
 }
 

@@ -344,6 +344,8 @@ pub enum SubscribeTopic {
     Dns,
     /// События `passport.progress`/`passport.result`/`passport.error` (M6.2).
     Passport,
+    /// События `ipv6.state` (M6.2, IPv6-политика).
+    Ipv6,
 }
 
 /// Параметры `subscribe`.
@@ -1010,6 +1012,54 @@ pub struct GetStateResult {
     /// Задача «Интернет-паспорта» `passport.scan` (текущая/последняя; M6.2, аддитивно).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub passport_job: Option<PassportJobView>,
+    /// Статус IPv6 и политики AAAA (M6.2, аддитивно; `None` — нет данных).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ipv6: Option<Ipv6StatusView>,
+}
+
+/// Статус IPv6 в сети и применённой политики (`ipv6.status`, `get_state.ipv6`,
+/// события `ipv6.state`). Без секретов.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Ipv6StatusView {
+    /// Есть ли глобальный IPv6-адрес (2000::/3, включая туннели/Teredo).
+    #[serde(default)]
+    pub global: bool,
+    /// Работает ли IPv6 в сети: `None` — не проверялось/нет IPv6,
+    /// `Some(false)` — глобальный адрес есть, но транспорт не проходит.
+    #[serde(default)]
+    pub working: Option<bool>,
+    /// Выбранный режим политики (`auto`/`system`/`prefer_ipv4`).
+    #[serde(default)]
+    pub mode: crate::ipv6::Ipv6Mode,
+    /// Эффективный режим после оценки сети (`system`/`prefer_ipv4`).
+    #[serde(default)]
+    pub effective_mode: crate::ipv6::Ipv6EffectiveMode,
+    /// Эффективный список доменов AAAA-политики (для DNS-щита).
+    #[serde(default)]
+    pub prefer_ipv4_domains: Vec<String>,
+    /// Включён ли DNS-щит (через него применяется AAAA-политика).
+    #[serde(default)]
+    pub dns_shield_enabled: bool,
+    /// Подсказка (например, «включите DNS-щит для AAAA-политики»).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hint: Option<String>,
+}
+
+/// Параметры `ipv6.set_policy { mode, domains? }`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Ipv6SetPolicyParams {
+    /// Новый режим политики (`auto`/`system`/`prefer_ipv4`).
+    pub mode: crate::ipv6::Ipv6Mode,
+    /// Доп. домены для prefer_ipv4 (`None` — не менять текущие, `[]` — очистить).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub domains: Option<Vec<String>>,
+}
+
+/// Событие `ipv6.state`: изменение статуса IPv6/политики.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Ipv6StateEvent {
+    /// Актуальный статус IPv6.
+    pub status: Ipv6StatusView,
 }
 
 /// Краткий статус DNS-щита для `get_state.dns_guard` (без секретов).
@@ -1084,6 +1134,9 @@ pub struct DnsStatusView {
     /// Последняя безопасная ошибка (по-русски), если есть.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub last_error: Option<String>,
+    /// Эффективный IPv6-режим политики (`system`/`prefer_ipv4`; M6.2).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ipv6_mode: Option<crate::ipv6::Ipv6EffectiveMode>,
 }
 
 impl Default for DnsStatusView {
@@ -1099,6 +1152,7 @@ impl Default for DnsStatusView {
             prefer_ipv4_domains: Vec::new(),
             poison: None,
             last_error: None,
+            ipv6_mode: None,
         }
     }
 }
@@ -1945,6 +1999,10 @@ pub mod methods {
     pub const PASSPORT_EXPORT: &str = "passport.export";
     /// `passport.invalidate` — очистить кэш паспорта текущей сети.
     pub const PASSPORT_INVALIDATE: &str = "passport.invalidate";
+    /// `ipv6.status` — статус IPv6 и политики AAAA (M6.2).
+    pub const IPV6_STATUS: &str = "ipv6.status";
+    /// `ipv6.set_policy` — сменить IPv6-политику (не опасный, как настройки).
+    pub const IPV6_SET_POLICY: &str = "ipv6.set_policy";
 }
 
 /// Имена событий IPC.
@@ -1975,6 +2033,8 @@ pub mod events {
     pub const PASSPORT_RESULT: &str = "passport.result";
     /// `passport.error` — ошибка задачи паспорта (`{job_id, message}`).
     pub const PASSPORT_ERROR: &str = "passport.error";
+    /// `ipv6.state` — изменение статуса IPv6/политики (`{status}`).
+    pub const IPV6_STATE: &str = "ipv6.state";
 }
 
 #[cfg(test)]
@@ -2439,6 +2499,7 @@ mod tests {
             strategy_composition: None,
             dns_guard: None,
             passport_job: None,
+            ipv6: None,
         };
 
         let value = serde_json::to_value(&result).unwrap();
@@ -3544,6 +3605,7 @@ mod tests {
             for_services: vec!["youtube".to_owned()],
             filters: Vec::new(),
             notes: None,
+            experimental_ipv6: false,
         };
         let view = FragmentView::from_def(&fragment);
         let value = serde_json::to_value(&view).unwrap();
@@ -3704,6 +3766,7 @@ mod tests {
                 error: None,
             }),
             last_error: None,
+            ipv6_mode: None,
         };
         let value = serde_json::to_value(&status).unwrap();
         assert_eq!(value["state"], json!("running"));
@@ -3814,5 +3877,87 @@ mod tests {
                 poison_spoofed: Some(false),
             })
         );
+    }
+
+    #[test]
+    fn ipv6_ipc_types_serde_and_defaults() {
+        assert_eq!(methods::IPV6_STATUS, "ipv6.status");
+        assert_eq!(methods::IPV6_SET_POLICY, "ipv6.set_policy");
+        assert_eq!(events::IPV6_STATE, "ipv6.state");
+        assert_eq!(
+            serde_json::to_value(SubscribeTopic::Ipv6).unwrap(),
+            json!("ipv6")
+        );
+        let subscribe: SubscribeParams =
+            serde_json::from_value(json!({"topics": ["ipv6"]})).unwrap();
+        assert_eq!(subscribe.topics, vec![SubscribeTopic::Ipv6]);
+
+        let status = Ipv6StatusView {
+            global: true,
+            working: Some(false),
+            mode: crate::ipv6::Ipv6Mode::Auto,
+            effective_mode: crate::ipv6::Ipv6EffectiveMode::PreferIpv4,
+            prefer_ipv4_domains: vec!["youtube.com".to_owned()],
+            dns_shield_enabled: false,
+            hint: Some(crate::ipv6::IPV6_DNS_SHIELD_HINT.to_owned()),
+        };
+        let value = serde_json::to_value(&status).unwrap();
+        assert_eq!(value["mode"], json!("auto"));
+        assert_eq!(value["effective_mode"], json!("prefer_ipv4"));
+        assert_eq!(value["working"], json!(false));
+        assert_eq!(value["prefer_ipv4_domains"], json!(["youtube.com"]));
+        assert_eq!(value["hint"], json!(crate::ipv6::IPV6_DNS_SHIELD_HINT));
+        let back: Ipv6StatusView = serde_json::from_value(value).unwrap();
+        assert_eq!(back, status);
+        let minimal: Ipv6StatusView = serde_json::from_value(json!({})).unwrap();
+        assert!(!minimal.global);
+        assert_eq!(minimal.working, None);
+        assert_eq!(minimal.mode, crate::ipv6::Ipv6Mode::Auto);
+        assert_eq!(
+            minimal.effective_mode,
+            crate::ipv6::Ipv6EffectiveMode::System
+        );
+        assert!(minimal.prefer_ipv4_domains.is_empty());
+        assert!(!minimal.dns_shield_enabled);
+        assert_eq!(minimal.hint, None);
+
+        let event = Ipv6StateEvent {
+            status: status.clone(),
+        };
+        let back: Ipv6StateEvent =
+            serde_json::from_value(serde_json::to_value(&event).unwrap()).unwrap();
+        assert_eq!(back, event);
+
+        let params = Ipv6SetPolicyParams {
+            mode: crate::ipv6::Ipv6Mode::PreferIpv4,
+            domains: Some(vec!["youtube.com".to_owned()]),
+        };
+        assert_eq!(
+            serde_json::to_value(&params).unwrap(),
+            json!({"mode": "prefer_ipv4", "domains": ["youtube.com"]})
+        );
+        let params_min = Ipv6SetPolicyParams {
+            mode: crate::ipv6::Ipv6Mode::System,
+            domains: None,
+        };
+        assert_eq!(
+            serde_json::to_value(&params_min).unwrap(),
+            json!({"mode": "system"})
+        );
+
+        // get_state.ipv6 аддитивно: старый JSON читается (None), с полем — roundtrip.
+        let mut state_value = json!({
+            "core_state": {"state": "off"},
+            "mode": "auto",
+            "services": [],
+            "health": {"healthy": false, "last_check_at": null, "last_failure": null},
+            "telegram": {"state": {"status": "stopped"}, "port": 1443, "secret_configured": false},
+            "subscription": {"configured": false, "display_name": null, "masked_source": null, "updated_at": null, "servers_count": 0}
+        });
+        let old: GetStateResult = serde_json::from_value(state_value.clone()).unwrap();
+        assert!(old.ipv6.is_none());
+        state_value["ipv6"] = serde_json::to_value(&status).unwrap();
+        let with_ipv6: GetStateResult = serde_json::from_value(state_value).unwrap();
+        assert_eq!(with_ipv6.ipv6, Some(status));
     }
 }

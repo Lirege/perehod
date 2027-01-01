@@ -58,6 +58,10 @@ pub struct ComposeContext {
     pub allowed_services: BTreeSet<String>,
     /// Политика при отсутствии фрагментов для сервиса.
     pub missing_service_policy: MissingServicePolicy,
+    /// Разрешены ли экспериментальные IPv6-фрагменты в микроподборе
+    /// (`experimental_ipv6 = true`): только при подтверждённом рабочем IPv6
+    /// (`ipv6_working == Some(true)`); по умолчанию `false`.
+    pub allow_experimental_ipv6: bool,
 }
 
 impl ComposeContext {
@@ -68,7 +72,14 @@ impl ComposeContext {
             validation,
             allowed_services: default_allowed_services(),
             missing_service_policy: MissingServicePolicy::Error,
+            allow_experimental_ipv6: false,
         }
+    }
+
+    /// Разрешает или запрещает экспериментальные IPv6-фрагменты в микроподборе.
+    pub fn with_experimental_ipv6(mut self, allow: bool) -> Self {
+        self.allow_experimental_ipv6 = allow;
+        self
     }
 
     /// Заменяет множество допустимых целевых сервисов.
@@ -610,6 +621,7 @@ fn applicable_for_service<'a>(
     let valid: Vec<&FragmentDef> = fragments
         .iter()
         .filter(|fragment| validate_fragment(fragment, &ctx.validation).is_ok())
+        .filter(|fragment| ctx.allow_experimental_ipv6 || !fragment.experimental_ipv6)
         .filter(|fragment| bad.map(|bad| !bad.contains(&fragment.id)).unwrap_or(true))
         .collect();
     let direct: Vec<&FragmentDef> = valid
@@ -925,6 +937,7 @@ mod tests {
                 l3: l3.map(str::to_owned),
             }],
             notes: None,
+            experimental_ipv6: false,
         }
     }
 
@@ -974,5 +987,34 @@ mod tests {
             assert!(candidate.profile.id.starts_with("composed-"));
             assert!(candidate.profile.filters.len() <= PROFILE_MAX_FILTERS);
         }
+    }
+
+    #[test]
+    fn experimental_ipv6_fragments_are_skipped_until_ipv6_confirmed() {
+        let mut ctx = minimal_ctx();
+        let mut experimental = fragment_with(
+            "youtube-v6-exp",
+            FragmentPriority::High,
+            Some("ipv6"),
+            "multidisorder",
+        );
+        experimental.experimental_ipv6 = true;
+        let normal = fragment_with("youtube-any", FragmentPriority::High, None, "fake");
+        let fragments = vec![normal, experimental];
+        let targets = vec!["youtube".to_owned()];
+        let candidates = compose_candidates(&targets, &fragments, &ctx, None);
+        assert!(!candidates.is_empty());
+        assert!(candidates.iter().all(|candidate| !candidate
+            .fragment_ids
+            .iter()
+            .any(|id| id == "youtube-v6-exp")));
+        // При подтверждённом рабочем IPv6 экспериментальный v6-фрагмент
+        // попадает в базовый набор (отдельная группа фильтра l3=ipv6).
+        ctx.allow_experimental_ipv6 = true;
+        let candidates = compose_candidates(&targets, &fragments, &ctx, None);
+        assert!(candidates.iter().any(|candidate| candidate
+            .fragment_ids
+            .iter()
+            .any(|id| id == "youtube-v6-exp")));
     }
 }

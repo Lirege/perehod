@@ -309,6 +309,81 @@ fn fragments_cover_v2_features_in_compiled_argv() {
 }
 
 #[test]
+fn experimental_ipv6_fragments_compile_with_filter_l3_and_ip6_ttl() {
+    let seed = seed_fragments().unwrap();
+    let by_id = |id: &str| {
+        seed.iter()
+            .find(|fragment| fragment.id == id)
+            .unwrap_or_else(|| panic!("нет фрагмента {id}"))
+    };
+    for id in ["youtube-ipv6-tls-fake", "general-ipv6-tls-fake"] {
+        let fragment = by_id(id);
+        assert!(
+            fragment.experimental_ipv6,
+            "{id}: должен быть экспериментальным"
+        );
+        assert!(
+            fragment.tags.iter().any(|tag| tag == "ipv6"),
+            "{id}: тег ipv6"
+        );
+        assert!(fragment
+            .filters
+            .iter()
+            .all(|filter| filter.l3.as_deref() == Some("ipv6")));
+        let compiled = compile_fragment(fragment);
+        assert!(
+            compiled.args.iter().any(|arg| arg == "--filter-l3=ipv6"),
+            "{id}: нет --filter-l3=ipv6: {:?}",
+            compiled.args
+        );
+        assert!(
+            !compiled.args.iter().any(|arg| arg.contains("--wf-l3")),
+            "{id}: глобальный --wf-l3 запрещён"
+        );
+        assert!(
+            compiled
+                .args
+                .iter()
+                .any(|arg| arg.contains("--lua-desync=") && arg.contains("ip6_ttl=")),
+            "{id}: нет ip6_ttl: {:?}",
+            compiled.args
+        );
+        for arg in &compiled.args {
+            assert!(
+                !arg.contains("ip_id=") && !arg.contains("ip_ttl="),
+                "{id}: IPv4-only опция в v6-фрагменте: {arg}"
+            );
+        }
+        let profile = fragment_to_profile(fragment);
+        assert!(profile
+            .filters
+            .iter()
+            .all(|filter| filter.l3.as_deref() == Some("ipv6")));
+    }
+    // v6-фильтр компилируется раньше any-фильтра в общем профиле.
+    let youtube_v6 = by_id("youtube-ipv6-tls-fake");
+    let youtube_any = by_id("youtube-tls-zero-multidisorder");
+    let mut profile = fragment_to_profile(youtube_any);
+    profile.id = "composed-v6-order".to_owned();
+    profile.filters.extend(youtube_v6.filters.clone());
+    let ctx = seeds_ctx();
+    validate_with_stem(&profile, "composed-v6-order", &ctx).expect("композиция v6+any валидна");
+    let compiled = compile(&profile, &engine_root(), Some(&ctx)).expect("argv");
+    let v6_pos = compiled
+        .args
+        .iter()
+        .position(|arg| arg == "--filter-l3=ipv6")
+        .expect("--filter-l3=ipv6");
+    assert!(
+        compiled.args[..v6_pos]
+            .iter()
+            .all(|arg| !arg.starts_with("--lua-desync=") || !arg.contains("ip_id=")),
+        "v6-профиль должен идти раньше any-правил с ip_id: {:?}",
+        compiled.args
+    );
+}
+
+#[test]
 fn broken_fragments_are_rejected_with_russian_errors() {
     let ctx = seeds_ctx();
 

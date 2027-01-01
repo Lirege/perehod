@@ -240,7 +240,16 @@ impl NetworkProfile {
         self.mtu = observation.mtu;
         self.iface_alias = observation.iface_alias.clone();
         self.iface_luid_hash = observation.iface_luid_hash.clone();
+        // Результат IPv6-зонда (`ipv6_working`) не входит в наблюдение
+        // интерфейсов: сохраняем его для той же сети, пока не перепроверили.
+        let previous_working = self.capabilities.ipv6_working;
+        let observed_working = observation.capabilities.ipv6_working;
         self.capabilities = observation.capabilities.clone();
+        self.capabilities.ipv6_working = match observed_working {
+            Some(value) => Some(value),
+            None if observation.capabilities.ipv6_global => previous_working,
+            None => None,
+        };
         *self != before
     }
 
@@ -330,7 +339,10 @@ impl NetworkObservation {
             None
         };
         let ipv4 = iface.up && !iface.ipv4.is_empty();
-        let ipv6_global = iface.ipv6.iter().any(|address| is_ipv6_global(address));
+        // Глобальный IPv6 учитываем на любом поднятом интерфейсе сети, включая
+        // туннельные/Teredo: иначе «сломанный IPv6» (global есть, связи нет)
+        // неотличим от отсутствия IPv6.
+        let ipv6_global = ipv6_global_present(info);
         let iface_alias = if iface.name.trim().is_empty() {
             None
         } else {
@@ -479,6 +491,26 @@ pub fn ipv4_subnet(address: &str, prefix_length: u8) -> Option<String> {
     };
     let network = u32::from(address) & mask;
     Some(format!("{}/{}", Ipv4Addr::from(network), prefix_length))
+}
+
+/// Есть ли глобальный IPv6 (2000::/3) хотя бы на одном поднятом интерфейсе
+/// сети (включая туннельные/Teredo-адаптеры).
+pub fn ipv6_global_present(info: &SystemNetworkInfo) -> bool {
+    info.interfaces
+        .iter()
+        .filter(|iface| iface.up)
+        .any(|iface| iface.ipv6.iter().any(|address| is_ipv6_global(address)))
+}
+
+/// Статус рабочего IPv6 по наличию глобального адреса и результату зонда:
+/// `None` — IPv6 нет (зонд не нужен/не выполнялся), `Some(true/false)` —
+/// адрес есть, транспорт проходит/не проходит.
+pub fn ipv6_working_status(global: bool, reachable: bool) -> Option<bool> {
+    if global {
+        Some(reachable)
+    } else {
+        None
+    }
 }
 
 /// Признак глобального IPv6-адреса (2000::/3, без служебных диапазонов).
@@ -728,6 +760,63 @@ mod tests {
         assert!(!is_ipv6_global("ff02::1"));
         assert!(!is_ipv6_global("192.168.1.1"));
         assert!(!is_ipv6_global("garbage"));
+
+        // Глобальный IPv6 на любом поднятом интерфейсе (в т.ч. Teredo/туннель).
+        let info = SystemNetworkInfo {
+            interfaces: vec![
+                NetInterface {
+                    name: "Ethernet".to_owned(),
+                    kind: InterfaceKind::Ethernet,
+                    up: true,
+                    ipv4: vec!["192.168.1.5".to_owned()],
+                    ipv6: vec!["fe80::1".to_owned()],
+                    ..NetInterface::default()
+                },
+                NetInterface {
+                    name: "Teredo Tunneling Pseudo-Interface".to_owned(),
+                    kind: InterfaceKind::Other,
+                    up: true,
+                    ipv6: vec!["2001:0:14c9:d804::1".to_owned()],
+                    ..NetInterface::default()
+                },
+            ],
+            ..SystemNetworkInfo::default()
+        };
+        assert!(ipv6_global_present(&info));
+        // Выключенный интерфейс с глобальным адресом не считается.
+        let mut down = info.clone();
+        down.interfaces[1].up = false;
+        assert!(!ipv6_global_present(&down));
+        assert_eq!(ipv6_working_status(false, true), None);
+        assert_eq!(ipv6_working_status(false, false), None);
+        assert_eq!(ipv6_working_status(true, true), Some(true));
+        assert_eq!(ipv6_working_status(true, false), Some(false));
+    }
+
+    #[test]
+    fn update_from_observation_preserves_ipv6_working_until_reprobed() {
+        let mut profile = ethernet_observation("10.0.0.1").to_profile(UNIX_EPOCH);
+        profile.capabilities.ipv6_working = Some(false);
+        // Новое наблюдение (рабочий статус в нём всегда None) не сбрасывает
+        // результат зонда для той же сети с глобальным IPv6.
+        let mut changed = ethernet_observation("10.0.0.1");
+        changed.mtu = Some(1400);
+        assert!(profile.update_from_observation(&changed));
+        assert!(profile.capabilities.ipv6_global);
+        assert_eq!(profile.capabilities.ipv6_working, Some(false));
+        assert!(!profile.update_from_observation(&changed));
+        // Если глобального IPv6 больше нет — статус сбрасывается в None.
+        let mut no_v6 = changed;
+        no_v6.capabilities.ipv6_global = false;
+        assert!(profile.update_from_observation(&no_v6));
+        assert!(!profile.capabilities.ipv6_global);
+        assert_eq!(profile.capabilities.ipv6_working, None);
+        // Явный результат зонда в наблюдении приоритетнее сохранённого.
+        let mut with_probe = no_v6;
+        with_probe.capabilities.ipv6_global = true;
+        with_probe.capabilities.ipv6_working = Some(true);
+        assert!(profile.update_from_observation(&with_probe));
+        assert_eq!(profile.capabilities.ipv6_working, Some(true));
     }
 
     #[test]

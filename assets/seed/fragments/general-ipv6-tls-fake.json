@@ -1,0 +1,37 @@
+{
+  "schema_version": 2,
+  "id": "general-ipv6-tls-fake",
+  "title": "Общий IPv6: fake TLS + multisplit (list-general, эксперимент)",
+  "description": "Экспериментальный IPv6-фрагмент по спайку S1: TCP/443, list-general, l3=ipv6, fake_default_tls (sni=www.google.com) + multisplit pos=1 seqovl=681 с ip6_ttl=4 без ip_id/ip_ttl. В микроподбор попадает только при подтверждённом рабочем IPv6 (ipv6_working=true).",
+  "provenance": "spike S1 (Flowseal zapret 2.0.0, docs/research/m6-spikes-ipv6-applist.md); экспериментальный IPv6",
+  "priority": "normal",
+  "tags": ["general", "tls", "ipv6", "experimental"],
+  "for_services": ["general"],
+  "filters": [
+    {
+      "proto": "tcp",
+      "ports": [443],
+      "hostlist": ["lists/list-general.txt"],
+      "hostlist_domains": null,
+      "hostlist_exclude": ["lists/list-exclude.txt"],
+      "filter_l7": null,
+      "ipset": null,
+      "payload": ["tls_client_hello"],
+      "desync": [
+        {
+          "type": "fake",
+          "opts": {
+            "blob": "fake_default_tls",
+            "tls_mod": "rnd,dupsid,sni=www.google.com",
+            "ip6_ttl": 4,
+            "repeats": 5
+          }
+        },
+        { "type": "multisplit", "opts": { "pos": [1], "seqovl": 681, "seqovl_pattern": "tls_google", "ip6_ttl": 4 } }
+      ],
+      "l3": "ipv6"
+    }
+  ],
+  "notes": "Экспериментальный IPv6-фрагмент (S1): включается в микроподбор только при ipv6_working=true; на сети без рабочего IPv6 не проверялся вживую.",
+  "experimental_ipv6": true
+}

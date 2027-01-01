@@ -1,7 +1,7 @@
 //! Экран «Диагностика»: движки, сеть/NetGuard, последние пробы, журнал и отчёт.
 
 use eframe::egui::{self, RichText, ScrollArea, Ui, Vec2};
-use perehod_common::{LogLevel, PassportExportFormat};
+use perehod_common::{Ipv6Mode, LogLevel, PassportExportFormat};
 
 use crate::actions::UiAction;
 use crate::ipc_client::IpcCommand;
@@ -29,6 +29,8 @@ pub(crate) fn diagnostics_tab(ui: &mut Ui, model: &UiModel, actions: &mut Vec<Ui
         {
             actions.push(UiAction::Send(IpcCommand::GetDiagnostics));
             actions.push(UiAction::Send(IpcCommand::GetState));
+            actions.push(UiAction::Send(IpcCommand::Ipv6Status));
+            actions.push(UiAction::Send(IpcCommand::DnsStatus));
         }
         if model.diagnostics_loading {
             ui.spinner();
@@ -149,6 +151,8 @@ pub(crate) fn diagnostics_tab(ui: &mut Ui, model: &UiModel, actions: &mut Vec<Ui
     });
     ui.add_space(12.0);
 
+    ipv6_section(ui, model, actions);
+
     theme::card(ui, |ui| {
         ui.horizontal(|ui| {
             theme::section_title(ui, "Последние пробы");
@@ -222,6 +226,127 @@ pub(crate) fn diagnostics_tab(ui: &mut Ui, model: &UiModel, actions: &mut Vec<Ui
         ui.add_space(6.0);
         theme::caption(ui, "Журнал уже очищен от секретов службой.");
     });
+}
+
+/// Секция «IPv6» (M6.2): статус IPv6 в сети, применённая политика, переключатель
+/// Авто/Системный/Prefer IPv4 и подсказка про DNS-щит для AAAA-политики.
+fn ipv6_section(ui: &mut Ui, model: &UiModel, actions: &mut Vec<UiAction>) {
+    let p = theme::palette(ui.ctx());
+    let connected = model.connection.is_connected();
+    theme::card(ui, |ui| {
+        ui.horizontal_wrapped(|ui| {
+            theme::section_title(ui, "IPv6");
+            let (pill, color) = view_model::ipv6_status_pill(model.ipv6_status.as_ref());
+            theme::status_pill(ui, &pill, color);
+            if model.ipv6_loading || model.ipv6_pending {
+                ui.spinner();
+            }
+        });
+        ui.add_space(6.0);
+        ui.add(
+            egui::Label::new(
+                RichText::new(view_model::ipv6_status_line(model.ipv6_status.as_ref()))
+                    .size(13.5)
+                    .color(p.text_soft),
+            )
+            .wrap(),
+        );
+        if let Some(status) = &model.ipv6_status {
+            ui.add_space(8.0);
+            let labels = [
+                view_model::ipv6_mode_label(Ipv6Mode::Auto),
+                view_model::ipv6_mode_label(Ipv6Mode::System),
+                view_model::ipv6_mode_label(Ipv6Mode::PreferIpv4),
+            ];
+            let selected = match status.mode {
+                Ipv6Mode::Auto => 0,
+                Ipv6Mode::System => 1,
+                Ipv6Mode::PreferIpv4 => 2,
+            };
+            let available = connected && !model.ipv6_pending && !model.ipv6_loading;
+            let disabled_hint = if !connected {
+                "Служба недоступна — смена IPv6-политики недоступна"
+            } else if model.ipv6_pending {
+                "Применяется политика IPv6…"
+            } else {
+                "Дождитесь данных IPv6"
+            };
+            let disabled: Vec<(usize, &str)> = if available {
+                Vec::new()
+            } else {
+                (0..labels.len())
+                    .map(|index| (index, disabled_hint))
+                    .collect()
+            };
+            if let Some(index) =
+                theme::segmented_with_disabled(ui, &labels, selected, available, &disabled)
+            {
+                let mode = match index {
+                    0 => Ipv6Mode::Auto,
+                    1 => Ipv6Mode::System,
+                    _ => Ipv6Mode::PreferIpv4,
+                };
+                if mode != status.mode {
+                    actions.push(UiAction::Send(IpcCommand::Ipv6SetPolicy {
+                        mode,
+                        domains: None,
+                    }));
+                    ui.ctx().request_repaint();
+                }
+            }
+            if model.ipv6_pending {
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    ui.spinner();
+                    theme::caption(ui, "Применяем политику IPv6…");
+                });
+            }
+            if let Some(hint) = view_model::ipv6_hint_line(status) {
+                ui.add_space(6.0);
+                ui.horizontal_wrapped(|ui| {
+                    theme::status_dot(ui, StatusColor::Yellow, 8.0);
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(format!("⚠ {hint}"))
+                                .size(12.5)
+                                .color(p.yellow),
+                        )
+                        .wrap(),
+                    );
+                });
+            }
+            if !status.prefer_ipv4_domains.is_empty() {
+                ui.add_space(4.0);
+                theme::caption(
+                    ui,
+                    &format!(
+                        "Домены AAAA-политики: {}",
+                        status.prefer_ipv4_domains.join(", ")
+                    ),
+                );
+            }
+        } else {
+            ui.add_space(4.0);
+            theme::caption(ui, "Статус IPv6 ещё не получен — нажмите «Обновить».");
+        }
+        if let Some(error) = &model.ipv6_error {
+            ui.add_space(6.0);
+            ui.horizontal_wrapped(|ui| {
+                theme::status_dot(ui, StatusColor::Red, 8.0);
+                ui.label(
+                    RichText::new(format!("Ошибка IPv6-политики: {error}"))
+                        .size(13.0)
+                        .color(p.red),
+                );
+            });
+        }
+        ui.add_space(6.0);
+        theme::caption(
+            ui,
+            "prefer_ipv4 отдаёт пустые AAAA-ответы только для выбранных доменов через DNS-щит; глобальный IPv6 и IPv4 не отключаются. Экспериментальные IPv6-фрагменты подключаются только при рабочем IPv6.",
+        );
+    });
+    ui.add_space(12.0);
 }
 
 /// Секция «Паспорт сети» (M6.2): карточка сети, кнопки сканирования/экспорта,
@@ -657,5 +782,72 @@ mod tests {
         );
         assert!(joined.contains("Повторить"), "{joined}");
         let _ = PassportHistoryEntry::default();
+    }
+
+    #[test]
+    fn ipv6_section_renders_status_switch_and_dns_shield_hint_headless() {
+        use perehod_common::{Ipv6EffectiveMode, Ipv6Mode, Ipv6StatusView};
+        let mut model = UiModel::new();
+        model.connection = ConnectionState::Connected;
+        model.ipv6_status = Some(Ipv6StatusView {
+            global: true,
+            working: Some(false),
+            mode: Ipv6Mode::Auto,
+            effective_mode: Ipv6EffectiveMode::PreferIpv4,
+            prefer_ipv4_domains: vec!["youtube.com".to_owned(), "discord.com".to_owned()],
+            dns_shield_enabled: false,
+            hint: Some(perehod_common::IPV6_DNS_SHIELD_HINT.to_owned()),
+        });
+        let ctx = egui::Context::default();
+        let mut actions = Vec::new();
+        let mut output = ctx.run_ui(test_input(), |ui| {
+            egui::CentralPanel::default().show(ui, |ui| {
+                diagnostics_tab(ui, &model, &mut actions);
+            });
+        });
+        output.textures_delta.clear();
+        let joined = painted_text(&output).join("\n");
+        assert!(joined.contains("IPv6"), "{joined}");
+        assert!(
+            joined.contains("сломан (Teredo/global без связи)"),
+            "{joined}"
+        );
+        assert!(joined.contains("политика: prefer_ipv4"), "{joined}");
+        assert!(joined.contains("через DNS-щит: выкл"), "{joined}");
+        assert!(joined.contains("домены: 2"), "{joined}");
+        assert!(joined.contains("Авто"), "{joined}");
+        assert!(joined.contains("Системный"), "{joined}");
+        assert!(joined.contains("Prefer IPv4"), "{joined}");
+        assert!(
+            joined.contains("включите DNS-щит для AAAA-политики"),
+            "{joined}"
+        );
+        assert!(joined.contains("youtube.com, discord.com"), "{joined}");
+        assert!(actions.is_empty(), "без кликов действий быть не должно");
+
+        // С включённым DNS-щитом подсказка исчезает, статус «работает» + ✓.
+        model.ipv6_status = Some(Ipv6StatusView {
+            working: Some(true),
+            effective_mode: Ipv6EffectiveMode::System,
+            prefer_ipv4_domains: Vec::new(),
+            dns_shield_enabled: true,
+            hint: None,
+            ..model.ipv6_status.clone().unwrap()
+        });
+        let mut actions = Vec::new();
+        let mut output = ctx.run_ui(test_input(), |ui| {
+            egui::CentralPanel::default().show(ui, |ui| {
+                diagnostics_tab(ui, &model, &mut actions);
+            });
+        });
+        output.textures_delta.clear();
+        let joined = painted_text(&output).join("\n");
+        assert!(joined.contains("✓ работает"), "{joined}");
+        assert!(joined.contains("через DNS-щит: вкл"), "{joined}");
+        assert!(
+            !joined.contains("включите DNS-щит для AAAA-политики"),
+            "{joined}"
+        );
+        assert!(actions.is_empty());
     }
 }
