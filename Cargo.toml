@@ -54,3 +54,6 @@ image = "0.25"
 [workspace.lints.cargo]
 unused_dependencies = "allow"
 unused_workspace_dependencies = "allow"
+
+[profile.dev]
+debug = 0
