@@ -1,0 +1,26 @@
+{
+  "schema_version": 2,
+  "id": "discord-voice-basic",
+  "title": "Discord Voice: правило fake ACTIVE_DISCORD (UDP)",
+  "description": "Правило Discord Voice из seed-профиля general: UDP-порты 19294-19344 и 50000-50100, filter_l7=discord,stun, payload discord_ip_discovery,stun, fake ACTIVE_DISCORD с repeats=6.",
+  "provenance": "seed:general (Flowseal zapret 2.0.0)",
+  "priority": "normal",
+  "tags": ["discord", "voice", "udp"],
+  "for_services": ["discord", "general"],
+  "filters": [
+    {
+      "proto": "udp",
+      "ports": [[19294, 19344], [50000, 50100]],
+      "hostlist": null,
+      "hostlist_domains": null,
+      "hostlist_exclude": null,
+      "filter_l7": ["discord", "stun"],
+      "ipset": null,
+      "payload": ["discord_ip_discovery", "stun"],
+      "desync": [
+        { "type": "fake", "opts": { "blob": "ACTIVE_DISCORD", "repeats": 6 } }
+      ]
+    }
+  ],
+  "notes": null
+}

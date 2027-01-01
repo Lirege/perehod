@@ -1,6 +1,7 @@
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
-use perehod_common::{DesyncStep, FilterSpec, Protocol, StrategyProfile};
+use perehod_common::{AppFilter, DesyncStep, FilterSpec, Protocol, StrategyProfile};
 use serde_json::Value;
 
 use super::{
@@ -32,7 +33,11 @@ pub(crate) fn compile_unchecked(
         ));
     }
 
-    if uses_zero4(profile) {
+    if let Some(app) = &profile.app_filter {
+        args.push(format_applist(app)?);
+    }
+
+    if uses_blob(profile, "zero4") {
         args.push("--blob=zero4:0x00000000".to_owned());
     }
 
@@ -40,10 +45,36 @@ pub(crate) fn compile_unchecked(
         let path = engine_root.join("lua").join(lua);
         args.push(format!("--lua-init=@{}", path_display(&path)));
     }
+    if uses_quic_upgrade(profile) {
+        let path = engine_root.join("lua").join("quic-upgrade.lua");
+        args.push(format!("--lua-init=@{}", path_display(&path)));
+    }
+    if uses_blob(profile, "zero256") {
+        args.push("--lua-init=zero256=string.rep(string.char(0),256)".to_owned());
+    }
 
-    for (offset, filter) in profile.filters.iter().enumerate() {
+    if let Some(app) = &profile.app_filter {
+        compile_app_filter_preambles(&profile.id, app, &mut args)?;
+    }
+
+    // v6-фильтры идут раньше any/ipv4-правил (S1), относительный порядок остальных
+    // фильтров сохраняется. Имена `--name=<id>-<n>` нумеруются в порядке компиляции.
+    let mut order: Vec<usize> = (0..profile.filters.len()).collect();
+    order.sort_by_key(|&i| {
+        let is_v6 = profile.filters[i].l3.as_deref() == Some("ipv6");
+        (if is_v6 { 0u8 } else { 1u8 }, i)
+    });
+    for (offset, &filter_index) in order.iter().enumerate() {
+        let filter = &profile.filters[filter_index];
         let index = offset + 1;
-        compile_filter(&profile.id, filter, index, engine_root, &mut args)?;
+        compile_filter(
+            &profile.id,
+            filter,
+            index,
+            engine_root,
+            profile.app_filter.as_ref(),
+            &mut args,
+        )?;
         args.push("--new".to_owned());
     }
 
@@ -61,6 +92,7 @@ fn compile_filter(
     filter: &FilterSpec,
     index: usize,
     engine_root: &Path,
+    app_filter: Option<&AppFilter>,
     args: &mut Vec<String>,
 ) -> Result<(), ProfileError> {
     // Детерминированное ASCII-имя профиля: `<id профиля>-<номер фильтра с 1>`.
@@ -72,9 +104,25 @@ fn compile_filter(
     };
     args.push(format!("{proto_prefix}{}", format_ports(&filter.ports)));
 
+    match filter.l3.as_deref() {
+        None | Some("any") => {}
+        Some("ipv4") => args.push("--filter-l3=ipv4".to_owned()),
+        Some("ipv6") => args.push("--filter-l3=ipv6".to_owned()),
+        Some(other) => {
+            return Err(ProfileError::InvalidL3 {
+                index,
+                value: other.to_owned(),
+            });
+        }
+    }
+
     if let Some(l7) = &filter.filter_l7 {
         let names: Vec<&str> = l7.iter().map(|item| item.as_str()).collect();
         args.push(format!("--filter-l7={}", names.join(",")));
+    }
+
+    if app_filter.is_some_and(|app| app.mode == "only") {
+        args.push("--filter-applist=only".to_owned());
     }
 
     if let Some(hostlist) = &filter.hostlist {
@@ -175,15 +223,83 @@ fn resolve_list_path(
     Ok(joined)
 }
 
-fn uses_zero4(profile: &StrategyProfile) -> bool {
+fn uses_blob(profile: &StrategyProfile, name: &str) -> bool {
     profile
         .filters
         .iter()
         .flat_map(|filter| filter.desync.iter())
         .flat_map(|step| step.opts.iter())
         .any(|(key, value)| {
-            matches!(key, "blob" | "pattern" | "seqovl_pattern") && value.as_str() == Some("zero4")
+            matches!(key, "blob" | "pattern" | "seqovl_pattern") && value.as_str() == Some(name)
         })
+}
+
+fn uses_quic_upgrade(profile: &StrategyProfile) -> bool {
+    profile
+        .filters
+        .iter()
+        .flat_map(|filter| filter.desync.iter())
+        .any(|step| step.r#type == "quic_upgrade")
+}
+
+fn format_applist(app: &AppFilter) -> Result<String, ProfileError> {
+    let tag = match app.mode.as_str() {
+        "exclude" => "skip",
+        "only" => "only",
+        other => {
+            return Err(ProfileError::InvalidAppFilter {
+                reason: format!("режим «{other}» недопустим (ожидается exclude или only)"),
+            });
+        }
+    };
+    let mut names: BTreeSet<String> = BTreeSet::new();
+    for process in &app.processes {
+        let lower = process.to_ascii_lowercase();
+        if !lower.is_empty() {
+            names.insert(lower);
+        }
+    }
+    if names.is_empty() {
+        return Err(ProfileError::InvalidAppFilter {
+            reason: "список processes пуст".to_owned(),
+        });
+    }
+    let joined = names.into_iter().collect::<Vec<_>>().join(",");
+    Ok(format!("--applist={tag}:{joined}"))
+}
+
+fn compile_app_filter_preambles(
+    profile_id: &str,
+    app: &AppFilter,
+    args: &mut Vec<String>,
+) -> Result<(), ProfileError> {
+    match app.mode.as_str() {
+        "exclude" => {
+            args.push(format!("--name={profile_id}-skip"));
+            args.push("--filter-applist=skip".to_owned());
+            args.push("--new".to_owned());
+            if app.unknown.as_deref() == Some("skip") {
+                args.push(format!("--name={profile_id}-unknown"));
+                args.push("--filter-app-status=unknown".to_owned());
+                args.push("--new".to_owned());
+            }
+        }
+        "only" => {
+            args.push(format!("--name={profile_id}-not-listed"));
+            args.push("--filter-applist=only".to_owned());
+            args.push("--filter-applist-neg=1".to_owned());
+            args.push("--new".to_owned());
+            args.push(format!("--name={profile_id}-unknown"));
+            args.push("--filter-app-status=unknown".to_owned());
+            args.push("--new".to_owned());
+        }
+        other => {
+            return Err(ProfileError::InvalidAppFilter {
+                reason: format!("режим «{other}» недопустим (ожидается exclude или only)"),
+            });
+        }
+    }
+    Ok(())
 }
 
 fn format_lua_desync(
@@ -210,7 +326,10 @@ fn format_lua_desync(
                     })?;
                 push_opt(&mut out, key, &text);
             }
-            Value::String(text) => push_opt(&mut out, key, text),
+            Value::String(text) => {
+                let normalized = normalize_pos_token(key, text);
+                push_opt(&mut out, key, &normalized);
+            }
             Value::Array(items) => {
                 let mut parts = Vec::with_capacity(items.len());
                 for item in items {
@@ -225,7 +344,9 @@ fn format_lua_desync(
                             })?;
                             parts.push(text);
                         }
-                        Value::String(text) => parts.push(text.clone()),
+                        Value::String(text) => {
+                            parts.push(normalize_pos_token(key, text));
+                        }
                         _ => {
                             return Err(ProfileError::InvalidOptValue {
                                 location,
@@ -254,6 +375,15 @@ fn push_opt(out: &mut String, key: &str, value: &str) {
     out.push_str(key);
     out.push('=');
     out.push_str(value);
+}
+
+/// Канонизирует маркер `sld` в `sld+0` для `--lua-desync=...:pos=...`.
+fn normalize_pos_token(key: &str, value: &str) -> String {
+    if key == "pos" && value == "sld" {
+        "sld+0".to_owned()
+    } else {
+        value.to_owned()
+    }
 }
 
 fn format_json_integer(number: &serde_json::Number) -> Option<String> {

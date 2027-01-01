@@ -406,6 +406,36 @@ pub struct FilterSpec {
     pub in_range: Option<String>,
     /// Упорядоченные шаги desync.
     pub desync: Vec<DesyncStep>,
+    /// Семейство L3 для профильного фильтра (`ipv4`/`ipv6`/`any`; `None` = `any`).
+    ///
+    /// Для `ipv4`/`ipv6` компилятор выводит `--filter-l3=<значение>`; глобальный
+    /// `--wf-l3` не используется (в winws2 2.0.0 это no-op). Поле добавлено аддитивно
+    /// в схеме v2 и опускается при сериализации, если не задано.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub l3: Option<String>,
+}
+
+/// Фильтр по процессам приложения (`app_filter` профиля, схема v2).
+///
+/// * `mode = "exclude"` — перечисленные процессы исключаются из обхода DPI;
+/// * `mode = "only"` — обход применяется только к перечисленным процессам.
+/// * `processes` — имена EXE (`[A-Za-z0-9._-]{1,64}.exe`, без путей); валидатор
+///   нормализует регистр и требует хотя бы одно имя (≤ 100).
+/// * `unknown` — что делать с неизвестными процессами: `"skip"` (не применять обход,
+///   поглотить пустым профилем) или `"bypass"` (для `exclude` — пустить через
+///   обычные правила; для `only` запрещён, т.к. applist всегда отрицателен для
+///   неизвестного процесса). По умолчанию: `bypass` для `exclude`, `skip` для `only`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AppFilter {
+    /// Режим: `"exclude"` или `"only"`.
+    pub mode: String,
+    /// Имена процессов EXE.
+    #[serde(default)]
+    pub processes: Vec<String>,
+    /// Поведение для неизвестных процессов (`"skip"`/`"bypass"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unknown: Option<String>,
 }
 
 /// Профиль стратегии winws2 (`assets/seed/profiles/<id>.json`).
@@ -431,6 +461,24 @@ pub struct StrategyProfile {
     /// Всегда `null` в M1/feed; ненулевое значение — ошибка валидатора.
     #[serde(default)]
     pub raw_args: Option<serde_json::Value>,
+    /// Версия схемы профиля: 1 (старые seed-профили, по умолчанию) или 2 (M6.2).
+    #[serde(
+        default = "default_schema_version",
+        skip_serializing_if = "is_schema_version_1"
+    )]
+    pub schema_version: u32,
+    /// Фильтр по процессам приложения (схема v2; в seed-профилях не используется).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub app_filter: Option<AppFilter>,
+}
+
+/// Версия схемы профиля по умолчанию (старые профили без поля).
+pub fn default_schema_version() -> u32 {
+    1
+}
+
+fn is_schema_version_1(version: &u32) -> bool {
+    *version == 1
 }
 
 #[cfg(test)]

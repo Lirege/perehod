@@ -1,0 +1,34 @@
+{
+  "schema_version": 2,
+  "id": "general-tls-ozon-tcp-md5",
+  "title": "Domain TLS ALT9: hostfakesplit ozon.ru с tcp_md5",
+  "description": "Правило Domain TLS из профиля Flowseal general (ALT9): hostfakesplit host=ozon.ru с tcp_ts=-600000, флагом tcp_md5 и repeats=4 для TCP 80,443 по общим спискам.",
+  "provenance": "Flowseal zapret 2.0.0: general (ALT9), правило Domain TLS (opts tcp_md5)",
+  "priority": "low",
+  "tags": ["general", "tls", "http", "tcp-md5"],
+  "for_services": ["youtube", "discord", "general"],
+  "filters": [
+    {
+      "proto": "tcp",
+      "ports": [80, 443],
+      "hostlist": ["lists/list-general.txt", "lists/list-general-user.txt"],
+      "hostlist_domains": null,
+      "hostlist_exclude": ["lists/list-exclude.txt"],
+      "filter_l7": null,
+      "ipset": null,
+      "payload": ["tls_client_hello", "http_req"],
+      "desync": [
+        {
+          "type": "hostfakesplit",
+          "opts": {
+            "host": "ozon.ru",
+            "tcp_ts": -600000,
+            "tcp_md5": true,
+            "repeats": 4
+          }
+        }
+      ]
+    }
+  ],
+  "notes": "Низкоприоритетный кандидат из S6; проверяет поддержку opts tcp_md5."
+}

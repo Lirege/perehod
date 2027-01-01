@@ -1,0 +1,28 @@
+{
+  "schema_version": 2,
+  "id": "quic-general-alt",
+  "title": "Общий QUIC ALT: fake quic_google2/3 и send (UDP/443)",
+  "description": "QUIC-правило из seed-профиля general-alt: fake quic_google2 (4 повтора), fake quic_google3 (1) и send с dir=out для UDP/443 по общим спискам.",
+  "provenance": "seed:general-alt (Flowseal zapret 2.0.0)",
+  "priority": "normal",
+  "tags": ["quic", "general", "youtube", "discord"],
+  "for_services": ["youtube", "discord", "general"],
+  "filters": [
+    {
+      "proto": "udp",
+      "ports": [443],
+      "hostlist": ["lists/list-general.txt", "lists/list-general-user.txt"],
+      "hostlist_domains": null,
+      "hostlist_exclude": ["lists/list-exclude.txt"],
+      "filter_l7": null,
+      "ipset": null,
+      "payload": ["quic_initial"],
+      "desync": [
+        { "type": "fake", "opts": { "blob": "quic_google2", "repeats": 4 } },
+        { "type": "fake", "opts": { "blob": "quic_google3", "repeats": 1 } },
+        { "type": "send", "opts": { "repeats": 1, "dir": "out" } }
+      ]
+    }
+  ],
+  "notes": null
+}

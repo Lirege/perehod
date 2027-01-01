@@ -1,0 +1,45 @@
+{
+  "schema_version": 2,
+  "id": "discord-media-zero4-multidisorder",
+  "title": "Discord Media FAKE TLS AUTO: zero4, fake_default_tls и multidisorder",
+  "description": "Правило Discord Media из seed-профиля general-fake-tls-auto: TCP-порты 2053,2083,2087,2096,8443, домен discord.media, zero4 и fake_default_tls с repeats=11, затем multidisorder pos=1,midsld.",
+  "provenance": "seed:general-fake-tls-auto (Flowseal zapret 2.0.0)",
+  "priority": "normal",
+  "tags": ["discord", "media", "tls"],
+  "for_services": ["discord", "general"],
+  "filters": [
+    {
+      "proto": "tcp",
+      "ports": [2053, 2083, 2087, 2096, 8443],
+      "hostlist": null,
+      "hostlist_domains": ["discord.media"],
+      "hostlist_exclude": ["lists/list-exclude.txt"],
+      "filter_l7": null,
+      "ipset": null,
+      "payload": ["tls_client_hello"],
+      "desync": [
+        {
+          "type": "fake",
+          "opts": {
+            "blob": "zero4",
+            "tcp_seq": -10000,
+            "tcp_ack": -66000,
+            "repeats": 11
+          }
+        },
+        {
+          "type": "fake",
+          "opts": {
+            "blob": "fake_default_tls",
+            "tls_mod": "rnd,dupsid,sni=www.google.com",
+            "tcp_seq": -10000,
+            "tcp_ack": -66000,
+            "repeats": 11
+          }
+        },
+        { "type": "multidisorder", "opts": { "pos": [1, "midsld"] } }
+      ]
+    }
+  ],
+  "notes": null
+}

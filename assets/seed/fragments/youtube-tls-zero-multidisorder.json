@@ -1,0 +1,38 @@
+{
+  "schema_version": 2,
+  "id": "youtube-tls-zero-multidisorder",
+  "title": "YouTube: zero4, fake TLS и multidisorder (list-google)",
+  "description": "Правило YouTube для TCP/443 по списку list-google из seed-профиля general-mixed: zero4-фейк, fake_default_tls с sni=www.google.com и multidisorder pos=1,midsld с ip_id=zero.",
+  "provenance": "seed:general-mixed (Flowseal zapret 2.0.0)",
+  "priority": "high",
+  "tags": ["youtube", "tls", "google"],
+  "for_services": ["youtube", "general"],
+  "filters": [
+    {
+      "proto": "tcp",
+      "ports": [443],
+      "hostlist": ["lists/list-google.txt"],
+      "hostlist_domains": null,
+      "hostlist_exclude": ["lists/list-exclude.txt"],
+      "filter_l7": null,
+      "ipset": null,
+      "payload": ["tls_client_hello"],
+      "desync": [
+        { "type": "fake", "opts": { "blob": "zero4", "tcp_seq": -10000, "tcp_ack": -66000, "ip_id": "zero", "repeats": 11 } },
+        {
+          "type": "fake",
+          "opts": {
+            "blob": "fake_default_tls",
+            "tls_mod": "rnd,dupsid,sni=www.google.com",
+            "tcp_seq": -10000,
+            "tcp_ack": -66000,
+            "ip_id": "zero",
+            "repeats": 11
+          }
+        },
+        { "type": "multidisorder", "opts": { "pos": [1, "midsld"], "ip_id": "zero" } }
+      ]
+    }
+  ],
+  "notes": "Победитель seed-композиции general-mixed (Flowseal 2.0.0)."
+}

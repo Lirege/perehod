@@ -1,0 +1,27 @@
+{
+  "schema_version": 2,
+  "id": "quic-general-rutube-upgrade",
+  "title": "Общий QUIC: fake quic_rutube и quic_upgrade (UDP/443)",
+  "description": "QUIC-правило Domain Quic из профилей Flowseal ALT4/ALT13: fake quic_rutube (5 повторов) и шаг quic_upgrade; компилятор подключает lua/quic-upgrade.lua.",
+  "provenance": "Flowseal zapret 2.0.0: general (ALT4/ALT13), Domain Quic",
+  "priority": "low",
+  "tags": ["quic", "general", "upgrade"],
+  "for_services": ["youtube", "discord", "general"],
+  "filters": [
+    {
+      "proto": "udp",
+      "ports": [443],
+      "hostlist": ["lists/list-general.txt", "lists/list-general-user.txt"],
+      "hostlist_domains": null,
+      "hostlist_exclude": ["lists/list-exclude.txt"],
+      "filter_l7": null,
+      "ipset": null,
+      "payload": ["quic_initial"],
+      "desync": [
+        { "type": "fake", "opts": { "blob": "quic_rutube", "repeats": 5 } },
+        { "type": "quic_upgrade", "opts": {} }
+      ]
+    }
+  ],
+  "notes": "S6: QUIC/quic_upgrade вживую не проверялись (нет HTTP/3-клиента); низкоприоритетный кандидат."
+}

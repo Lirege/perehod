@@ -1,0 +1,33 @@
+{
+  "schema_version": 2,
+  "id": "general-tls-multisplit-simple",
+  "title": "Общий TLS SIMPLE: правило multisplit pos=1 seqovl=568 (tls_4pda)",
+  "description": "Общее TLS/HTTP-правило из seed-профиля general: TCP 80,443 по спискам list-general/list-general-user, payload tls_client_hello,http_req, multisplit pos=1 с seqovl=568 и шаблоном tls_4pda.",
+  "provenance": "seed:general (Flowseal zapret 2.0.0)",
+  "priority": "normal",
+  "tags": ["general", "tls", "http"],
+  "for_services": ["youtube", "discord", "general"],
+  "filters": [
+    {
+      "proto": "tcp",
+      "ports": [80, 443],
+      "hostlist": ["lists/list-general.txt", "lists/list-general-user.txt"],
+      "hostlist_domains": null,
+      "hostlist_exclude": ["lists/list-exclude.txt"],
+      "filter_l7": null,
+      "ipset": null,
+      "payload": ["tls_client_hello", "http_req"],
+      "desync": [
+        {
+          "type": "multisplit",
+          "opts": {
+            "pos": [1],
+            "seqovl": 568,
+            "seqovl_pattern": "tls_4pda"
+          }
+        }
+      ]
+    }
+  ],
+  "notes": null
+}

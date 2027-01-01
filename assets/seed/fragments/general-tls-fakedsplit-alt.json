@@ -1,0 +1,70 @@
+{
+  "schema_version": 2,
+  "id": "general-tls-fakedsplit-alt",
+  "title": "Общий TLS FAKE TLS AUTO ALT: fake_default_tls и fakedsplit (sld+2/midsld-1)",
+  "description": "Общее TLS/HTTP-правило для TCP 80,443 из seed-профиля general-fake-tls-auto-alt: fake_default_tls и fakedsplit pos=1,sld+2,midsld-1 с tcp_ts_up и tcp_seq=2, затем фаза http_req с tls_sferum.",
+  "provenance": "seed:general-fake-tls-auto-alt (Flowseal zapret 2.0.0)",
+  "priority": "normal",
+  "tags": ["general", "tls", "http"],
+  "for_services": ["youtube", "discord", "general"],
+  "filters": [
+    {
+      "proto": "tcp",
+      "ports": [80, 443],
+      "hostlist": ["lists/list-general.txt", "lists/list-general-user.txt"],
+      "hostlist_domains": null,
+      "hostlist_exclude": ["lists/list-exclude.txt"],
+      "filter_l7": null,
+      "ipset": null,
+      "payload": ["tls_client_hello"],
+      "desync": [
+        {
+          "type": "fake",
+          "opts": {
+            "blob": "fake_default_tls",
+            "tls_mod": "rnd,dupsid,sni=www.google.com",
+            "tcp_seq": 2,
+            "tcp_ack": -66000,
+            "tcp_ts_up": true,
+            "repeats": 8
+          }
+        },
+        {
+          "type": "fakedsplit",
+          "opts": {
+            "pos": [1, "sld+2", "midsld-1"],
+            "nofake4": true,
+            "tcp_seq": 2,
+            "tcp_ack": -66000,
+            "tcp_ts_up": true,
+            "repeats": 8
+          }
+        },
+        {
+          "type": "fake",
+          "payload": ["http_req"],
+          "opts": {
+            "blob": "tls_sferum",
+            "tcp_seq": 2,
+            "tcp_ack": -66000,
+            "tcp_ts_up": true,
+            "repeats": 8
+          }
+        },
+        {
+          "type": "fakedsplit",
+          "payload": ["http_req"],
+          "opts": {
+            "pos": [1, "sld+2", "midsld-1"],
+            "nofake4": true,
+            "tcp_seq": 2,
+            "tcp_ack": -66000,
+            "tcp_ts_up": true,
+            "repeats": 8
+          }
+        }
+      ]
+    }
+  ],
+  "notes": null
+}

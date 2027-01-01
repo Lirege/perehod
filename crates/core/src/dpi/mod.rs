@@ -83,12 +83,13 @@ pub const BLOB_NAMES: &[&str] = &[
     "fake_default_tls",
     "fake_default_http",
     "zero4",
+    "zero256",
 ];
 
 /// Whitelist типов шагов `--lua-desync` (`docs/formats.md` §3.2).
 ///
-/// `quic_upgrade` формально входит в whitelist, но в seed-профилях не используется:
-/// `quic-upgrade.lua` компилятор не подключает (см. §3.2, п. 3). `wssize*` запрещены.
+/// `quic_upgrade` входит в whitelist; при его использовании компилятор подключает
+/// `lua/quic-upgrade.lua` (в 2.0.0 файл присутствует). `wssize*` запрещены.
 pub const DESYNC_TYPES: &[&str] = &[
     "fake",
     "multisplit",
@@ -127,7 +128,14 @@ pub const OPTS_KEYS: &[&str] = &[
     "nofake3",
     "nofake4",
     "tcp_ts_up",
+    "ip_ttl",
+    "ip6_ttl",
+    "midhost",
+    "tcp_md5",
 ];
+
+/// Максимальное число имён процессов в `app_filter.processes`.
+pub const APP_FILTER_MAX_PROCESSES: usize = 100;
 
 /// Корень движка, используемый валидатором для оценки длины argv (в `validate` нет
 /// пути установки движка; компилятор дополнительно проверяет реальный путь).
@@ -398,6 +406,54 @@ pub enum ProfileError {
         len: usize,
         /// Лимит.
         max: usize,
+    },
+    /// Неподдерживаемая версия схемы профиля.
+    #[error("неподдерживаемая версия схемы профиля «{version}»: допустимы 1 или 2")]
+    UnsupportedSchemaVersion {
+        /// Версия из профиля.
+        version: u32,
+    },
+    /// Недопустимое значение `filters[].l3`.
+    #[error("фильтр #{index}: недопустимое значение l3 «{value}»: ожидается ipv4, ipv6 или any")]
+    InvalidL3 {
+        /// Номер фильтра (с 1).
+        index: usize,
+        /// Недопустимое значение.
+        value: String,
+    },
+    /// Некорректное описание `app_filter`.
+    #[error("некорректный app_filter: {reason}")]
+    InvalidAppFilter {
+        /// Причина отказа по-русски.
+        reason: String,
+    },
+    /// Слишком много процессов в `app_filter`.
+    #[error("app_filter.processes: слишком много процессов: {count} (лимит {max})")]
+    TooManyProcesses {
+        /// Фактическое число.
+        count: usize,
+        /// Лимит.
+        max: usize,
+    },
+    /// Недопустимое имя процесса в `app_filter`.
+    #[error("app_filter.processes: недопустимое имя процесса «{process}»: {reason}")]
+    InvalidProcessName {
+        /// Исходное имя.
+        process: String,
+        /// Причина отказа.
+        reason: &'static str,
+    },
+    /// Опция `opts` несовместима с `l3` фильтра.
+    #[error("{location}: опция opts «{key}» несовместима с l3={l3} ({reason})")]
+    IncompatibleOptWithL3 {
+        /// Где найдена опция.
+        location: String,
+        /// Ключ.
+        key: String,
+        /// Значение `l3` фильтра.
+        l3: String,
+        /// Причина.
+        reason: &'static str,
     },
 }
 

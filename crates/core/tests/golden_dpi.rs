@@ -136,7 +136,9 @@ fn golden_invariants() {
 
         // zero4: глобальный blob только у двух профилей и до --lua-init.
         let zero_count = args.iter().filter(|arg| *arg == zero_blob).count();
-        let expect_zero = id == "general-fake-tls-auto" || id == "general-fake-tls-auto-alt";
+        let expect_zero = id == "general-fake-tls-auto"
+            || id == "general-fake-tls-auto-alt"
+            || id == "general-mixed";
         if expect_zero {
             assert_eq!(zero_count, 1, "{id}");
             let zero_pos = args.iter().position(|arg| arg == zero_blob).unwrap();
@@ -253,6 +255,7 @@ fn golden_invariants() {
                 | "general-alt3"
                 | "general-fake-tls-auto"
                 | "general-fake-tls-auto-alt"
+                | "general-mixed"
                 | "general-simple-fake"
                 | "general-simple-fake-alt"
         );
@@ -272,7 +275,11 @@ fn golden_invariants() {
         // tls_mod с внутренним '=' и запятыми — один аргумент.
         let has_tls_mod = matches!(
             id,
-            "general-alt" | "general-alt3" | "general-fake-tls-auto" | "general-fake-tls-auto-alt"
+            "general-alt"
+                | "general-alt3"
+                | "general-fake-tls-auto"
+                | "general-fake-tls-auto-alt"
+                | "general-mixed"
         );
         if has_tls_mod {
             assert!(

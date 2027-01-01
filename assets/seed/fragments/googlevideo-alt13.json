@@ -1,0 +1,44 @@
+{
+  "schema_version": 2,
+  "id": "googlevideo-alt13",
+  "title": "Googlevideo ALT13: zero4 + tls_sochi_park + multisplit (домен googlevideo.com)",
+  "description": "Доменное правило Googlevideo из профиля Flowseal general (ALT13): TCP/443 для googlevideo.com, zero4, tls_sochi_park с fake-подменой SNI и multisplit pos=1,sld+2,midsld+2,endhost-3 с seqovl=717 и tls_google2.",
+  "provenance": "Flowseal zapret 2.0.0: general (ALT13), правило Googlevideo (S6)",
+  "priority": "low",
+  "tags": ["youtube", "tls", "googlevideo"],
+  "for_services": ["youtube", "general"],
+  "filters": [
+    {
+      "proto": "tcp",
+      "ports": [443],
+      "hostlist": null,
+      "hostlist_domains": ["googlevideo.com"],
+      "hostlist_exclude": ["lists/list-exclude.txt"],
+      "filter_l7": null,
+      "ipset": null,
+      "payload": ["tls_client_hello"],
+      "desync": [
+        { "type": "fake", "opts": { "blob": "zero4", "tcp_ts": -600000, "ip_id": "zero", "repeats": 11 } },
+        {
+          "type": "fake",
+          "opts": {
+            "blob": "tls_sochi_park",
+            "tls_mod": "rnd,dupsid,sni=www.google.com",
+            "tcp_ts": -600000,
+            "repeats": 4
+          }
+        },
+        {
+          "type": "multisplit",
+          "opts": {
+            "pos": [1, "sld+2", "midsld+2", "endhost-3"],
+            "seqovl": 717,
+            "seqovl_pattern": "tls_google2",
+            "ip_id": "zero"
+          }
+        }
+      ]
+    }
+  ],
+  "notes": "S6: ставить ДО общего правила list-google (первый match выигрывает); низкоприоритетный кандидат."
+}

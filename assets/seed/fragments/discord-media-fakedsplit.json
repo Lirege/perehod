@@ -1,0 +1,45 @@
+{
+  "schema_version": 2,
+  "id": "discord-media-fakedsplit",
+  "title": "Discord Media ALT: fake_default_tls и fakedsplit (sld+1/midsld+1)",
+  "description": "Правило Discord Media из seed-профиля general-alt: fake_default_tls и fakedsplit pos=1,sld+1,midsld+1 с ip_id=zero и tcp_ts=-600000.",
+  "provenance": "seed:general-alt (Flowseal zapret 2.0.0)",
+  "priority": "normal",
+  "tags": ["discord", "media", "tls"],
+  "for_services": ["discord", "general"],
+  "filters": [
+    {
+      "proto": "tcp",
+      "ports": [2053, 2083, 2087, 2096, 8443],
+      "hostlist": null,
+      "hostlist_domains": ["discord.media"],
+      "hostlist_exclude": ["lists/list-exclude.txt"],
+      "filter_l7": null,
+      "ipset": null,
+      "payload": ["tls_client_hello"],
+      "desync": [
+        {
+          "type": "fake",
+          "opts": {
+            "blob": "fake_default_tls",
+            "tls_mod": "rnd,dupsid,sni=www.google.com",
+            "tcp_ts": -600000,
+            "ip_id": "zero",
+            "repeats": 5
+          }
+        },
+        {
+          "type": "fakedsplit",
+          "opts": {
+            "pos": [1, "sld+1", "midsld+1"],
+            "tcp_ts": -600000,
+            "nofake4": true,
+            "ip_id": "zero",
+            "repeats": 5
+          }
+        }
+      ]
+    }
+  ],
+  "notes": null
+}

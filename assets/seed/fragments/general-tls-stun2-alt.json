@@ -1,0 +1,38 @@
+{
+  "schema_version": 2,
+  "id": "general-tls-stun2-alt",
+  "title": "Общий TLS ALT: stun2, tls_google2, fakedsplit и http_req",
+  "description": "Общее TLS/HTTP-правило для TCP 80,443 из seed-профиля general-alt: fake stun2, fake tls_google2 и fakedsplit с tcp_ts=-600000, затем фаза http_req с fake tls_sferum и fakedsplit.",
+  "provenance": "seed:general-alt (Flowseal zapret 2.0.0)",
+  "priority": "normal",
+  "tags": ["general", "tls", "http"],
+  "for_services": ["youtube", "discord", "general"],
+  "filters": [
+    {
+      "proto": "tcp",
+      "ports": [80, 443],
+      "hostlist": ["lists/list-general.txt", "lists/list-general-user.txt"],
+      "hostlist_domains": null,
+      "hostlist_exclude": ["lists/list-exclude.txt"],
+      "filter_l7": null,
+      "ipset": null,
+      "payload": ["tls_client_hello"],
+      "desync": [
+        { "type": "fake", "opts": { "blob": "stun2", "tcp_ts": -600000, "repeats": 6 } },
+        { "type": "fake", "opts": { "blob": "tls_google2", "tcp_ts": -600000, "repeats": 6 } },
+        { "type": "fakedsplit", "opts": { "tcp_ts": -600000, "repeats": 6 } },
+        {
+          "type": "fake",
+          "payload": ["http_req"],
+          "opts": { "blob": "tls_sferum", "tcp_ts": -600000, "repeats": 6 }
+        },
+        {
+          "type": "fakedsplit",
+          "payload": ["http_req"],
+          "opts": { "tcp_ts": -600000, "repeats": 6 }
+        }
+      ]
+    }
+  ],
+  "notes": null
+}

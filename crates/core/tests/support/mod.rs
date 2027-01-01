@@ -12,13 +12,14 @@ use serde_json::Value;
 
 pub const ENGINE_ROOT_STR: &str = r"C:\ProgramData\Perehod\engines\zapret\2.0.0";
 
-pub const SEED_PROFILE_IDS: [&str; 8] = [
+pub const SEED_PROFILE_IDS: [&str; 9] = [
     "general",
     "general-alt",
     "general-alt2",
     "general-alt3",
     "general-fake-tls-auto",
     "general-fake-tls-auto-alt",
+    "general-mixed",
     "general-simple-fake",
     "general-simple-fake-alt",
 ];
@@ -121,6 +122,7 @@ pub fn base_filter() -> FilterSpec {
         out_range: None,
         in_range: None,
         desync: vec![fake_step("tls_google")],
+        l3: None,
     }
 }
 
@@ -160,6 +162,8 @@ pub fn base_profile() -> StrategyProfile {
         },
         filters: vec![base_filter()],
         raw_args: None,
+        schema_version: 1,
+        app_filter: None,
     }
 }
 

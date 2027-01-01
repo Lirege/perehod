@@ -236,6 +236,8 @@ mod tests {
             capture: Default::default(),
             filters: Vec::new(),
             raw_args: None,
+            schema_version: 1,
+            app_filter: None,
         }
     }
 

@@ -9,6 +9,7 @@ pub mod dns_bench;
 pub mod dns_wire;
 pub mod doh;
 pub mod dpi;
+pub mod fragments;
 pub mod metrics;
 pub mod netprobe;
 pub mod optimize;
@@ -40,6 +41,9 @@ pub use dns_wire::{
 pub use doh::{
     DohClient, DOH_DEFAULT_TIMEOUT_MS, DOH_MAX_HEADER_BYTES, DOH_MAX_RESPONSE_BYTES,
     DOH_MAX_TIMEOUT_MS, DOH_MIN_TIMEOUT_MS,
+};
+pub use fragments::{
+    fragment_to_profile, load_fragments_dir, seed_fragments, validate_fragment, FragmentError,
 };
 pub use metrics::{
     bufferbloat_delta_ms, bufferbloat_grade, build_ping_series, clamp01, compare_runs,

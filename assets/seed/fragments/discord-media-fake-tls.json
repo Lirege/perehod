@@ -1,0 +1,37 @@
+{
+  "schema_version": 2,
+  "id": "discord-media-fake-tls",
+  "title": "Discord Media: подмена TLS (fake_default_tls) и hostfakesplit",
+  "description": "Правило Discord Media из seed-профиля general-mixed: TCP-порты Discord Media, домен discord.media, fake_default_tls с sni=www.google.com, затем hostfakesplit host=www.google.com с tcp_ts=-600000.",
+  "provenance": "seed:general-mixed (Flowseal zapret 2.0.0)",
+  "priority": "high",
+  "tags": ["discord", "media", "tls"],
+  "for_services": ["discord", "general"],
+  "filters": [
+    {
+      "proto": "tcp",
+      "ports": [2053, 2083, 2087, 2096, 8443],
+      "hostlist": null,
+      "hostlist_domains": ["discord.media"],
+      "hostlist_exclude": ["lists/list-exclude.txt"],
+      "filter_l7": null,
+      "ipset": null,
+      "payload": ["tls_client_hello"],
+      "desync": [
+        {
+          "type": "fake",
+          "opts": {
+            "blob": "fake_default_tls",
+            "tls_mod": "rnd,dupsid,sni=www.google.com",
+            "tcp_ts": -600000
+          }
+        },
+        {
+          "type": "hostfakesplit",
+          "opts": { "host": "www.google.com", "tcp_ts": -600000 }
+        }
+      ]
+    }
+  ],
+  "notes": "Победитель seed-композиции general-mixed (Flowseal 2.0.0)."
+}

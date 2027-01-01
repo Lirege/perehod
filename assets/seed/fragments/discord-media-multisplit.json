@@ -1,0 +1,26 @@
+{
+  "schema_version": 2,
+  "id": "discord-media-multisplit",
+  "title": "Discord Media: правило multisplit pos=1 seqovl=681 (tls_google)",
+  "description": "Правило Discord Media из seed-профиля general: TCP-порты 2053,2083,2087,2096,8443, домен discord.media, payload tls_client_hello, multisplit pos=1 с seqovl=681 и tls_google.",
+  "provenance": "seed:general (Flowseal zapret 2.0.0)",
+  "priority": "normal",
+  "tags": ["discord", "media", "tls"],
+  "for_services": ["discord", "general"],
+  "filters": [
+    {
+      "proto": "tcp",
+      "ports": [2053, 2083, 2087, 2096, 8443],
+      "hostlist": null,
+      "hostlist_domains": ["discord.media"],
+      "hostlist_exclude": ["lists/list-exclude.txt"],
+      "filter_l7": null,
+      "ipset": null,
+      "payload": ["tls_client_hello"],
+      "desync": [
+        { "type": "multisplit", "opts": { "pos": [1], "seqovl": 681, "seqovl_pattern": "tls_google" } }
+      ]
+    }
+  ],
+  "notes": null
+}

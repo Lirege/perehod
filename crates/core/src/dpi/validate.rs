@@ -1,14 +1,15 @@
 use std::path::Path;
 
 use perehod_common::{
-    FilterL7, FilterSpec, PayloadType, PortSpec, Protocol, StrategyProfile, PROFILE_MAX_FILTERS,
+    AppFilter, FilterL7, FilterSpec, PayloadType, PortSpec, Protocol, StrategyProfile,
+    PROFILE_MAX_FILTERS,
 };
 use serde_json::Value;
 
 use super::{
     canonical_ports, format_ports, validate_list_path_syntax, CompiledCommand, ProfileError,
-    ValidationContext, BLOB_NAMES, DESYNC_TYPES, LIST_EXCLUDE_PATH, OPTS_KEYS, PROTECTED_DOMAINS,
-    REPRESENTATIVE_ENGINE_ROOT,
+    ValidationContext, APP_FILTER_MAX_PROCESSES, BLOB_NAMES, DESYNC_TYPES, LIST_EXCLUDE_PATH,
+    OPTS_KEYS, PROTECTED_DOMAINS, REPRESENTATIVE_ENGINE_ROOT,
 };
 use perehod_common::ARGV_MAX_LEN;
 
@@ -20,9 +21,18 @@ pub(crate) fn validate_inner(
     if profile.filters.is_empty() {
         return Err(ProfileError::NoFilters);
     }
-    if profile.filters.len() > PROFILE_MAX_FILTERS {
+    if let Some(app) = &profile.app_filter {
+        validate_app_filter(app)?;
+    }
+    let preambles = profile
+        .app_filter
+        .as_ref()
+        .map(app_filter_preamble_count)
+        .unwrap_or(0);
+    let total_profiles = profile.filters.len().saturating_add(preambles);
+    if profile.filters.len() > PROFILE_MAX_FILTERS || total_profiles > PROFILE_MAX_FILTERS {
         return Err(ProfileError::TooManyFilters {
-            count: profile.filters.len(),
+            count: total_profiles.max(profile.filters.len()),
             max: PROFILE_MAX_FILTERS,
         });
     }
@@ -40,6 +50,11 @@ pub(crate) fn validate_inner(
 }
 
 fn validate_header(profile: &StrategyProfile) -> Result<(), ProfileError> {
+    if !matches!(profile.schema_version, 1 | 2) {
+        return Err(ProfileError::UnsupportedSchemaVersion {
+            version: profile.schema_version,
+        });
+    }
     if !is_valid_profile_id(&profile.id) {
         return Err(ProfileError::InvalidProfileId {
             id: profile.id.clone(),
@@ -72,6 +87,98 @@ fn is_valid_profile_id(id: &str) -> bool {
         && id
             .chars()
             .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
+}
+
+/// Число пустых преамбул, которое компилятор добавит для `app_filter`.
+pub(crate) fn app_filter_preamble_count(app: &AppFilter) -> usize {
+    match app.mode.as_str() {
+        "only" => 2,
+        _ => {
+            if app.unknown.as_deref() == Some("skip") {
+                2
+            } else {
+                1
+            }
+        }
+    }
+}
+
+fn validate_app_filter(app: &AppFilter) -> Result<(), ProfileError> {
+    let mode = match app.mode.as_str() {
+        "exclude" | "only" => app.mode.as_str(),
+        other => {
+            return Err(ProfileError::InvalidAppFilter {
+                reason: format!("режим «{other}» недопустим (ожидается exclude или only)"),
+            });
+        }
+    };
+    if let Some(unknown) = &app.unknown {
+        if !matches!(unknown.as_str(), "skip" | "bypass") {
+            return Err(ProfileError::InvalidAppFilter {
+                reason: format!(
+                    "значение unknown «{unknown}» недопустимо (ожидается skip или bypass)"
+                ),
+            });
+        }
+        if mode == "only" && unknown == "bypass" {
+            return Err(ProfileError::InvalidAppFilter {
+                reason: "режим only несовместим с unknown=bypass (неизвестный процесс не сопоставляется applist)".to_owned(),
+            });
+        }
+    }
+    if app.processes.is_empty() {
+        return Err(ProfileError::InvalidAppFilter {
+            reason: "список processes пуст".to_owned(),
+        });
+    }
+    if app.processes.len() > APP_FILTER_MAX_PROCESSES {
+        return Err(ProfileError::TooManyProcesses {
+            count: app.processes.len(),
+            max: APP_FILTER_MAX_PROCESSES,
+        });
+    }
+    for process in &app.processes {
+        if let Err(reason) = validate_process_name(process) {
+            return Err(ProfileError::InvalidProcessName {
+                process: process.clone(),
+                reason,
+            });
+        }
+    }
+    Ok(())
+}
+
+/// Проверяет имя процесса: `[A-Za-z0-9._-]{1,64}\.exe` (без путей/пробелов/`:`).
+fn validate_process_name(raw: &str) -> Result<(), &'static str> {
+    if raw.is_empty() {
+        return Err("пустое имя");
+    }
+    if raw.contains('/') || raw.contains('\\') || raw.contains(':') {
+        return Err("пути и разделители запрещены");
+    }
+    if raw.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return Err("пробелы и управляющие символы запрещены");
+    }
+    let lower = raw.to_ascii_lowercase();
+    let Some(base) = lower.strip_suffix(".exe") else {
+        return Err("требуется расширение .exe");
+    };
+    if base.is_empty() {
+        return Err("пустое имя перед .exe");
+    }
+    if base.len() > 64 {
+        return Err("имя до .exe длиннее 64 символов");
+    }
+    if base.contains("..") {
+        return Err("«..» в имени запрещено");
+    }
+    if !base
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+    {
+        return Err("допустимы только символы [A-Za-z0-9._-]");
+    }
+    Ok(())
 }
 
 fn validate_ports_and_capture(profile: &StrategyProfile) -> Result<(), ProfileError> {
@@ -243,11 +350,23 @@ fn validate_filter(
     validate_payload(&filter.payload, format!("фильтр #{index}"))?;
     validate_ranges(filter, index)?;
 
+    let l3 = match filter.l3.as_deref() {
+        None | Some("any") => "any",
+        Some("ipv4") => "ipv4",
+        Some("ipv6") => "ipv6",
+        Some(other) => {
+            return Err(ProfileError::InvalidL3 {
+                index,
+                value: other.to_owned(),
+            });
+        }
+    };
+
     if filter.desync.is_empty() {
         return Err(ProfileError::EmptyDesync { index });
     }
     for (offset, step) in filter.desync.iter().enumerate() {
-        validate_step(step, index, offset + 1)?;
+        validate_step(step, index, offset + 1, l3)?;
     }
     Ok(())
 }
@@ -328,6 +447,7 @@ fn validate_step(
     step: &perehod_common::DesyncStep,
     filter_index: usize,
     step_index: usize,
+    l3: &str,
 ) -> Result<(), ProfileError> {
     let location = format!("фильтр #{filter_index}, шаг #{step_index}");
     if !DESYNC_TYPES.contains(&step.r#type.as_str()) {
@@ -346,6 +466,28 @@ fn validate_step(
         validate_range_syntax(&location, "in_range", value)?;
     }
     for (key, value) in step.opts.iter() {
+        if !value.is_null() {
+            if l3 == "ipv6" && matches!(key, "ip_id" | "ip_ttl") {
+                return Err(ProfileError::IncompatibleOptWithL3 {
+                    location: location.clone(),
+                    key: key.to_owned(),
+                    l3: l3.to_owned(),
+                    reason: if key == "ip_id" {
+                        "ip_id действует только на IPv4"
+                    } else {
+                        "ip_ttl действует только на IPv4"
+                    },
+                });
+            }
+            if l3 == "ipv4" && key == "ip6_ttl" {
+                return Err(ProfileError::IncompatibleOptWithL3 {
+                    location: location.clone(),
+                    key: key.to_owned(),
+                    l3: l3.to_owned(),
+                    reason: "ip6_ttl действует только на IPv6",
+                });
+            }
+        }
         validate_opt(&location, key, value)?;
     }
     Ok(())
@@ -461,12 +603,16 @@ fn validate_opt(location: &str, key: &str, value: &Value) -> Result<(), ProfileE
                 Err(invalid_opt(location, key, "ожидается in|out"))
             }
         }
-        "nofake1" | "nofake2" | "nofake3" | "nofake4" | "tcp_ts_up" => {
+        "nofake1" | "nofake2" | "nofake3" | "nofake4" | "tcp_ts_up" | "tcp_md5" => {
             if value.is_boolean() {
                 Ok(())
             } else {
                 Err(invalid_opt(location, key, "ожидается boolean"))
             }
+        }
+        "ip_ttl" | "ip6_ttl" => validate_int_range(location, key, value, 1, 255),
+        "midhost" => {
+            validate_pos_scalar(value).map_err(|reason| invalid_opt(location, key, reason))
         }
         _ => Err(ProfileError::UnknownOptKey {
             location: location.to_owned(),
@@ -584,7 +730,7 @@ fn validate_pos_scalar(value: &Value) -> Result<(), &'static str> {
 
 fn is_valid_pos_marker(text: &str) -> bool {
     match text {
-        "host" | "endhost" | "midhost" | "midsld" => return true,
+        "host" | "endhost" | "midhost" | "midsld" | "sld" => return true,
         _ => {}
     }
     if let Some(rest) = text.strip_prefix("sld+") {

@@ -1,0 +1,27 @@
+{
+  "schema_version": 2,
+  "id": "discord-voice-quic-google2",
+  "title": "Discord Voice ALT: ACTIVE_DISCORD и quic_google2 (UDP)",
+  "description": "Правило Discord Voice из seed-профиля general-alt: fake ACTIVE_DISCORD (6) и fake quic_google2 (3) для UDP-портов Discord Voice.",
+  "provenance": "seed:general-alt (Flowseal zapret 2.0.0)",
+  "priority": "normal",
+  "tags": ["discord", "voice", "udp", "quic"],
+  "for_services": ["discord", "general"],
+  "filters": [
+    {
+      "proto": "udp",
+      "ports": [[19294, 19344], [50000, 50100]],
+      "hostlist": null,
+      "hostlist_domains": null,
+      "hostlist_exclude": null,
+      "filter_l7": ["discord", "stun"],
+      "ipset": null,
+      "payload": ["discord_ip_discovery", "stun"],
+      "desync": [
+        { "type": "fake", "opts": { "blob": "ACTIVE_DISCORD", "repeats": 6 } },
+        { "type": "fake", "opts": { "blob": "quic_google2", "repeats": 3 } }
+      ]
+    }
+  ],
+  "notes": null
+}

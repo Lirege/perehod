@@ -24,6 +24,7 @@ fn voice_filter() -> FilterSpec {
         out_range: None,
         in_range: None,
         desync: vec![fake_step("ACTIVE_DISCORD")],
+        l3: None,
     }
 }
 
@@ -331,6 +332,10 @@ fn blob_type_opt_payload_whitelists() {
     all_opts.insert("nofake3", json!(true));
     all_opts.insert("nofake4", json!(true));
     all_opts.insert("tcp_ts_up", json!(true));
+    all_opts.insert("ip_ttl", json!(64));
+    all_opts.insert("ip6_ttl", json!(64));
+    all_opts.insert("midhost", json!("midsld-1"));
+    all_opts.insert("tcp_md5", json!(true));
     let keys: Vec<&str> = all_opts.keys().collect();
     assert_eq!(keys, OPTS_KEYS);
     validate(&profile_with_step(step_with_opts("fake", all_opts)), &ctx).unwrap();

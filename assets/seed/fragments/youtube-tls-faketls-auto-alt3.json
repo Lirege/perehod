@@ -1,0 +1,45 @@
+{
+  "schema_version": 2,
+  "id": "youtube-tls-faketls-auto-alt3",
+  "title": "YouTube FAKE TLS AUTO ALT3: zero4, fake TLS и multisplit",
+  "description": "Правило YouTube из профиля Flowseal FAKE TLS AUTO ALT3 (есть уже в 2.0.0): zero4, fake_default_tls и multisplit pos=1,midsld-1,endhost-1 с seqovl=717 и tls_google2.",
+  "provenance": "Flowseal zapret 2.0.0: general (FAKE TLS AUTO ALT3), правило Youtube",
+  "priority": "normal",
+  "tags": ["youtube", "tls", "google"],
+  "for_services": ["youtube", "general"],
+  "filters": [
+    {
+      "proto": "tcp",
+      "ports": [443],
+      "hostlist": ["lists/list-google.txt"],
+      "hostlist_domains": null,
+      "hostlist_exclude": ["lists/list-exclude.txt"],
+      "filter_l7": null,
+      "ipset": null,
+      "payload": ["tls_client_hello"],
+      "desync": [
+        { "type": "fake", "opts": { "blob": "zero4", "tcp_ts": -600000, "ip_id": "zero", "repeats": 11 } },
+        {
+          "type": "fake",
+          "opts": {
+            "blob": "fake_default_tls",
+            "tls_mod": "rnd,dupsid,sni=www.google.com",
+            "tcp_ts": -600000,
+            "ip_id": "zero",
+            "repeats": 7
+          }
+        },
+        {
+          "type": "multisplit",
+          "opts": {
+            "pos": [1, "midsld-1", "endhost-1"],
+            "seqovl": 717,
+            "seqovl_pattern": "tls_google2",
+            "ip_id": "zero"
+          }
+        }
+      ]
+    }
+  ],
+  "notes": "Кандидат из непокрытых профилей 2.0.0; вживую отдельно не проверялся (S6)."
+}

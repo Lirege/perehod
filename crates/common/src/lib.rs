@@ -23,6 +23,7 @@ pub mod diagnose;
 pub mod dns;
 pub mod engine;
 pub mod error;
+pub mod fragment;
 pub mod incidents;
 pub mod ipc;
 pub mod metrics;
@@ -54,6 +55,11 @@ pub use engine::{ArchiveKind, EngineEntry, EngineManifest, InstallLayout};
 pub use error::{
     InstallError, IpcValidationError, SecretHexError, ServiceValidationError, SubscriptionError,
     TelegramError,
+};
+pub use fragment::{
+    FragmentDef, FragmentPriority, FRAGMENT_SCHEMA_VERSION, MAX_FRAGMENTS,
+    MAX_FRAGMENT_DESCRIPTION_CHARS, MAX_FRAGMENT_FILTERS, MAX_FRAGMENT_PROVENANCE_CHARS,
+    MAX_FRAGMENT_TAGS, MAX_FRAGMENT_TAG_CHARS, MAX_FRAGMENT_TITLE_CHARS,
 };
 pub use incidents::{
     IncidentAction, IncidentDraft, IncidentNetwork, IncidentOutcome, IncidentProbe, IncidentRecord,
@@ -126,8 +132,8 @@ pub use ping::{
 };
 pub use probe::{HttpTimings, ProbeClass, ProbeKind, ProbeResult};
 pub use profile::{
-    CaptureSpec, DesyncStep, FilterL7, FilterSpec, OptsMap, PayloadType, PortSpec, Protocol,
-    StrategyProfile,
+    default_schema_version, AppFilter, CaptureSpec, DesyncStep, FilterL7, FilterSpec, OptsMap,
+    PayloadType, PortSpec, Protocol, StrategyProfile,
 };
 pub use redact::{mask_crypt1, mask_link, mask_url, redact_text, SecretString, MASK};
 pub use scenario::{

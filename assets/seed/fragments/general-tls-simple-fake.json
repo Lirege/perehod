@@ -1,0 +1,31 @@
+{
+  "schema_version": 2,
+  "id": "general-tls-simple-fake",
+  "title": "Общий TLS SIMPLE FAKE: fake tls_google и http_req tls_sferum",
+  "description": "Общее TLS/HTTP-правило для TCP 80,443 из seed-профиля general-simple-fake: fake tls_google для TLS и fake tls_sferum для http_req с tcp_ts=-600000 и repeats=6.",
+  "provenance": "seed:general-simple-fake (Flowseal zapret 2.0.0)",
+  "priority": "normal",
+  "tags": ["general", "tls", "http"],
+  "for_services": ["youtube", "discord", "general"],
+  "filters": [
+    {
+      "proto": "tcp",
+      "ports": [80, 443],
+      "hostlist": ["lists/list-general.txt", "lists/list-general-user.txt"],
+      "hostlist_domains": null,
+      "hostlist_exclude": ["lists/list-exclude.txt"],
+      "filter_l7": null,
+      "ipset": null,
+      "payload": ["tls_client_hello"],
+      "desync": [
+        { "type": "fake", "opts": { "blob": "tls_google", "tcp_ts": -600000, "repeats": 6 } },
+        {
+          "type": "fake",
+          "payload": ["http_req"],
+          "opts": { "blob": "tls_sferum", "tcp_ts": -600000, "repeats": 6 }
+        }
+      ]
+    }
+  ],
+  "notes": null
+}

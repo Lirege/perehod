@@ -1,0 +1,44 @@
+{
+  "schema_version": 2,
+  "id": "youtube-alt14-multidisorder",
+  "title": "YouTube ALT14: правило multidisorder (sld+2/midsld+2/endhost-3)",
+  "description": "Правило YouTube из профиля Flowseal general (ALT14) (уже в 2.0.0): zero4 и fake_default_tls с repeats 11/7, затем multidisorder pos=1,sld+2,midsld+2,endhost-3 с ip_id=zero.",
+  "provenance": "Flowseal zapret 2.0.0: general (ALT14), правило Youtube (S6)",
+  "priority": "low",
+  "tags": ["youtube", "tls", "google", "alt14"],
+  "for_services": ["youtube", "general"],
+  "filters": [
+    {
+      "proto": "tcp",
+      "ports": [443],
+      "hostlist": ["lists/list-google.txt"],
+      "hostlist_domains": null,
+      "hostlist_exclude": ["lists/list-exclude.txt"],
+      "filter_l7": null,
+      "ipset": null,
+      "payload": ["tls_client_hello"],
+      "desync": [
+        { "type": "fake", "opts": { "blob": "zero4", "tcp_seq": -10000, "tcp_ack": -66000, "ip_id": "zero", "repeats": 11 } },
+        {
+          "type": "fake",
+          "opts": {
+            "blob": "fake_default_tls",
+            "tls_mod": "rnd,dupsid,sni=www.google.com",
+            "tcp_seq": -10000,
+            "tcp_ack": -66000,
+            "ip_id": "zero",
+            "repeats": 7
+          }
+        },
+        {
+          "type": "multidisorder",
+          "opts": {
+            "pos": [1, "sld+2", "midsld+2", "endhost-3"],
+            "ip_id": "zero"
+          }
+        }
+      ]
+    }
+  ],
+  "notes": "S6: полный ALT14 ломает Discord; использовать только как низкоприоритетный кандидат (не в дефолтной композиции)."
+}

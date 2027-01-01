@@ -1,0 +1,26 @@
+{
+  "schema_version": 2,
+  "id": "quic-general-google",
+  "title": "Общий QUIC: fake quic_google (UDP/443)",
+  "description": "Общее QUIC-правило для UDP/443 по спискам list-general/list-general-user: fake с blob quic_google и repeats=6.",
+  "provenance": "seed:general (Flowseal zapret 2.0.0)",
+  "priority": "normal",
+  "tags": ["quic", "general", "youtube", "discord"],
+  "for_services": ["youtube", "discord", "general"],
+  "filters": [
+    {
+      "proto": "udp",
+      "ports": [443],
+      "hostlist": ["lists/list-general.txt", "lists/list-general-user.txt"],
+      "hostlist_domains": null,
+      "hostlist_exclude": ["lists/list-exclude.txt"],
+      "filter_l7": null,
+      "ipset": null,
+      "payload": ["quic_initial"],
+      "desync": [
+        { "type": "fake", "opts": { "blob": "quic_google", "repeats": 6 } }
+      ]
+    }
+  ],
+  "notes": null
+}

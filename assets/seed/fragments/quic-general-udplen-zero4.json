@@ -1,0 +1,28 @@
+{
+  "schema_version": 2,
+  "id": "quic-general-udplen-zero4",
+  "title": "QUIC general: fake quic_google2/3 + udplen с pattern=zero4",
+  "description": "QUIC-правило из seed-профиля general-fake-tls-auto: fake quic_google2 (2), fake quic_google3 (1) и udplen increment=32,min=1200,max=1300 с pattern=zero4 (компилятор добавляет глобальный --blob=zero4).",
+  "provenance": "seed:general-fake-tls-auto (Flowseal zapret 2.0.0)",
+  "priority": "normal",
+  "tags": ["quic", "general", "udplen"],
+  "for_services": ["youtube", "discord", "general"],
+  "filters": [
+    {
+      "proto": "udp",
+      "ports": [443],
+      "hostlist": ["lists/list-general.txt", "lists/list-general-user.txt"],
+      "hostlist_domains": null,
+      "hostlist_exclude": ["lists/list-exclude.txt"],
+      "filter_l7": null,
+      "ipset": null,
+      "payload": ["quic_initial"],
+      "desync": [
+        { "type": "fake", "opts": { "blob": "quic_google2", "repeats": 2 } },
+        { "type": "fake", "opts": { "blob": "quic_google3", "repeats": 1 } },
+        { "type": "udplen", "opts": { "increment": 32, "pattern": "zero4", "min": 1200, "max": 1300 } }
+      ]
+    }
+  ],
+  "notes": null
+}

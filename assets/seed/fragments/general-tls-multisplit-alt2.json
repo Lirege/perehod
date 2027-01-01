@@ -1,0 +1,33 @@
+{
+  "schema_version": 2,
+  "id": "general-tls-multisplit-alt2",
+  "title": "Общий TLS ALT2: правило multisplit pos=2 seqovl=652 (tls_google)",
+  "description": "Общее TLS/HTTP-правило из seed-профиля general-alt2: TCP 80,443 по спискам list-general/list-general-user, payload tls_client_hello,http_req, multisplit pos=2 с seqovl=652 и шаблоном tls_google.",
+  "provenance": "seed:general-alt2 (Flowseal zapret 2.0.0)",
+  "priority": "normal",
+  "tags": ["general", "tls", "http"],
+  "for_services": ["youtube", "discord", "general"],
+  "filters": [
+    {
+      "proto": "tcp",
+      "ports": [80, 443],
+      "hostlist": ["lists/list-general.txt", "lists/list-general-user.txt"],
+      "hostlist_domains": null,
+      "hostlist_exclude": ["lists/list-exclude.txt"],
+      "filter_l7": null,
+      "ipset": null,
+      "payload": ["tls_client_hello", "http_req"],
+      "desync": [
+        {
+          "type": "multisplit",
+          "opts": {
+            "pos": [2],
+            "seqovl": 652,
+            "seqovl_pattern": "tls_google"
+          }
+        }
+      ]
+    }
+  ],
+  "notes": null
+}
