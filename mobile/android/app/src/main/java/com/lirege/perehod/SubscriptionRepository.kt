@@ -344,7 +344,7 @@ class SubscriptionRepository(context: Context) {
         }
     }
 
-    private fun failure(message: String): Result<SubscriptionInfo> =
+    private fun <T> failure(message: String): Result<T> =
         Result.failure(UserFacingException(message))
 
     private data class FetchedResponse(
