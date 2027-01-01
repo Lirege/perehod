@@ -115,7 +115,7 @@
 |---|---|---|---|---|
 | T6.2.1 | Схема/компилятор/валидатор v2 (`l3`, `app_filter`, `ip_ttl`/`ip6_ttl`, golden argv) | S1/S7, T6.0.3 | Готово | `9101570`: l3→`--filter-l3` (v6 раньше any), ip_ttl/ip6_ttl, app_filter (exclude/only/unknown), sld/midhost/tcp_md5/zero256/quic_upgrade; golden 9 профилей без диффа; applist только в компиляторе (на 2.0.0 runtime заблокирован) |
 | T6.2.2 | Библиотека фрагментов `assets/seed/fragments/*.json` (9 профилей + курируемые main) | T6.2.1, S6 | Готово | 30 фрагментов (`FragmentDef`, provenance/priority/tags), загрузчик `core::fragments`, все валидны/компилируемы; +20 тестов (1168) |
-| T6.2.3 | Конструктор стратегий + микро-подбор (`strategy/*`, `compose_recipe`, `history_version=3`, preview/recompose, бюджет ≤20 с) | T6.2.2, T6.1.6, T6.0.5 | Todo | |
+| T6.2.3 | Конструктор стратегий + микро-подбор (`strategy/*`, `compose_recipe`, `history_version=3`, preview/recompose, бюджет ≤20 с) | T6.2.2, T6.1.6, T6.0.5 | Готово (ядро) | `94489e2`: `StrategyRecipe`/`compose_recipe`/`compose_candidates`, композиции в подборе (рецепт из истории→композиции→seed, pass-гейт/score_v2/бюджет), `history_version=3` (best_fragments/best_recipe/best_recipe_id/bad_fragments, миграция 2→3), `strategy_preview/recompose`, `register_profile`; IPC/UI — T6.2.3b/T6.2.9; 1188 тестов |
 | T6.2.4 | IPv6 end-to-end (v6-фрагменты, family-пробы, `prefer_ipv4`, UI-статус) | T6.2.1, S1, T6.2.5 | Todo | в сети владельца IPv6 не работает |
 | T6.2.5 | DNS-щит (DoH rustls, локальный резолвер, кэш, fallback, poison-check, AAAA-политика, NetGuard, watchdog, `dns.*`, UI) | T6.0.6, S3 | Todo | |
 | T6.2.6 | Интернет-паспорт (`passport.scan`, классификация, кэш по профилю, CLI/UI) | T6.0.2, T6.0.4, T6.2.3 | Todo | |
