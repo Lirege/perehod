@@ -666,14 +666,14 @@ impl IpcClient {
         }
     }
 
-    /// Отправляет команду службе (не блокирует вызывающий поток).
+    /// Отправляет команду службе (не блокирует вызывающий поток и не трогает
+    /// модель — пометка pending происходит в фоновом IPC-потоке при получении
+    /// команды, поэтому вызов безопасен и без удержания, и при удерживаемом
+    /// `model.lock()`).
     pub fn send(&self, command: IpcCommand) -> Result<(), IpcClientError> {
-        let pending_command = command.clone();
-        self.commands.send(command)?;
-        update_model(&self.model, &None, |state| {
-            mark_command_sent(state, &pending_command);
-        });
-        Ok(())
+        self.commands
+            .send(command)
+            .map_err(|_| IpcClientError::Stopped)
     }
 
     /// Отправляет команду смены политики QUIC (`set_quic_policy`).
@@ -1645,6 +1645,10 @@ fn run_session(
                         });
                         continue;
                     }
+                    // Пометка «команда отправлена» (спиннеры/disabled) — здесь,
+                    // в фоновом потоке, а не в `IpcClient::send`, чтобы вызов
+                    // `send` никогда не блокировался на мьютексе модели.
+                    ctx.update(|state| mark_command_sent(state, &command));
                     let params = match command.params() {
                         Ok(params) => params,
                         Err(err) => {

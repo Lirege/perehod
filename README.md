@@ -3,7 +3,7 @@
 Нативное Windows-приложение (Rust) для обхода DPI и VPN-фолбэка с гарантией **fail-open**: при любом сбое
 обхода обычный интернет продолжает работать напрямую.
 
-**by Lirege** · версия 0.4.0 · Windows 10/11 x64
+**by Lirege** · версия 0.4.1 · Windows 10/11 x64
 
 Один исполняемый файл **`perehod.exe`** (GUI-subsystem, без прав администратора для UI/CLI): без аргументов —
 окно, `--tray` — скрытый старт в трей (автозапуск), `--service` — режим службы Windows для SCM, `daemon …` —
@@ -82,7 +82,7 @@ powershell -ExecutionPolicy Bypass -File scripts\check.ps1   # fmt + clippy -D w
 процессы, запись автозапуска и `bin\perehod.exe`; данные — по `-RemoveData`). Подробнее — `docs/INSTALL.md`.
 Из PowerShell: `powershell -ExecutionPolicy Bypass -File scripts\install.ps1`.
 
-Архив релиза — `dist\perehod-0.4.0-win64.zip` (в `bin\` только `perehod.exe`). Движки скачиваются по pinned URL
+Архив релиза — `dist\perehod-0.4.1-win64.zip` (в `bin\` только `perehod.exe`). Движки скачиваются по pinned URL
 с проверкой SHA-256 из `assets/seed/engines.json`: `zapret 2.0.0`, `sing-box 1.14.11`, `wintun 0.14.1`,
 `tg-ws-proxy 1.12.0` (MIT/BSD/GPL — см. `docs/THIRD_PARTY.md`). Бинари в git не коммитятся.
 
@@ -135,3 +135,7 @@ Google/Cloudflare/Quad9 DoH через rustls), PMTU/traceroute/Wi‑Fi, стр�
 `docs/qa/M6-REPORT.md` (части M6.0/M6.1), `docs/qa/M6-METRICS.md`. Следующие этапы — M6.2 (конструктор стратегий,
 IPv6, DNS-щит, паспорт, Центр диагностики), M6.3, M7 и M8 (Android/iOS) — в `.director/M6_VISION.md` и
 `.director/MOBILE_PLAN.md`.
+
+**0.4.1 (hotfix)** — исправлено зависание UI при запуске (deadlock на мьютексе модели, когда уже есть сохранённый
+замер и UI запрашивал `optimize.plan`): `IpcClient::send` больше не трогает модель (пометка pending перенесена в
+фоновый IPC-поток), а запрос плана забирается под отдельным коротким lock.

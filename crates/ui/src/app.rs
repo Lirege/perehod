@@ -339,7 +339,15 @@ impl PerehodApp {
             ctx.request_repaint();
         }
         if connected && need_plan {
-            if let Some(run_id) = lock_model(&self.model).optimize.take_plan_request() {
+            // Забираем запрос под отдельным коротким lock и отпускаем его до
+            // `client.send` (временный guard из `if let Some(...) =
+            // lock_model(..)` жил бы до конца блока и мог привести к
+            // self-deadlock при любом обращении к модели внутри блока).
+            let plan_request = {
+                let mut model = lock_model(&self.model);
+                model.optimize.take_plan_request()
+            };
+            if let Some(run_id) = plan_request {
                 if let Err(err) = self.client.send(IpcCommand::OptimizePlan { run_id }) {
                     lock_model(&self.model).push_notice(
                         ToastLevel::Error,
