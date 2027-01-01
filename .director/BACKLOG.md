@@ -109,3 +109,17 @@
 | T8.1.1 | iOS-приложение: SwiftUI + NetworkExtension + libbox, CI unsigned | S10, T8.0.1, T8.0.2 | Todo | нужен Mac/Xcode + Apple Developer для сборки/подписи; на Windows только исходники/CI |
 | T8.1.2 | iOS QA и релиз **0.9.0** (`v0.9.0-ios`) | T8.1.1, Apple Dev | Todo | TestFlight/sideload/App Store — решение владельца |
 | T8.2.1 | Паритет 1.0 (WARP, полный туннель, диагностика, EN) | M6.3, T8.0, T8.1 | Todo | M9 / 1.0.0 multi-platform |
+## M6.2 «Умный обход: конструктор, IPv6, DNS-щит, паспорт» (0.5.0) — план `.director/M6_VISION.md` §8
+
+| ID | Задача | Зависит | Статус | Примечание |
+|---|---|---|---|---|
+| T6.2.1 | Схема/компилятор/валидатор v2 (`l3`, `app_filter`, `ip_ttl`/`ip6_ttl`, golden argv) | S1/S7, T6.0.3 | В работе | субагент core (вместе с T6.2.2) |
+| T6.2.2 | Библиотека фрагментов `assets/seed/fragments/*.json` (9 профилей + курируемые main) | T6.2.1, S6 | В работе | субагент core |
+| T6.2.3 | Конструктор стратегий + микро-подбор (`strategy/*`, `compose_recipe`, `history_version=3`, preview/recompose, бюджет ≤20 с) | T6.2.2, T6.1.6, T6.0.5 | Todo | |
+| T6.2.4 | IPv6 end-to-end (v6-фрагменты, family-пробы, `prefer_ipv4`, UI-статус) | T6.2.1, S1, T6.2.5 | Todo | в сети владельца IPv6 не работает |
+| T6.2.5 | DNS-щит (DoH rustls, локальный резолвер, кэш, fallback, poison-check, AAAA-политика, NetGuard, watchdog, `dns.*`, UI) | T6.0.6, S3 | Todo | |
+| T6.2.6 | Интернет-паспорт (`passport.scan`, классификация, кэш по профилю, CLI/UI) | T6.0.2, T6.0.4, T6.2.3 | Todo | |
+| T6.2.7 | Per-app обход (`app_filter`, процессы) | T6.2.1, S7 | Todo | S7: No-Go на пине 2.0.0 (v1.0.7), работает только на Flowseal main v1.0.9 — обновление пина отдельным решением; при 2.0.0 фича не включается |
+| T6.2.8 | Игровой режим + QoS (эксперим.) | T6.2.7, T6.1.7, S5 | Todo | S5: QoS No-Go (только диагностика) |
+| T6.2.9 | Центр диагностики UI + Telegram Smart | T6.0.2, T6.2.5, T6.2.6, T6.2.3 | Todo | |
+| T6.2.10 | QA и релиз 0.5.0 | T6.2.1–T6.2.9 | Todo | |
