@@ -10,17 +10,17 @@ use std::time::{Duration, Instant};
 use perehod_common::{
     BlockerClass, CompareResult, CoreState, CustomSiteExportResult, CustomSiteImportSkip,
     CustomSiteKind, CustomSitePreset, CustomSiteView, DiagnosisReport, DiagnosticsResult,
-    EngineStatus, ExportReportResult, FragmentRef, FragmentView, GetStateOptimization,
-    GetStateResult, HealthSummary, HelloResult, LogEvent, LogLevel, MeasurementRunSummary,
-    MetricsErrorEvent, MetricsGetStateResult, MetricsHistoryResult, MetricsJobState,
-    MetricsJobView, MetricsProgressEvent, MetricsSuite, Mode, NetworkProfilesResult,
-    OptimizeApplyResult, OptimizePlanResult, OptimizeProposal, OptimizeRecord, OptimizeState,
-    OptimizeStatusResult, PickCancelResult, PickProgress, PickProgressState, ProbeRecord,
-    ProbeResult, ProbeResultEvent, QualityScore, QuicPolicy, RiskLevel, ScenarioApplyResult,
-    ScenarioPreview, ScenariosListResult, ServiceRoute, ServiceRuntime, ServiceStateView,
-    ServiceStatusEvent, StateEvent, StrategyFragmentsResult, StrategyPreviewResult, StrategyRecipe,
-    StrategyRecomposeResult, TelegramBridgeState, TelegramStatusView, ToastEvent, ToastLevel,
-    DEFAULT_TELEGRAM_PORT,
+    DnsStatusView, EngineStatus, ExportReportResult, FragmentRef, FragmentView, GetStateDnsGuard,
+    GetStateOptimization, GetStateResult, HealthSummary, HelloResult, LogEvent, LogLevel,
+    MeasurementRunSummary, MetricsErrorEvent, MetricsGetStateResult, MetricsHistoryResult,
+    MetricsJobState, MetricsJobView, MetricsProgressEvent, MetricsSuite, Mode,
+    NetworkProfilesResult, OptimizeApplyResult, OptimizePlanResult, OptimizeProposal,
+    OptimizeRecord, OptimizeState, OptimizeStatusResult, PickCancelResult, PickProgress,
+    PickProgressState, PoisonCheckResult, ProbeRecord, ProbeResult, ProbeResultEvent, QualityScore,
+    QuicPolicy, RiskLevel, ScenarioApplyResult, ScenarioPreview, ScenariosListResult, ServiceRoute,
+    ServiceRuntime, ServiceStateView, ServiceStatusEvent, StateEvent, StrategyFragmentsResult,
+    StrategyPreviewResult, StrategyRecipe, StrategyRecomposeResult, TelegramBridgeState,
+    TelegramStatusView, ToastEvent, ToastLevel, DEFAULT_TELEGRAM_PORT,
 };
 
 pub use crate::home_model::{
@@ -372,6 +372,16 @@ pub struct OptimizeUi {
     pub strategy_builder: StrategyBuilderState,
     /// Идентификатор фоновой задачи `strategy.recompose` (для подсказки/итога).
     pub strategy_recompose_job_id: Option<String>,
+    /// Статус DNS-щита (`dns.status`/события `dns.state`/`get_state.dns_guard`).
+    pub dns_status: Option<DnsStatusView>,
+    /// Идёт запрос `dns.status`.
+    pub dns_loading: bool,
+    /// Идёт команда управления DNS-щитом (`enable`/`disable`/`flush`/`poison_check`).
+    pub dns_pending: bool,
+    /// Ошибка DNS-щита для inline-показа в блоке DNS.
+    pub dns_error: Option<String>,
+    /// Открыта ли модалка подтверждения включения DNS-щита.
+    pub dns_confirm_open: bool,
 }
 
 impl OptimizeUi {
@@ -531,6 +541,8 @@ impl OptimizeUi {
         self.strategy_fragments_loading = false;
         self.strategy_builder.preview_loading = false;
         self.strategy_builder.apply_pending = false;
+        self.dns_loading = false;
+        self.dns_pending = false;
     }
 
     /// Сбрасывает незавершённые команды/монитор при потере связи.
@@ -538,6 +550,7 @@ impl OptimizeUi {
         self.clear_pending_commands();
         self.auto_plan = false;
         self.auto_plan_after_run = false;
+        self.dns_confirm_open = false;
         if self.monitor.active {
             self.monitor.active = false;
             self.monitor.tick_in_flight = false;
@@ -561,6 +574,106 @@ impl OptimizeUi {
         self.strategy_fragments_error = None;
         self.strategy_builder = StrategyBuilderState::default();
         self.strategy_recompose_job_id = None;
+        self.dns_status = None;
+        self.dns_error = None;
+        self.dns_confirm_open = false;
+    }
+
+    // --- DNS-щит (M6.2) -------------------------------------------------
+
+    /// Команда `dns.status` отправлена.
+    pub fn mark_dns_status_sent(&mut self) {
+        self.dns_loading = true;
+    }
+
+    /// Команда управления DNS-щитом (`dns.enable`/`disable`/`flush`/
+    /// `poison_check`) отправлена.
+    pub fn mark_dns_action_sent(&mut self) {
+        self.dns_pending = true;
+        self.dns_error = None;
+        self.dns_confirm_open = false;
+    }
+
+    /// Ответ/событие со статусом DNS-щита.
+    pub fn apply_dns_status(&mut self, status: DnsStatusView) {
+        self.dns_status = Some(status);
+        self.dns_loading = false;
+        self.dns_pending = false;
+        self.dns_error = None;
+        self.dns_confirm_open = false;
+    }
+
+    /// Ошибка команды DNS-щита (inline + вызывающий код показывает тост).
+    pub fn apply_dns_error(&mut self, message: String) {
+        self.dns_loading = false;
+        self.dns_pending = false;
+        self.dns_error = Some(message);
+        self.dns_confirm_open = false;
+    }
+
+    /// Ответ `dns.flush`.
+    pub fn apply_dns_flush(&mut self, cleared: bool) {
+        self.dns_pending = false;
+        self.dns_error = None;
+        if cleared {
+            if let Some(status) = &mut self.dns_status {
+                status.cache_entries = 0;
+            }
+        }
+    }
+
+    /// Ответ `dns.poison_check`.
+    pub fn apply_dns_poison_check(&mut self, result: PoisonCheckResult) {
+        self.dns_pending = false;
+        self.dns_error = None;
+        match &mut self.dns_status {
+            Some(status) => status.poison = Some(result),
+            None => {
+                self.dns_status = Some(DnsStatusView {
+                    poison: Some(result),
+                    ..DnsStatusView::default()
+                });
+            }
+        }
+    }
+
+    /// Синхронизирует краткую сводку `get_state.dns_guard` с полным статусом.
+    pub fn sync_dns_guard(&mut self, guard: Option<GetStateDnsGuard>) {
+        let Some(guard) = guard else {
+            return;
+        };
+        match &mut self.dns_status {
+            Some(status) => {
+                status.enabled = guard.enabled;
+                status.state = guard.state;
+                if !guard.upstreams.is_empty() {
+                    status.upstreams = guard.upstreams;
+                }
+                if let Some(spoofed) = guard.poison_spoofed {
+                    if let Some(poison) = &mut status.poison {
+                        poison.spoofed = spoofed;
+                    }
+                }
+            }
+            None => {
+                self.dns_status = Some(DnsStatusView {
+                    enabled: guard.enabled,
+                    state: guard.state,
+                    upstreams: guard.upstreams,
+                    ..DnsStatusView::default()
+                });
+            }
+        }
+    }
+
+    /// Открыть модалку подтверждения включения DNS-щита.
+    pub fn open_dns_confirm(&mut self) {
+        self.dns_confirm_open = true;
+    }
+
+    /// Закрыть модалку подтверждения без изменений.
+    pub fn cancel_dns_confirm(&mut self) {
+        self.dns_confirm_open = false;
     }
 
     // --- применение ответов и событий ------------------------------------
@@ -1745,6 +1858,7 @@ impl UiModel {
         if let Some(optimization) = state.optimization.clone() {
             self.optimize.sync_optimization(optimization);
         }
+        self.optimize.sync_dns_guard(state.dns_guard.clone());
         // Актуальный прогресс всегда синхронизирован с полем `pick`.
         state.pick = self.pick.clone();
         self.home
@@ -2254,6 +2368,27 @@ impl UiModel {
         self.optimize.apply_metrics_run_failure(message);
     }
 
+    /// Применяет статус DNS-щита (`dns.status`, `dns.enable`/`disable`,
+    /// событие `dns.state`, `get_state.dns_guard`).
+    pub fn apply_dns_status(&mut self, status: DnsStatusView) {
+        self.optimize.apply_dns_status(status);
+    }
+
+    /// Ошибка команды DNS-щита.
+    pub fn apply_dns_error(&mut self, message: String) {
+        self.optimize.apply_dns_error(message);
+    }
+
+    /// Применяет ответ `dns.flush`.
+    pub fn apply_dns_flush(&mut self, cleared: bool) {
+        self.optimize.apply_dns_flush(cleared);
+    }
+
+    /// Применяет ответ `dns.poison_check`.
+    pub fn apply_dns_poison_check(&mut self, result: PoisonCheckResult) {
+        self.optimize.apply_dns_poison_check(result);
+    }
+
     /// Применяет ответ `optimize.plan`.
     pub fn apply_optimize_plan(&mut self, result: OptimizePlanResult) {
         self.optimize.apply_optimize_plan(result);
@@ -2453,6 +2588,7 @@ impl UiModel {
                     scenario: "auto".to_owned(),
                     previous_scenario: None,
                     strategy_composition: None,
+                    dns_guard: None,
                 });
             }
         }
@@ -2858,6 +2994,7 @@ mod tests {
             scenario: "auto".to_owned(),
             previous_scenario: None,
             strategy_composition: None,
+            dns_guard: None,
         }
     }
 
@@ -4580,6 +4717,7 @@ mod home_integration_tests {
             scenario: "auto".to_owned(),
             previous_scenario: None,
             strategy_composition: None,
+            dns_guard: None,
         }
     }
 

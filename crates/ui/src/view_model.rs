@@ -5,16 +5,17 @@
 
 use perehod_common::{
     BlockerClass, BufferbloatGrade, CompareDelta, CompareVerdict, CoreState, CustomSiteKind,
-    CustomSitePreset, DiagnosisReport, DnsBenchEntry, DnsResolverKind, EngineProcessStatus,
-    EngineStatus, FragmentPriority, FragmentView, GetStateResult, HealthSummary, LogLevel,
-    MeasurementKind, MeasurementRunSummary, MetricsJobState, MetricsJobView, MetricsRouteSnapshot,
-    MetricsSuite, Mode, OptimizeOutcome, OptimizeProposal, OptimizeProposalKind, OptimizeRecord,
-    OptimizeState, PickProgress, PickProgressState, PingSeries, ProbeClass, ProbeFamily,
-    ProbeRecord, ProbeResult, QualityScore, QuicPolicy, RiskLevel, ScenarioApplyResult,
-    ScenarioPreview, ScenarioView, ServiceRoute, ServiceRuntime, ServiceStateView, SpeedResult,
-    StepStatus, StrategyCompositionView, StrategyPreviewResult, SubscriptionStatusView,
-    TelegramBridgeState, TelegramClientStats, TelegramStatusView, ToastLevel, TraceHop,
-    MAX_METRICS_TARGETS, PING_BUCKET_COUNT, PING_BUCKET_UPPER_MS,
+    CustomSitePreset, DiagnosisReport, DnsBenchEntry, DnsResolverKind, DnsShieldState,
+    DnsStatusView, EngineProcessStatus, EngineStatus, FragmentPriority, FragmentView,
+    GetStateResult, HealthSummary, LogLevel, MeasurementKind, MeasurementRunSummary,
+    MetricsJobState, MetricsJobView, MetricsRouteSnapshot, MetricsSuite, Mode, OptimizeOutcome,
+    OptimizeProposal, OptimizeProposalKind, OptimizeRecord, OptimizeState, PickProgress,
+    PickProgressState, PingSeries, PoisonCheckResult, ProbeClass, ProbeFamily, ProbeRecord,
+    ProbeResult, QualityScore, QuicPolicy, RiskLevel, ScenarioApplyResult, ScenarioPreview,
+    ScenarioView, ServiceRoute, ServiceRuntime, ServiceStateView, SpeedResult, StepStatus,
+    StrategyCompositionView, StrategyPreviewResult, SubscriptionStatusView, TelegramBridgeState,
+    TelegramClientStats, TelegramStatusView, ToastLevel, TraceHop, MAX_METRICS_TARGETS,
+    PING_BUCKET_COUNT, PING_BUCKET_UPPER_MS,
 };
 
 use crate::home_model::{CheckStatus, OnboardingProbeResult, SiteCheckState};
@@ -1402,8 +1403,16 @@ pub const OPTIMIZE_SPEED_FOOTNOTE: &str = "Результат зависит о�
 pub const OPTIMIZE_SPEED_CHART_NOTE: &str = "Backend хранит только итог замера, без точек по времени — показаны итоговые скорости и шкала bufferbloat.";
 /// Предупреждение перед замером скорости (подтверждение трафика).
 pub const OPTIMIZE_SPEED_WARNING: &str = "Замер скачает около 10 МБ и отправит около 2.5 МБ, затем измерит задержку под нагрузкой (обычно 10–15 секунд). На мобильной или лимитной сети расходуйте трафик осторожно.";
-/// Честный текст про нереализованный DNS-щит.
-pub const OPTIMIZE_DNS_GUARD_HINT: &str = "включение DNS-щита появится в следующем обновлении";
+/// Подсказка про DNS-щит рядом с лучшим DoH-сервером.
+pub const OPTIMIZE_DNS_GUARD_HINT: &str = "можно включить DNS-щит с этим сервером";
+/// Предупреждение о смене системного DNS при включении DNS-щита.
+pub const OPTIMIZE_DNS_SHIELD_WARNING: &str = "DNS-щит меняет системный DNS на 127.0.0.1 — локальный DoH-резолвер. При выключении, остановке службы или сбое прежние DNS будут возвращены автоматически (NetGuard).";
+/// Заголовок модалки подтверждения включения DNS-щита.
+pub const OPTIMIZE_DNS_CONFIRM_TITLE: &str = "Включить DNS-щит?";
+/// Подтверждение включения DNS-щита.
+pub const OPTIMIZE_DNS_CONFIRM_ACTION: &str = "Включить DNS-щит";
+/// Отмена модалки включения DNS-щита.
+pub const OPTIMIZE_DNS_CONFIRM_CANCEL: &str = "Отмена";
 /// Текст «всё в порядке» в блоке рекомендаций.
 pub const OPTIMIZE_ALL_GOOD: &str =
     "Всё в порядке. Можно проверить снова после смены сети или настроек.";
@@ -1704,7 +1713,7 @@ pub fn best_dns_p50(entries: &[DnsBenchEntry]) -> Option<f64> {
         .filter(|value| value.is_finite() && *value >= 0.0)
 }
 
-/// Подсказка «Лучший: <имя>, <p50>; включение DNS-щита появится…».
+/// Подсказка «Лучший: <имя>, <p50>; можно включить DNS-щит…».
 pub fn best_dns_hint(entries: &[DnsBenchEntry]) -> Option<String> {
     let best = entries
         .iter()
@@ -1720,6 +1729,166 @@ pub fn best_dns_hint(entries: &[DnsBenchEntry]) -> Option<String> {
         format_ms(best.1),
         OPTIMIZE_DNS_GUARD_HINT
     ))
+}
+
+/// Идентификатор DoH-провайдера из seed по имени резолвера бенчмарка.
+pub fn dns_provider_id(resolver: &str) -> Option<&'static str> {
+    let lower = resolver.trim().to_ascii_lowercase();
+    if lower.contains("google") || matches!(lower.as_str(), "8.8.8.8" | "8.8.4.4") {
+        Some("google")
+    } else if lower.contains("cloudflare")
+        || matches!(lower.as_str(), "1.1.1.1" | "1.0.0.1" | "cloudflare-dns.com")
+    {
+        Some("cloudflare")
+    } else if lower.contains("quad9") || matches!(lower.as_str(), "9.9.9.9" | "149.112.112.112") {
+        Some("quad9")
+    } else {
+        None
+    }
+}
+
+/// Порядок апстримов для кнопки «Включить DNS-щит с лучшим сервером»:
+/// лучший по `latest.dns` DoH-провайдер первым, затем второй из пары
+/// `google`/`cloudflare` как резерв. `None` — данных нет (дефолт daemon).
+pub fn best_dns_upstream_order(entries: &[DnsBenchEntry]) -> Option<Vec<String>> {
+    let best = entries
+        .iter()
+        .filter(|entry| entry.kind != DnsResolverKind::System && entry.ok)
+        .filter_map(|entry| {
+            let p50 = entry.p50_ms.filter(|v| v.is_finite() && *v >= 0.0)?;
+            let id = dns_provider_id(&entry.resolver)?;
+            Some((id, p50))
+        })
+        .min_by(|a, b| a.1.total_cmp(&b.1))?;
+    let mut order = vec![best.0.to_owned()];
+    for fallback in ["google", "cloudflare"] {
+        if fallback != best.0 && !order.iter().any(|id| id == fallback) {
+            order.push(fallback.to_owned());
+        }
+    }
+    Some(order)
+}
+
+/// Человеческое имя состояния DNS-щита.
+pub fn dns_state_label(state: DnsShieldState) -> &'static str {
+    match state {
+        DnsShieldState::Off => "выключен",
+        DnsShieldState::Starting => "запускается",
+        DnsShieldState::Running => "работает",
+        DnsShieldState::Degraded => "деградация (системный резолвер)",
+        DnsShieldState::Error => "ошибка",
+    }
+}
+
+/// Цвет состояния DNS-щита.
+pub fn dns_state_color(state: DnsShieldState) -> StatusColor {
+    match state {
+        DnsShieldState::Off => StatusColor::Gray,
+        DnsShieldState::Starting => StatusColor::Yellow,
+        DnsShieldState::Running => StatusColor::Green,
+        DnsShieldState::Degraded => StatusColor::Yellow,
+        DnsShieldState::Error => StatusColor::Red,
+    }
+}
+
+/// Подпись апстримов DNS-щита (`Google, Cloudflare`).
+pub fn dns_upstreams_label(upstreams: &[String]) -> String {
+    if upstreams.is_empty() {
+        return "—".to_owned();
+    }
+    upstreams
+        .iter()
+        .map(|id| dns_resolver_name(id))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+/// Пилюля текущего резолвера в блоке DNS: текст и цвет.
+pub fn dns_shield_pill(status: Option<&DnsStatusView>) -> (String, StatusColor) {
+    match status {
+        Some(status) if status.enabled => (
+            format!(
+                "Текущий резолвер: DNS-щит: {}",
+                dns_upstreams_label(&status.upstreams)
+            ),
+            dns_state_color(status.state),
+        ),
+        _ => (
+            "Текущий резолвер: Системный DNS".to_owned(),
+            StatusColor::Gray,
+        ),
+    }
+}
+
+/// Строка состояния DNS-щита (адрес резолвера/ошибка).
+pub fn dns_shield_status_line(status: Option<&DnsStatusView>) -> String {
+    let Some(status) = status else {
+        return "DNS-щит выключен — используется системный DNS.".to_owned();
+    };
+    let mut text = format!("DNS-щит: {}", dns_state_label(status.state));
+    if let Some(addr) = status.listen_addr.as_deref() {
+        text.push_str(&format!(" · {addr}"));
+    }
+    if let Some(error) = status
+        .last_error
+        .as_deref()
+        .filter(|e| !e.trim().is_empty())
+    {
+        text.push_str(&format!(" · ошибка: {error}"));
+    }
+    text
+}
+
+/// Строка статистики кэша DNS-щита.
+pub fn dns_cache_line(status: &DnsStatusView) -> String {
+    format!(
+        "Кэш: записей {} · попаданий {} · промахов {}",
+        status.cache_entries, status.cache_hits, status.cache_misses
+    )
+}
+
+/// Короткий вердикт проверки подмены DNS (для тоста/строки).
+pub fn dns_poison_short(result: &PoisonCheckResult) -> String {
+    if result.spoofed {
+        "Подмена DNS обнаружена: системный DNS отвечает подменными адресами".to_owned()
+    } else if let Some(error) = result.error.as_deref().filter(|e| !e.trim().is_empty()) {
+        format!("Проверка подмены не завершена: {error}")
+    } else if result.mismatches > 0 {
+        format!(
+            "Подмена DNS не обнаружена; отличия от DoH: {} (информационно)",
+            result.mismatches
+        )
+    } else {
+        "Подмена DNS не обнаружена: ответы совпадают с DoH".to_owned()
+    }
+}
+
+/// Вердикт проверки подмены DNS для строки статуса: текст и цвет.
+pub fn dns_poison_line(result: &PoisonCheckResult) -> (String, StatusColor) {
+    if result.spoofed {
+        (
+            "Подмена DNS обнаружена: системный DNS отвечает подменными адресами.".to_owned(),
+            StatusColor::Red,
+        )
+    } else if let Some(error) = result.error.as_deref().filter(|e| !e.trim().is_empty()) {
+        (
+            format!("Проверка подмены не завершена: {error}"),
+            StatusColor::Yellow,
+        )
+    } else if result.mismatches > 0 {
+        (
+            format!(
+                "Подмена DNS не обнаружена; ответы отличаются от DoH: {} (информационно).",
+                result.mismatches
+            ),
+            StatusColor::Yellow,
+        )
+    } else {
+        (
+            "Подмена DNS не обнаружена: ответы системного DNS совпадают с DoH.".to_owned(),
+            StatusColor::Green,
+        )
+    }
 }
 
 /// Итог проверки подмены DNS по данным бенчмарка.
@@ -3678,6 +3847,7 @@ mod tests {
             scenario: "auto".to_owned(),
             previous_scenario: None,
             strategy_composition: None,
+            dns_guard: None,
         }
     }
 
@@ -5197,7 +5367,8 @@ mod tests {
         let hint = best_dns_hint(&run.dns).expect("подсказка DNS");
         assert!(hint.contains("Google"), "{hint}");
         assert!(hint.contains("14 мс"), "{hint}");
-        assert!(hint.contains("следующем обновлении"), "{hint}");
+        assert!(hint.contains("DNS-щит"), "{hint}");
+        assert!(!hint.contains("следующем обновлении"), "{hint}");
         let (verdict, color) = dns_spoof_verdict(&run.dns).expect("вердикт DNS");
         assert!(verdict.contains("не обнаружена"), "{verdict}");
         assert_eq!(color, StatusColor::Green);
@@ -5223,6 +5394,196 @@ mod tests {
         // Нет успешных — hero берёт системный p50.
         run.dns[0].ok = false;
         assert_eq!(hero_dns_p50(&run), Some(45.0));
+    }
+
+    #[test]
+    fn dns_shield_labels_order_and_poison_verdicts() {
+        use perehod_common::{DnsShieldState, DnsStatusView, PoisonCheckResult};
+
+        assert_eq!(dns_upstreams_label(&[]), "—");
+        assert_eq!(
+            dns_upstreams_label(&["google".to_owned(), "cloudflare".to_owned()]),
+            "Google, Cloudflare"
+        );
+        assert_eq!(dns_state_label(DnsShieldState::Off), "выключен");
+        assert_eq!(dns_state_label(DnsShieldState::Running), "работает");
+        assert!(dns_state_label(DnsShieldState::Degraded).contains("системный"));
+        assert_eq!(dns_state_label(DnsShieldState::Error), "ошибка");
+        assert_eq!(dns_state_color(DnsShieldState::Running), StatusColor::Green);
+        assert_eq!(
+            dns_state_color(DnsShieldState::Degraded),
+            StatusColor::Yellow
+        );
+        assert_eq!(dns_state_color(DnsShieldState::Error), StatusColor::Red);
+        assert_eq!(dns_state_color(DnsShieldState::Off), StatusColor::Gray);
+
+        let (pill, color) = dns_shield_pill(None);
+        assert!(pill.contains("Системный DNS"), "{pill}");
+        assert_eq!(color, StatusColor::Gray);
+        let status = DnsStatusView {
+            enabled: true,
+            state: DnsShieldState::Running,
+            listen_addr: Some("127.0.0.1:53".to_owned()),
+            upstreams: vec!["google".to_owned(), "cloudflare".to_owned()],
+            cache_entries: 12,
+            cache_hits: 40,
+            cache_misses: 7,
+            prefer_ipv4_domains: vec!["youtube.com".to_owned()],
+            poison: None,
+            last_error: None,
+        };
+        let (pill, color) = dns_shield_pill(Some(&status));
+        assert!(pill.contains("DNS-щит: Google, Cloudflare"), "{pill}");
+        assert_eq!(color, StatusColor::Green);
+        assert!(dns_shield_status_line(Some(&status)).contains("127.0.0.1:53"));
+        assert!(dns_shield_status_line(None).contains("выключен"));
+        let cache = dns_cache_line(&status);
+        assert!(
+            cache.contains("12") && cache.contains("40") && cache.contains("7"),
+            "{cache}"
+        );
+        let degraded = DnsStatusView {
+            enabled: true,
+            state: DnsShieldState::Degraded,
+            last_error: Some("DoH недоступен".to_owned()),
+            ..status.clone()
+        };
+        let (_, color) = dns_shield_pill(Some(&degraded));
+        assert_eq!(color, StatusColor::Yellow);
+        assert!(dns_shield_status_line(Some(&degraded)).contains("DoH недоступен"));
+
+        let clean = PoisonCheckResult {
+            checked_at: "2026-12-31T10:00:00Z".to_owned(),
+            spoofed: false,
+            mismatches: 0,
+            details: Vec::new(),
+            error: None,
+        };
+        let (text, color) = dns_poison_line(&clean);
+        assert!(text.contains("не обнаружена"), "{text}");
+        assert_eq!(color, StatusColor::Green);
+        assert!(dns_poison_short(&clean).contains("не обнаружена"));
+        let mismatch = PoisonCheckResult {
+            mismatches: 2,
+            ..clean.clone()
+        };
+        let (text, color) = dns_poison_line(&mismatch);
+        assert!(text.contains("отличаются"), "{text}");
+        assert_eq!(color, StatusColor::Yellow);
+        let spoofed = PoisonCheckResult {
+            spoofed: true,
+            mismatches: 1,
+            ..clean.clone()
+        };
+        let (text, color) = dns_poison_line(&spoofed);
+        assert!(text.contains("Подмена DNS обнаружена"), "{text}");
+        assert_eq!(color, StatusColor::Red);
+        let failed = PoisonCheckResult {
+            error: Some("таймаут".to_owned()),
+            ..clean.clone()
+        };
+        let (text, color) = dns_poison_line(&failed);
+        assert!(text.contains("не завершена"), "{text}");
+        assert_eq!(color, StatusColor::Yellow);
+
+        // Выбор лучшего апстрима по последнему замеру.
+        let mut entries = vec![
+            DnsBenchEntry {
+                resolver: "system".to_owned(),
+                kind: DnsResolverKind::System,
+                p50_ms: Some(5.0),
+                ok: true,
+                ..DnsBenchEntry::default()
+            },
+            DnsBenchEntry {
+                resolver: "dns.google".to_owned(),
+                kind: DnsResolverKind::Doh,
+                p50_ms: Some(40.0),
+                ok: true,
+                ..DnsBenchEntry::default()
+            },
+            DnsBenchEntry {
+                resolver: "cloudflare-dns.com".to_owned(),
+                kind: DnsResolverKind::Doh,
+                p50_ms: Some(25.0),
+                ok: true,
+                ..DnsBenchEntry::default()
+            },
+        ];
+        assert_eq!(
+            best_dns_upstream_order(&entries).unwrap(),
+            vec!["cloudflare".to_owned(), "google".to_owned()]
+        );
+        entries[2].ok = false;
+        assert_eq!(
+            best_dns_upstream_order(&entries).unwrap(),
+            vec!["google".to_owned(), "cloudflare".to_owned()]
+        );
+        assert_eq!(dns_provider_id("dns.google"), Some("google"));
+        assert_eq!(dns_provider_id("1.1.1.1"), Some("cloudflare"));
+        assert_eq!(dns_provider_id("unknown.example"), None);
+        assert_eq!(
+            best_dns_upstream_order(&[entries[0].clone(), entries[2].clone()]),
+            None
+        );
+    }
+
+    #[test]
+    fn dns_guard_state_sync_and_ui_model_helpers() {
+        use perehod_common::DnsStatusView;
+        // apply_state переносит краткий dns_guard в optimize.dns_status.
+        let mut model = crate::model::UiModel::new();
+        let state = GetStateResult {
+            core_state: CoreState::Off,
+            mode: Mode::Auto,
+            services: Vec::new(),
+            health: HealthSummary::default(),
+            telegram: TelegramStatusView {
+                state: TelegramBridgeState::Stopped,
+                port: 1443,
+                secret_configured: false,
+                client_stats: None,
+                client_seen: false,
+            },
+            subscription: SubscriptionStatusView::default(),
+            quic_policy: QuicPolicy::Fake,
+            pick: None,
+            metrics_job: None,
+            optimization: None,
+            scenario: "auto".to_owned(),
+            previous_scenario: None,
+            strategy_composition: None,
+            dns_guard: Some(perehod_common::GetStateDnsGuard {
+                enabled: true,
+                state: perehod_common::DnsShieldState::Running,
+                upstreams: vec!["google".to_owned()],
+                poison_spoofed: Some(false),
+            }),
+        };
+        model.apply_state(state);
+        let dns = model.optimize.dns_status.as_ref().expect("dns статус");
+        assert!(dns.enabled);
+        assert_eq!(dns.state, perehod_common::DnsShieldState::Running);
+        assert_eq!(dns.upstreams, vec!["google".to_owned()]);
+        // Полный статус с событием обновляет поля.
+        model.apply_dns_status(DnsStatusView {
+            enabled: true,
+            state: perehod_common::DnsShieldState::Running,
+            upstreams: vec!["cloudflare".to_owned()],
+            cache_entries: 3,
+            ..DnsStatusView::default()
+        });
+        assert_eq!(model.optimize.dns_status.as_ref().unwrap().cache_entries, 3);
+        model.optimize.mark_dns_action_sent();
+        model.apply_dns_flush(true);
+        assert!(!model.optimize.dns_pending);
+        assert_eq!(model.optimize.dns_status.as_ref().unwrap().cache_entries, 0);
+        model.optimize.open_dns_confirm();
+        assert!(model.optimize.dns_confirm_open);
+        model.apply_dns_error("ошибка DNS".to_owned());
+        assert!(!model.optimize.dns_confirm_open);
+        assert!(!model.optimize.dns_pending);
+        assert_eq!(model.optimize.dns_error.as_deref(), Some("ошибка DNS"));
     }
 
     #[test]
@@ -5874,6 +6235,7 @@ mod home_view_tests {
             scenario: "auto".to_owned(),
             previous_scenario: None,
             strategy_composition: None,
+            dns_guard: None,
         }
     }
 

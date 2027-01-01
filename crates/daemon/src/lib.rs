@@ -23,6 +23,9 @@ pub mod config;
 pub mod custom_sites;
 /// Рантайм диагностики «Почему не работает» (`diagnose`).
 pub mod diagnose_runtime;
+/// Рантайм DNS-щита (M6.2, T6.2.5): локальный DoH-резолвер, DNS/NetGuard,
+/// краш-восстановление и watchdog.
+pub mod dns_shield_runtime;
 /// Единая точка входа CLI/службы (используется мультиколл-бинарями `perehod.exe`).
 pub mod entry;
 pub mod feed_cli;

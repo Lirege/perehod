@@ -827,6 +827,12 @@ where
         self.config.quic_policy = policy;
     }
 
+    /// Устанавливает настройки DNS-щита в конфигурации (`config.dns_guard`,
+    /// M6.2).
+    pub fn set_dns_guard(&mut self, dns_guard: perehod_common::DnsGuardConfig) {
+        self.config.dns_guard = dns_guard;
+    }
+
     /// Устанавливает активный и предыдущий сценарий в конфигурации
     /// (`config.scenario`/`config.previous_scenario`).
     pub fn set_scenario(&mut self, scenario: String, previous_scenario: Option<String>) {

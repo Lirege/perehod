@@ -1320,6 +1320,28 @@ fn apply_dns_servers(
     Ok(())
 }
 
+/// Применяет DNS-серверы (`ipv4`/`ipv6`) к интерфейсу через `netsh`
+/// (`source=dhcp` при пустом списке, иначе `source=static` + `add` для
+/// остальных серверов). Используется DNS-щитом (T6.2.5).
+pub fn apply_interface_dns(
+    runner: &dyn CommandRunner,
+    proto: &str,
+    name: &str,
+    servers: &[String],
+) -> Result<(), NetguardError> {
+    if proto != "ipv4" && proto != "ipv6" {
+        return Err(NetguardError::InvalidData(format!(
+            "некорректный протокол DNS «{proto}» (ожидается ipv4/ipv6)"
+        )));
+    }
+    apply_dns_servers(runner, proto, name, servers)
+}
+
+/// Очищает DNS-кэш Windows (`ipconfig /flushdns`).
+pub fn flush_dns_cache(runner: &dyn CommandRunner) -> Result<(), NetguardError> {
+    run_command_checked(runner, "ipconfig", &["/flushdns"], "ipconfig (flushdns)")
+}
+
 /// Восстанавливает DNS-серверы интерфейсов к значениям снапшота, если текущие
 /// значения отличаются (сравнение по интерфейсам/семействам).
 pub fn restore_dns_servers(

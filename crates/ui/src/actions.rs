@@ -159,4 +159,16 @@ pub(crate) enum UiAction {
     MobileExportCancel,
     /// Подтвердить экспорт профиля для телефона (`mobile.export_profile`).
     MobileExportConfirm,
+    /// Открыть подтверждение включения DNS-щита.
+    DnsOpenEnableConfirm,
+    /// Закрыть подтверждение включения DNS-щита.
+    DnsCancelEnableConfirm,
+    /// Подтвердить включение DNS-щита (`dns.enable`).
+    DnsEnableConfirm,
+    /// Выключить DNS-щит (`dns.disable`).
+    DnsDisable,
+    /// Очистить кэш DNS-щита (`dns.flush`).
+    DnsFlushCache,
+    /// Проверить подмену DNS (`dns.poison_check`).
+    DnsPoisonCheck,
 }

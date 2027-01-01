@@ -35,6 +35,7 @@ const KNOWN_CONFIG_KEYS: &[&str] = &[
     "dev",
     "scenario",
     "previous_scenario",
+    "dns_guard",
 ];
 
 /// Известные ключи схемы `state.json` (версия 1).
@@ -584,6 +585,37 @@ mod tests {
         assert_eq!(store.peek_log_level().as_deref(), Some("warn"));
         assert!(loaded.notices.iter().any(|n| n.contains("custom")));
         assert!(loaded.notices.iter().all(|n| !n.contains("log_level")));
+    }
+
+    #[test]
+    fn dns_guard_is_known_key_and_roundtrips() {
+        let dir = TempDir::new("dns-guard");
+        let store = store(&dir);
+        let mut config = Config::default();
+        config.dns_guard.enabled = true;
+        config.dns_guard.upstreams = vec!["cloudflare".to_owned()];
+        config.dns_guard.prefer_ipv4_domains = vec!["youtube.com".to_owned()];
+        config.dns_guard.listen_port = 5353;
+        store
+            .save_config(&config, &Map::new())
+            .expect("save config");
+        let loaded = store.load_config();
+        assert_eq!(loaded.config, config);
+        assert!(
+            !loaded.extras.contains_key("dns_guard"),
+            "dns_guard не должен попадать в extras: {:?}",
+            loaded.extras
+        );
+        assert!(loaded.notices.iter().all(|n| !n.contains("dns_guard")));
+        // Старый config без dns_guard читается с дефолтами без предупреждений.
+        fs::write(store.paths().config_file(), br#"{"mode":"dpi"}"#).unwrap();
+        let old = store.load_config();
+        assert_eq!(
+            old.config.dns_guard,
+            perehod_common::DnsGuardConfig::default()
+        );
+        assert!(!old.config.dns_guard.enabled);
+        assert!(old.notices.is_empty(), "{:?}", old.notices);
     }
 
     #[test]

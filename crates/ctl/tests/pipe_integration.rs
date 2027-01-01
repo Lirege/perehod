@@ -61,6 +61,7 @@ fn sample_state() -> GetStateResult {
         scenario: "auto".into(),
         previous_scenario: None,
         strategy_composition: None,
+        dns_guard: None,
     }
 }
 

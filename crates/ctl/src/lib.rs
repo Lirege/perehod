@@ -16,6 +16,8 @@ use perehod_common::ipc::{events, methods};
 use perehod_common::redact::redact_text;
 use perehod_common::{
     ClientKind, CompareResult, CoreState, DiagnoseParams, DiagnosisReport, DiagnosticsResult,
+    DnsBenchmarkParams, DnsBenchmarkResult, DnsDisableParams, DnsEnableParams, DnsFlushParams,
+    DnsFlushResult, DnsPoisonCheckParams, DnsPoisonCheckResult, DnsStatusResult, DnsStatusView,
     EmptyParams, Envelope, EnvelopeKind, ErrorBody, ExportReportResult, GetStateResult,
     HelloParams, HelloResult, MeasurementKind, MeasurementRunSummary, MetricsCompareParams,
     MetricsErrorEvent, MetricsGetStateResult, MetricsHistoryParams, MetricsHistoryResult,
@@ -84,6 +86,13 @@ perehod-ctl — управление службой Perehod (perehod-daemon)
   ping <host> [--port <p>] [--count <n>]
                                 пинг цели (host, host:port или http(s)://…), первая серия PingSeries
   dns bench                     DNS-бенчмарк (системный резолвер и DoH-провайдеры)
+  dns status                    статус DNS-щита (состояние, кэш, подмена)
+  dns enable [--upstreams google,cloudflare] [--prefer-ipv4 youtube.com,discord.com]
+                                включить DNS-щит (локальный DoH-резолвер 127.0.0.1)
+  dns disable                   выключить DNS-щит и вернуть прежние DNS
+  dns flush                     очистить кэш DNS-щита
+  dns poison-check              проверить подмену DNS (системный vs DoH)
+  dns benchmark                 DNS-бенчмарк через службу (dns.benchmark)
   pause <minutes>               пауза (0 — снять паузу)
   diag                          диагностика (движки, последние пробы)
   report                        собрать отчёт (zip) и показать путь
@@ -308,8 +317,25 @@ pub enum Command {
         /// Число замеров 1..=20.
         count: Option<u32>,
     },
-    /// `dns bench`.
+    /// `dns bench` (metrics.run с набором `dns`).
     DnsBench,
+    /// `dns status` — статус DNS-щита.
+    DnsStatus,
+    /// `dns enable [--upstreams ...] [--prefer-ipv4 ...]`.
+    DnsEnable {
+        /// Апстримы DoH (id из seed).
+        upstreams: Option<Vec<String>>,
+        /// Домены AAAA-политики (IPv4-first).
+        prefer_ipv4: Option<Vec<String>>,
+    },
+    /// `dns disable`.
+    DnsDisable,
+    /// `dns flush`.
+    DnsFlush,
+    /// `dns poison-check`.
+    DnsPoisonCheck,
+    /// `dns benchmark` — синхронный DNS-бенчмарк через `dns.benchmark`.
+    DnsBenchmark,
     /// `pause <minutes>`.
     Pause(u32),
     /// `diag`.
@@ -432,6 +458,8 @@ where
     let mut mobile_out: Option<PathBuf> = None;
     let mut mobile_force = false;
     let mut strategy_targets: Option<Vec<String>> = None;
+    let mut dns_upstreams: Option<Vec<String>> = None;
+    let mut dns_prefer_ipv4: Option<Vec<String>> = None;
 
     while let Some(arg) = iter.next() {
         let (flag, inline) = match arg.split_once('=') {
@@ -611,6 +639,20 @@ where
                     return Err(CtlError::Cli("--force не принимает значения".to_owned()));
                 }
                 mobile_force = true;
+            }
+            "--upstreams" => {
+                let value = match inline {
+                    Some(value) => value,
+                    None => require_value(&mut iter, "--upstreams")?,
+                };
+                dns_upstreams = Some(parse_dns_upstreams(&value)?);
+            }
+            "--prefer-ipv4" => {
+                let value = match inline {
+                    Some(value) => value,
+                    None => require_value(&mut iter, "--prefer-ipv4")?,
+                };
+                dns_prefer_ipv4 = Some(parse_dns_domains(&value, "--prefer-ipv4")?);
             }
             "--version" | "-V" => {
                 options.command = Command::Version;
@@ -992,15 +1034,29 @@ where
         }
         "dns" => {
             let Some(sub) = rest.first() else {
-                return Err(CtlError::Cli("использование: dns bench".to_owned()));
+                return Err(CtlError::Cli(
+                    "использование: dns <status|enable|disable|flush|poison-check|benchmark|bench>"
+                        .to_owned(),
+                ));
             };
             ensure_max_args(&rest[1..], 0, "dns")?;
-            if sub != "bench" {
-                return Err(CtlError::Cli(format!(
-                    "dns: неизвестная подкоманда «{sub}» (bench)"
-                )));
+            match sub.as_str() {
+                "bench" => Command::DnsBench,
+                "status" => Command::DnsStatus,
+                "enable" => Command::DnsEnable {
+                    upstreams: dns_upstreams.take(),
+                    prefer_ipv4: dns_prefer_ipv4.take(),
+                },
+                "disable" => Command::DnsDisable,
+                "flush" => Command::DnsFlush,
+                "poison-check" | "poison_check" => Command::DnsPoisonCheck,
+                "benchmark" => Command::DnsBenchmark,
+                other => {
+                    return Err(CtlError::Cli(format!(
+                        "dns: неизвестная подкоманда «{other}» (status, enable, disable, flush, poison-check, benchmark, bench)"
+                    )))
+                }
             }
-            Command::DnsBench
         }
         "pause" => {
             let Some(value) = rest.first() else {
@@ -1176,8 +1232,81 @@ where
             "опция --services допустима только для pick".to_owned(),
         ));
     }
+    if (dns_upstreams.is_some() || dns_prefer_ipv4.is_some())
+        && !matches!(command, Command::DnsEnable { .. })
+    {
+        return Err(CtlError::Cli(
+            "опции --upstreams и --prefer-ipv4 допустимы только для dns enable".to_owned(),
+        ));
+    }
     options.command = command;
     Ok(options)
+}
+
+fn parse_dns_upstreams(value: &str) -> Result<Vec<String>, CtlError> {
+    let mut out: Vec<String> = Vec::new();
+    for raw in value.split(',') {
+        let id = raw.trim().to_ascii_lowercase();
+        if id.is_empty() {
+            return Err(CtlError::Cli(
+                "--upstreams: пустой идентификатор провайдера".to_owned(),
+            ));
+        }
+        if id.len() > 32
+            || id.starts_with('-')
+            || !id
+                .chars()
+                .all(|ch| ch.is_ascii_lowercase() || ch.is_ascii_digit() || ch == '-' || ch == '_')
+        {
+            return Err(CtlError::Cli(format!(
+                "--upstreams: некорректный идентификатор провайдера «{id}»"
+            )));
+        }
+        if !out.contains(&id) {
+            out.push(id);
+        }
+    }
+    if out.is_empty() {
+        return Err(CtlError::Cli(
+            "--upstreams: укажите хотя бы одного провайдера".to_owned(),
+        ));
+    }
+    Ok(out)
+}
+
+fn parse_dns_domains(value: &str, flag: &str) -> Result<Vec<String>, CtlError> {
+    let mut out: Vec<String> = Vec::new();
+    for raw in value.split(',') {
+        let domain = raw.trim().trim_end_matches('.').to_ascii_lowercase();
+        if domain.is_empty() || domain.len() > 253 || domain.parse::<std::net::IpAddr>().is_ok() {
+            return Err(CtlError::Cli(format!(
+                "{flag}: некорректный домен «{}»",
+                raw.trim()
+            )));
+        }
+        let valid = domain.split('.').all(|label| {
+            !label.is_empty()
+                && label.len() <= 63
+                && !label.starts_with('-')
+                && !label.ends_with('-')
+                && label
+                    .chars()
+                    .all(|ch| ch.is_ascii_alphanumeric() || ch == '-')
+        });
+        if !valid {
+            return Err(CtlError::Cli(format!(
+                "{flag}: некорректный домен «{}»",
+                raw.trim()
+            )));
+        }
+        if !out.contains(&domain) {
+            out.push(domain);
+        }
+    }
+    if out.is_empty() {
+        return Err(CtlError::Cli(format!("{flag}: укажите хотя бы один домен")));
+    }
+    Ok(out)
 }
 
 fn parse_service_list(value: &str, flag: &str) -> Result<Vec<String>, CtlError> {
@@ -2310,6 +2439,112 @@ fn run_ping<C: CtlTransport>(
     Ok(())
 }
 
+fn run_dns_benchmark_ipc<C: CtlTransport>(
+    client: &mut C,
+    options: &Options,
+    out: &mut dyn Write,
+) -> Result<(), CtlError> {
+    let timeout = command_timeout(options);
+    let result = client.request(
+        methods::DNS_BENCHMARK,
+        json!(DnsBenchmarkParams {}),
+        timeout,
+    )?;
+    if options.json {
+        print_json_result(&result, out);
+        return Ok(());
+    }
+    let bench: DnsBenchmarkResult = from_value(result, "dns.benchmark")?;
+    writeln!(
+        out,
+        "DNS-бенчмарк (dns.benchmark): {} записей:",
+        bench.entries.len()
+    )
+    .ok();
+    print_dns_entries(&bench.entries, out).ok();
+    Ok(())
+}
+
+fn print_poison_result(
+    result: &perehod_common::PoisonCheckResult,
+    out: &mut dyn Write,
+) -> std::io::Result<()> {
+    let verdict = if result.spoofed {
+        "обнаружена подмена DNS".to_owned()
+    } else if result.mismatches > 0 {
+        format!(
+            "подмена не обнаружена (расхождений с DoH: {} — информационно)",
+            result.mismatches
+        )
+    } else if result.error.is_some() {
+        "проверка не завершена".to_owned()
+    } else {
+        "подмена не обнаружена (ответы совпадают с DoH)".to_owned()
+    };
+    writeln!(out, "Проверка подмены: {verdict} ({})", result.checked_at)?;
+    for detail in &result.details {
+        writeln!(out, "  - {detail}")?;
+    }
+    if let Some(error) = &result.error {
+        writeln!(out, "  ошибка: {error}")?;
+    }
+    Ok(())
+}
+
+fn dns_state_ru(state: perehod_common::DnsShieldState) -> &'static str {
+    match state {
+        perehod_common::DnsShieldState::Off => "выключен",
+        perehod_common::DnsShieldState::Starting => "запускается",
+        perehod_common::DnsShieldState::Running => "работает",
+        perehod_common::DnsShieldState::Degraded => "работает с системным резолвером (деградация)",
+        perehod_common::DnsShieldState::Error => "ошибка",
+    }
+}
+
+fn print_dns_status(status: &DnsStatusView, out: &mut dyn Write) -> std::io::Result<()> {
+    writeln!(
+        out,
+        "DNS-щит: {} ({})",
+        if status.enabled {
+            "включён"
+        } else {
+            "выключен"
+        },
+        dns_state_ru(status.state)
+    )?;
+    if let Some(addr) = &status.listen_addr {
+        writeln!(out, "  Адрес резолвера: {addr}")?;
+    }
+    writeln!(
+        out,
+        "  Апстримы: {}",
+        if status.upstreams.is_empty() {
+            "—".to_owned()
+        } else {
+            status.upstreams.join(", ")
+        }
+    )?;
+    writeln!(
+        out,
+        "  Кэш: записей {} · попаданий {} · промахов {}",
+        status.cache_entries, status.cache_hits, status.cache_misses
+    )?;
+    if !status.prefer_ipv4_domains.is_empty() {
+        writeln!(
+            out,
+            "  IPv4-first домены: {}",
+            status.prefer_ipv4_domains.join(", ")
+        )?;
+    }
+    if let Some(poison) = &status.poison {
+        print_poison_result(poison, out)?;
+    }
+    if let Some(error) = &status.last_error {
+        writeln!(out, "  Ошибка: {error}")?;
+    }
+    Ok(())
+}
+
 fn run_dns_bench<C: CtlTransport>(
     client: &mut C,
     options: &Options,
@@ -2561,7 +2796,7 @@ fn command_timeout(options: &Options) -> Duration {
             MetricsSuite::Ab => 40,
         }),
         Command::Ping { .. } => Duration::from_secs(30),
-        Command::DnsBench => Duration::from_secs(25),
+        Command::DnsBench | Command::DnsBenchmark => Duration::from_secs(25),
         Command::StrategyRecompose { .. } => Duration::from_secs(60),
         _ => Duration::from_secs(15),
     }
@@ -2939,6 +3174,7 @@ pub fn run_with_io<C: CtlTransport>(
             return run_ping(client, host, *port, *count, options, out);
         }
         Command::DnsBench => return run_dns_bench(client, options, out),
+        Command::DnsBenchmark => return run_dns_benchmark_ipc(client, options, out),
         Command::MobileExport { out: target, force } => {
             return run_mobile_export(client, options, target.as_deref(), *force, out, err);
         }
@@ -2953,6 +3189,7 @@ pub fn run_with_io<C: CtlTransport>(
         Command::Measure { .. }
         | Command::Ping { .. }
         | Command::DnsBench
+        | Command::DnsBenchmark
         | Command::MobileExport { .. }
         | Command::StrategyRecompose { .. } => {
             unreachable!("обработаны выше")
@@ -3094,6 +3331,20 @@ pub fn run_with_io<C: CtlTransport>(
             methods::PROXY_REMOVE_SUBSCRIPTION,
             json!(perehod_common::ProxyRemoveSubscriptionParams { id: id.clone() }),
         ),
+        Command::DnsStatus => (methods::DNS_STATUS, json!(EmptyParams {})),
+        Command::DnsEnable {
+            upstreams,
+            prefer_ipv4,
+        } => (
+            methods::DNS_ENABLE,
+            json!(DnsEnableParams {
+                upstreams: upstreams.clone(),
+                prefer_ipv4_domains: prefer_ipv4.clone(),
+            }),
+        ),
+        Command::DnsDisable => (methods::DNS_DISABLE, json!(DnsDisableParams {})),
+        Command::DnsFlush => (methods::DNS_FLUSH, json!(DnsFlushParams {})),
+        Command::DnsPoisonCheck => (methods::DNS_POISON_CHECK, json!(DnsPoisonCheckParams {})),
         Command::UpdatesCheck => (methods::UPDATES_CHECK, json!(EmptyParams {})),
         Command::UpdatesApply => (methods::UPDATES_APPLY, json!(EmptyParams {})),
         Command::Stop => (
@@ -3280,6 +3531,26 @@ pub fn run_with_io<C: CtlTransport>(
             let ok: OkResult = from_value(result, "proxy.remove_subscription")?;
             writeln!(out, "Подписка удалена: {}", ok.ok).ok();
         }
+        Command::DnsStatus => {
+            let status: DnsStatusView = from_value(result, "dns.status")?;
+            print_dns_status(&status, out).ok();
+        }
+        Command::DnsEnable { .. } | Command::DnsDisable => {
+            let updated: DnsStatusResult = from_value(result, "dns.status")?;
+            print_dns_status(&updated.status, out).ok();
+        }
+        Command::DnsFlush => {
+            let flushed: DnsFlushResult = from_value(result, "dns.flush")?;
+            if flushed.cleared {
+                writeln!(out, "Кэш DNS-щита очищен").ok();
+            } else {
+                writeln!(out, "DNS-щит выключен — кэш не очищался").ok();
+            }
+        }
+        Command::DnsPoisonCheck => {
+            let checked: DnsPoisonCheckResult = from_value(result, "dns.poison_check")?;
+            print_poison_result(&checked.result, out).ok();
+        }
         Command::UpdatesCheck => {
             let check: perehod_common::UpdatesCheckResult = from_value(result, "updates.check")?;
             if check.available {
@@ -3303,6 +3574,7 @@ pub fn run_with_io<C: CtlTransport>(
         }
         Command::Version | Command::Help => {}
         Command::Measure { .. } | Command::Ping { .. } | Command::DnsBench => {}
+        Command::DnsBenchmark => {}
         Command::MobileExport { .. } => {}
         Command::StrategyRecompose { .. } => {}
     }
@@ -3549,6 +3821,7 @@ mod tests {
             scenario: "auto".into(),
             previous_scenario: None,
             strategy_composition: None,
+            dns_guard: None,
         }
     }
 
@@ -4301,6 +4574,246 @@ mod tests {
         assert!(text.contains("пинг p50 -8.0 мс"), "{text}");
         assert_eq!(transport.calls[0].0, methods::METRICS_COMPARE);
         assert_eq!(transport.calls[0].1, json!({"a": "run-1", "b": "latest"}));
+    }
+
+    #[test]
+    fn parse_dns_shield_commands_and_flags() {
+        assert_eq!(
+            parse(&["dns", "status"]).unwrap().command,
+            Command::DnsStatus
+        );
+        assert_eq!(
+            parse(&["dns", "enable"]).unwrap().command,
+            Command::DnsEnable {
+                upstreams: None,
+                prefer_ipv4: None
+            }
+        );
+        assert_eq!(
+            parse(&[
+                "dns",
+                "enable",
+                "--upstreams",
+                "google,cloudflare",
+                "--prefer-ipv4",
+                "YouTube.com,discord.com"
+            ])
+            .unwrap()
+            .command,
+            Command::DnsEnable {
+                upstreams: Some(vec!["google".into(), "cloudflare".into()]),
+                prefer_ipv4: Some(vec!["youtube.com".into(), "discord.com".into()]),
+            }
+        );
+        assert_eq!(
+            parse(&["dns", "enable", "--upstreams=cloudflare"])
+                .unwrap()
+                .command,
+            Command::DnsEnable {
+                upstreams: Some(vec!["cloudflare".into()]),
+                prefer_ipv4: None,
+            }
+        );
+        assert_eq!(
+            parse(&["dns", "disable"]).unwrap().command,
+            Command::DnsDisable
+        );
+        assert_eq!(parse(&["dns", "flush"]).unwrap().command, Command::DnsFlush);
+        assert_eq!(
+            parse(&["dns", "poison-check"]).unwrap().command,
+            Command::DnsPoisonCheck
+        );
+        assert_eq!(
+            parse(&["dns", "benchmark"]).unwrap().command,
+            Command::DnsBenchmark
+        );
+        assert_eq!(parse(&["dns", "bench"]).unwrap().command, Command::DnsBench);
+        for bad in [
+            &["dns"][..],
+            &["dns", "bogus"][..],
+            &["dns", "status", "extra"][..],
+            &["dns", "enable", "--upstreams", ""][..],
+            &["dns", "enable", "--upstreams", "Bad Id"][..],
+            &["dns", "enable", "--prefer-ipv4", "1.1.1.1"][..],
+            &["dns", "enable", "--prefer-ipv4", "bad domain"][..],
+            &["dns", "status", "--upstreams", "google"][..],
+            &["dns", "bench", "--prefer-ipv4", "youtube.com"][..],
+        ] {
+            assert!(matches!(parse(bad), Err(CtlError::Cli(_))), "args={bad:?}");
+        }
+        for needle in [
+            "dns status",
+            "dns enable",
+            "dns disable",
+            "dns flush",
+            "dns poison-check",
+            "dns benchmark",
+        ] {
+            assert!(USAGE.contains(needle), "нет строки {needle}");
+        }
+    }
+
+    fn sample_dns_status(enabled: bool) -> DnsStatusView {
+        DnsStatusView {
+            enabled,
+            state: if enabled {
+                perehod_common::DnsShieldState::Running
+            } else {
+                perehod_common::DnsShieldState::Off
+            },
+            listen_addr: enabled.then(|| "127.0.0.1:53".to_owned()),
+            upstreams: vec!["google".into(), "cloudflare".into()],
+            cache_entries: 12,
+            cache_hits: 40,
+            cache_misses: 7,
+            prefer_ipv4_domains: vec!["youtube.com".into()],
+            poison: Some(perehod_common::PoisonCheckResult {
+                checked_at: "2026-12-31T10:00:00Z".into(),
+                spoofed: false,
+                mismatches: 0,
+                details: Vec::new(),
+                error: None,
+            }),
+            last_error: None,
+        }
+    }
+
+    #[test]
+    fn run_dns_shield_commands_human_and_json() {
+        // dns status (human).
+        let mut transport = MockTransport {
+            responses: vec![Ok(serde_json::to_value(sample_dns_status(true)).unwrap())],
+            calls: vec![],
+        };
+        let options = parse(&["dns", "status"]).unwrap();
+        let mut out = Vec::new();
+        run_with(&mut transport, &options, &mut out).unwrap();
+        let text = String::from_utf8_lossy(&out).to_string();
+        assert!(text.contains("DNS-щит: включён"), "{text}");
+        assert!(text.contains("работает"), "{text}");
+        assert!(text.contains("127.0.0.1:53"), "{text}");
+        assert!(text.contains("google, cloudflare"), "{text}");
+        assert!(text.contains("записей 12"), "{text}");
+        assert!(text.contains("youtube.com"), "{text}");
+        assert!(text.contains("подмена не обнаружена"), "{text}");
+        assert_eq!(transport.calls[0].0, methods::DNS_STATUS);
+        assert_eq!(transport.calls[0].1, json!({}));
+
+        // dns enable (human) с параметрами.
+        let mut transport = MockTransport {
+            responses: vec![Ok(serde_json::to_value(DnsStatusResult {
+                status: sample_dns_status(true),
+            })
+            .unwrap())],
+            calls: vec![],
+        };
+        let options = parse(&[
+            "dns",
+            "enable",
+            "--upstreams",
+            "cloudflare",
+            "--prefer-ipv4",
+            "youtube.com",
+        ])
+        .unwrap();
+        let mut out = Vec::new();
+        run_with(&mut transport, &options, &mut out).unwrap();
+        let text = String::from_utf8_lossy(&out).to_string();
+        assert!(text.contains("DNS-щит: включён"), "{text}");
+        assert_eq!(transport.calls[0].0, methods::DNS_ENABLE);
+        assert_eq!(transport.calls[0].1["upstreams"], json!(["cloudflare"]));
+        assert_eq!(
+            transport.calls[0].1["prefer_ipv4_domains"],
+            json!(["youtube.com"])
+        );
+
+        // dns disable (json).
+        let mut transport = MockTransport {
+            responses: vec![Ok(serde_json::to_value(DnsStatusResult {
+                status: sample_dns_status(false),
+            })
+            .unwrap())],
+            calls: vec![],
+        };
+        let options = parse(&["--json", "dns", "disable"]).unwrap();
+        let mut out = Vec::new();
+        run_with(&mut transport, &options, &mut out).unwrap();
+        let parsed: Value = serde_json::from_slice(&out).unwrap();
+        assert_eq!(parsed["ok"], true);
+        assert_eq!(parsed["result"]["status"]["state"], json!("off"));
+        assert_eq!(transport.calls[0].0, methods::DNS_DISABLE);
+
+        // dns flush.
+        let mut transport = MockTransport {
+            responses: vec![Ok(
+                serde_json::to_value(DnsFlushResult { cleared: true }).unwrap()
+            )],
+            calls: vec![],
+        };
+        let options = parse(&["dns", "flush"]).unwrap();
+        let mut out = Vec::new();
+        run_with(&mut transport, &options, &mut out).unwrap();
+        let text = String::from_utf8_lossy(&out).to_string();
+        assert!(text.contains("очищен"), "{text}");
+        assert_eq!(transport.calls[0].0, methods::DNS_FLUSH);
+
+        // dns poison-check (спуф).
+        let mut status = sample_dns_status(false);
+        status.poison = Some(perehod_common::PoisonCheckResult {
+            checked_at: "2026-12-31T10:00:00Z".into(),
+            spoofed: true,
+            mismatches: 1,
+            details: vec!["youtube.com: системный DNS вернул подменный адрес".into()],
+            error: None,
+        });
+        let mut transport = MockTransport {
+            responses: vec![Ok(serde_json::to_value(DnsPoisonCheckResult {
+                result: status.poison.clone().unwrap(),
+            })
+            .unwrap())],
+            calls: vec![],
+        };
+        let options = parse(&["dns", "poison-check"]).unwrap();
+        let mut out = Vec::new();
+        run_with(&mut transport, &options, &mut out).unwrap();
+        let text = String::from_utf8_lossy(&out).to_string();
+        assert!(text.contains("обнаружена подмена DNS"), "{text}");
+        assert!(text.contains("подменный адрес"), "{text}");
+        assert_eq!(transport.calls[0].0, methods::DNS_POISON_CHECK);
+
+        // dns benchmark (human) — отдельный метод, без events/metrics.
+        let bench = DnsBenchmarkResult {
+            entries: sample_dns_run().dns,
+        };
+        let mut transport = MockTransport {
+            responses: vec![Ok(serde_json::to_value(&bench).unwrap())],
+            calls: vec![],
+        };
+        let options = parse(&["dns", "benchmark"]).unwrap();
+        let mut out = Vec::new();
+        run_with(&mut transport, &options, &mut out).unwrap();
+        let text = String::from_utf8_lossy(&out).to_string();
+        assert!(text.contains("dns.google"), "{text}");
+        assert_eq!(transport.calls[0].0, methods::DNS_BENCHMARK);
+        assert_eq!(
+            transport.calls[0].2,
+            Duration::from_secs(25),
+            "таймаут dns.benchmark"
+        );
+
+        // Ошибка службы для dns.enable → код 1 и сообщение в теле.
+        let mut transport = MockTransport {
+            responses: vec![Err(CtlError::Daemon {
+                code: "internal".into(),
+                message: "не удалось занять порт".into(),
+                detail_code: None,
+            })],
+            calls: vec![],
+        };
+        let options = parse(&["dns", "enable"]).unwrap();
+        let mut out = Vec::new();
+        let error = run_with(&mut transport, &options, &mut out).unwrap_err();
+        assert_eq!(error.exit_code(), 1);
     }
 
     #[test]

@@ -33,6 +33,10 @@ use perehod_common::{
     StrategyRecomposeResult, SubscribeParams, TelegramBridgeState, TelegramClientStats,
     TelegramGetLinkResult, TelegramStateResult, TelegramStatusView, ToastEvent, ToastLevel,
 };
+use perehod_common::{
+    DnsEnableParams, DnsFlushResult, DnsPoisonCheckResult, DnsShieldState, DnsStateEvent,
+    DnsStatusResult, DnsStatusView, PoisonCheckResult,
+};
 use perehod_win::{PipeEvent, PipeServer, PipeServerHandle};
 
 use perehod_ui::ipc_client::{IpcClient, IpcClientConfig, IpcCommand, RepaintCallback};
@@ -80,6 +84,8 @@ struct MockState {
     strategy_preview_error: Mutex<Option<ErrorBody>>,
     strategy_recompose_conflict: AtomicBool,
     strategy_composition: Mutex<Option<StrategyCompositionView>>,
+    dns_status: Mutex<DnsStatusView>,
+    dns_fail: AtomicBool,
 }
 
 impl MockState {
@@ -131,6 +137,19 @@ impl MockState {
             strategy_preview_error: Mutex::new(None),
             strategy_recompose_conflict: AtomicBool::new(false),
             strategy_composition: Mutex::new(None),
+            dns_status: Mutex::new(DnsStatusView {
+                enabled: false,
+                state: DnsShieldState::Off,
+                listen_addr: None,
+                upstreams: vec!["google".to_owned(), "cloudflare".to_owned()],
+                cache_entries: 5,
+                cache_hits: 10,
+                cache_misses: 2,
+                prefer_ipv4_domains: Vec::new(),
+                poison: None,
+                last_error: None,
+            }),
+            dns_fail: AtomicBool::new(false),
         }
     }
 
@@ -208,6 +227,7 @@ fn sample_state() -> GetStateResult {
         scenario: "auto".to_owned(),
         previous_scenario: None,
         strategy_composition: None,
+        dns_guard: None,
     }
 }
 
@@ -1236,6 +1256,75 @@ fn build_reply(state: &MockState, envelope: &Envelope) -> Result<Envelope, serde
             })?;
             Envelope::response_ok(id, method, &result)
         }
+        methods::DNS_STATUS => {
+            let status = state.dns_status.lock().unwrap().clone();
+            let result = serde_json::to_value(status)?;
+            Envelope::response_ok(id, method, &result)
+        }
+        methods::DNS_ENABLE => {
+            let params: DnsEnableParams =
+                serde_json::from_value(envelope.params.clone()).expect("dns.enable params");
+            if state.dns_fail.load(Ordering::SeqCst) {
+                return Envelope::response_error(
+                    id,
+                    method,
+                    ResponseError::new(ErrorBody::new(
+                        ErrorCode::Internal,
+                        "не удалось занять 127.0.0.1:53 (порт занят)",
+                    )),
+                );
+            }
+            let mut status = state.dns_status.lock().unwrap();
+            status.enabled = true;
+            status.state = DnsShieldState::Running;
+            status.listen_addr = Some("127.0.0.1:53".to_owned());
+            if let Some(upstreams) = params.upstreams {
+                status.upstreams = upstreams;
+            }
+            if let Some(domains) = params.prefer_ipv4_domains {
+                status.prefer_ipv4_domains = domains;
+            }
+            let result = serde_json::to_value(DnsStatusResult {
+                status: status.clone(),
+            })?;
+            Envelope::response_ok(id, method, &result)
+        }
+        methods::DNS_DISABLE => {
+            let mut status = state.dns_status.lock().unwrap();
+            status.enabled = false;
+            status.state = DnsShieldState::Off;
+            status.listen_addr = None;
+            let result = serde_json::to_value(DnsStatusResult {
+                status: status.clone(),
+            })?;
+            Envelope::response_ok(id, method, &result)
+        }
+        methods::DNS_FLUSH => {
+            let mut status = state.dns_status.lock().unwrap();
+            let cleared = status.enabled;
+            if cleared {
+                status.cache_entries = 0;
+            }
+            let result = serde_json::to_value(DnsFlushResult { cleared })?;
+            Envelope::response_ok(id, method, &result)
+        }
+        methods::DNS_POISON_CHECK => {
+            let mut status = state.dns_status.lock().unwrap();
+            let result = PoisonCheckResult {
+                checked_at: "2026-12-31T10:00:00Z".to_owned(),
+                spoofed: false,
+                mismatches: if status.enabled { 1 } else { 0 },
+                details: if status.enabled {
+                    vec!["DNS-щит включён: системный DNS идёт через DoH".to_owned()]
+                } else {
+                    Vec::new()
+                },
+                error: None,
+            };
+            status.poison = Some(result.clone());
+            let result = serde_json::to_value(DnsPoisonCheckResult { result })?;
+            Envelope::response_ok(id, method, &result)
+        }
         other => Envelope::response_error(
             id,
             method,
@@ -1417,7 +1506,8 @@ fn connects_handshakes_and_applies_events() {
                 "log",
                 "toast",
                 "metrics",
-                "optimize"
+                "optimize",
+                "dns"
             ]
         })
     );
@@ -4036,6 +4126,193 @@ fn strategy_commands_update_model_and_surface_errors() {
         assert!(!m.optimize.strategy_builder.apply_pending);
     });
     assert!(find_last_request(&state, methods::STRATEGY_RECOMPOSE).params["targets"].is_null());
+
+    drop(client);
+    drop(server);
+}
+
+#[test]
+fn dns_shield_flow_status_enable_disable_flush_poison_and_event() {
+    let pipe = unique_pipe("dns");
+    let state = Arc::new(MockState::new("0.4.1-test"));
+    let server = spawn_mock_server(&pipe, state.clone());
+    let model = Arc::new(Mutex::new(UiModel::new()));
+    let client = IpcClient::start(fast_config(&pipe), model.clone(), None);
+    wait_for(Duration::from_secs(3), "Connected", || {
+        with_model(&model, |m| m.connection == ConnectionState::Connected)
+    });
+    wait_for(Duration::from_secs(3), "снимок get_state", || {
+        with_model(&model, |m| m.snapshot.is_some())
+    });
+
+    // dns.status заполняет полный статус DNS-щита.
+    client.send(IpcCommand::DnsStatus).expect("dns.status");
+    wait_for(Duration::from_secs(3), "dns.status", || {
+        with_model(&model, |m| {
+            m.optimize.dns_status.is_some() && !m.optimize.dns_loading
+        })
+    });
+    with_model(&model, |m| {
+        let status = m.optimize.dns_status.as_ref().unwrap();
+        assert!(!status.enabled);
+        assert_eq!(status.state, DnsShieldState::Off);
+        assert_eq!(status.upstreams, vec!["google", "cloudflare"]);
+        assert_eq!(status.cache_entries, 5);
+    });
+
+    // dns.enable с параметрами.
+    with_model_mut(&model, |m| m.optimize.open_dns_confirm());
+    with_model_mut(&model, |m| m.optimize.mark_dns_action_sent());
+    assert!(
+        with_model(&model, |m| m.optimize.dns_pending),
+        "команда в пути"
+    );
+    client
+        .send(IpcCommand::DnsEnable {
+            upstreams: Some(vec!["cloudflare".to_owned()]),
+            prefer_ipv4_domains: Some(vec!["youtube.com".to_owned()]),
+        })
+        .expect("dns.enable");
+    wait_for(Duration::from_secs(3), "dns.enable", || {
+        with_model(&model, |m| {
+            m.optimize
+                .dns_status
+                .as_ref()
+                .is_some_and(|status| status.enabled && status.state == DnsShieldState::Running)
+                && !m.optimize.dns_pending
+        })
+    });
+    with_model(&model, |m| {
+        let status = m.optimize.dns_status.as_ref().unwrap();
+        assert_eq!(status.upstreams, vec!["cloudflare"]);
+        assert_eq!(status.prefer_ipv4_domains, vec!["youtube.com"]);
+        assert_eq!(status.listen_addr.as_deref(), Some("127.0.0.1:53"));
+        assert!(m.optimize.dns_error.is_none());
+        assert!(m
+            .toasts
+            .iter()
+            .any(|toast| toast.text.contains("DNS-щит включён")));
+    });
+    let request = find_last_request(&state, methods::DNS_ENABLE);
+    assert_eq!(
+        request.params,
+        serde_json::json!({
+            "upstreams": ["cloudflare"],
+            "prefer_ipv4_domains": ["youtube.com"]
+        })
+    );
+
+    // Событие dns.state (деградация) обновляет модель.
+    let handle = server.handle();
+    let mut degraded = with_model(&model, |m| m.optimize.dns_status.clone().unwrap());
+    degraded.state = DnsShieldState::Degraded;
+    degraded.last_error = Some("DoH недоступен".to_owned());
+    broadcast_event(
+        &handle,
+        events::DNS_STATE,
+        serde_json::to_value(DnsStateEvent {
+            status: degraded.clone(),
+        })
+        .unwrap(),
+    );
+    wait_for(Duration::from_secs(3), "событие dns.state", || {
+        with_model(&model, |m| {
+            m.optimize
+                .dns_status
+                .as_ref()
+                .is_some_and(|status| status.state == DnsShieldState::Degraded)
+        })
+    });
+    with_model(&model, |m| {
+        assert!(m.optimize.dns_status.as_ref().unwrap().enabled);
+        assert_eq!(
+            m.optimize
+                .dns_status
+                .as_ref()
+                .unwrap()
+                .last_error
+                .as_deref(),
+            Some("DoH недоступен")
+        );
+    });
+
+    // dns.poison_check обновляет poison и показывает тост.
+    client
+        .send(IpcCommand::DnsPoisonCheck)
+        .expect("dns.poison_check");
+    wait_for(Duration::from_secs(3), "dns.poison_check", || {
+        with_model(&model, |m| {
+            m.optimize
+                .dns_status
+                .as_ref()
+                .and_then(|status| status.poison.as_ref())
+                .is_some()
+                && !m.optimize.dns_pending
+        })
+    });
+    with_model(&model, |m| {
+        assert!(m
+            .toasts
+            .iter()
+            .any(|toast| toast.text.contains("Подмена DNS")));
+    });
+    assert_eq!(
+        find_last_request(&state, methods::DNS_POISON_CHECK).params,
+        serde_json::json!({})
+    );
+
+    // dns.flush очищает кэш в модели.
+    client.send(IpcCommand::DnsFlush).expect("dns.flush");
+    wait_for(Duration::from_secs(3), "dns.flush", || {
+        with_model(&model, |m| {
+            m.optimize
+                .dns_status
+                .as_ref()
+                .is_some_and(|status| status.cache_entries == 0)
+                && !m.optimize.dns_pending
+        })
+    });
+
+    // dns.disable возвращает состояние off и тост.
+    client.send(IpcCommand::DnsDisable).expect("dns.disable");
+    wait_for(Duration::from_secs(3), "dns.disable", || {
+        with_model(&model, |m| {
+            m.optimize
+                .dns_status
+                .as_ref()
+                .is_some_and(|status| !status.enabled && status.state == DnsShieldState::Off)
+                && !m.optimize.dns_pending
+        })
+    });
+    with_model(&model, |m| {
+        assert!(m
+            .toasts
+            .iter()
+            .any(|toast| toast.text.contains("DNS-щит выключен")));
+    });
+
+    // Ошибка dns.enable: inline dns_error + тост, pending снят.
+    state.dns_fail.store(true, Ordering::SeqCst);
+    client
+        .send(IpcCommand::DnsEnable {
+            upstreams: None,
+            prefer_ipv4_domains: None,
+        })
+        .expect("dns.enable ошибка");
+    wait_for(Duration::from_secs(3), "ошибка dns.enable", || {
+        with_model(&model, |m| {
+            m.optimize.dns_error.is_some() && !m.optimize.dns_pending
+        })
+    });
+    with_model(&model, |m| {
+        assert!(m
+            .optimize
+            .dns_error
+            .as_deref()
+            .unwrap()
+            .contains("порт занят"));
+        assert!(m.toasts.iter().any(|toast| toast.text.contains("DNS-щит")));
+    });
 
     drop(client);
     drop(server);

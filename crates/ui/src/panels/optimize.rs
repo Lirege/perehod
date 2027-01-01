@@ -231,6 +231,62 @@ pub(crate) fn optimize_tab(
     if opt.strategy_builder.open {
         strategy_builder_modal(ui, opt, snapshot, model, actions);
     }
+    if opt.dns_confirm_open {
+        dns_confirm_modal(ui, opt, actions);
+    }
+}
+
+fn dns_confirm_modal(ui: &mut Ui, opt: &OptimizeUi, actions: &mut Vec<UiAction>) {
+    let p = theme::palette(ui.ctx());
+    let entries: &[DnsBenchEntry] = opt
+        .latest
+        .as_ref()
+        .map(|run| run.dns.as_slice())
+        .unwrap_or(&[]);
+    egui::Window::new(view_model::OPTIMIZE_DNS_CONFIRM_TITLE)
+        .collapsible(false)
+        .resizable(false)
+        .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
+        .order(egui::Order::Foreground)
+        .show(ui.ctx(), |ui| {
+            ui.set_max_width(460.0);
+            ui.add(
+                egui::Label::new(
+                    RichText::new(view_model::OPTIMIZE_DNS_SHIELD_WARNING)
+                        .size(13.0)
+                        .color(p.text_soft),
+                )
+                .wrap(),
+            );
+            if let Some(hint) = view_model::best_dns_hint(entries) {
+                ui.add_space(4.0);
+                theme::caption(ui, &hint);
+            }
+            ui.add_space(10.0);
+            ui.horizontal_wrapped(|ui| {
+                if theme::primary_button(
+                    ui,
+                    view_model::OPTIMIZE_DNS_CONFIRM_ACTION,
+                    !opt.dns_pending,
+                    Vec2::new(0.0, 36.0),
+                )
+                .clicked()
+                {
+                    actions.push(UiAction::DnsEnableConfirm);
+                }
+                if theme::button(
+                    ui,
+                    view_model::OPTIMIZE_DNS_CONFIRM_CANCEL,
+                    ButtonStyle::Secondary,
+                    true,
+                    Vec2::new(0.0, 36.0),
+                )
+                .clicked()
+                {
+                    actions.push(UiAction::DnsCancelEnableConfirm);
+                }
+            });
+        });
 }
 
 /// Строки окна «Сравнить кандидатов» по последнему подбору (`PickProgress`).
@@ -1083,18 +1139,106 @@ fn dns_block(ui: &mut Ui, opt: &OptimizeUi, can_run: bool, actions: &mut Vec<UiA
         .as_ref()
         .map(|run| run.dns.as_slice())
         .unwrap_or(&[]);
+    let status = opt.dns_status.as_ref();
+    let shield_enabled = status.is_some_and(|status| status.enabled);
+    let dns_pending = opt.dns_pending || opt.dns_loading;
     theme::card(ui, |ui| {
         ui.horizontal(|ui| {
             theme::section_title(ui, "DNS");
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                theme::pill(ui, "Текущий резолвер: Системный DNS", p.text_muted);
+                let (pill, color) = view_model::dns_shield_pill(status);
+                theme::status_pill(ui, &pill, color);
             });
         });
-        theme::caption(
-            ui,
-            "DNS-щит в этой версии ещё не включён — используется системный DNS. Его включение появится в следующем обновлении.",
-        );
+        let state_color = status
+            .map(|status| view_model::dns_state_color(status.state))
+            .unwrap_or(StatusColor::Gray);
+        ui.horizontal_wrapped(|ui| {
+            theme::status_dot(ui, state_color, 8.0);
+            ui.add(
+                egui::Label::new(
+                    RichText::new(view_model::dns_shield_status_line(status))
+                        .size(12.5)
+                        .color(p.text_soft),
+                )
+                .wrap(),
+            );
+        });
+        if let Some(status) = status {
+            theme::caption(ui, &view_model::dns_cache_line(status));
+        }
+        if let Some(poison) = status.and_then(|status| status.poison.as_ref()) {
+            let (text, color) = view_model::dns_poison_line(poison);
+            ui.horizontal(|ui| {
+                theme::status_dot(ui, color, 8.0);
+                ui.add(
+                    egui::Label::new(RichText::new(text).size(12.5).color(p.status_color(color)))
+                        .wrap(),
+                );
+            });
+        }
+        if let Some(error) = opt
+            .dns_error
+            .as_deref()
+            .map(str::trim)
+            .filter(|error| !error.is_empty())
+        {
+            ui.add_space(4.0);
+            ui.add(
+                egui::Label::new(
+                    RichText::new(format!("Ошибка DNS-щита: {error}"))
+                        .size(12.5)
+                        .color(p.red_soft),
+                )
+                .wrap(),
+            );
+        }
+        ui.add_space(4.0);
+        theme::caption(ui, view_model::OPTIMIZE_DNS_SHIELD_WARNING);
         ui.add_space(8.0);
+        ui.horizontal_wrapped(|ui| {
+            if shield_enabled {
+                if theme::secondary_button(ui, "Выключить", !dns_pending, Vec2::new(0.0, 34.0))
+                    .on_hover_text("Остановить DNS-щит и вернуть прежние DNS")
+                    .clicked()
+                {
+                    actions.push(UiAction::DnsDisable);
+                }
+            } else if theme::primary_button(
+                ui,
+                "Включить DNS-щит с лучшим сервером",
+                !dns_pending,
+                Vec2::new(0.0, 34.0),
+            )
+            .on_hover_text(
+                "Локальный DoH-резолвер 127.0.0.1: сменит системный DNS с авто-возвратом при выключении или сбое",
+            )
+            .clicked()
+            {
+                actions.push(UiAction::DnsOpenEnableConfirm);
+            }
+            if theme::secondary_button(ui, "Проверить подмену", !dns_pending, Vec2::new(0.0, 34.0))
+                .on_hover_text("Сравнить ответы системного DNS и DoH по контрольным доменам")
+                .clicked()
+            {
+                actions.push(UiAction::DnsPoisonCheck);
+            }
+            if theme::secondary_button(
+                ui,
+                "Очистить кэш",
+                !dns_pending && shield_enabled,
+                Vec2::new(0.0, 34.0),
+            )
+            .on_hover_text("Очистить кэш ответов DNS-щита")
+            .clicked()
+            {
+                actions.push(UiAction::DnsFlushCache);
+            }
+            if dns_pending {
+                ui.spinner();
+            }
+        });
+        ui.add_space(10.0);
         if entries.is_empty() {
             theme::caption(ui, "DNS ещё не проверялся — нажмите «Проверить DNS».");
         } else {
@@ -2648,7 +2792,10 @@ mod tests {
         );
         assert!(view_model::OPTIMIZE_SPEED_WARNING.contains("10 МБ"));
         assert!(view_model::OPTIMIZE_SPEED_WARNING.contains("2.5 МБ"));
-        assert!(view_model::OPTIMIZE_DNS_GUARD_HINT.contains("следующем обновлении"));
+        assert!(view_model::OPTIMIZE_DNS_GUARD_HINT.contains("DNS-щит"));
+        assert!(!view_model::OPTIMIZE_DNS_GUARD_HINT.contains("следующем обновлении"));
+        assert!(view_model::OPTIMIZE_DNS_SHIELD_WARNING.contains("127.0.0.1"));
+        assert!(view_model::OPTIMIZE_DNS_SHIELD_WARNING.contains("NetGuard"));
         assert!(view_model::OPTIMIZE_ALL_GOOD.contains("Всё в порядке"));
         assert!(view_model::OPTIMIZE_WARP_NOTE.contains("M6.3"));
         assert!(view_model::OPTIMIZE_IP_BLOCK_NOTE.contains("Instagram"));
@@ -2810,6 +2957,7 @@ mod tests {
             optimization: None,
             scenario: "auto".to_owned(),
             previous_scenario: None,
+            dns_guard: None,
             strategy_composition: Some(StrategyCompositionView {
                 strategy_id: Some("composed-12345678".to_owned()),
                 fragments: vec!["youtube-frag".to_owned()],

@@ -141,6 +141,34 @@ pub struct DevConfig {
     pub console: bool,
 }
 
+/// Настройки DNS-щита в `config.json` (M6.2, T6.2.5; аддитивно).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DnsGuardConfig {
+    /// Включён ли DNS-щит (по умолчанию выключен).
+    pub enabled: bool,
+    /// Приоритетный список DoH-провайдеров (id из seed `dns-providers.json`).
+    pub upstreams: Vec<String>,
+    /// Домены (и поддомены), для которых AAAA-запросы получают пустой ответ.
+    pub prefer_ipv4_domains: Vec<String>,
+    /// Порт локального резолвера (`127.0.0.1:53` по умолчанию).
+    pub listen_port: u16,
+}
+
+impl Default for DnsGuardConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            upstreams: crate::dns::DNS_SHIELD_DEFAULT_UPSTREAMS
+                .iter()
+                .map(|id| (*id).to_owned())
+                .collect(),
+            prefer_ipv4_domains: Vec::new(),
+            listen_port: crate::dns::DNS_SHIELD_DEFAULT_PORT,
+        }
+    }
+}
+
 /// Содержимое `%ProgramData%\Perehod\config.json` (без секретов).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -170,6 +198,9 @@ pub struct Config {
     /// Предыдущий сценарий перед «Напрямую» (для кнопки «Вернуть …»).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub previous_scenario: Option<String>,
+    /// Настройки DNS-щита (M6.2; старые `config.json` читаются с дефолтами).
+    #[serde(default)]
+    pub dns_guard: DnsGuardConfig,
 }
 
 impl Default for Config {
@@ -186,6 +217,7 @@ impl Default for Config {
             dev: DevConfig::default(),
             scenario: crate::scenario::default_scenario_id(),
             previous_scenario: None,
+            dns_guard: DnsGuardConfig::default(),
         }
     }
 }
@@ -500,6 +532,14 @@ mod tests {
         assert_eq!(config.dev, DevConfig::default());
         assert_eq!(config.scenario, "auto");
         assert_eq!(config.previous_scenario, None);
+        assert_eq!(config.dns_guard, DnsGuardConfig::default());
+        assert!(!config.dns_guard.enabled);
+        assert_eq!(
+            config.dns_guard.upstreams,
+            vec!["google".to_owned(), "cloudflare".to_owned()]
+        );
+        assert!(config.dns_guard.prefer_ipv4_domains.is_empty());
+        assert_eq!(config.dns_guard.listen_port, 53);
 
         let value = serde_json::to_value(&config).unwrap();
         assert_eq!(
@@ -514,7 +554,13 @@ mod tests {
                 "subscription": {"configured": false, "display_name": null, "masked_source": null},
                 "autostart_ui": false,
                 "dev": {"engine_root_override": null, "console": false},
-                "scenario": "auto"
+                "scenario": "auto",
+                "dns_guard": {
+                    "enabled": false,
+                    "upstreams": ["google", "cloudflare"],
+                    "prefer_ipv4_domains": [],
+                    "listen_port": 53
+                }
             })
         );
 
@@ -560,9 +606,27 @@ mod tests {
         // Явный `false` из старого config.json уважается (не заменяется дефолтом).
         assert!(!config.telegram.enabled);
         assert_eq!(config.telegram.port, 1443);
-        // Старый config.json без scenario/previous_scenario → auto/None.
+        // Старый config.json без scenario/previous_scenario → auto/None,
+        // без dns_guard → дефолты (выключен, google+cloudflare, порт 53).
         assert_eq!(config.scenario, "auto");
         assert_eq!(config.previous_scenario, None);
+        assert_eq!(config.dns_guard, DnsGuardConfig::default());
+
+        // Явный dns_guard читается и переживает roundtrip; частичный — с дефолтами.
+        let with_dns: Config = serde_json::from_str(
+            r#"{"dns_guard":{"enabled":true,"upstreams":["cloudflare"],"prefer_ipv4_domains":["youtube.com"],"listen_port":5353}}"#,
+        )
+        .unwrap();
+        assert!(with_dns.dns_guard.enabled);
+        assert_eq!(with_dns.dns_guard.upstreams, vec!["cloudflare".to_owned()]);
+        assert_eq!(
+            with_dns.dns_guard.prefer_ipv4_domains,
+            vec!["youtube.com".to_owned()]
+        );
+        assert_eq!(with_dns.dns_guard.listen_port, 5353);
+        let roundtrip: Config =
+            serde_json::from_str(&serde_json::to_string(&with_dns).unwrap()).unwrap();
+        assert_eq!(roundtrip, with_dns);
         assert_eq!(
             serde_json::from_str::<Config>(&serde_json::to_string(&config).unwrap()).unwrap(),
             config

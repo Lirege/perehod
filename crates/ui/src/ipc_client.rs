@@ -21,11 +21,12 @@ use perehod_common::{
     ClientKind, CompareResult, CustomSiteAddParams, CustomSiteExportResult, CustomSiteImportParams,
     CustomSiteImportResult, CustomSiteKind, CustomSiteParams, CustomSitePresetsResult,
     CustomSiteResult, CustomSiteSetEnabledParams, CustomSiteUpdateParams, CustomSitesListResult,
-    CustomSitesParams, DiagnoseParams, DiagnosisReport, DiagnosticsResult, EmptyParams, Envelope,
-    EnvelopeKind, ErrorBody, ErrorCode, ExportReportResult, GetStateResult, HelloParams,
-    HelloResult, MeasurementKind, MetricsCompareParams, MetricsErrorEvent, MetricsGetStateResult,
-    MetricsHistoryParams, MetricsHistoryResult, MetricsProgressEvent, MetricsResultEvent,
-    MetricsRunParams, MetricsRunResult, MetricsSuite, MobileExportResult, Mode,
+    CustomSitesParams, DiagnoseParams, DiagnosisReport, DiagnosticsResult, DnsEnableParams,
+    DnsFlushResult, DnsPoisonCheckResult, DnsStateEvent, DnsStatusResult, DnsStatusView,
+    EmptyParams, Envelope, EnvelopeKind, ErrorBody, ErrorCode, ExportReportResult, GetStateResult,
+    HelloParams, HelloResult, MeasurementKind, MetricsCompareParams, MetricsErrorEvent,
+    MetricsGetStateResult, MetricsHistoryParams, MetricsHistoryResult, MetricsProgressEvent,
+    MetricsResultEvent, MetricsRunParams, MetricsRunResult, MetricsSuite, MobileExportResult, Mode,
     NetworkProfilesResult, OkResult, OptimizeApplyParams, OptimizeApplyResult, OptimizePlanParams,
     OptimizePlanResult, OptimizeRecordParams, OptimizeRecordResult, OptimizeStateEvent,
     OptimizeStatusResult, PauseParams, PickCancelParams, PickCancelResult, PickStrategyParams,
@@ -238,6 +239,21 @@ pub enum IpcCommand {
         /// Целевые сервисы (`None` — все активные не-protected).
         targets: Option<Vec<String>>,
     },
+    /// `dns.status {}` — статус DNS-щита.
+    DnsStatus,
+    /// `dns.enable { upstreams?, prefer_ipv4_domains? }` — включить щит.
+    DnsEnable {
+        /// Апстримы DoH (id из seed; `None` — из конфига).
+        upstreams: Option<Vec<String>>,
+        /// Домены AAAA-политики (`None` — из конфига).
+        prefer_ipv4_domains: Option<Vec<String>>,
+    },
+    /// `dns.disable {}` — выключить щит и вернуть прежние DNS.
+    DnsDisable,
+    /// `dns.flush {}` — очистить кэш DNS-щита.
+    DnsFlush,
+    /// `dns.poison_check {}` — проверить подмену DNS.
+    DnsPoisonCheck,
 }
 
 impl IpcCommand {
@@ -289,6 +305,11 @@ impl IpcCommand {
             Self::StrategyFragments => methods::STRATEGY_FRAGMENTS,
             Self::StrategyPreview { .. } => methods::STRATEGY_PREVIEW,
             Self::StrategyRecompose { .. } => methods::STRATEGY_RECOMPOSE,
+            Self::DnsStatus => methods::DNS_STATUS,
+            Self::DnsEnable { .. } => methods::DNS_ENABLE,
+            Self::DnsDisable => methods::DNS_DISABLE,
+            Self::DnsFlush => methods::DNS_FLUSH,
+            Self::DnsPoisonCheck => methods::DNS_POISON_CHECK,
         }
     }
 
@@ -340,6 +361,11 @@ impl IpcCommand {
             Self::StrategyFragments => "загрузка фрагментов стратегий",
             Self::StrategyPreview { .. } => "предпросмотр стратегии",
             Self::StrategyRecompose { .. } => "пересборка стратегии",
+            Self::DnsStatus => "запрос статуса DNS-щита",
+            Self::DnsEnable { .. } => "включение DNS-щита",
+            Self::DnsDisable => "выключение DNS-щита",
+            Self::DnsFlush => "очистка кэша DNS-щита",
+            Self::DnsPoisonCheck => "проверка подмены DNS",
         }
     }
 
@@ -369,7 +395,18 @@ impl IpcCommand {
             | Self::TelegramConnect
             | Self::TelegramDisconnect
             | Self::TelegramGetLink
-            | Self::StrategyFragments => serde_json::to_value(EmptyParams {}),
+            | Self::StrategyFragments
+            | Self::DnsStatus
+            | Self::DnsDisable
+            | Self::DnsFlush
+            | Self::DnsPoisonCheck => serde_json::to_value(EmptyParams {}),
+            Self::DnsEnable {
+                upstreams,
+                prefer_ipv4_domains,
+            } => serde_json::to_value(DnsEnableParams {
+                upstreams: upstreams.clone(),
+                prefer_ipv4_domains: prefer_ipv4_domains.clone(),
+            }),
             Self::StrategyPreview { recipe } => serde_json::to_value(StrategyPreviewParams {
                 recipe: recipe.clone(),
             }),
@@ -580,6 +617,7 @@ impl Default for IpcClientConfig {
                 SubscribeTopic::Toast,
                 SubscribeTopic::Metrics,
                 SubscribeTopic::Optimize,
+                SubscribeTopic::Dns,
             ],
             client_version: env!("CARGO_PKG_VERSION").to_owned(),
             on_telegram_link: None,
@@ -855,6 +893,11 @@ pub(crate) fn mark_command_sent(model: &mut UiModel, command: &IpcCommand) {
         IpcCommand::StrategyFragments => model.optimize.mark_strategy_fragments_sent(),
         IpcCommand::StrategyPreview { .. } => model.optimize.mark_strategy_preview_sent(),
         IpcCommand::StrategyRecompose { .. } => model.optimize.mark_strategy_recompose_sent(),
+        IpcCommand::DnsStatus => model.optimize.mark_dns_status_sent(),
+        IpcCommand::DnsEnable { .. }
+        | IpcCommand::DnsDisable
+        | IpcCommand::DnsFlush
+        | IpcCommand::DnsPoisonCheck => model.optimize.mark_dns_action_sent(),
         _ => {}
     }
 }
@@ -903,6 +946,11 @@ pub(crate) fn clear_command_pending(model: &mut UiModel, command: &IpcCommand) {
         IpcCommand::StrategyRecompose { .. } => {
             model.optimize.strategy_builder.apply_pending = false;
         }
+        IpcCommand::DnsStatus => model.optimize.dns_loading = false,
+        IpcCommand::DnsEnable { .. }
+        | IpcCommand::DnsDisable
+        | IpcCommand::DnsFlush
+        | IpcCommand::DnsPoisonCheck => model.optimize.dns_pending = false,
         IpcCommand::MobileExportProfile => model.mobile_export.pending = false,
         IpcCommand::NetworkProfiles => model.home.network_profiles_loading = false,
         IpcCommand::DiagnoseService { service, .. }
@@ -1367,6 +1415,25 @@ fn handle_command_failure(
                 state.apply_strategy_recompose_error(message, conflict);
             });
         }
+        IpcCommand::DnsStatus => {
+            let unsupported = code == Some(ErrorCode::UnknownMethod);
+            ctx.update(|state| {
+                clear_command_pending(state, command);
+                if !unsupported {
+                    state.optimize.dns_error = Some(message.to_owned());
+                }
+            });
+        }
+        IpcCommand::DnsEnable { .. }
+        | IpcCommand::DnsDisable
+        | IpcCommand::DnsFlush
+        | IpcCommand::DnsPoisonCheck => {
+            ctx.update(|state| {
+                clear_command_pending(state, command);
+                state.optimize.apply_dns_error(message.to_owned());
+                state.push_command_error(command.label_ru(), message);
+            });
+        }
         IpcCommand::ProbeService { id } => {
             ctx.update(|state| {
                 clear_command_pending(state, command);
@@ -1552,6 +1619,22 @@ fn handle_command_timeout(command: &IpcCommand, ctx: &SessionContext<'_>) {
             ctx.update(|state| {
                 clear_command_pending(state, command);
                 state.apply_strategy_recompose_error(&text, false);
+            });
+        }
+        IpcCommand::DnsStatus => {
+            ctx.update(|state| {
+                clear_command_pending(state, command);
+                state.optimize.dns_loading = false;
+            });
+        }
+        IpcCommand::DnsEnable { .. }
+        | IpcCommand::DnsDisable
+        | IpcCommand::DnsFlush
+        | IpcCommand::DnsPoisonCheck => {
+            ctx.update(|state| {
+                clear_command_pending(state, command);
+                state.optimize.apply_dns_error(text.clone());
+                state.push_notice(ToastLevel::Error, text);
             });
         }
         IpcCommand::ProbeService { id } => {
@@ -1746,6 +1829,13 @@ fn run_session(
                         IpcCommand::DiagnoseSite { .. } | IpcCommand::DiagnoseService { .. }
                     ) {
                         config.request_timeout.max(DIAGNOSE_SITE_TIMEOUT)
+                    } else if matches!(
+                        command,
+                        IpcCommand::DnsEnable { .. }
+                            | IpcCommand::DnsDisable
+                            | IpcCommand::DnsPoisonCheck
+                    ) {
+                        config.request_timeout.max(DNS_SHIELD_COMMAND_TIMEOUT)
                     } else {
                         config.request_timeout
                     };
@@ -1889,6 +1979,11 @@ fn handle_event(envelope: &Envelope, ctx: &mut SessionContext<'_>) {
             if let Ok(event) = serde_json::from_value::<OptimizeStateEvent>(envelope.params.clone())
             {
                 ctx.update(|state| state.apply_optimize_state_event(event.record));
+            }
+        }
+        events::DNS_STATE => {
+            if let Ok(event) = serde_json::from_value::<DnsStateEvent>(envelope.params.clone()) {
+                ctx.update(|state| state.apply_dns_status(event.status));
             }
         }
         _ => {}
@@ -2404,6 +2499,63 @@ fn apply_command_result(
                 }),
             }
         }
+        IpcCommand::DnsStatus => match serde_json::from_value::<DnsStatusView>(result) {
+            Ok(status) => ctx.update(|state| state.apply_dns_status(status)),
+            Err(err) => ctx.update(|state| {
+                state
+                    .optimize
+                    .apply_dns_error(format!("некорректный ответ службы: {err}"));
+            }),
+        },
+        IpcCommand::DnsEnable { .. } | IpcCommand::DnsDisable => {
+            match serde_json::from_value::<DnsStatusResult>(result) {
+                Ok(response) => {
+                    let enabled = response.status.enabled;
+                    let state_name = response.status.state;
+                    ctx.update(|state| {
+                        state.apply_dns_status(response.status);
+                        let text = if enabled {
+                            format!(
+                                "DNS-щит включён ({})",
+                                crate::view_model::dns_state_label(state_name)
+                            )
+                        } else if state_name == perehod_common::DnsShieldState::Error {
+                            "DNS-щит выключен с ошибкой — проверьте статус".to_owned()
+                        } else {
+                            "DNS-щит выключен, прежние DNS возвращены".to_owned()
+                        };
+                        state.push_notice(ToastLevel::Info, text);
+                    });
+                }
+                Err(err) => ctx.update(|state| {
+                    state
+                        .optimize
+                        .apply_dns_error(format!("некорректный ответ службы: {err}"));
+                }),
+            }
+        }
+        IpcCommand::DnsFlush => match serde_json::from_value::<DnsFlushResult>(result) {
+            Ok(response) => ctx.update(|state| state.optimize.apply_dns_flush(response.cleared)),
+            Err(err) => ctx.update(|state| {
+                state
+                    .optimize
+                    .apply_dns_error(format!("некорректный ответ службы: {err}"));
+            }),
+        },
+        IpcCommand::DnsPoisonCheck => {
+            match serde_json::from_value::<DnsPoisonCheckResult>(result) {
+                Ok(response) => ctx.update(|state| {
+                    let summary = crate::view_model::dns_poison_short(&response.result);
+                    state.optimize.apply_dns_poison_check(response.result);
+                    state.push_notice(ToastLevel::Info, summary);
+                }),
+                Err(err) => ctx.update(|state| {
+                    state
+                        .optimize
+                        .apply_dns_error(format!("некорректный ответ службы: {err}"));
+                }),
+            }
+        }
         IpcCommand::CustomSiteRemove { .. } => {
             match serde_json::from_value::<CustomSitesListResult>(result) {
                 Ok(response) => ctx.update(|state| {
@@ -2594,3 +2746,5 @@ fn apply_command_result(
 
 /// Таймаут IPC-запроса `diagnose` для классификации проблемного своего сайта.
 const DIAGNOSE_SITE_TIMEOUT: Duration = Duration::from_secs(20);
+/// Таймаут команд DNS-щита (`enable`/`disable`/`poison_check`).
+const DNS_SHIELD_COMMAND_TIMEOUT: Duration = Duration::from_secs(15);

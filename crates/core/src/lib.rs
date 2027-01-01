@@ -6,6 +6,7 @@
 
 pub mod diagnose;
 pub mod dns_bench;
+pub mod dns_shield;
 pub mod dns_wire;
 pub mod doh;
 pub mod dpi;
@@ -33,11 +34,22 @@ pub use dns_bench::{
     MAX_DNS_BENCH_BUDGET_MS, MAX_DNS_BENCH_TIMEOUT_MS, MAX_DNS_ERROR_CHARS,
     MIN_DNS_BENCH_BUDGET_MS, MIN_DNS_BENCH_TIMEOUT_MS,
 };
+pub use dns_shield::{
+    normalize_domains, normalize_upstreams, DnsShield, DnsShieldError, DohTransport,
+    LiveDohTransport, ShieldConfig, ShieldListenInfo, ShieldStats, ShieldSystemResolver,
+    UdpSystemResolver, DNS_SHIELD_CACHE_MAX_ENTRIES, DNS_SHIELD_CACHE_TTL_MAX_SECS,
+    DNS_SHIELD_CACHE_TTL_MIN_SECS, DNS_SHIELD_DEFAULT_TIMEOUT_MS,
+    DNS_SHIELD_ENABLE_POISON_BUDGET_MS, DNS_SHIELD_MAX_CONCURRENT, DNS_SHIELD_MAX_TIMEOUT_MS,
+    DNS_SHIELD_MAX_UDP_BYTES, DNS_SHIELD_MIN_TIMEOUT_MS, DNS_SHIELD_NEGATIVE_TTL_SECS,
+    DNS_SHIELD_POISON_BUDGET_MS, DNS_SHIELD_POISON_DOMAINS,
+};
 pub use dns_wire::{
-    encode_query, encode_query_with_id, parse_response, rcode_name, DnsAnswer, DnsRdata,
-    DnsResponse, DnsWireError, DNS_CLASS_IN, DNS_FLAG_QR, DNS_FLAG_RD, DNS_FLAG_TC, DNS_HEADER_LEN,
-    DNS_TYPE_A, DNS_TYPE_AAAA, DNS_TYPE_CNAME, MAX_DNS_NAME_LEN, MAX_DNS_POINTER_JUMPS,
-    MAX_DNS_RECORDS,
+    encode_query, encode_query_with_id, encode_response, parse_query, parse_response, rcode_name,
+    DnsAnswer, DnsQuestion, DnsRdata, DnsResponse, DnsWireError, DNS_CLASS_IN, DNS_FLAG_AA,
+    DNS_FLAG_QR, DNS_FLAG_RA, DNS_FLAG_RD, DNS_FLAG_TC, DNS_HEADER_LEN, DNS_RCODE_FORMERR,
+    DNS_RCODE_NOERROR, DNS_RCODE_NOTIMP, DNS_RCODE_NXDOMAIN, DNS_RCODE_REFUSED, DNS_RCODE_SERVFAIL,
+    DNS_TYPE_A, DNS_TYPE_AAAA, DNS_TYPE_CNAME, DNS_TYPE_OPT, MAX_DNS_NAME_LEN,
+    MAX_DNS_POINTER_JUMPS, MAX_DNS_RECORDS, MAX_EDNS_UDP_SIZE,
 };
 pub use doh::{
     DohClient, DOH_DEFAULT_TIMEOUT_MS, DOH_MAX_HEADER_BYTES, DOH_MAX_RESPONSE_BYTES,

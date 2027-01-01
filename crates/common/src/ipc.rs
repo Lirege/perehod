@@ -7,9 +7,12 @@ use std::fmt;
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
 
+use crate::dns::PoisonCheckResult;
 use crate::error::{InstallError, IpcValidationError, SubscriptionError, TelegramError};
 use crate::fragment::{FragmentDef, FragmentPriority};
-use crate::metrics::{CompareResult, MeasurementKind, MeasurementRunSummary, QualityScore};
+use crate::metrics::{
+    CompareResult, DnsBenchEntry, MeasurementKind, MeasurementRunSummary, QualityScore,
+};
 use crate::network_profile::NetworkProfile;
 use crate::optimize::{OptimizeProposal, OptimizeRecord};
 use crate::paths::{ENVELOPE_VERSION, IPC_MAX_MESSAGE_BYTES, IPC_PROTOCOL_VERSION};
@@ -336,6 +339,8 @@ pub enum SubscribeTopic {
     Metrics,
     /// События `optimize.state` (M6.1).
     Optimize,
+    /// События `dns.state` (M6.2, DNS-щит).
+    Dns,
 }
 
 /// Параметры `subscribe`.
@@ -996,6 +1001,157 @@ pub struct GetStateResult {
     /// Состав активной составной стратегии (M6.2, аддитивно; `None` — seed/нет).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub strategy_composition: Option<StrategyCompositionView>,
+    /// Краткий статус DNS-щита (M6.2, аддитивно; `None` — нет данных).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dns_guard: Option<GetStateDnsGuard>,
+}
+
+/// Краткий статус DNS-щита для `get_state.dns_guard` (без секретов).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GetStateDnsGuard {
+    /// Активен ли DNS-щит.
+    pub enabled: bool,
+    /// Состояние (`off`/`starting`/`running`/`degraded`/`error`).
+    pub state: DnsShieldState,
+    /// Апстримы DoH (id из seed) в порядке приоритета.
+    #[serde(default)]
+    pub upstreams: Vec<String>,
+    /// Результат последней проверки подмены (`None` — не проверялось).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub poison_spoofed: Option<bool>,
+}
+
+/// Состояние DNS-щита (`dns.status.state`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DnsShieldState {
+    /// Выключен.
+    #[default]
+    Off,
+    /// Запускается/применяет DNS.
+    Starting,
+    /// Работает через DoH.
+    Running,
+    /// Работает с fallback на системный резолвер (DoH недоступен).
+    Degraded,
+    /// Ошибка (не удалось включить/вернуть DNS и т.п.).
+    Error,
+}
+
+impl DnsShieldState {
+    /// Строковое имя состояния (совпадает с JSON).
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::Starting => "starting",
+            Self::Running => "running",
+            Self::Degraded => "degraded",
+            Self::Error => "error",
+        }
+    }
+}
+
+/// Статус DNS-щита (`dns.status` и события `dns.state`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DnsStatusView {
+    /// Активен ли DNS-щит.
+    pub enabled: bool,
+    /// Состояние.
+    pub state: DnsShieldState,
+    /// Адрес локального резолвера (`127.0.0.1:53`), если запущен.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub listen_addr: Option<String>,
+    /// Апстримы DoH (id из seed).
+    pub upstreams: Vec<String>,
+    /// Записей в кэше.
+    pub cache_entries: u32,
+    /// Попаданий в кэш.
+    pub cache_hits: u64,
+    /// Промахов кэша.
+    pub cache_misses: u64,
+    /// Домены AAAA-политики (prefer IPv4).
+    pub prefer_ipv4_domains: Vec<String>,
+    /// Последняя проверка подмены DNS (если была).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub poison: Option<PoisonCheckResult>,
+    /// Последняя безопасная ошибка (по-русски), если есть.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_error: Option<String>,
+}
+
+impl Default for DnsStatusView {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            state: DnsShieldState::Off,
+            listen_addr: None,
+            upstreams: Vec::new(),
+            cache_entries: 0,
+            cache_hits: 0,
+            cache_misses: 0,
+            prefer_ipv4_domains: Vec::new(),
+            poison: None,
+            last_error: None,
+        }
+    }
+}
+
+/// Параметры `dns.enable` (опционально переопределяют config).
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DnsEnableParams {
+    /// Апстримы DoH (id из seed; без пустого списка).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub upstreams: Option<Vec<String>>,
+    /// Домены AAAA-политики (prefer IPv4).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub prefer_ipv4_domains: Option<Vec<String>>,
+}
+
+/// Параметры `dns.disable` (`{}`).
+pub type DnsDisableParams = EmptyParams;
+/// Параметры `dns.flush` (`{}`).
+pub type DnsFlushParams = EmptyParams;
+/// Параметры `dns.poison_check` (`{}`).
+pub type DnsPoisonCheckParams = EmptyParams;
+/// Параметры `dns.benchmark` (`{}`).
+pub type DnsBenchmarkParams = EmptyParams;
+
+/// Результат `dns.enable`/`dns.disable` (`{"status": ...}`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DnsStatusResult {
+    /// Статус DNS-щита после операции.
+    pub status: DnsStatusView,
+}
+
+/// Результат `dns.flush` (`{"cleared": bool}`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DnsFlushResult {
+    /// Кэш был очищен (щит запущен).
+    pub cleared: bool,
+}
+
+/// Результат `dns.poison_check` (`{"result": ...}`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DnsPoisonCheckResult {
+    /// Результат проверки подмены.
+    pub result: PoisonCheckResult,
+}
+
+/// Результат `dns.benchmark` (`{"entries": [...]}`).
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+pub struct DnsBenchmarkResult {
+    /// Записи DNS-бенчмарка (системный + DoH).
+    #[serde(default)]
+    pub entries: Vec<DnsBenchEntry>,
+}
+
+/// Событие `dns.state`: изменение статуса DNS-щита.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DnsStateEvent {
+    /// Актуальный статус.
+    pub status: DnsStatusView,
 }
 
 /// Сводка оптимизатора для `get_state.optimization` (без секретов).
@@ -1621,6 +1777,18 @@ pub mod methods {
     pub const STRATEGY_PREVIEW: &str = "strategy.preview";
     /// `strategy.recompose` — пересборка стратегии из фрагментов в фоне.
     pub const STRATEGY_RECOMPOSE: &str = "strategy.recompose";
+    /// `dns.status` — статус DNS-щита (M6.2).
+    pub const DNS_STATUS: &str = "dns.status";
+    /// `dns.enable` — включить DNS-щит (опасный метод).
+    pub const DNS_ENABLE: &str = "dns.enable";
+    /// `dns.disable` — выключить DNS-щит и вернуть DNS (опасный метод).
+    pub const DNS_DISABLE: &str = "dns.disable";
+    /// `dns.flush` — очистить кэш DNS-щита.
+    pub const DNS_FLUSH: &str = "dns.flush";
+    /// `dns.poison_check` — проверить подмену DNS.
+    pub const DNS_POISON_CHECK: &str = "dns.poison_check";
+    /// `dns.benchmark` — синхронный DNS-бенчмарк (системный + DoH).
+    pub const DNS_BENCHMARK: &str = "dns.benchmark";
 }
 
 /// Имена событий IPC.
@@ -1643,6 +1811,8 @@ pub mod events {
     pub const METRICS_ERROR: &str = "metrics.error";
     /// `optimize.state` — изменение записи оптимизации (`{record}`).
     pub const OPTIMIZE_STATE: &str = "optimize.state";
+    /// `dns.state` — изменение статуса DNS-щита (`{status}`).
+    pub const DNS_STATE: &str = "dns.state";
 }
 
 #[cfg(test)]
@@ -2105,6 +2275,7 @@ mod tests {
             scenario: "auto".to_owned(),
             previous_scenario: None,
             strategy_composition: None,
+            dns_guard: None,
         };
 
         let value = serde_json::to_value(&result).unwrap();
@@ -3176,5 +3347,165 @@ mod tests {
         state_value["strategy_composition"] = serde_json::to_value(&composition).unwrap();
         let with_composition: GetStateResult = serde_json::from_value(state_value).unwrap();
         assert_eq!(with_composition.strategy_composition, Some(composition));
+    }
+
+    #[test]
+    fn dns_shield_ipc_types_serde_and_defaults() {
+        assert_eq!(methods::DNS_STATUS, "dns.status");
+        assert_eq!(methods::DNS_ENABLE, "dns.enable");
+        assert_eq!(methods::DNS_DISABLE, "dns.disable");
+        assert_eq!(methods::DNS_FLUSH, "dns.flush");
+        assert_eq!(methods::DNS_POISON_CHECK, "dns.poison_check");
+        assert_eq!(methods::DNS_BENCHMARK, "dns.benchmark");
+        assert_eq!(events::DNS_STATE, "dns.state");
+        assert_eq!(
+            serde_json::to_value(SubscribeTopic::Dns).unwrap(),
+            json!("dns")
+        );
+        let subscribe: SubscribeParams =
+            serde_json::from_value(json!({"topics": ["dns"]})).unwrap();
+        assert_eq!(subscribe.topics, vec![SubscribeTopic::Dns]);
+
+        for (state, name) in [
+            (DnsShieldState::Off, "off"),
+            (DnsShieldState::Starting, "starting"),
+            (DnsShieldState::Running, "running"),
+            (DnsShieldState::Degraded, "degraded"),
+            (DnsShieldState::Error, "error"),
+        ] {
+            assert_eq!(state.as_str(), name);
+            assert_eq!(serde_json::to_value(state).unwrap(), json!(name));
+            let back: DnsShieldState = serde_json::from_value(json!(name)).unwrap();
+            assert_eq!(back, state);
+        }
+        assert_eq!(DnsShieldState::default(), DnsShieldState::Off);
+
+        let status = DnsStatusView {
+            enabled: true,
+            state: DnsShieldState::Running,
+            listen_addr: Some("127.0.0.1:53".to_owned()),
+            upstreams: vec!["google".to_owned(), "cloudflare".to_owned()],
+            cache_entries: 12,
+            cache_hits: 40,
+            cache_misses: 7,
+            prefer_ipv4_domains: vec!["youtube.com".to_owned()],
+            poison: Some(PoisonCheckResult {
+                checked_at: "2026-12-31T10:00:00Z".to_owned(),
+                spoofed: false,
+                mismatches: 0,
+                details: Vec::new(),
+                error: None,
+            }),
+            last_error: None,
+        };
+        let value = serde_json::to_value(&status).unwrap();
+        assert_eq!(value["state"], json!("running"));
+        assert_eq!(value["listen_addr"], json!("127.0.0.1:53"));
+        assert_eq!(value["poison"]["spoofed"], json!(false));
+        assert!(value.get("last_error").is_none());
+        let back: DnsStatusView = serde_json::from_value(value).unwrap();
+        assert_eq!(back, status);
+        let minimal: DnsStatusView = serde_json::from_value(json!({})).unwrap();
+        assert_eq!(minimal, DnsStatusView::default());
+
+        let enable = DnsEnableParams {
+            upstreams: Some(vec!["google".to_owned()]),
+            prefer_ipv4_domains: Some(vec!["youtube.com".to_owned()]),
+        };
+        assert_eq!(
+            serde_json::to_value(&enable).unwrap(),
+            json!({"upstreams": ["google"], "prefer_ipv4_domains": ["youtube.com"]})
+        );
+        assert_eq!(
+            serde_json::to_value(DnsEnableParams::default()).unwrap(),
+            json!({})
+        );
+        let status_result = DnsStatusResult {
+            status: status.clone(),
+        };
+        assert_eq!(
+            serde_json::from_value::<DnsStatusResult>(
+                serde_json::to_value(&status_result).unwrap()
+            )
+            .unwrap(),
+            status_result
+        );
+        assert_eq!(
+            serde_json::to_value(DnsFlushResult { cleared: true }).unwrap(),
+            json!({"cleared": true})
+        );
+        let check = DnsPoisonCheckResult {
+            result: status.poison.clone().unwrap(),
+        };
+        assert_eq!(
+            serde_json::from_value::<DnsPoisonCheckResult>(serde_json::to_value(&check).unwrap())
+                .unwrap(),
+            check
+        );
+        let bench = DnsBenchmarkResult {
+            entries: vec![DnsBenchEntry {
+                resolver: "system".to_owned(),
+                ok: true,
+                ..DnsBenchEntry::default()
+            }],
+        };
+        assert_eq!(
+            serde_json::to_value(&bench).unwrap()["entries"][0]["resolver"],
+            json!("system")
+        );
+        assert_eq!(
+            serde_json::to_value(DnsBenchmarkResult::default()).unwrap(),
+            json!({"entries": []})
+        );
+        let event = DnsStateEvent {
+            status: status.clone(),
+        };
+        let back: DnsStateEvent =
+            serde_json::from_value(serde_json::to_value(&event).unwrap()).unwrap();
+        assert_eq!(back, event);
+        let guard = GetStateDnsGuard {
+            enabled: true,
+            state: DnsShieldState::Degraded,
+            upstreams: vec!["google".to_owned()],
+            poison_spoofed: Some(true),
+        };
+        let back: GetStateDnsGuard =
+            serde_json::from_value(serde_json::to_value(&guard).unwrap()).unwrap();
+        assert_eq!(back, guard);
+        let guard_min: GetStateDnsGuard =
+            serde_json::from_value(json!({"enabled": false, "state": "off"})).unwrap();
+        assert!(guard_min.upstreams.is_empty());
+        assert_eq!(guard_min.poison_spoofed, None);
+
+        // Старый get_state без dns_guard читается (None), с dns_guard — roundtrip.
+        let old: GetStateResult = serde_json::from_value(json!({
+            "core_state": {"state": "off"},
+            "mode": "auto",
+            "services": [],
+            "health": {"healthy": false, "last_check_at": null, "last_failure": null},
+            "telegram": {"state": {"status": "stopped"}, "port": 1443, "secret_configured": false},
+            "subscription": {"configured": false, "display_name": null, "masked_source": null, "updated_at": null, "servers_count": 0}
+        }))
+        .unwrap();
+        assert!(old.dns_guard.is_none());
+        let with_guard: GetStateResult = serde_json::from_value(json!({
+            "core_state": {"state": "off"},
+            "mode": "auto",
+            "services": [],
+            "health": {"healthy": false, "last_check_at": null, "last_failure": null},
+            "telegram": {"state": {"status": "stopped"}, "port": 1443, "secret_configured": false},
+            "subscription": {"configured": false, "display_name": null, "masked_source": null, "updated_at": null, "servers_count": 0},
+            "dns_guard": {"enabled": true, "state": "running", "upstreams": ["google"], "poison_spoofed": false}
+        }))
+        .unwrap();
+        assert_eq!(
+            with_guard.dns_guard,
+            Some(GetStateDnsGuard {
+                enabled: true,
+                state: DnsShieldState::Running,
+                upstreams: vec!["google".to_owned()],
+                poison_spoofed: Some(false),
+            })
+        );
     }
 }

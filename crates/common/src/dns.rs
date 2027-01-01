@@ -271,6 +271,34 @@ pub fn load_dns_providers(text: &str) -> Result<DnsProvidersFile, DnsProvidersEr
     DnsProvidersFile::from_json_str(text)
 }
 
+/// Порт локального DNS-щита по умолчанию (`127.0.0.1:53`).
+pub const DNS_SHIELD_DEFAULT_PORT: u16 = 53;
+/// Апстримы DNS-щита по умолчанию (id из seed; Quad9 не используется — HTTP 505).
+pub const DNS_SHIELD_DEFAULT_UPSTREAMS: [&str; 2] = ["google", "cloudflare"];
+
+/// Результат проверки подмены DNS (сравнение системного резолвера и DoH).
+///
+/// Без секретов: только время проверки, вердикт, число расхождений и
+/// безопасные детали. `spoofed = true` означает, что системный DNS вернул
+/// заведомо подменные адреса (`0.0.0.0/private/loopback/link-local/...`) при
+/// публичном ответе DoH; обычное расхождение (CDN/ECS) — только `mismatches`.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PoisonCheckResult {
+    /// Время проверки (RFC3339 UTC).
+    pub checked_at: String,
+    /// Обнаружена ли подмена системного DNS.
+    pub spoofed: bool,
+    /// Число контрольных доменов с расхождением ответа системного DNS и DoH.
+    pub mismatches: u32,
+    /// Безопасные детали по доменам (без имён запросов пользователя).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub details: Vec<String>,
+    /// Безопасное описание ошибки проверки (если ответы получить не удалось).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
 /// Контракт системного резолвера для DNS-бенчмарка (реализация —
 /// `perehod_win::dnsbench::SystemDnsBackend`, в тестах — mock).
 pub trait SystemResolver {

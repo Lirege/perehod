@@ -107,6 +107,8 @@ pub const UI_LOG_FILE: &str = "ui.log";
 pub const DAEMON_LOG_FILE: &str = "daemon.log";
 /// Имя персистентного снапшота NetGuard (`run\netguard-snapshot.json`).
 pub const NETGUARD_SNAPSHOT_FILE: &str = "netguard-snapshot.json";
+/// Имя персистентного состояния DNS-щита (`run\dns-shield.json`, M6.2).
+pub const DNS_SHIELD_STATE_FILE: &str = "dns-shield.json";
 
 /// Каталог данных службы: `<ProgramData>\Perehod`.
 pub fn perehod_program_data_dir(program_data_base: &Path) -> PathBuf {
@@ -194,6 +196,11 @@ impl DaemonPaths {
     /// Путь к персистентному снапшоту NetGuard (`run\netguard-snapshot.json`).
     pub fn netguard_snapshot_file(&self) -> PathBuf {
         self.run_dir().join(NETGUARD_SNAPSHOT_FILE)
+    }
+
+    /// Путь к персистентному состоянию DNS-щита (`run\dns-shield.json`).
+    pub fn dns_shield_state_file(&self) -> PathBuf {
+        self.run_dir().join(DNS_SHIELD_STATE_FILE)
     }
 
     /// Каталог пользовательских списков (`data\lists`).
@@ -351,6 +358,10 @@ mod tests {
             Path::new(r"C:\PD\Perehod\engines\zapret\2.0.0")
         );
         assert_eq!(paths.run_dir(), Path::new(r"C:\PD\Perehod\run"));
+        assert_eq!(
+            paths.dns_shield_state_file(),
+            Path::new(r"C:\PD\Perehod\run\dns-shield.json")
+        );
         assert_eq!(paths.lists_dir(), Path::new(r"C:\PD\Perehod\data\lists"));
         assert_eq!(paths.logs_dir(), Path::new(r"C:\PD\Perehod\logs"));
         assert_eq!(paths.reports_dir(), Path::new(r"C:\PD\Perehod\reports"));

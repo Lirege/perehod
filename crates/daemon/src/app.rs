@@ -37,9 +37,11 @@ use perehod_common::scenario::{
 use perehod_common::{
     BackupKind, CompareResult, Config, CoreState, CustomSiteExportResult, CustomSiteImportResult,
     CustomSiteKind, CustomSitePresetsResult, CustomSiteResult, CustomSitesListResult, DaemonPaths,
-    DiagnosisReport, DiagnosticsResult, EngineManifest, EngineProcessStatus, EngineStatus,
-    Envelope, ErrorBody, ErrorCode, ExportReportResult, FragmentView, GetStateResult, LogEvent,
-    LogLevel, MeasurementKind, MeasurementRunSummary, MeasurementSnapshot, MetricsErrorEvent,
+    DiagnosisReport, DiagnosticsResult, DnsBenchmarkResult, DnsEnableParams, DnsFlushResult,
+    DnsGuardConfig, DnsPoisonCheckResult, DnsStateEvent, DnsStatusResult, DnsStatusView,
+    EngineManifest, EngineProcessStatus, EngineStatus, Envelope, ErrorBody, ErrorCode,
+    ExportReportResult, FragmentView, GetStateDnsGuard, GetStateResult, LogEvent, LogLevel,
+    MeasurementKind, MeasurementRunSummary, MeasurementSnapshot, MetricsErrorEvent,
     MetricsGetStateResult, MetricsHistoryResult, MetricsJobState, MetricsJobView,
     MetricsProgressEvent, MetricsResultEvent, MetricsRunParams, MetricsRunResult,
     MobileExportResult, Mode, NetworkObservation, NetworkProfilesResult,
@@ -53,6 +55,7 @@ use perehod_common::{
     TelegramBridgeState, TelegramGetLinkResult, TelegramStateResult, TelegramStatusView,
     ToastEvent, ToastLevel,
 };
+use perehod_core::dns_bench::DnsBenchOptions;
 use perehod_core::orchestrator::{
     CanaryTickResult, CoreEvent, DpiEngine, HealthTickResult, NetGuardAction, Orchestrator,
     OrchestratorError, PickOutcome, PickProgressUpdate, ProbeExecutor, ProxyStub, StandbyOutcome,
@@ -78,6 +81,10 @@ use crate::cli::RunOptions;
 use crate::config::{resolve_paths, ConfigStore};
 use crate::custom_sites::{custom_site_presets_result, CustomSitesStore, UserListSyncOutcome};
 use crate::diagnose_runtime::{DiagnoseRunner, SystemDiagnoseRunner};
+use crate::dns_shield_runtime::{
+    validate_listen_port, validate_prefer_ipv4_domains, validate_upstreams, DnsShieldRuntime,
+    DnsSystemBackend, LiveShieldEngineFactory, ShieldEngineFactory, SystemDnsControl,
+};
 use crate::incidents::{count_incidents_24h, recent_incident_summaries, write_incident};
 use crate::logging::{init_logging, parse_log_level, read_log_tail, LOG_LEVEL_ENV};
 use crate::metrics_runtime::{
@@ -625,6 +632,10 @@ pub struct DaemonInit {
     pub metrics_backend: Option<Arc<dyn MetricsBackend>>,
     /// Системный бэкенд действий оптимизатора (`None` — [`SystemOptimizeBackend`]).
     pub optimize_actions: Option<Arc<dyn OptimizeSystemBackend>>,
+    /// DNS-бэкенд DNS-щита (`None` — [`SystemDnsControl`], netsh/ipconfig).
+    pub dns_shield_backend: Option<Arc<dyn DnsSystemBackend>>,
+    /// Фабрика движка DNS-щита (`None` — [`LiveShieldEngineFactory`]).
+    pub dns_shield_engine_factory: Option<Arc<dyn ShieldEngineFactory>>,
 }
 
 impl fmt::Debug for DaemonInit {
@@ -647,6 +658,11 @@ impl fmt::Debug for DaemonInit {
             )
             .field("metrics_backend", &self.metrics_backend.is_some())
             .field("optimize_actions", &self.optimize_actions.is_some())
+            .field("dns_shield_backend", &self.dns_shield_backend.is_some())
+            .field(
+                "dns_shield_engine_factory",
+                &self.dns_shield_engine_factory.is_some(),
+            )
             .finish_non_exhaustive()
     }
 }
@@ -673,6 +689,8 @@ impl DaemonInit {
             client_identity_provider: None,
             metrics_backend: None,
             optimize_actions: None,
+            dns_shield_backend: None,
+            dns_shield_engine_factory: None,
         }
     }
 
@@ -808,6 +826,8 @@ where
     preflight_provider: Arc<dyn PreflightProvider>,
     preflight: Mutex<PreflightState>,
     client_identity_provider: ClientIdentityProvider,
+    dns_shield: Mutex<DnsShieldRuntime>,
+    dns_poison_in_progress: AtomicBool,
 }
 
 #[derive(Default)]
@@ -916,6 +936,14 @@ where
         netguard: Box<dyn NetGuardBackend>,
     ) -> Arc<Self> {
         let store = ConfigStore::new(init.paths.clone());
+        let dns_initial = config.dns_guard.clone();
+        let dns_backend: Arc<dyn DnsSystemBackend> = init
+            .dns_shield_backend
+            .unwrap_or_else(|| Arc::new(SystemDnsControl::new()));
+        let dns_factory: Arc<dyn ShieldEngineFactory> = init
+            .dns_shield_engine_factory
+            .unwrap_or_else(|| Arc::new(LiveShieldEngineFactory::new()));
+        let dns_shield = DnsShieldRuntime::new(&init.paths, dns_factory, dns_backend, &dns_initial);
         let quic_policy_handle = match init.quic_policy_handle.clone() {
             Some(handle) => {
                 *lock_unpoisoned(&handle) = config.quic_policy;
@@ -1053,6 +1081,8 @@ where
             preflight_provider,
             preflight: Mutex::new(PreflightState::default()),
             client_identity_provider,
+            dns_shield: Mutex::new(dns_shield),
+            dns_poison_in_progress: AtomicBool::new(false),
         })
     }
 
@@ -1125,6 +1155,187 @@ where
             netguard_snapshot_summary: view.netguard_summary,
             preflight_warnings,
         }
+    }
+
+    /// Текущий статус DNS-щита (`dns.status`/`get_state.dns_guard`).
+    pub fn dns_status(&self) -> DnsStatusView {
+        lock_unpoisoned(&self.dns_shield).status()
+    }
+
+    /// Краткая сводка DNS-щита для `get_state.dns_guard`.
+    fn dns_guard_summary(&self) -> GetStateDnsGuard {
+        let status = self.dns_status();
+        GetStateDnsGuard {
+            enabled: status.enabled,
+            state: status.state,
+            upstreams: status.upstreams,
+            poison_spoofed: status.poison.as_ref().map(|poison| poison.spoofed),
+        }
+    }
+
+    /// Публикует событие `dns.state` подписчикам темы `Dns`.
+    fn publish_dns_state(&self, status: &DnsStatusView) {
+        let payload = match serde_json::to_value(DnsStateEvent {
+            status: status.clone(),
+        }) {
+            Ok(payload) => payload,
+            Err(error) => {
+                tracing::error!("IPC: ошибка сериализации события dns.state: {error}");
+                return;
+            }
+        };
+        let envelope = Envelope::event(self.bus.next_event_id(), events::DNS_STATE, payload);
+        self.bus.publish(SubscribeTopic::Dns, &envelope);
+    }
+
+    /// Обновляет `config.dns_guard` (enabled/upstreams/prefer) и сохраняет
+    /// `config.json` (без удержания мьютекса DNS-рантайма).
+    fn persist_dns_guard(&self, guard: DnsGuardConfig) {
+        let mut core = lock_unpoisoned(&self.core);
+        core.orchestrator.set_dns_guard(guard);
+        let now = SystemTime::now();
+        self.finish_mutation(&mut core, now, PersistFlags::CONFIG);
+    }
+
+    /// `dns.status`: статус DNS-щита.
+    pub fn op_dns_status(&self) -> DnsStatusView {
+        self.dns_status()
+    }
+
+    /// `dns.enable`: валидирует параметры, включает DNS-щит (смена DNS на
+    /// 127.0.0.1 через бэкенд, flush, сохранение состояния), сохраняет
+    /// `config.dns_guard`, публикует событие `dns.state`. При ошибке откатывает
+    /// DNS и возвращает ошибку.
+    pub fn op_dns_enable(&self, params: DnsEnableParams) -> Result<DnsStatusResult, ErrorBody> {
+        let current = {
+            let core = lock_unpoisoned(&self.core);
+            core.orchestrator.config().dns_guard.clone()
+        };
+        let mut next = current.clone();
+        if let Some(upstreams) = params.upstreams {
+            let seed = perehod_common::seed_dns_providers().map_err(|error| {
+                ErrorBody::new(
+                    ErrorCode::Internal,
+                    format!("seed DoH-провайдеров недоступен: {error}"),
+                )
+            })?;
+            next.upstreams = validate_upstreams(&upstreams, &seed)
+                .map_err(|message| ErrorBody::new(ErrorCode::BadRequest, message))?;
+        }
+        if let Some(domains) = params.prefer_ipv4_domains {
+            next.prefer_ipv4_domains = validate_prefer_ipv4_domains(&domains)
+                .map_err(|message| ErrorBody::new(ErrorCode::BadRequest, message))?;
+        }
+        if let Err(message) = validate_listen_port(next.listen_port) {
+            return Err(ErrorBody::new(ErrorCode::BadRequest, message));
+        }
+        next.enabled = true;
+        let result = {
+            let mut runtime = lock_unpoisoned(&self.dns_shield);
+            runtime.enable(&next)
+        };
+        match result {
+            Ok(status) => {
+                let persisted = DnsGuardConfig {
+                    enabled: true,
+                    upstreams: status.upstreams.clone(),
+                    prefer_ipv4_domains: status.prefer_ipv4_domains.clone(),
+                    listen_port: next.listen_port,
+                };
+                self.persist_dns_guard(persisted);
+                self.publish_dns_state(&status);
+                tracing::info!(
+                    "dns.enable: DNS-щит включён (апстримы [{}])",
+                    status.upstreams.join(", ")
+                );
+                Ok(DnsStatusResult { status })
+            }
+            Err(message) => {
+                let status = self.dns_status();
+                self.publish_dns_state(&status);
+                tracing::warn!("dns.enable: не удалось включить DNS-щит: {message}");
+                Err(ErrorBody::new(ErrorCode::Internal, message))
+            }
+        }
+    }
+
+    /// `dns.disable`: останавливает резолвер и возвращает прежние DNS.
+    pub fn op_dns_disable(&self) -> Result<DnsStatusResult, ErrorBody> {
+        let current = {
+            let core = lock_unpoisoned(&self.core);
+            core.orchestrator.config().dns_guard.clone()
+        };
+        let result = {
+            let mut runtime = lock_unpoisoned(&self.dns_shield);
+            runtime.disable()
+        };
+        match result {
+            Ok(status) => {
+                let guard = DnsGuardConfig {
+                    enabled: false,
+                    upstreams: status.upstreams.clone(),
+                    prefer_ipv4_domains: status.prefer_ipv4_domains.clone(),
+                    listen_port: current.listen_port,
+                };
+                self.persist_dns_guard(guard);
+                self.publish_dns_state(&status);
+                tracing::info!("dns.disable: DNS-щит выключен");
+                Ok(DnsStatusResult { status })
+            }
+            Err(message) => {
+                // Пользователь выключил щит: фиксируем enabled=false, даже если
+                // вернуть DNS не удалось (статус error, файл состояния остаётся).
+                let status = self.dns_status();
+                self.persist_dns_guard(DnsGuardConfig {
+                    enabled: false,
+                    upstreams: status.upstreams.clone(),
+                    prefer_ipv4_domains: status.prefer_ipv4_domains.clone(),
+                    listen_port: current.listen_port,
+                });
+                self.publish_dns_state(&status);
+                tracing::error!("dns.disable: {message}");
+                Err(ErrorBody::new(ErrorCode::Internal, message))
+            }
+        }
+    }
+
+    /// `dns.flush`: очищает кэш ответов DNS-щита.
+    pub fn op_dns_flush(&self) -> DnsFlushResult {
+        let cleared = {
+            let mut runtime = lock_unpoisoned(&self.dns_shield);
+            runtime.flush()
+        };
+        let status = self.dns_status();
+        self.publish_dns_state(&status);
+        DnsFlushResult { cleared }
+    }
+
+    /// `dns.poison_check`: проверка подмены DNS (или информационный результат
+    /// при включённом щите).
+    pub fn op_dns_poison_check(&self) -> DnsPoisonCheckResult {
+        let result = {
+            let mut runtime = lock_unpoisoned(&self.dns_shield);
+            runtime.poison_check()
+        };
+        let status = self.dns_status();
+        self.publish_dns_state(&status);
+        DnsPoisonCheckResult { result }
+    }
+
+    /// `dns.benchmark`: синхронный DNS-бенчмарк существующим бэкендом
+    /// (`LiveDnsBenchBackend` в проде, ≤ 12–15 с бюджет).
+    pub fn op_dns_benchmark(&self) -> Result<DnsBenchmarkResult, ErrorBody> {
+        let seed = load_dns_seed_for_benchmark(&self.paths)?;
+        let entries = self
+            .metrics_backend
+            .run_dns(&seed, &seed.test_domains, &DnsBenchOptions::default())
+            .map_err(|message| {
+                ErrorBody::new(
+                    ErrorCode::Internal,
+                    format!("DNS-бенчмарк не выполнен: {message}"),
+                )
+            })?;
+        Ok(DnsBenchmarkResult { entries })
     }
 
     /// Выполняет preflight один раз (при старте/первом запросе диагностики):
@@ -2013,6 +2224,7 @@ where
             .proxy_admin
             .as_ref()
             .is_some_and(|admin| admin.proxy_engine_status().running);
+        let dns_status = self.dns_status();
         let core = lock_unpoisoned(&self.core);
         let strategy_id = core.orchestrator.active_strategy().map(str::to_owned);
         let dpi =
@@ -2028,8 +2240,12 @@ where
                 None
             },
             quic_policy,
-            dns_guard: false,
-            ipv6_mode: "system".to_owned(),
+            dns_guard: dns_status.enabled,
+            ipv6_mode: if dns_status.prefer_ipv4_domains.is_empty() {
+                "system".to_owned()
+            } else {
+                "prefer_ipv4".to_owned()
+            },
         }
     }
 
@@ -3211,8 +3427,30 @@ where
             }
         }
         self.process_netguard_actions(&mut core);
+        // DNS-щит при старте: если осталось состояние от краша — вернуть
+        // прежние DNS (fail-open); затем, если config.dns_guard.enabled,
+        // запустить щит заново.
+        let dns_guard = core.orchestrator.config().dns_guard.clone();
+        let dns_outcome = {
+            let mut runtime = lock_unpoisoned(&self.dns_shield);
+            runtime.startup(&dns_guard)
+        };
+        let mut dns_config_changed = false;
+        for notice in &dns_outcome.notices {
+            tracing::warn!("{notice}");
+            lock_unpoisoned(&self.startup_notices).push(notice.clone());
+        }
+        if dns_outcome.start_failed && dns_guard.enabled {
+            let mut next = dns_guard.clone();
+            next.enabled = false;
+            core.orchestrator.set_dns_guard(next);
+            dns_config_changed = true;
+        }
         self.flush_events(&mut core, now);
         self.persist_state(&core);
+        if dns_config_changed {
+            self.persist_config(&core);
+        }
         self.refresh_cached_state(&core);
         drop(core);
         self.run_preflight_once();
@@ -3426,7 +3664,37 @@ where
         // Таймер оптимизатора (авто-откат pending по rollback_at) — до захвата
         // мьютекса ядра, т.к. откат QUIC-политики сам берёт core.
         self.optimize_tick(now);
+        // Watchdog DNS-щита: проверка живости резолвера/перезапуск/fail-open —
+        // до захвата мьютекса ядра (возврат DNS через netsh не блокирует ядро).
+        let (dns_outcome, dns_status) = {
+            let mut runtime = lock_unpoisoned(&self.dns_shield);
+            let outcome = runtime.watchdog_tick(Instant::now());
+            let status = if outcome.changed {
+                Some(runtime.status())
+            } else {
+                None
+            };
+            (outcome, status)
+        };
+        if let Some(status) = &dns_status {
+            self.publish_dns_state(status);
+        }
+        for notice in &dns_outcome.notices {
+            self.bus.publish_core_event(&CoreEvent::Toast(ToastEvent {
+                level: ToastLevel::Warn,
+                text: notice.clone(),
+            }));
+        }
         let mut core = lock_unpoisoned(&self.core);
+        let mut dns_config_dirty = false;
+        if dns_outcome.disabled_by_fail_open {
+            let mut guard = core.orchestrator.config().dns_guard.clone();
+            if guard.enabled {
+                guard.enabled = false;
+                core.orchestrator.set_dns_guard(guard);
+                dns_config_dirty = true;
+            }
+        }
         let canary_result = core.orchestrator.canary_tick(now);
         let mut changed = !matches!(canary_result, CanaryTickResult::Skipped(_));
         match &canary_result {
@@ -3486,8 +3754,11 @@ where
         }
         self.process_netguard_actions(&mut core);
         let events = self.flush_events(&mut core, now);
-        if changed || events > 0 {
+        if changed || events > 0 || dns_outcome.changed {
             self.persist_state(&core);
+            if dns_config_dirty {
+                self.persist_config(&core);
+            }
             self.refresh_cached_state(&core);
         }
         let want_standby = !self.standby_job.load(Ordering::SeqCst)
@@ -3496,6 +3767,43 @@ where
         drop(core);
         if want_standby {
             self.spawn_standby_validation(now);
+        }
+        self.maybe_spawn_periodic_dns_poison_check(now);
+    }
+
+    /// Запускает фоновую периодическую проверку подмены DNS (не чаще раза в
+    /// 10 минут и только при выключенном щите), не блокируя тик.
+    fn maybe_spawn_periodic_dns_poison_check(self: &Arc<Self>, now: SystemTime) {
+        let due = {
+            let runtime = lock_unpoisoned(&self.dns_shield);
+            runtime.periodic_poison_due(now)
+        };
+        if !due {
+            return;
+        }
+        if self
+            .dns_poison_in_progress
+            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+            .is_err()
+        {
+            return;
+        }
+        let shared = Arc::clone(self);
+        let spawn = thread::Builder::new()
+            .name("perehod-dns-poison".to_owned())
+            .spawn(move || {
+                let result = {
+                    let mut runtime = lock_unpoisoned(&shared.dns_shield);
+                    runtime.poison_check_if_due(now)
+                };
+                if result.is_some() {
+                    let status = shared.dns_status();
+                    shared.publish_dns_state(&status);
+                }
+                shared.dns_poison_in_progress.store(false, Ordering::SeqCst);
+            });
+        if spawn.is_err() {
+            self.dns_poison_in_progress.store(false, Ordering::SeqCst);
         }
     }
 
@@ -3553,6 +3861,13 @@ where
     /// Перед захватом мьютекса ядра отменяет идущий подбор стратегии.
     pub fn shutdown(&self) {
         self.pick_cancel.store(true, Ordering::SeqCst);
+        // DNS-щит: остановить резолвер и вернуть прежние DNS до выхода службы.
+        {
+            let mut runtime = lock_unpoisoned(&self.dns_shield);
+            runtime.shutdown();
+        }
+        let dns_status = self.dns_status();
+        self.publish_dns_state(&dns_status);
         // Останавливаем Telegram-мост до выхода службы: иначе процесс
         // TgWsProxy_windows.exe переживает перезапуск службы и занимает порт 1443.
         if let Some(admin) = &self.telegram_admin {
@@ -3611,6 +3926,7 @@ where
                     cached.state.pick = self.pick_progress_snapshot();
                     cached.state.metrics_job = self.metrics_job_snapshot();
                     cached.state.optimization = self.optimization_snapshot();
+                    cached.state.dns_guard = Some(self.dns_guard_summary());
                     return cached;
                 }
                 let core = lock_unpoisoned(&self.core);
@@ -3621,6 +3937,7 @@ where
         view.state.pick = self.pick_progress_snapshot();
         view.state.metrics_job = self.metrics_job_snapshot();
         view.state.optimization = self.optimization_snapshot();
+        view.state.dns_guard = Some(self.dns_guard_summary());
         *lock_unpoisoned(&self.cached) = Some(view.clone());
         view
     }
@@ -3671,6 +3988,7 @@ where
         view.state.pick = self.pick_progress_snapshot();
         view.state.metrics_job = self.metrics_job_snapshot();
         view.state.optimization = self.optimization_snapshot();
+        view.state.dns_guard = Some(self.dns_guard_summary());
         *lock_unpoisoned(&self.cached) = Some(view);
     }
 
@@ -4057,6 +4375,10 @@ where
                             if let Err(error) = remove_snapshot_file(&path) {
                                 tracing::warn!("NetGuard: {error}");
                             }
+                            // Если DNS-щит ещё включён, вернуть DNS на loopback
+                            // после восстановления DNS интерфейсов NetGuard'ом.
+                            let mut runtime = lock_unpoisoned(&self.dns_shield);
+                            runtime.reapply_loopback_after_netguard_restore();
                         }
                         Err(error) => {
                             tracing::warn!(
@@ -4106,6 +4428,7 @@ where
         scenario: config.scenario.clone(),
         previous_scenario: config.previous_scenario.clone(),
         strategy_composition: core.orchestrator.strategy_composition(),
+        dns_guard: None,
     }
 }
 
@@ -4194,6 +4517,28 @@ fn describe_pick_outcome(outcome: &PickOutcome) -> String {
         }
         PickOutcome::Skipped { reason } => format!("пропущено: {reason}"),
     }
+}
+
+/// Загружает seed DoH-провайдеров для `dns.benchmark` (seed из
+/// `%ProgramData%\Perehod\seed`, fallback — встроенный).
+fn load_dns_seed_for_benchmark(
+    paths: &DaemonPaths,
+) -> Result<perehod_common::DnsProvidersFile, ErrorBody> {
+    let path = paths
+        .seed_dir()
+        .join(perehod_common::DNS_PROVIDERS_FILE_NAME);
+    if let Ok(text) = fs::read_to_string(&path) {
+        if let Ok(seed) = perehod_common::load_dns_providers(&text) {
+            return Ok(seed);
+        }
+        tracing::warn!("dns.benchmark: seed провайдеров повреждён — используется встроенный");
+    }
+    perehod_common::seed_dns_providers().map_err(|error| {
+        ErrorBody::new(
+            ErrorCode::Internal,
+            format!("seed DoH-провайдеров недоступен: {error}"),
+        )
+    })
 }
 
 fn single_instance_name(options: &RunOptions) -> String {
@@ -4367,6 +4712,8 @@ pub fn run_daemon(
         client_identity_provider: None,
         metrics_backend: None,
         optimize_actions: None,
+        dns_shield_backend: None,
+        dns_shield_engine_factory: None,
     };
     let shared = DaemonShared::new(
         init,

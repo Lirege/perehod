@@ -620,6 +620,32 @@ where
         methods::MOBILE_EXPORT_PROFILE => {
             with_params::<EmptyParams, _, _>(params, |_parsed| shared.op_mobile_export_profile())
         }
+        methods::DNS_STATUS => {
+            with_params::<EmptyParams, _, _>(params, |_| Ok(shared.op_dns_status()))
+        }
+        methods::DNS_ENABLE => {
+            with_params::<perehod_common::DnsEnableParams, _, _>(params, |parsed| {
+                shared.op_dns_enable(parsed)
+            })
+        }
+        methods::DNS_DISABLE => {
+            with_params::<perehod_common::DnsDisableParams, _, _>(params, |_| {
+                shared.op_dns_disable()
+            })
+        }
+        methods::DNS_FLUSH => with_params::<perehod_common::DnsFlushParams, _, _>(params, |_| {
+            Ok(shared.op_dns_flush())
+        }),
+        methods::DNS_POISON_CHECK => {
+            with_params::<perehod_common::DnsPoisonCheckParams, _, _>(params, |_| {
+                Ok(shared.op_dns_poison_check())
+            })
+        }
+        methods::DNS_BENCHMARK => {
+            with_params::<perehod_common::DnsBenchmarkParams, _, _>(params, |_| {
+                shared.op_dns_benchmark()
+            })
+        }
         methods::UPDATES_CHECK | methods::UPDATES_APPLY => DispatchOutcome::err(ErrorBody::new(
             ErrorCode::NotAvailable,
             "обновления будут доступны начиная с M3",

@@ -279,6 +279,7 @@ impl PerehodApp {
             limit: Some(OPTIMIZE_HISTORY_LIMIT),
         });
         let _ = self.client.send(IpcCommand::OptimizeStatus);
+        let _ = self.client.send(IpcCommand::DnsStatus);
     }
 
     /// Тик живого монитора пинга: раз в ~1.3 с отправляет одиночный замер
@@ -1200,6 +1201,56 @@ impl PerehodApp {
                 UiAction::OptimizeClearCompareError => {
                     lock_model(&self.model).optimize.compare_error = None;
                 }
+                UiAction::DnsOpenEnableConfirm => {
+                    lock_model(&self.model).optimize.open_dns_confirm();
+                }
+                UiAction::DnsCancelEnableConfirm => {
+                    lock_model(&self.model).optimize.cancel_dns_confirm();
+                }
+                UiAction::DnsEnableConfirm => {
+                    let upstreams = {
+                        let model = lock_model(&self.model);
+                        model
+                            .optimize
+                            .latest
+                            .as_ref()
+                            .and_then(|run| view_model::best_dns_upstream_order(&run.dns))
+                    };
+                    lock_model(&self.model).optimize.cancel_dns_confirm();
+                    if let Err(err) = self.client.send(IpcCommand::DnsEnable {
+                        upstreams,
+                        prefer_ipv4_domains: None,
+                    }) {
+                        lock_model(&self.model).push_notice(
+                            ToastLevel::Error,
+                            format!("Не удалось включить DNS-щит: {err}"),
+                        );
+                    }
+                }
+                UiAction::DnsDisable => {
+                    if let Err(err) = self.client.send(IpcCommand::DnsDisable) {
+                        lock_model(&self.model).push_notice(
+                            ToastLevel::Error,
+                            format!("Не удалось выключить DNS-щит: {err}"),
+                        );
+                    }
+                }
+                UiAction::DnsFlushCache => {
+                    if let Err(err) = self.client.send(IpcCommand::DnsFlush) {
+                        lock_model(&self.model).push_notice(
+                            ToastLevel::Error,
+                            format!("Не удалось очистить кэш DNS-щита: {err}"),
+                        );
+                    }
+                }
+                UiAction::DnsPoisonCheck => {
+                    if let Err(err) = self.client.send(IpcCommand::DnsPoisonCheck) {
+                        lock_model(&self.model).push_notice(
+                            ToastLevel::Error,
+                            format!("Не удалось проверить подмену DNS: {err}"),
+                        );
+                    }
+                }
                 UiAction::SetAccent(accent) => self.apply_accent(ctx, accent),
                 UiAction::CompactToggle(enable) => {
                     if enable {
@@ -1566,6 +1617,7 @@ impl eframe::App for PerehodApp {
                 model.optimize.cancel_risk_confirm();
                 model.optimize.set_speed_confirm(false);
                 model.optimize.cancel_auto_modal();
+                model.optimize.cancel_dns_confirm();
                 model.optimize.candidates_open = false;
             }
             let close_builder = {

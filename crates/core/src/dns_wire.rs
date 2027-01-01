@@ -37,6 +37,26 @@ pub const DNS_FLAG_QR: u16 = 0x8000;
 pub const DNS_FLAG_TC: u16 = 0x0200;
 /// Бит `RD` флагов (recursion desired).
 pub const DNS_FLAG_RD: u16 = 0x0100;
+/// Бит `RA` флагов (recursion available).
+pub const DNS_FLAG_RA: u16 = 0x0080;
+/// Бит `AA` флагов (authoritative answer).
+pub const DNS_FLAG_AA: u16 = 0x0400;
+/// Тип записи `OPT` (EDNS0, RFC 6891).
+pub const DNS_TYPE_OPT: u16 = 41;
+/// RCODE `NOERROR`.
+pub const DNS_RCODE_NOERROR: u8 = 0;
+/// RCODE `FORMERR`.
+pub const DNS_RCODE_FORMERR: u8 = 1;
+/// RCODE `SERVFAIL`.
+pub const DNS_RCODE_SERVFAIL: u8 = 2;
+/// RCODE `NXDOMAIN`.
+pub const DNS_RCODE_NXDOMAIN: u8 = 3;
+/// RCODE `NOTIMP`.
+pub const DNS_RCODE_NOTIMP: u8 = 4;
+/// RCODE `REFUSED`.
+pub const DNS_RCODE_REFUSED: u8 = 5;
+/// Максимальный размер UDP-полезной нагрузки EDNS0, который мы анонсируем.
+pub const MAX_EDNS_UDP_SIZE: u16 = 1232;
 /// Максимальная длина доменного имени в wire-формате, байт.
 pub const MAX_DNS_NAME_LEN: usize = 255;
 /// Максимальное число переходов по compression pointers при разборе имени.
@@ -77,6 +97,12 @@ pub enum DnsWireError {
     /// Некорректные данные записи (`rdlength` не соответствует типу).
     #[error("некорректные данные записи DNS")]
     BadRdata,
+    /// Пакет не является запросом (`QR = 1`).
+    #[error("DNS-пакет не является запросом")]
+    NotQuery,
+    /// Некорректное число вопросов (`QDCOUNT != 1`).
+    #[error("некорректное число вопросов DNS")]
+    InvalidQuestion,
 }
 
 /// Кодирует DNS-запрос с ID = 0 (RFC 8484: ID 0 удобен для DoH-кэширования) и
@@ -132,6 +158,207 @@ fn encode_name(host: &str, out: &mut Vec<u8>) -> Result<(), DnsWireError> {
         wire_len += 1 + label.len();
         if wire_len > MAX_DNS_NAME_LEN {
             return Err(DnsWireError::InvalidHost);
+        }
+        out.push(label.len() as u8);
+        out.extend_from_slice(label.as_bytes());
+    }
+    out.push(0);
+    Ok(())
+}
+
+/// Разобранный DNS-запрос (локальный резолвер DNS-щита).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct DnsQuestion {
+    /// Идентификатор запроса.
+    pub id: u16,
+    /// Флаги заголовка запроса.
+    pub flags: u16,
+    /// Имя из вопроса (`QNAME`, без точки в конце).
+    pub name: String,
+    /// Тип записи (`QTYPE`).
+    pub qtype: u16,
+    /// Класс записи (`QCLASS`).
+    pub qclass: u16,
+    /// Сырые байты вопроса из запроса (имя + QTYPE + QCLASS) для эха.
+    pub raw_question: Vec<u8>,
+    /// Размер UDP-полезной нагрузки из EDNS OPT (если был), 512..=1232.
+    pub edns_udp_size: Option<u16>,
+}
+
+impl DnsQuestion {
+    /// Код операции (`OPCODE`, биты 11..14 заголовка).
+    pub fn opcode(&self) -> u8 {
+        u8::try_from((self.flags >> 11) & 0x0F).unwrap_or(0)
+    }
+
+    /// Установлен ли флаг `RD` (recursion desired).
+    pub fn recursion_desired(&self) -> bool {
+        self.flags & DNS_FLAG_RD != 0
+    }
+}
+
+/// Разбирает DNS-запрос (`QR = 0`, `QDCOUNT = 1`) с защитой от мусора и
+/// петель; при наличии EDNS0 OPT находит размер UDP-полезной нагрузки.
+pub fn parse_query(packet: &[u8]) -> Result<DnsQuestion, DnsWireError> {
+    if packet.len() < DNS_HEADER_LEN {
+        return Err(DnsWireError::TooShort);
+    }
+    let id = u16::from_be_bytes([packet[0], packet[1]]);
+    let flags = u16::from_be_bytes([packet[2], packet[3]]);
+    if flags & DNS_FLAG_QR != 0 {
+        return Err(DnsWireError::NotQuery);
+    }
+    let qdcount = u16::from_be_bytes([packet[4], packet[5]]);
+    let ancount = u16::from_be_bytes([packet[6], packet[7]]);
+    let nscount = u16::from_be_bytes([packet[8], packet[9]]);
+    let arcount = u16::from_be_bytes([packet[10], packet[11]]);
+    if qdcount != 1 {
+        return Err(DnsWireError::InvalidQuestion);
+    }
+    if usize::from(ancount) > MAX_DNS_RECORDS
+        || usize::from(nscount) > MAX_DNS_RECORDS
+        || usize::from(arcount) > MAX_DNS_RECORDS
+    {
+        return Err(DnsWireError::TooManyRecords);
+    }
+    let (name, mut pos) = read_name(packet, DNS_HEADER_LEN)?;
+    let q_end = pos.checked_add(4).ok_or(DnsWireError::Truncated)?;
+    if q_end > packet.len() {
+        return Err(DnsWireError::Truncated);
+    }
+    let qtype = u16::from_be_bytes([packet[pos], packet[pos + 1]]);
+    let qclass = u16::from_be_bytes([packet[pos + 2], packet[pos + 3]]);
+    let raw_question = packet[DNS_HEADER_LEN..q_end].to_vec();
+    pos = q_end;
+    for _ in 0..usize::from(ancount) + usize::from(nscount) {
+        let (_, next) = read_name(packet, pos)?;
+        pos = next;
+        let fixed_end = pos.checked_add(10).ok_or(DnsWireError::Truncated)?;
+        if fixed_end > packet.len() {
+            return Err(DnsWireError::Truncated);
+        }
+        let rdlen = usize::from(u16::from_be_bytes([packet[pos + 8], packet[pos + 9]]));
+        pos = fixed_end
+            .checked_add(rdlen)
+            .ok_or(DnsWireError::Truncated)?;
+        if pos > packet.len() {
+            return Err(DnsWireError::Truncated);
+        }
+    }
+    let mut edns_udp_size: Option<u16> = None;
+    for _ in 0..usize::from(arcount) {
+        let (_, next) = read_name(packet, pos)?;
+        pos = next;
+        let fixed_end = pos.checked_add(10).ok_or(DnsWireError::Truncated)?;
+        if fixed_end > packet.len() {
+            return Err(DnsWireError::Truncated);
+        }
+        let rtype = u16::from_be_bytes([packet[pos], packet[pos + 1]]);
+        let class = u16::from_be_bytes([packet[pos + 2], packet[pos + 3]]);
+        let rdlen = usize::from(u16::from_be_bytes([packet[pos + 8], packet[pos + 9]]));
+        let rdata_end = fixed_end
+            .checked_add(rdlen)
+            .ok_or(DnsWireError::Truncated)?;
+        if rdata_end > packet.len() {
+            return Err(DnsWireError::Truncated);
+        }
+        if rtype == DNS_TYPE_OPT && edns_udp_size.is_none() {
+            edns_udp_size = Some(class.clamp(512, MAX_EDNS_UDP_SIZE));
+        }
+        pos = rdata_end;
+    }
+    Ok(DnsQuestion {
+        id,
+        flags,
+        name,
+        qtype,
+        qclass,
+        raw_question,
+        edns_udp_size,
+    })
+}
+
+/// Кодирует DNS-ответ на `request` с тем же ID/вопросом, RCODE и записями
+/// ответа (A/AAAA/CNAME; записи `Other` пропускаются). `truncated` выставляет
+/// флаг `TC`. При наличии EDNS OPT в запросе добавляет минимальный OPT
+/// (payload 1232, без опций).
+pub fn encode_response(
+    request: &DnsQuestion,
+    rcode: u8,
+    answers: &[DnsAnswer],
+    truncated: bool,
+) -> Result<Vec<u8>, DnsWireError> {
+    let encodable: Vec<&DnsAnswer> = answers
+        .iter()
+        .filter(|answer| !matches!(answer.rdata, DnsRdata::Other))
+        .collect();
+    if encodable.len() > MAX_DNS_RECORDS * 4 {
+        return Err(DnsWireError::TooManyRecords);
+    }
+    let mut out = Vec::with_capacity(64 + request.raw_question.len() + encodable.len() * 24);
+    let opcode_bits = request.flags & 0x7800;
+    let mut flags = DNS_FLAG_QR | opcode_bits | DNS_FLAG_RA | u16::from(rcode & 0x0F);
+    if request.flags & DNS_FLAG_RD != 0 {
+        flags |= DNS_FLAG_RD;
+    }
+    if truncated {
+        flags |= DNS_FLAG_TC;
+    }
+    out.extend_from_slice(&request.id.to_be_bytes());
+    out.extend_from_slice(&flags.to_be_bytes());
+    out.extend_from_slice(&1u16.to_be_bytes());
+    let ancount = u16::try_from(encodable.len()).map_err(|_| DnsWireError::TooManyRecords)?;
+    out.extend_from_slice(&ancount.to_be_bytes());
+    out.extend_from_slice(&0u16.to_be_bytes());
+    let include_opt = request.edns_udp_size.is_some();
+    out.extend_from_slice(&(if include_opt { 1u16 } else { 0u16 }).to_be_bytes());
+    if request.raw_question.is_empty() {
+        encode_name(&request.name, &mut out)?;
+        out.extend_from_slice(&request.qtype.to_be_bytes());
+        out.extend_from_slice(&request.qclass.to_be_bytes());
+    } else {
+        out.extend_from_slice(&request.raw_question);
+    }
+    for answer in encodable {
+        if answer.name.eq_ignore_ascii_case(&request.name) && !request.raw_question.is_empty() {
+            out.extend_from_slice(&0xC00Cu16.to_be_bytes());
+        } else {
+            encode_name_lenient(&answer.name, &mut out)?;
+        }
+        out.extend_from_slice(&answer.rtype.to_be_bytes());
+        out.extend_from_slice(&answer.class.to_be_bytes());
+        out.extend_from_slice(&answer.ttl.to_be_bytes());
+        let rdlen_pos = out.len();
+        out.extend_from_slice(&0u16.to_be_bytes());
+        let rdata_start = out.len();
+        match &answer.rdata {
+            DnsRdata::A(ip) => out.extend_from_slice(&ip.octets()),
+            DnsRdata::Aaaa(ip) => out.extend_from_slice(&ip.octets()),
+            DnsRdata::Cname(name) => encode_name_lenient(name, &mut out)?,
+            DnsRdata::Other => {}
+        }
+        let rdlen = u16::try_from(out.len() - rdata_start).map_err(|_| DnsWireError::BadRdata)?;
+        out[rdlen_pos..rdlen_pos + 2].copy_from_slice(&rdlen.to_be_bytes());
+    }
+    if include_opt {
+        out.push(0);
+        out.extend_from_slice(&DNS_TYPE_OPT.to_be_bytes());
+        out.extend_from_slice(&MAX_EDNS_UDP_SIZE.to_be_bytes());
+        out.extend_from_slice(&0u32.to_be_bytes());
+        out.extend_from_slice(&0u16.to_be_bytes());
+    }
+    Ok(out)
+}
+
+/// Кодирует имя из разобранной записи без ограничений на символы меток
+/// (разрешены `*`, `_` и т.п.); длина/пустые метки проверяются.
+fn encode_name_lenient(host: &str, out: &mut Vec<u8>) -> Result<(), DnsWireError> {
+    if host.is_empty() || host.len() > 253 || !host.is_ascii() {
+        return Err(DnsWireError::InvalidName);
+    }
+    for label in host.split('.') {
+        if label.is_empty() || label.len() > 63 {
+            return Err(DnsWireError::InvalidName);
         }
         out.push(label.len() as u8);
         out.extend_from_slice(label.as_bytes());
