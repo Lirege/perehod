@@ -1542,3 +1542,29 @@ state, outcome?, applied_at, rollback_at?, finished_at?, error?, effect_confirme
   connect/disconnect вне мьютекса ядра (ошибки — warn); при `auto` с активным DPI — reapply/авто-подбор; при
   `direct` — `pick_cancel`, mode off, остановка движка/NetGuard; повторный apply без изменений — `changed=false`.
 - **CLI:** `ctl scenario list|preview <id>|apply <id> [--json]`.
+## 14. M6.2: компилятор/валидатор v2 и фрагменты (T6.2.1/T6.2.2)
+
+- **`StrategyProfile` v2** (аддитивно; `schema_version: 1` по умолчанию, валидны 1 и 2; старые JSON и golden argv 9 профилей без изменений):
+  - `FilterSpec.l3: Option<String>` (`ipv4|ipv6|any`) → `--filter-l3=ipv4|ipv6` (глобальный `--wf-l3` НЕ
+    эмитится — no-op в winws2 2.0.0); при компиляции v6-правила ставятся раньше any/ipv4, порядок остальных
+    сохраняется.
+  - `opts`: `ip_ttl` (IPv4-only, 1..=255), `ip6_ttl` (IPv6-only, 1..=255), `midhost` (pos-маркер/число),
+    `tcp_md5` (bool); `pos` принимает маркер `sld` (компилируется как `sld+0`); `ip_id`/`ip_ttl` запрещены при
+    `l3=ipv6`, `ip6_ttl` — при `l3=ipv4`.
+  - Blob `zero256` → `--lua-init=zero256=string.rep(string.char(0),256)`; шаг `quic_upgrade` →
+    `--lua-init=@<engine>\lua\quic-upgrade.lua`.
+  - `app_filter: Option<AppFilter { mode: "exclude"|"only", processes: [..], unknown?: "skip"|"bypass" }>`:
+    процессы `[A-Za-z0-9._-]{1,64}.exe`, ≤100, без путей/пробелов/`:`, inline
+    `--applist=<skip|only>:<lower,sorted>`; exclude — пустой профиль `-skip`, при `unknown=skip` ещё `-unknown
+    --filter-app-status=unknown`; only — `-not-listed` (`--filter-applist=only --filter-applist-neg=1`) +
+    `-unknown`, рабочие фильтры с `--filter-applist=only`; `only+bypass` отклоняется; преамбулы входят в лимит
+    32 фильтров. **Внимание:** на пине winws2 2.0.0 (v1.0.7) applist не поддерживается (S7) — поле есть в
+    компиляторе, но seed/рантайм его не используют до отдельного обновления движка (T6.2.7).
+- **Фрагменты `assets/seed/fragments/*.json`** (30 файлов): `FragmentDef { schema_version: 2, id, title, description,
+  provenance, priority: "high"|"normal"|"low", tags, for_services, filters: [FilterSpec], notes? }`,
+  `deny_unknown_fields` (`raw_args` запрещён). Валидация: уникальные id, лимиты, теги, provenance, проверка
+  `core::dpi` (без ipset/protected/raw_args). Загрузчик `core::fragments`: `seed_fragments()` (встроенные),
+  `load_fragments_dir(dir, ctx)`, `validate_fragment`, `fragment_to_profile`, `FragmentError`.
+  Состав: 9 seed-профилей разложены по правилам (youtube-7, general-tls-9, quic-general-4, discord-voice-2,
+  discord-media-4) + курируемые S6 low (`youtube-alt14-multidisorder`, `youtube-faketls-auto-alt4`,
+  `googlevideo-alt13`, `youtube-hostfakesplit-alt13-midhost`, `general-tls-ozon-tcp-md5`, `quic-general-rutube-upgrade`).
