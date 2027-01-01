@@ -103,7 +103,8 @@ mobile/android/
 `crates/mobile-core/**`). Окружение: `ubuntu-latest`, JDK 17 Temurin, Android SDK
 (`platforms;android-35`, `build-tools;35.0.0`, `platform-tools`,
 `cmake;3.22.1`), NDK `28.0.13004108`, Go `1.26.12`, Rust stable + Android
-targets.
+targets. Android SDK ставится через `android-actions/setup-android@v4`
+(`v3` падал на `sdkmanager tools`: пакет `tools` удалён из репозитория SDK).
 
 1. **mobile-core-test** — `cargo test --locked -p perehod-mobile-core` (host).
 2. **mobile-core-android** (матрица 3 ABI) — `cargo build --locked --release
@@ -193,8 +194,12 @@ gradle :app:testDebugUnitTest :app:assembleDebug
 
 - **Локально Gradle/NDK/Go/JDK17/adb на машине разработки отсутствуют** —
   исходники написаны по документации и по коду официального клиента
-  `sing-box-for-android` (commit `7c8204b…`, тег libbox v1.14.11); компиляция и
-  прогон APK проверяются только в GitHub Actions и на устройстве владельца.
+  `sing-box-for-android` (commit `7c8204b…`, тег libbox v1.14.11). Сборка в
+  GitHub Actions проверена и зелёная: `mobile-core` (host-тесты + 3 ABI),
+  `libbox.aar` (3 ABI + merge), JVM unit-тесты и `assembleDebug`; артефакт
+  `perehod-android-0.8.0-dev-debug.apk` — универсальный debug на 3 ABI
+  (~101 МиБ; цель ≤45 МБ относится к arm64 release в T8.0.5). Живой прогон APK —
+  на устройстве владельца.
   Точные сигнатуры libbox (`PlatformInterface`, `CommandServer`,
   `CommandServerHandler`, `TunOptions`, `OverrideOptions`, `SetupOptions`)
   взяты из `docs/research/mobile-spike.md` §2.3 и кода SFA того же тега.
