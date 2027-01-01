@@ -34,8 +34,9 @@ use perehod_common::{
     SetQuicPolicyResult, SetServiceParams, SetServiceResult, StateEvent, StateResult,
     StopDaemonParams, StrategyCompositionView, StrategyFragmentsResult, StrategyPreviewParams,
     StrategyPreviewResult, StrategyProfile, StrategyRecomposeParams, StrategyRecomposeResult,
-    SubscribeParams, TelegramBridgeState, TelegramClientStats, TelegramGetLinkResult,
-    TelegramStateResult, TelegramStatusView, ToastEvent, ToastLevel,
+    SubscribeParams, TelegramBridgeState, TelegramCfHealth, TelegramCfHostCheck,
+    TelegramClientStats, TelegramGetLinkResult, TelegramSetCfDomainParams, TelegramSmartStatus,
+    TelegramSmartStatusResult, TelegramStateResult, TelegramStatusView, ToastEvent, ToastLevel,
 };
 use perehod_common::{
     DnsEnableParams, DnsFlushResult, DnsPoisonCheckResult, DnsShieldState, DnsStateEvent,
@@ -94,6 +95,7 @@ struct MockState {
     passport_history: Mutex<Vec<PassportHistoryEntry>>,
     passport_job: Mutex<Option<PassportJobView>>,
     passport_conflict: AtomicBool,
+    telegram_smart: Mutex<Option<TelegramSmartStatus>>,
 }
 
 impl MockState {
@@ -163,6 +165,7 @@ impl MockState {
             passport_history: Mutex::new(Vec::new()),
             passport_job: Mutex::new(None),
             passport_conflict: AtomicBool::new(false),
+            telegram_smart: Mutex::new(None),
         }
     }
 
@@ -508,6 +511,7 @@ fn build_reply(state: &MockState, envelope: &Envelope) -> Result<Envelope, serde
                 },
                 netguard_snapshot_summary: Some("ok".to_owned()),
                 preflight_warnings: Vec::new(),
+                incidents_recent: Vec::new(),
             };
             let result = serde_json::to_value(diagnostics)?;
             Envelope::response_ok(id, method, &result)
@@ -554,6 +558,103 @@ fn build_reply(state: &MockState, envelope: &Envelope) -> Result<Envelope, serde
                 port: 1443,
                 state: TelegramBridgeState::Stopped,
             })?;
+            Envelope::response_ok(id, method, &result)
+        }
+        methods::TELEGRAM_SMART_STATUS => {
+            let _: perehod_common::TelegramSmartStatusParams =
+                serde_json::from_value(envelope.params.clone())
+                    .expect("telegram.smart_status params");
+            let status = {
+                let mut guard = state.telegram_smart.lock().unwrap();
+                if guard.is_none() {
+                    *guard = Some(perehod_common::build_telegram_smart_status(
+                        &sample_state().telegram,
+                        None,
+                        None,
+                        false,
+                    ));
+                }
+                guard.clone().unwrap()
+            };
+            let result = serde_json::to_value(TelegramSmartStatusResult { status })?;
+            Envelope::response_ok(id, method, &result)
+        }
+        methods::TELEGRAM_HEALTH_CHECK => {
+            let _: perehod_common::TelegramHealthCheckParams =
+                serde_json::from_value(envelope.params.clone())
+                    .expect("telegram.health_check params");
+            let health = TelegramCfHealth::from_results(
+                Some("2026-12-31T10:00:00Z".to_owned()),
+                vec![
+                    TelegramCfHostCheck {
+                        host: "kws2.pclead.co.uk".to_owned(),
+                        ok: true,
+                        latency_ms: Some(88),
+                        error: None,
+                    },
+                    TelegramCfHostCheck {
+                        host: "kws4.pclead.co.uk".to_owned(),
+                        ok: false,
+                        latency_ms: Some(3000),
+                        error: Some("таймаут".to_owned()),
+                    },
+                ],
+            );
+            let status = {
+                let mut guard = state.telegram_smart.lock().unwrap();
+                let current = guard.clone().unwrap_or_else(|| {
+                    perehod_common::build_telegram_smart_status(
+                        &sample_state().telegram,
+                        None,
+                        None,
+                        false,
+                    )
+                });
+                let next = perehod_common::TelegramSmartStatus {
+                    cf_health: health,
+                    ..current
+                };
+                *guard = Some(next.clone());
+                next
+            };
+            let result = serde_json::to_value(TelegramSmartStatusResult { status })?;
+            Envelope::response_ok(id, method, &result)
+        }
+        methods::TELEGRAM_SET_CF_DOMAIN => {
+            let params: TelegramSetCfDomainParams = serde_json::from_value(envelope.params.clone())
+                .expect("telegram.set_cf_domain params");
+            let validated = match params.domain {
+                Some(raw) => match perehod_common::validate_cf_domain(&raw) {
+                    Ok(domain) => Some(domain),
+                    Err(message) => {
+                        return Envelope::response_error(
+                            id,
+                            method,
+                            ResponseError::new(ErrorBody::new(ErrorCode::BadRequest, message)),
+                        );
+                    }
+                },
+                None => None,
+            };
+            let status = {
+                let mut guard = state.telegram_smart.lock().unwrap();
+                let current = guard.clone().unwrap_or_else(|| {
+                    perehod_common::build_telegram_smart_status(
+                        &sample_state().telegram,
+                        None,
+                        None,
+                        false,
+                    )
+                });
+                let next = perehod_common::TelegramSmartStatus {
+                    cf_domain_enabled: validated.is_some(),
+                    cf_user_domain: validated,
+                    ..current
+                };
+                *guard = Some(next.clone());
+                next
+            };
+            let result = serde_json::to_value(TelegramSmartStatusResult { status })?;
             Envelope::response_ok(id, method, &result)
         }
         methods::CUSTOM_SITES_LIST => {
@@ -4685,6 +4786,208 @@ fn passport_flow_get_scan_progress_result_export_and_events() {
                     .any(|toast| toast.text.contains("Кэш паспорта очищен"))
         })
     });
+
+    drop(client);
+    drop(server);
+}
+
+#[test]
+fn telegram_smart_commands_and_diagnostics_diagnose_flow() {
+    let pipe = unique_pipe("telegram-smart");
+    let state = Arc::new(MockState::new("0.6.0-smart"));
+    let server = spawn_mock_server(&pipe, state.clone());
+    let model = Arc::new(Mutex::new(UiModel::new()));
+    let client = IpcClient::start(fast_config(&pipe), model.clone(), None);
+    wait_for(Duration::from_secs(3), "подключение", || {
+        with_model(&model, |m| {
+            m.connection == ConnectionState::Connected && m.snapshot.is_some()
+        })
+    });
+
+    // telegram.smart_status: базовый статус без секретов.
+    client
+        .send(IpcCommand::TelegramSmartStatus)
+        .expect("telegram.smart_status");
+    wait_for(Duration::from_secs(3), "telegram.smart_status", || {
+        with_model(&model, |m| {
+            m.telegram_smart.status.is_some()
+                && !m.telegram_smart.loading
+                && m.telegram_smart.error.is_none()
+        })
+    });
+    assert_eq!(
+        find_request(&state, methods::TELEGRAM_SMART_STATUS).params,
+        serde_json::json!({})
+    );
+    with_model(&model, |m| {
+        let status = m.telegram_smart.status.as_ref().unwrap();
+        assert!(!status.can_open_link);
+        assert!(status.cf_health.is_unchecked());
+        assert!(
+            status.summary.contains("Мост остановлен"),
+            "{}",
+            status.summary
+        );
+    });
+
+    // telegram.health_check: 1 из 2 фронтов, тост-итог.
+    client
+        .send(IpcCommand::TelegramHealthCheck)
+        .expect("telegram.health_check");
+    wait_for(Duration::from_secs(3), "telegram.health_check", || {
+        with_model(&model, |m| {
+            !m.telegram_smart.health_pending
+                && m.telegram_smart
+                    .status
+                    .as_ref()
+                    .is_some_and(|status| status.cf_health.total == 2)
+        })
+    });
+    assert_eq!(
+        find_request(&state, methods::TELEGRAM_HEALTH_CHECK).params,
+        serde_json::json!({})
+    );
+    with_model(&model, |m| {
+        let status = m.telegram_smart.status.as_ref().unwrap();
+        assert_eq!(status.cf_health.ok_count, 1);
+        assert_eq!(
+            status.cf_health.verdict,
+            perehod_common::TelegramCfVerdict::Degraded
+        );
+        assert!(m.toasts.iter().any(|toast| toast.text.contains("1 из 2")));
+    });
+
+    // telegram.set_cf_domain: успешное сохранение (нормализация домена).
+    client
+        .send(IpcCommand::TelegramSetCfDomain {
+            domain: Some("Example.COM".to_owned()),
+        })
+        .expect("telegram.set_cf_domain set");
+    wait_for(Duration::from_secs(3), "telegram.set_cf_domain set", || {
+        with_model(&model, |m| {
+            !m.telegram_smart.cf_pending
+                && m.telegram_smart.status.as_ref().is_some_and(|status| {
+                    status.cf_domain_enabled
+                        && status.cf_user_domain.as_deref() == Some("example.com")
+                })
+        })
+    });
+    let set_request = find_last_request(&state, methods::TELEGRAM_SET_CF_DOMAIN);
+    assert_eq!(
+        set_request.params,
+        serde_json::json!({"domain": "Example.COM"})
+    );
+    with_model(&model, |m| {
+        assert!(m.telegram_smart.cf_error.is_none());
+        assert!(m
+            .toasts
+            .iter()
+            .any(|toast| toast.text.contains("Домен Cloudflare сохранён")));
+    });
+
+    // Ошибка валидации от службы → inline cf_error + тост, статус прежний.
+    client
+        .send(IpcCommand::TelegramSetCfDomain {
+            domain: Some("bad domain".to_owned()),
+        })
+        .expect("telegram.set_cf_domain invalid");
+    wait_for(
+        Duration::from_secs(3),
+        "telegram.set_cf_domain error",
+        || {
+            with_model(&model, |m| {
+                !m.telegram_smart.cf_pending && m.telegram_smart.cf_error.is_some()
+            })
+        },
+    );
+    with_model(&model, |m| {
+        assert!(m
+            .telegram_smart
+            .cf_error
+            .as_deref()
+            .unwrap()
+            .contains("Домен"));
+        let status = m.telegram_smart.status.as_ref().unwrap();
+        assert_eq!(status.cf_user_domain.as_deref(), Some("example.com"));
+    });
+
+    // Сброс домена: params не содержат domain, статус без домена.
+    client
+        .send(IpcCommand::TelegramSetCfDomain { domain: None })
+        .expect("telegram.set_cf_domain reset");
+    wait_for(
+        Duration::from_secs(3),
+        "telegram.set_cf_domain reset",
+        || {
+            with_model(&model, |m| {
+                !m.telegram_smart.cf_pending
+                    && m.telegram_smart.status.as_ref().is_some_and(|status| {
+                        !status.cf_domain_enabled && status.cf_user_domain.is_none()
+                    })
+            })
+        },
+    );
+    let reset_request = find_last_request(&state, methods::TELEGRAM_SET_CF_DOMAIN);
+    assert_eq!(reset_request.params, serde_json::json!({}));
+    with_model(&model, |m| {
+        assert!(m.telegram_smart.cf_error.is_none());
+        assert!(m
+            .toasts
+            .iter()
+            .any(|toast| toast.text.contains("сброшен на домен по умолчанию")));
+    });
+
+    // diagnose из Центра диагностики (сервис).
+    *state.diagnose_verdict.lock().unwrap() = BlockerClass::SniReset;
+    client
+        .send(IpcCommand::DiagnosticsDiagnose {
+            service: Some("youtube".to_owned()),
+            url: None,
+        })
+        .expect("diagnose service");
+    wait_for(Duration::from_secs(3), "diagnose service", || {
+        with_model(&model, |m| {
+            !m.diagnostics.running
+                && m.diagnostics.report.is_some()
+                && m.diagnostics.error.is_none()
+        })
+    });
+    let diagnose = find_last_request(&state, methods::DIAGNOSE);
+    assert_eq!(diagnose.params, serde_json::json!({"service": "youtube"}));
+    with_model(&model, |m| {
+        let report = m.diagnostics.report.as_ref().unwrap();
+        assert_eq!(report.target, "service:youtube");
+        assert_eq!(report.verdict, BlockerClass::SniReset);
+        assert_eq!(
+            m.diagnostics.last_request,
+            Some(perehod_ui::model::DiagnoseRequest::Service(
+                "youtube".to_owned()
+            ))
+        );
+    });
+
+    // diagnose по URL.
+    *state.diagnose_verdict.lock().unwrap() = BlockerClass::OkDirect;
+    client
+        .send(IpcCommand::DiagnosticsDiagnose {
+            service: None,
+            url: Some("https://example.com/".to_owned()),
+        })
+        .expect("diagnose url");
+    wait_for(Duration::from_secs(3), "diagnose url", || {
+        with_model(&model, |m| {
+            !m.diagnostics.running
+                && m.diagnostics
+                    .report
+                    .as_ref()
+                    .is_some_and(|report| report.target == "https://example.com/")
+        })
+    });
+    let diagnose = find_last_request(&state, methods::DIAGNOSE);
+    assert_eq!(
+        diagnose.params,
+        serde_json::json!({"url": "https://example.com/"})
+    );
 
     drop(client);
     drop(server);

@@ -56,5 +56,7 @@ pub mod runtime;
 /// Seed-сценарии (`seed/scenarios.json`) с fallback на встроенный набор.
 pub mod scenarios;
 pub mod service;
+/// Health-проверка CF-фронтов Telegram-моста (`telegram_health.json`, M6.2).
+pub mod telegram_health;
 pub mod telegram_runtime;
 pub mod util;

@@ -261,6 +261,443 @@ impl TgWsProxyConfig {
     }
 }
 
+/// Максимум CF-фронтов, проверяемых health-проверкой Telegram-моста.
+pub const TELEGRAM_HEALTH_MAX_HOSTS: usize = 3;
+/// Максимальная длина пользовательского CF-домена (RFC 1035).
+pub const TELEGRAM_CF_DOMAIN_MAX_CHARS: usize = 253;
+/// Максимум пользовательских CF-доменов в списке.
+pub const MAX_CF_USER_DOMAINS: usize = 8;
+/// Домены CF-прокси по умолчанию (из встроенного списка tg-ws-proxy `*.co.uk`).
+pub const TELEGRAM_CF_DEFAULT_DOMAINS: &[&str] = &["pclead.co.uk"];
+
+/// Состояние подключения клиента Telegram по безопасной статистике моста.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TelegramClientState {
+    /// Мост не запущен или данных недостаточно.
+    #[default]
+    Unknown,
+    /// Клиент подключён и есть активные соединения.
+    Connected,
+    /// Клиент подключался, но активных соединений сейчас нет.
+    Seen,
+    /// Мост запущен, клиент ещё ни разу не подключался.
+    Never,
+    /// В Telegram указан старый прокси или неверный секрет (есть `bad`).
+    BadSecret,
+}
+
+impl TelegramClientState {
+    /// Строковое имя состояния (совпадает с JSON).
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Unknown => "unknown",
+            Self::Connected => "connected",
+            Self::Seen => "seen",
+            Self::Never => "never",
+            Self::BadSecret => "bad_secret",
+        }
+    }
+}
+
+/// Итоговая оценка доступности CF-фронтов Telegram-моста.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TelegramCfVerdict {
+    /// Проверка ещё не выполнялась.
+    #[default]
+    Unknown,
+    /// Доступны все проверенные фронты.
+    Ok,
+    /// Доступна только часть фронтов.
+    Degraded,
+    /// Недоступен ни один фронт.
+    Down,
+}
+
+impl TelegramCfVerdict {
+    /// Строковое имя вердикта (совпадает с JSON).
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Unknown => "unknown",
+            Self::Ok => "ok",
+            Self::Degraded => "degraded",
+            Self::Down => "down",
+        }
+    }
+
+    /// Понятная русская подпись вердикта.
+    pub fn label_ru(&self) -> &'static str {
+        match self {
+            Self::Unknown => "не проверялись",
+            Self::Ok => "доступны",
+            Self::Degraded => "частично доступны",
+            Self::Down => "недоступны",
+        }
+    }
+}
+
+/// Результат проверки одного CF-фронта (без секретов).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TelegramCfHostCheck {
+    /// Проверенный хост (`kws2.<domain>`).
+    pub host: String,
+    /// Доступен ли фронт.
+    pub ok: bool,
+    /// Задержка проверки, мс.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub latency_ms: Option<u32>,
+    /// Безопасная причина ошибки (без URL/секретов).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+/// Сводка последней проверки CF-фронтов Telegram-моста.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct TelegramCfHealth {
+    /// Время проверки (RFC3339 UTC), если она выполнялась.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub checked_at: Option<String>,
+    /// Результаты по фронтам (не больше [`TELEGRAM_HEALTH_MAX_HOSTS`]).
+    pub hosts: Vec<TelegramCfHostCheck>,
+    /// Сколько фронтов доступно.
+    pub ok_count: u32,
+    /// Сколько фронтов проверялось.
+    pub total: u32,
+    /// Итоговый вердикт.
+    pub verdict: TelegramCfVerdict,
+}
+
+impl TelegramCfHealth {
+    /// Собирает сводку из результатов проверки (пересчитывает счётчики/вердикт).
+    pub fn from_results(checked_at: Option<String>, mut hosts: Vec<TelegramCfHostCheck>) -> Self {
+        if hosts.len() > TELEGRAM_HEALTH_MAX_HOSTS {
+            hosts.truncate(TELEGRAM_HEALTH_MAX_HOSTS);
+        }
+        let total = u32::try_from(hosts.len()).unwrap_or(u32::MAX);
+        let ok_count =
+            u32::try_from(hosts.iter().filter(|host| host.ok).count()).unwrap_or(u32::MAX);
+        let verdict = if total == 0 {
+            if checked_at.is_some() {
+                TelegramCfVerdict::Down
+            } else {
+                TelegramCfVerdict::Unknown
+            }
+        } else if ok_count == 0 {
+            TelegramCfVerdict::Down
+        } else if ok_count == total {
+            TelegramCfVerdict::Ok
+        } else {
+            TelegramCfVerdict::Degraded
+        };
+        Self {
+            checked_at,
+            hosts,
+            ok_count,
+            total,
+            verdict,
+        }
+    }
+
+    /// Проверка ещё не выполнялась.
+    pub fn is_unchecked(&self) -> bool {
+        self.checked_at.is_none() && self.total == 0
+    }
+
+    /// Короткая строка состояния фронтов для UI.
+    pub fn summary_ru(&self) -> String {
+        if self.is_unchecked() {
+            return "CF-фронты: ещё не проверялись".to_owned();
+        }
+        if self.total == 0 {
+            return "CF-фронты: список пуст".to_owned();
+        }
+        format!(
+            "CF-фронты: {} из {} доступны ({})",
+            self.ok_count,
+            self.total,
+            self.verdict.label_ru()
+        )
+    }
+}
+
+/// Понятный статус Telegram Smart Mode (без секретов/ссылок).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TelegramSmartStatus {
+    /// Состояние моста.
+    pub bridge_state: TelegramBridgeState,
+    /// Последняя проверка CF-фронтов.
+    pub cf_health: TelegramCfHealth,
+    /// Состояние клиента Telegram.
+    pub client_state: TelegramClientState,
+    /// Проблемы по-русски (для карточки моста).
+    #[serde(default)]
+    pub problems: Vec<String>,
+    /// Подсказки, что сделать.
+    #[serde(default)]
+    pub hints: Vec<String>,
+    /// Можно ли сейчас получить/открыть ссылку (мост запущен).
+    pub can_open_link: bool,
+    /// Главная строка статуса по-русски.
+    pub summary: String,
+    /// Текущий пользовательский CF-домен (если задан).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cf_user_domain: Option<String>,
+    /// Включён ли пользовательский CF-домен.
+    #[serde(default)]
+    pub cf_domain_enabled: bool,
+    /// Порт локального прокси.
+    pub port: u16,
+    /// Настроен ли секрет в DPAPI.
+    pub secret_configured: bool,
+}
+
+/// Валидирует пользовательский CF-домен: ASCII, нижний регистр, без схемы/пути/
+/// порта, ≤ 253 символов, корректные метки и TLD. Возвращает нормализованный
+/// домен либо русскую ошибку.
+pub fn validate_cf_domain(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("Укажите домен, например example.com".to_owned());
+    }
+    if !trimmed.is_ascii() {
+        return Err("Домен должен быть в ASCII (без кириллицы)".to_owned());
+    }
+    if trimmed.len() > TELEGRAM_CF_DOMAIN_MAX_CHARS {
+        return Err(format!(
+            "Домен слишком длинный (максимум {TELEGRAM_CF_DOMAIN_MAX_CHARS} символа)"
+        ));
+    }
+    if trimmed.contains("://")
+        || trimmed.contains('/')
+        || trimmed.contains('\\')
+        || trimmed.contains(':')
+        || trimmed.contains('?')
+        || trimmed.contains('#')
+        || trimmed.contains('@')
+        || trimmed.chars().any(char::is_whitespace)
+    {
+        return Err("Домен указывается без схемы, пути и порта — например, example.com".to_owned());
+    }
+    let domain = trimmed.to_ascii_lowercase();
+    if domain.starts_with('.') || domain.ends_with('.') || domain.contains("..") {
+        return Err(
+            "Домен не должен начинаться/заканчиваться точкой или содержать две точки подряд"
+                .to_owned(),
+        );
+    }
+    let labels: Vec<&str> = domain.split('.').collect();
+    if labels.len() < 2 {
+        return Err("Домен должен содержать зону, например example.com".to_owned());
+    }
+    for label in &labels {
+        if label.is_empty() || label.len() > 63 {
+            return Err("Метка домена должна быть от 1 до 63 символов".to_owned());
+        }
+        if label.starts_with('-') || label.ends_with('-') {
+            return Err("Метка домена не может начинаться или заканчиваться дефисом".to_owned());
+        }
+        if !label
+            .chars()
+            .all(|ch| ch.is_ascii_lowercase() || ch.is_ascii_digit() || ch == '-')
+        {
+            return Err(
+                "Домен может содержать только латинские буквы, цифры, дефис и точку".to_owned(),
+            );
+        }
+    }
+    let tld = labels.last().copied().unwrap_or_default();
+    if tld.len() < 2 || !tld.chars().all(|ch| ch.is_ascii_alphabetic()) {
+        return Err("Зона домена должна состоять из букв (например, .com или .co.uk)".to_owned());
+    }
+    Ok(domain)
+}
+
+/// Валидирует и нормализует список пользовательских CF-доменов.
+pub fn validate_cf_domains(list: &[String]) -> Result<Vec<String>, String> {
+    if list.is_empty() {
+        return Err("Список доменов пуст".to_owned());
+    }
+    if list.len() > MAX_CF_USER_DOMAINS {
+        return Err(format!(
+            "Слишком много доменов Cloudflare (максимум {MAX_CF_USER_DOMAINS})"
+        ));
+    }
+    let mut out: Vec<String> = Vec::new();
+    for raw in list {
+        let domain = validate_cf_domain(raw)?;
+        if !out.contains(&domain) {
+            out.push(domain);
+        }
+    }
+    Ok(out)
+}
+
+/// Строит понятный статус Telegram Smart Mode из `get_state.telegram`, health
+/// CF-фронтов и пользовательского домена. Без секретов и ссылок.
+pub fn build_telegram_smart_status(
+    status: &crate::ipc::TelegramStatusView,
+    cf_health: Option<&TelegramCfHealth>,
+    cf_user_domain: Option<String>,
+    cf_domain_enabled: bool,
+) -> TelegramSmartStatus {
+    let cf_health = cf_health.cloned().unwrap_or_default();
+    let running = matches!(status.state, TelegramBridgeState::Running { .. });
+    let stats = status.client_stats.as_ref();
+    let bad = stats.map(|stats| stats.bad).unwrap_or(0);
+    let active = stats.map(|stats| stats.active).unwrap_or(0);
+    let cf = stats.map(|stats| stats.cf).unwrap_or(0);
+    let err_count = stats.map(|stats| stats.err).unwrap_or(0);
+    let connections = stats
+        .map(|stats| {
+            stats
+                .cf
+                .saturating_add(stats.ws)
+                .saturating_add(stats.h2)
+                .saturating_add(stats.tcp_fb)
+        })
+        .unwrap_or(0);
+    let client_state = if running {
+        if bad > 0 && !status.client_seen && active == 0 {
+            TelegramClientState::BadSecret
+        } else if active > 0 && (status.client_seen || connections > 0) {
+            TelegramClientState::Connected
+        } else if status.client_seen {
+            TelegramClientState::Seen
+        } else if bad > 0 {
+            TelegramClientState::BadSecret
+        } else {
+            TelegramClientState::Never
+        }
+    } else {
+        TelegramClientState::Unknown
+    };
+
+    let mut problems: Vec<String> = Vec::new();
+    let mut hints: Vec<String> = Vec::new();
+    let summary: String;
+
+    match &status.state {
+        TelegramBridgeState::Running { .. } => match client_state {
+            TelegramClientState::Connected => {
+                summary =
+                    format!("Telegram подключён · {active} соединений · через Cloudflare {cf}");
+            }
+            TelegramClientState::BadSecret => {
+                summary = "Мост работает, но в Telegram указан старый прокси".to_owned();
+            }
+            TelegramClientState::Never => {
+                summary = "Мост работает, Telegram ещё не подключался".to_owned();
+            }
+            TelegramClientState::Seen => {
+                summary = "Мост работает, Telegram подключался ранее".to_owned();
+            }
+            TelegramClientState::Unknown => {
+                summary = "Мост работает".to_owned();
+            }
+        },
+        TelegramBridgeState::Stopped => {
+            summary = "Мост остановлен — нажмите «Подключить»".to_owned();
+        }
+        TelegramBridgeState::Starting => {
+            summary = "Мост запускается…".to_owned();
+        }
+        TelegramBridgeState::Stopping => {
+            summary = "Мост останавливается…".to_owned();
+        }
+        TelegramBridgeState::Degraded { reason } => {
+            summary = if reason.trim().is_empty() {
+                "Мост перезапускается…".to_owned()
+            } else {
+                format!("Мост перезапускается: {}", reason.trim())
+            };
+        }
+        TelegramBridgeState::Failed { reason } => {
+            let trimmed = reason.trim();
+            let lower = trimmed.to_lowercase();
+            let session_wait = (lower.contains("сесси") && lower.contains("пользовател"))
+                || trimmed.contains("Ждём входа")
+                || trimmed.contains("войдите в Windows");
+            if session_wait {
+                summary = "Ждём входа в Windows".to_owned();
+                problems.push("Мост запустится автоматически после входа в Windows.".to_owned());
+                hints.push("Войдите в Windows — служба повторит запуск сама.".to_owned());
+            } else if trimmed.is_empty() {
+                summary = "Мост не запущен".to_owned();
+                hints.push("Проверьте журнал и раздел «Диагностика».".to_owned());
+            } else {
+                summary = format!("Мост не запущен: {trimmed}");
+                problems.push(format!("Мост не запущен: {trimmed}"));
+                hints.push("Проверьте журнал и раздел «Диагностика».".to_owned());
+            }
+        }
+    }
+
+    if running {
+        if cf_health.verdict == TelegramCfVerdict::Down {
+            problems.push(
+                "CF-фронты недоступны: проверьте обход co.uk/DPI или укажите свой CF-домен."
+                    .to_owned(),
+            );
+            hints.push("В разделе «Дополнительно» можно указать свой домен Cloudflare.".to_owned());
+        } else if cf_health.verdict == TelegramCfVerdict::Degraded {
+            hints.push(
+                "Часть CF-фронтов недоступна — проверьте обход или укажите свой CF-домен."
+                    .to_owned(),
+            );
+        }
+        if bad > 0 {
+            problems.push(
+                "В Telegram указан старый прокси: удалите старый и откройте ссылку заново."
+                    .to_owned(),
+            );
+            hints.push(
+                "Telegram → Настройки → Продвинутые → Прокси: удалите старую запись и откройте ссылку заново."
+                    .to_owned(),
+            );
+        }
+        if !status.client_seen && active == 0 {
+            if cf_health.verdict == TelegramCfVerdict::Down
+                || (cf == 0 && stats.is_some() && err_count > 0)
+            {
+                problems.push(format!(
+                    "Мост работает, но соединения не проходят: CF 0, ошибок {err_count} — откройте ссылку заново / проверьте обход."
+                ));
+            }
+            if client_state != TelegramClientState::BadSecret {
+                hints.push("Нажмите «Показать ссылку», затем «Открыть в Telegram».".to_owned());
+            }
+        }
+        if client_state == TelegramClientState::Seen {
+            hints.push("Откройте Telegram — соединение восстановится автоматически.".to_owned());
+        }
+        if client_state == TelegramClientState::Connected && active == 0 {
+            hints.push("Откройте Telegram и проверьте соединение.".to_owned());
+        }
+    }
+    if !running && matches!(status.state, TelegramBridgeState::Stopped) {
+        hints.push("Нажмите «Подключить», затем откройте ссылку в Telegram.".to_owned());
+    }
+    if matches!(status.state, TelegramBridgeState::Degraded { .. }) {
+        hints.push("Если мост не восстановится — нажмите «Отключить» и «Подключить».".to_owned());
+    }
+
+    TelegramSmartStatus {
+        bridge_state: status.state.clone(),
+        cf_health,
+        client_state,
+        problems,
+        hints,
+        can_open_link: running,
+        summary,
+        cf_user_domain,
+        cf_domain_enabled,
+        port: status.port,
+        secret_configured: status.secret_configured,
+    }
+}
+
 /// Состояние Telegram-моста.
 ///
 /// JSON: внутренне тегировано по `status` (`{"status":"running","pid":123,"port":1443}`).
@@ -297,6 +734,7 @@ pub enum TelegramBridgeState {
 mod tests {
     use super::*;
     use crate::error::TelegramError;
+    use crate::ipc::TelegramClientStats;
     use serde_json::json;
 
     const HEX: &str = "00112233445566778899aabbccddeeff";
@@ -518,5 +956,277 @@ mod tests {
         let text = error.to_string();
         assert!(!text.contains(HEX), "секрет утёк в Display: {text}");
         assert!(text.contains("кодом 3"));
+    }
+
+    #[test]
+    fn validate_cf_domain_accepts_and_normalizes_valid_domains() {
+        assert_eq!(validate_cf_domain(" Example.COM ").unwrap(), "example.com");
+        assert_eq!(
+            validate_cf_domain("my-cf.example.co.uk").unwrap(),
+            "my-cf.example.co.uk"
+        );
+
+        for bad in [
+            "",
+            "   ",
+            "https://example.com",
+            "example.com/path",
+            "example.com:443",
+            "exa mple.com",
+            "пример.рф",
+            "localhost",
+            "example",
+            "-bad.example.com",
+            "bad-.example.com",
+            "a..b.com",
+            ".example.com",
+            "example.com.",
+            "example.c",
+            "127.0.0.1",
+        ] {
+            assert!(
+                validate_cf_domain(bad).is_err(),
+                "домен «{bad}» должен быть отклонён"
+            );
+        }
+        assert!(validate_cf_domain(&format!("{}.com", "a".repeat(64))).is_err());
+        let oversized = format!("{}.com", vec!["a".repeat(60); 5].join("."));
+        assert!(oversized.len() > TELEGRAM_CF_DOMAIN_MAX_CHARS);
+        assert!(validate_cf_domain(&oversized).is_err());
+
+        let list = validate_cf_domains(&[
+            "Example.com".to_owned(),
+            "example.com".to_owned(),
+            "second.org".to_owned(),
+        ])
+        .unwrap();
+        assert_eq!(list, vec!["example.com", "second.org"]);
+        assert!(validate_cf_domains(&[]).is_err());
+        let too_many: Vec<String> = (0..=MAX_CF_USER_DOMAINS)
+            .map(|index| format!("d{index}.example.com"))
+            .collect();
+        assert!(validate_cf_domains(&too_many).is_err());
+    }
+
+    fn view(
+        state: TelegramBridgeState,
+        stats: Option<TelegramClientStats>,
+        seen: bool,
+    ) -> crate::ipc::TelegramStatusView {
+        crate::ipc::TelegramStatusView {
+            state,
+            port: 1443,
+            secret_configured: true,
+            client_stats: stats,
+            client_seen: seen,
+        }
+    }
+
+    #[test]
+    fn smart_status_maps_client_states_and_messages() {
+        let running = TelegramBridgeState::Running { pid: 1, port: 1443 };
+
+        let connected_stats = TelegramClientStats {
+            total: 10,
+            active: 2,
+            cf: 5,
+            ..TelegramClientStats::default()
+        };
+        let connected = build_telegram_smart_status(
+            &view(running.clone(), Some(connected_stats), true),
+            None,
+            Some("example.com".to_owned()),
+            true,
+        );
+        assert_eq!(connected.client_state, TelegramClientState::Connected);
+        assert!(connected.can_open_link);
+        assert!(connected
+            .summary
+            .contains("Telegram подключён · 2 соединений · через Cloudflare 5"));
+        assert!(connected.cf_user_domain.as_deref() == Some("example.com"));
+        assert!(connected.cf_domain_enabled);
+        assert!(connected.problems.is_empty(), "{:?}", connected.problems);
+
+        let never =
+            build_telegram_smart_status(&view(running.clone(), None, false), None, None, false);
+        assert_eq!(never.client_state, TelegramClientState::Never);
+        assert!(never.summary.contains("Telegram ещё не подключался"));
+        assert!(never
+            .hints
+            .iter()
+            .any(|hint| hint.contains("Показать ссылку")));
+
+        let seen_stats = TelegramClientStats {
+            total: 10,
+            active: 0,
+            cf: 3,
+            ..TelegramClientStats::default()
+        };
+        let seen = build_telegram_smart_status(
+            &view(running.clone(), Some(seen_stats), true),
+            None,
+            None,
+            false,
+        );
+        assert_eq!(seen.client_state, TelegramClientState::Seen);
+        assert!(seen
+            .hints
+            .iter()
+            .any(|hint| hint.contains("Откройте Telegram")));
+
+        let bad_stats = TelegramClientStats {
+            total: 5,
+            bad: 3,
+            ..TelegramClientStats::default()
+        };
+        let bad = build_telegram_smart_status(
+            &view(running.clone(), Some(bad_stats), false),
+            None,
+            None,
+            false,
+        );
+        assert_eq!(bad.client_state, TelegramClientState::BadSecret);
+        assert!(bad
+            .problems
+            .iter()
+            .any(|text| text.contains("старый прокси")));
+        assert!(bad.summary.contains("старый прокси"));
+
+        let down_health = TelegramCfHealth::from_results(
+            Some("2026-12-31T10:00:00Z".to_owned()),
+            vec![TelegramCfHostCheck {
+                host: "kws2.pclead.co.uk".to_owned(),
+                ok: false,
+                latency_ms: Some(3000),
+                error: Some("таймаут".to_owned()),
+            }],
+        );
+        let cf_error_stats = TelegramClientStats {
+            total: 1,
+            err: 5,
+            ..TelegramClientStats::default()
+        };
+        let cf_down = build_telegram_smart_status(
+            &view(running, Some(cf_error_stats), false),
+            Some(&down_health),
+            None,
+            false,
+        );
+        assert_eq!(cf_down.cf_health.verdict, TelegramCfVerdict::Down);
+        assert!(cf_down
+            .problems
+            .iter()
+            .any(|text| text.contains("CF-фронты недоступны")));
+        assert!(cf_down
+            .problems
+            .iter()
+            .any(|text| text.contains("CF 0, ошибок 5")));
+
+        let failed_session = build_telegram_smart_status(
+            &view(
+                TelegramBridgeState::Failed {
+                    reason: "Нет активной сессии пользователя — войдите в Windows".to_owned(),
+                },
+                None,
+                false,
+            ),
+            None,
+            None,
+            false,
+        );
+        assert_eq!(failed_session.client_state, TelegramClientState::Unknown);
+        assert_eq!(failed_session.summary, "Ждём входа в Windows");
+        assert!(!failed_session.can_open_link);
+
+        let stopped = build_telegram_smart_status(
+            &view(TelegramBridgeState::Stopped, None, false),
+            None,
+            None,
+            false,
+        );
+        assert!(!stopped.can_open_link);
+        assert!(stopped.hints.iter().any(|hint| hint.contains("Подключить")));
+
+        // JSON не содержит ссылки/секрета и читается обратно.
+        let json = serde_json::to_value(&stopped).unwrap();
+        assert_eq!(json["client_state"], json!("unknown"));
+        assert_eq!(json["cf_health"]["verdict"], json!("unknown"));
+        let back: TelegramSmartStatus = serde_json::from_value(json).unwrap();
+        assert_eq!(back, stopped);
+    }
+
+    #[test]
+    fn cf_health_aggregates_verdicts_and_roundtrip() {
+        let empty = TelegramCfHealth::default();
+        assert_eq!(empty.verdict, TelegramCfVerdict::Unknown);
+        assert!(empty.is_unchecked());
+
+        let ok = TelegramCfHealth::from_results(
+            Some("t".to_owned()),
+            vec![
+                TelegramCfHostCheck {
+                    host: "kws2.example.com".to_owned(),
+                    ok: true,
+                    latency_ms: Some(120),
+                    error: None,
+                },
+                TelegramCfHostCheck {
+                    host: "kws4.example.com".to_owned(),
+                    ok: true,
+                    latency_ms: Some(150),
+                    error: None,
+                },
+            ],
+        );
+        assert_eq!(ok.verdict, TelegramCfVerdict::Ok);
+        assert_eq!((ok.ok_count, ok.total), (2, 2));
+        assert!(ok.summary_ru().contains("2 из 2"));
+
+        let degraded = TelegramCfHealth::from_results(
+            Some("t".to_owned()),
+            vec![
+                TelegramCfHostCheck {
+                    host: "kws2.example.com".to_owned(),
+                    ok: true,
+                    latency_ms: Some(100),
+                    error: None,
+                },
+                TelegramCfHostCheck {
+                    host: "kws4.example.com".to_owned(),
+                    ok: false,
+                    latency_ms: Some(3000),
+                    error: Some("таймаут".to_owned()),
+                },
+            ],
+        );
+        assert_eq!(degraded.verdict, TelegramCfVerdict::Degraded);
+        assert_eq!((degraded.ok_count, degraded.total), (1, 2));
+
+        let down = TelegramCfHealth::from_results(
+            Some("t".to_owned()),
+            vec![TelegramCfHostCheck {
+                host: "kws2.example.com".to_owned(),
+                ok: false,
+                latency_ms: None,
+                error: Some("нет соединения".to_owned()),
+            }],
+        );
+        assert_eq!(down.verdict, TelegramCfVerdict::Down);
+        assert_eq!(down.verdict.as_str(), "down");
+
+        // Лишние хосты обрезаются до лимита.
+        let many = TelegramCfHealth::from_results(
+            Some("t".to_owned()),
+            (0..10)
+                .map(|index| TelegramCfHostCheck {
+                    host: format!("kws{index}.example.com"),
+                    ok: true,
+                    latency_ms: None,
+                    error: None,
+                })
+                .collect(),
+        );
+        assert_eq!(many.hosts.len(), TELEGRAM_HEALTH_MAX_HOSTS);
+        assert_eq!(many.total as usize, TELEGRAM_HEALTH_MAX_HOSTS);
     }
 }

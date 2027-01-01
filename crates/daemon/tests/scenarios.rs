@@ -229,6 +229,14 @@ impl TelegramAdmin for MockTelegram {
     fn cidr_fallback_enabled(&self) -> bool {
         false
     }
+
+    fn telegram_options(&self) -> perehod_common::TelegramOptions {
+        perehod_common::TelegramOptions::default()
+    }
+
+    fn set_cf_domain(&self, _domain: Option<String>) -> Result<TelegramStatusView, TelegramError> {
+        Err(TelegramError::ConfigWriteFailed)
+    }
 }
 
 struct Harness {

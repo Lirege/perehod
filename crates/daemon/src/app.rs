@@ -35,30 +35,30 @@ use perehod_common::scenario::{
     scenario_services_differ,
 };
 use perehod_common::{
-    effective_ipv6_mode, effective_prefer_ipv4_domains, ipv6_status_hint, ipv6_target_domains,
-    validate_ipv6_policy_domains, BackupKind, CompareResult, Config, CoreState,
-    CustomSiteExportResult, CustomSiteImportResult, CustomSiteKind, CustomSitePresetsResult,
-    CustomSiteResult, CustomSitesListResult, DaemonPaths, DiagnosisReport, DiagnosticsResult,
-    DnsBenchmarkResult, DnsEnableParams, DnsFlushResult, DnsGuardConfig, DnsPoisonCheckResult,
-    DnsStateEvent, DnsStatusResult, DnsStatusView, EngineManifest, EngineProcessStatus,
-    EngineStatus, Envelope, ErrorBody, ErrorCode, ExportReportResult, FragmentView,
-    GetStateDnsGuard, GetStateResult, Ipv6SetPolicyParams, Ipv6StateEvent, Ipv6StatusView,
-    LogEvent, LogLevel, MeasurementKind, MeasurementRunSummary, MeasurementSnapshot,
-    MetricsErrorEvent, MetricsGetStateResult, MetricsHistoryResult, MetricsJobState,
-    MetricsJobView, MetricsProgressEvent, MetricsResultEvent, MetricsRunParams, MetricsRunResult,
-    MobileExportResult, Mode, NetworkObservation, NetworkProfilesResult,
-    NetworkRenameProfileResult, PassportCustomTarget, PassportErrorEvent, PassportExportParams,
-    PassportExportResult, PassportGetResult, PassportInvalidateResult, PassportJobState,
-    PassportJobView, PassportProgressEvent, PassportReport, PassportResultEvent,
-    PassportScanParams, PassportScanResult, PickCancelResult, PickProgress, PickProgressState,
-    PickStrategyResult, ProbeDef, ProbeKind, ProbeRecord, ProbeResult, ProbeResultEvent,
-    ProbeServiceResult, ProxyServer, ProxySubscriptionResult, QuicPolicy, RouteSnapshot,
-    ScenarioApplyResult, ScenarioDef, ScenarioPreview, ScenariosListResult, ServiceDef,
-    ServiceRoute, SetQuicPolicyResult, SetServiceResult, State, StateEvent, StateResult,
-    StrategyFragmentsResult, StrategyPreviewResult, StrategyProfile, StrategyRecipe,
-    StrategyRecomposeResult, SubscribeTopic, SubscriptionInput, SubscriptionStatusView,
-    TelegramBridgeState, TelegramGetLinkResult, TelegramStateResult, TelegramStatusView,
-    ToastEvent, ToastLevel,
+    build_telegram_smart_status, effective_ipv6_mode, effective_prefer_ipv4_domains,
+    ipv6_status_hint, ipv6_target_domains, validate_cf_domain, validate_ipv6_policy_domains,
+    BackupKind, CompareResult, Config, CoreState, CustomSiteExportResult, CustomSiteImportResult,
+    CustomSiteKind, CustomSitePresetsResult, CustomSiteResult, CustomSitesListResult, DaemonPaths,
+    DiagnosisReport, DiagnosticsResult, DnsBenchmarkResult, DnsEnableParams, DnsFlushResult,
+    DnsGuardConfig, DnsPoisonCheckResult, DnsStateEvent, DnsStatusResult, DnsStatusView,
+    EngineManifest, EngineProcessStatus, EngineStatus, Envelope, ErrorBody, ErrorCode,
+    ExportReportResult, FragmentView, GetStateDnsGuard, GetStateResult, IncidentSummaryView,
+    Ipv6SetPolicyParams, Ipv6StateEvent, Ipv6StatusView, LogEvent, LogLevel, MeasurementKind,
+    MeasurementRunSummary, MeasurementSnapshot, MetricsErrorEvent, MetricsGetStateResult,
+    MetricsHistoryResult, MetricsJobState, MetricsJobView, MetricsProgressEvent,
+    MetricsResultEvent, MetricsRunParams, MetricsRunResult, MobileExportResult, Mode,
+    NetworkObservation, NetworkProfilesResult, NetworkRenameProfileResult, PassportCustomTarget,
+    PassportErrorEvent, PassportExportParams, PassportExportResult, PassportGetResult,
+    PassportInvalidateResult, PassportJobState, PassportJobView, PassportProgressEvent,
+    PassportReport, PassportResultEvent, PassportScanParams, PassportScanResult, PickCancelResult,
+    PickProgress, PickProgressState, PickStrategyResult, ProbeDef, ProbeKind, ProbeRecord,
+    ProbeResult, ProbeResultEvent, ProbeServiceResult, ProxyServer, ProxySubscriptionResult,
+    QuicPolicy, RouteSnapshot, ScenarioApplyResult, ScenarioDef, ScenarioPreview,
+    ScenariosListResult, ServiceDef, ServiceRoute, SetQuicPolicyResult, SetServiceResult, State,
+    StateEvent, StateResult, StrategyFragmentsResult, StrategyPreviewResult, StrategyProfile,
+    StrategyRecipe, StrategyRecomposeResult, SubscribeTopic, SubscriptionInput,
+    SubscriptionStatusView, TelegramBridgeState, TelegramCfHealth, TelegramGetLinkResult,
+    TelegramSmartStatusResult, TelegramStateResult, TelegramStatusView, ToastEvent, ToastLevel,
 };
 use perehod_core::dns_bench::DnsBenchOptions;
 use perehod_core::orchestrator::{
@@ -112,6 +112,10 @@ use crate::proxy_runtime::{ProxyAdmin, ProxyAdminError, RuntimeProxy};
 use crate::reapply_queue::{ReapplyKind, ReapplyQueue, ReapplyRequest};
 use crate::report::{engine_report_entries, write_report, ReportData, REPORT_LOG_TAIL_BYTES};
 use crate::runtime::{load_fragment_library, load_seed, CoreDpiEngine, DpiEngineDiagnostics};
+use crate::telegram_health::{
+    health_check_due, health_hosts, health_log_line, load_health, normalize_probe_results,
+    save_health, SystemTelegramCfProber, TelegramCfProber,
+};
 use crate::telegram_runtime::{TelegramAdmin, TelegramRuntime};
 use crate::util::format_rfc3339;
 
@@ -661,6 +665,8 @@ pub struct DaemonInit {
     pub passport_backend: Option<Arc<dyn PassportBackend>>,
     /// Зонд IPv6 (M6.2; `None` — без зонда в тестах/по умолчанию).
     pub ipv6_probe: Option<Ipv6Probe>,
+    /// Зонд health CF-фронтов Telegram (`None` — системный через `curl.exe`/TCP).
+    pub telegram_cf_prober: Option<Arc<dyn TelegramCfProber>>,
 }
 
 impl fmt::Debug for DaemonInit {
@@ -690,6 +696,7 @@ impl fmt::Debug for DaemonInit {
             )
             .field("passport_backend", &self.passport_backend.is_some())
             .field("ipv6_probe", &self.ipv6_probe.is_some())
+            .field("telegram_cf_prober", &self.telegram_cf_prober.is_some())
             .finish_non_exhaustive()
     }
 }
@@ -720,6 +727,7 @@ impl DaemonInit {
             dns_shield_engine_factory: None,
             passport_backend: None,
             ipv6_probe: None,
+            telegram_cf_prober: None,
         }
     }
 
@@ -864,6 +872,10 @@ where
     ipv6_state: Mutex<Ipv6DetectedState>,
     ipv6_last_probe_at: Mutex<Option<SystemTime>>,
     ipv6_probe_in_progress: AtomicBool,
+    telegram_health: Mutex<Option<TelegramCfHealth>>,
+    telegram_cf_prober: Arc<dyn TelegramCfProber>,
+    telegram_health_in_progress: AtomicBool,
+    telegram_health_last_attempt: Mutex<Option<SystemTime>>,
 }
 
 #[derive(Default)]
@@ -972,6 +984,7 @@ where
         netguard: Box<dyn NetGuardBackend>,
     ) -> Arc<Self> {
         let store = ConfigStore::new(init.paths.clone());
+        let telegram_health_loaded = load_health(&init.paths.telegram_health_file());
         let dns_initial = config.dns_guard.clone();
         let dns_backend: Arc<dyn DnsSystemBackend> = init
             .dns_shield_backend
@@ -1129,6 +1142,12 @@ where
             ipv6_state: Mutex::new(Ipv6DetectedState::default()),
             ipv6_last_probe_at: Mutex::new(None),
             ipv6_probe_in_progress: AtomicBool::new(false),
+            telegram_health: Mutex::new(telegram_health_loaded),
+            telegram_cf_prober: init
+                .telegram_cf_prober
+                .unwrap_or_else(|| Arc::new(SystemTelegramCfProber)),
+            telegram_health_in_progress: AtomicBool::new(false),
+            telegram_health_last_attempt: Mutex::new(None),
         })
     }
 
@@ -1190,16 +1209,22 @@ where
         self.cached_view_or_compute().state
     }
 
-    /// Диагностика: последние пробы, статус движка, сводка NetGuard, preflight.
+    /// Диагностика: последние пробы, статус движка, сводка NetGuard, preflight,
+    /// последние 5 инцидентов (сводки без секретов).
     pub fn op_get_diagnostics(&self) -> DiagnosticsResult {
         let last_probes = lock_unpoisoned(&self.probe_log).snapshot();
         let view = self.cached_view_or_compute();
         let preflight_warnings = self.preflight_warnings();
+        let incidents_recent = recent_incident_summaries(&self.paths.incidents_dir(), 5)
+            .into_iter()
+            .map(incident_summary_view)
+            .collect();
         DiagnosticsResult {
             last_probes,
             engine_status: view.engine_status,
             netguard_snapshot_summary: view.netguard_summary,
             preflight_warnings,
+            incidents_recent,
         }
     }
 
@@ -3738,6 +3763,10 @@ where
                 engine_status: view.engine_status,
                 netguard_snapshot_summary: view.netguard_summary,
                 preflight_warnings: self.preflight_warnings(),
+                incidents_recent: recent_incident_summaries(&self.paths.incidents_dir(), 5)
+                    .into_iter()
+                    .map(incident_summary_view)
+                    .collect(),
             };
             let engines = engine_report_entries(
                 core.engines_manifest.as_ref(),
@@ -3976,6 +4005,93 @@ where
                 "Telegram-мост не запущен — сначала подключите его",
             )
         })
+    }
+
+    /// `telegram.smart_status`: понятный статус Telegram Smart Mode (без секретов).
+    pub fn op_telegram_smart_status(&self) -> Result<TelegramSmartStatusResult, ErrorBody> {
+        let admin = self.telegram_admin()?;
+        Ok(TelegramSmartStatusResult {
+            status: self.telegram_smart_status_for(&admin),
+        })
+    }
+
+    /// `telegram.health_check`: проверяет доступность CF-фронтов (2–3 хоста)
+    /// и сохраняет результат в кэш `telegram_health.json` (без секретов).
+    pub fn op_telegram_health_check(&self) -> Result<TelegramSmartStatusResult, ErrorBody> {
+        let admin = self.telegram_admin()?;
+        let options = admin.telegram_options();
+        let hosts = health_hosts(&options);
+        *lock_unpoisoned(&self.telegram_health_last_attempt) = Some(SystemTime::now());
+        let results = self.telegram_cf_prober.probe(&hosts);
+        let results = normalize_probe_results(&hosts, results);
+        let health = crate::telegram_health::sanitize_health(TelegramCfHealth::from_results(
+            Some(format_rfc3339(SystemTime::now())),
+            results,
+        ));
+        if let Err(error) = save_health(&self.paths.telegram_health_file(), &health) {
+            tracing::warn!("Telegram health: не удалось сохранить кэш: {error}");
+        }
+        tracing::debug!("{}", health_log_line(&health));
+        *lock_unpoisoned(&self.telegram_health) = Some(health);
+        Ok(TelegramSmartStatusResult {
+            status: self.telegram_smart_status_for(&admin),
+        })
+    }
+
+    /// `telegram.set_cf_domain`: валидирует и применяет пользовательский
+    /// CF-домен (пусто/`None` — сброс), сохраняя секрет и перезапуская мост,
+    /// если он работал.
+    pub fn op_telegram_set_cf_domain(
+        &self,
+        domain: Option<&str>,
+    ) -> Result<TelegramSmartStatusResult, ErrorBody> {
+        let admin = self.telegram_admin()?;
+        let validated = match domain.map(str::trim).filter(|value| !value.is_empty()) {
+            Some(raw) => Some(
+                validate_cf_domain(raw)
+                    .map_err(|message| ErrorBody::new(ErrorCode::BadRequest, message))?,
+            ),
+            None => None,
+        };
+        admin
+            .set_cf_domain(validated.clone())
+            .map_err(|error| ErrorBody::from_telegram(&error))?;
+        // Кэш health относился к прежнему списку фронтов — сбрасываем.
+        *lock_unpoisoned(&self.telegram_health) = None;
+        *lock_unpoisoned(&self.telegram_health_last_attempt) = None;
+        let _ = fs::remove_file(self.paths.telegram_health_file());
+        self.after_telegram_change(&admin, None);
+        match &validated {
+            Some(domain) => {
+                tracing::info!("Telegram: пользовательский CF-домен сохранён: {domain}")
+            }
+            None => {
+                tracing::info!("Telegram: пользовательский CF-домен сброшен на домен по умолчанию")
+            }
+        }
+        Ok(TelegramSmartStatusResult {
+            status: self.telegram_smart_status_for(&admin),
+        })
+    }
+
+    fn telegram_smart_status_for(
+        &self,
+        admin: &Arc<dyn TelegramAdmin>,
+    ) -> perehod_common::TelegramSmartStatus {
+        let status = admin.status();
+        let options = admin.telegram_options();
+        let cf_user_domain = if options.cfproxy_user_domain_enabled {
+            options.cfproxy_user_domain.first().cloned()
+        } else {
+            None
+        };
+        let health = lock_unpoisoned(&self.telegram_health).clone();
+        build_telegram_smart_status(
+            &status,
+            health.as_ref(),
+            cf_user_domain,
+            options.cfproxy_user_domain_enabled,
+        )
     }
 
     fn telegram_admin(&self) -> Result<Arc<dyn TelegramAdmin>, ErrorBody> {
@@ -4501,6 +4617,61 @@ where
         }
         self.maybe_spawn_periodic_dns_poison_check(now);
         self.maybe_spawn_periodic_ipv6_probe(now);
+        self.maybe_spawn_telegram_health_check(now);
+    }
+
+    /// Запускает фоновую проверку CF-фронтов Telegram-моста (при `Running`,
+    /// не чаще раза в 2 минуты), не блокируя тик.
+    fn maybe_spawn_telegram_health_check(self: &Arc<Self>, now: SystemTime) {
+        let Some(admin) = &self.telegram_admin else {
+            return;
+        };
+        if !matches!(admin.status().state, TelegramBridgeState::Running { .. }) {
+            return;
+        }
+        if self.telegram_health_in_progress.load(Ordering::SeqCst) {
+            return;
+        }
+        {
+            let last = *lock_unpoisoned(&self.telegram_health_last_attempt);
+            if !health_check_due(last, now) {
+                return;
+            }
+        }
+        if self
+            .telegram_health_in_progress
+            .swap(true, Ordering::SeqCst)
+        {
+            return;
+        }
+        *lock_unpoisoned(&self.telegram_health_last_attempt) = Some(now);
+        let hosts = health_hosts(&admin.telegram_options());
+        let prober = Arc::clone(&self.telegram_cf_prober);
+        let shared = Arc::clone(self);
+        let spawn = thread::Builder::new()
+            .name("perehod-tg-health".to_owned())
+            .spawn(move || {
+                let results = prober.probe(&hosts);
+                let results = normalize_probe_results(&hosts, results);
+                let health =
+                    crate::telegram_health::sanitize_health(TelegramCfHealth::from_results(
+                        Some(format_rfc3339(SystemTime::now())),
+                        results,
+                    ));
+                if let Err(error) = save_health(&shared.paths.telegram_health_file(), &health) {
+                    tracing::warn!("Telegram health: не удалось сохранить кэш: {error}");
+                }
+                tracing::debug!("{}", health_log_line(&health));
+                *lock_unpoisoned(&shared.telegram_health) = Some(health);
+                shared
+                    .telegram_health_in_progress
+                    .store(false, Ordering::SeqCst);
+            });
+        if let Err(error) = spawn {
+            self.telegram_health_in_progress
+                .store(false, Ordering::SeqCst);
+            tracing::warn!("Telegram health: не удалось запустить поток проверки: {error}");
+        }
     }
 
     /// Запускает фоновую периодическую проверку подмены DNS (не чаще раза в
@@ -5192,6 +5363,19 @@ fn map_proxy_admin_error(error: &ProxyAdminError) -> ErrorBody {
     }
 }
 
+/// Преобразует сводку инцидента демона в общую IPC-модель (без секретов).
+fn incident_summary_view(summary: crate::incidents::IncidentSummary) -> IncidentSummaryView {
+    IncidentSummaryView {
+        id: summary.id,
+        at: summary.at,
+        action: summary.action,
+        outcome: summary.outcome,
+        active_strategy: summary.active_strategy,
+        candidate: summary.candidate,
+        network_id: summary.network_id,
+    }
+}
+
 fn build_cached_view<D, P, X>(
     core: &DaemonCore<D, P, X>,
     proxy_status: Option<EngineProcessStatus>,
@@ -5476,6 +5660,7 @@ pub fn run_daemon(
         dns_shield_engine_factory: None,
         passport_backend: None,
         ipv6_probe: Some(system_ipv6_probe()),
+        telegram_cf_prober: None,
     };
     let shared = DaemonShared::new(
         init,

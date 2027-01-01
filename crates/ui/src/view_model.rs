@@ -5,17 +5,19 @@
 
 use perehod_common::{
     BlockerClass, BufferbloatGrade, CompareDelta, CompareVerdict, CoreState, CustomSiteKind,
-    CustomSitePreset, DiagnosisReport, DnsBenchEntry, DnsResolverKind, DnsShieldState,
-    DnsStatusView, EngineProcessStatus, EngineStatus, FragmentPriority, FragmentView,
-    GetStateResult, HealthSummary, Ipv6EffectiveMode, Ipv6Mode, Ipv6StatusView, LogLevel,
-    MeasurementKind, MeasurementRunSummary, MetricsJobState, MetricsJobView, MetricsRouteSnapshot,
-    MetricsSuite, Mode, OptimizeOutcome, OptimizeProposal, OptimizeProposalKind, OptimizeRecord,
-    OptimizeState, PickProgress, PickProgressState, PingSeries, PoisonCheckResult, ProbeClass,
-    ProbeFamily, ProbeRecord, ProbeResult, QualityScore, QuicPolicy, RiskLevel,
-    ScenarioApplyResult, ScenarioPreview, ScenarioView, ServiceRoute, ServiceRuntime,
-    ServiceStateView, SpeedResult, StepStatus, StrategyCompositionView, StrategyPreviewResult,
-    SubscriptionStatusView, TelegramBridgeState, TelegramClientStats, TelegramStatusView,
-    ToastLevel, TraceHop, MAX_METRICS_TARGETS, PING_BUCKET_COUNT, PING_BUCKET_UPPER_MS,
+    CustomSitePreset, DiagnosisReport, DiagnosisStep, DnsBenchEntry, DnsResolverKind,
+    DnsShieldState, DnsStatusView, EngineProcessStatus, EngineStatus, FragmentPriority,
+    FragmentView, GetStateResult, HealthSummary, IncidentSummaryView, Ipv6EffectiveMode, Ipv6Mode,
+    Ipv6StatusView, LogLevel, MeasurementKind, MeasurementRunSummary, MetricsJobState,
+    MetricsJobView, MetricsRouteSnapshot, MetricsSuite, Mode, OptimizeOutcome, OptimizeProposal,
+    OptimizeProposalKind, OptimizeRecord, OptimizeState, PickProgress, PickProgressState,
+    PingSeries, PoisonCheckResult, ProbeClass, ProbeFamily, ProbeRecord, ProbeResult, QualityScore,
+    QuicPolicy, RiskLevel, ScenarioApplyResult, ScenarioPreview, ScenarioView, ServiceRoute,
+    ServiceRuntime, ServiceStateView, SpeedResult, StepStatus, StrategyCompositionView,
+    StrategyPreviewResult, SubscriptionStatusView, SuggestedAction, TelegramBridgeState,
+    TelegramCfHealth, TelegramCfHostCheck, TelegramCfVerdict, TelegramClientStats,
+    TelegramSmartStatus, TelegramStatusView, ToastLevel, TraceHop, MAX_METRICS_TARGETS,
+    PING_BUCKET_COUNT, PING_BUCKET_UPPER_MS,
 };
 
 use crate::home_model::{CheckStatus, OnboardingProbeResult, SiteCheckState};
@@ -4024,6 +4026,298 @@ pub fn passport_export_saved_notice(
     format!("Паспорт сохранён ({}): {path}", format.as_str())
 }
 
+// ---------------------------------------------------------------------------
+// Центр диагностики и Telegram Smart Mode (M6.2, T6.2.9).
+// ---------------------------------------------------------------------------
+
+/// Подпись пустого состояния блока «Сеть и NetGuard».
+pub const NETGUARD_EMPTY_TEXT: &str =
+    "Снимков пока нет — они появятся при включении обхода или оптимизации";
+
+/// Подпись секции «Обновления» (честно, без неработающих кнопок).
+pub const UPDATES_PLACEHOLDER_TEXT: &str = "Обновления появятся в M7";
+
+/// Заголовок секции «Почему не работает?».
+pub const WHY_NOT_WORKING_TITLE: &str = "Почему не работает?";
+/// Заголовок секции «Проверка сайтов».
+pub const SITE_CHECK_TITLE: &str = "Проверка сайтов";
+
+/// Кнопка-действие для рекомендации диагностики (по `SuggestedAction.kind`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DiagnosisActionButton {
+    /// Включить DNS-щит (открывает подтверждение на вкладке «Оптимизация»).
+    EnableDnsShield,
+    /// Подобрать правило (переход в «Оптимизацию»/подбор); сервис — если известен.
+    PickRule {
+        /// Идентификатор сервиса из цели `service:<id>` (если цель — сервис).
+        service: Option<String>,
+    },
+    /// Повторить диагностику.
+    Retry,
+    /// Действие без кнопки (показывается текстом).
+    None,
+}
+
+/// Определяет кнопку для рекомендации `diagnose` по её `kind` и цели отчёта.
+pub fn diagnosis_action_button(
+    action: &SuggestedAction,
+    target_kind: &str,
+    target: &str,
+) -> DiagnosisActionButton {
+    match action.kind.as_str() {
+        "enable_dns_guard" => DiagnosisActionButton::EnableDnsShield,
+        "pick_for_service" => {
+            let service = if target_kind == "service" {
+                target.strip_prefix("service:").map(str::to_owned)
+            } else {
+                None
+            };
+            DiagnosisActionButton::PickRule { service }
+        }
+        "repeat_diagnose" => DiagnosisActionButton::Retry,
+        _ => DiagnosisActionButton::None,
+    }
+}
+
+/// Подпись кнопки «Подобрать правило» (с именем сервиса, если известно).
+pub fn diagnosis_pick_label(service: Option<&str>) -> String {
+    match service {
+        Some(service) if !service.trim().is_empty() => {
+            format!("Подобрать правило для {}", service_title(service))
+        }
+        _ => "Подобрать правило".to_owned(),
+    }
+}
+
+/// Иконка статуса шага диагностики (не только цвет).
+pub fn diagnosis_step_icon(status: StepStatus) -> &'static str {
+    match status {
+        StepStatus::Pass => "✓",
+        StepStatus::Fail => "✕",
+        StepStatus::Warn => "!",
+        StepStatus::Skip => "–",
+    }
+}
+
+/// Цвет статуса шага диагностики.
+pub fn diagnosis_step_color(status: StepStatus) -> StatusColor {
+    match status {
+        StepStatus::Pass => StatusColor::Green,
+        StepStatus::Fail => StatusColor::Red,
+        StepStatus::Warn => StatusColor::Yellow,
+        StepStatus::Skip => StatusColor::Gray,
+    }
+}
+
+/// Русская подпись статуса шага (для AccessKit/текста рядом с иконкой).
+pub fn diagnosis_step_status_label(status: StepStatus) -> &'static str {
+    match status {
+        StepStatus::Pass => "пройдено",
+        StepStatus::Fail => "ошибка",
+        StepStatus::Warn => "замечание",
+        StepStatus::Skip => "пропущено",
+    }
+}
+
+/// Строка шага для блока «Подробности» (без секретов).
+pub fn diagnosis_step_line(step: &DiagnosisStep) -> String {
+    let mut line = format!(
+        "{} {} — {}",
+        diagnosis_step_icon(step.status),
+        step.title,
+        step.detail
+    );
+    if let Some(latency) = step.latency_ms {
+        line.push_str(&format!(" · {latency} мс"));
+    }
+    line
+}
+
+/// Текст «Скопировать для поддержки» по отчёту диагностики (без секретов;
+/// дополнительно проходит redaction).
+pub fn diagnosis_support_text(report: &DiagnosisReport) -> String {
+    let mut lines = vec![
+        format!("{} · диагностика", PRODUCT_NAME),
+        format!("Цель: {}", report.target),
+        format!("Время: {}", report.checked_at),
+        format!(
+            "Вердикт: {} ({})",
+            report.verdict.title_ru(),
+            report.verdict.as_str()
+        ),
+        report.verdict_text_ru.clone(),
+    ];
+    if !report.steps.is_empty() {
+        lines.push("Шаги:".to_owned());
+        for step in &report.steps {
+            lines.push(format!(
+                "  [{}] {}",
+                step.status.title_ru(),
+                diagnosis_step_line(step)
+            ));
+        }
+    }
+    if !report.actions.is_empty() {
+        lines.push("Рекомендации:".to_owned());
+        for action in &report.actions {
+            lines.push(format!("  - {}", action.title));
+        }
+    }
+    if !report.evidence.is_empty() {
+        lines.push("Доказательства:".to_owned());
+        for item in &report.evidence {
+            lines.push(format!("  - {}: {}", item.label, item.value));
+        }
+    }
+    perehod_common::redact::redact_text(&lines.join("\n"))
+}
+
+/// Валидирует URL для «Почему не работает?» (http/https, хост, корректный порт,
+/// без пробелов/управляющих символов). Возвращает обрезанный URL или ошибку.
+pub fn validate_diagnose_url(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("Введите адрес сайта (http:// или https://)".to_owned());
+    }
+    if trimmed
+        .chars()
+        .any(|ch| ch.is_whitespace() || ch.is_control())
+    {
+        return Err("Адрес не должен содержать пробелы и служебные символы".to_owned());
+    }
+    let rest = if let Some(rest) = trimmed.strip_prefix("https://") {
+        rest
+    } else if let Some(rest) = trimmed.strip_prefix("http://") {
+        rest
+    } else {
+        return Err("Адрес должен начинаться с http:// или https://".to_owned());
+    };
+    let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let authority = &rest[..authority_end];
+    if authority.is_empty() {
+        return Err("В адресе не указан сайт".to_owned());
+    }
+    let host_port = authority
+        .rsplit_once('@')
+        .map_or(authority, |(_, host_port)| host_port);
+    if host_port.is_empty() {
+        return Err("В адресе не указан сайт".to_owned());
+    }
+    let (host, port_text) = if let Some(after_bracket) = host_port.strip_prefix('[') {
+        let Some(end) = after_bracket.find(']') else {
+            return Err("Незакрытая скобка IPv6-адреса".to_owned());
+        };
+        let host = &after_bracket[..end];
+        let tail = &after_bracket[end + 1..];
+        let port = if tail.is_empty() {
+            None
+        } else if let Some(port) = tail.strip_prefix(':') {
+            Some(port)
+        } else {
+            return Err("Некорректный адрес сайта".to_owned());
+        };
+        (host, port)
+    } else if let Some((host, port)) = host_port.split_once(':') {
+        if port.contains(':') {
+            return Err("Некорректный адрес сайта".to_owned());
+        }
+        (host, Some(port))
+    } else {
+        (host_port, None)
+    };
+    if host.is_empty() {
+        return Err("В адресе не указан сайт".to_owned());
+    }
+    if !host
+        .chars()
+        .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '-' | '.' | ':' | '_'))
+    {
+        return Err("Некорректный адрес сайта".to_owned());
+    }
+    if let Some(port_text) = port_text {
+        match port_text.parse::<u16>() {
+            Ok(port) if port > 0 => {}
+            _ => return Err("Порт должен быть числом от 1 до 65535".to_owned()),
+        }
+    }
+    Ok(trimmed.to_owned())
+}
+
+/// URL для диагностики своего сайта: `https://<первый домен>/`.
+pub fn custom_site_diagnose_url(domains: &[String]) -> Option<String> {
+    let domain = domains
+        .iter()
+        .map(|domain| domain.trim())
+        .find(|domain| !domain.is_empty())?;
+    Some(format!("https://{domain}/"))
+}
+
+/// Цвет вердикта доступности CF-фронтов.
+pub fn telegram_cf_verdict_color(verdict: TelegramCfVerdict) -> StatusColor {
+    match verdict {
+        TelegramCfVerdict::Ok => StatusColor::Green,
+        TelegramCfVerdict::Unknown => StatusColor::Gray,
+        TelegramCfVerdict::Degraded => StatusColor::Yellow,
+        TelegramCfVerdict::Down => StatusColor::Red,
+    }
+}
+
+/// Строка результата одного CF-фронта (иконка+текст, не только цвет).
+pub fn telegram_cf_host_line(check: &TelegramCfHostCheck) -> String {
+    if check.ok {
+        match check.latency_ms {
+            Some(latency) => format!("✓ {} · {latency} мс", check.host),
+            None => format!("✓ {}", check.host),
+        }
+    } else {
+        let error = check
+            .error
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .unwrap_or("недоступен");
+        format!("✕ {} · {error}", check.host)
+    }
+}
+
+/// Цвет главного статуса Telegram Smart Mode.
+pub fn telegram_smart_color(status: &TelegramSmartStatus) -> StatusColor {
+    use perehod_common::TelegramClientState;
+    match &status.bridge_state {
+        TelegramBridgeState::Running { .. } => match status.client_state {
+            TelegramClientState::Connected => StatusColor::Green,
+            TelegramClientState::Seen => StatusColor::Green,
+            TelegramClientState::BadSecret => StatusColor::Red,
+            TelegramClientState::Never | TelegramClientState::Unknown => StatusColor::Yellow,
+        },
+        other => telegram_color(other),
+    }
+}
+
+/// Короткая строка сводки CF-фронтов для карточки Telegram.
+pub fn telegram_cf_health_line(health: &TelegramCfHealth) -> String {
+    health.summary_ru()
+}
+
+/// Строка инцидента для блока «Инциденты» (без секретов).
+pub fn format_incident_summary(incident: &IncidentSummaryView) -> String {
+    let time = format_rfc3339_time(&incident.at);
+    let mut line = format!(
+        "{time} · {} — {}",
+        incident.action.label_ru(),
+        incident.outcome.label_ru()
+    );
+    if let Some(strategy) = incident
+        .active_strategy
+        .as_deref()
+        .map(str::trim)
+        .filter(|strategy| !strategy.is_empty())
+    {
+        line.push_str(&format!(" · стратегия {strategy}"));
+    }
+    line
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -7548,5 +7842,219 @@ mod home_view_tests {
             ),
             r"Паспорт сохранён (txt): C:\LAD\Perehod\passport-export.txt"
         );
+    }
+
+    #[test]
+    fn diagnose_url_validation_and_custom_site_target() {
+        assert_eq!(
+            validate_diagnose_url("  https://example.com/path?q=1 ").unwrap(),
+            "https://example.com/path?q=1"
+        );
+        assert_eq!(
+            validate_diagnose_url("http://example.com:8080/").unwrap(),
+            "http://example.com:8080/"
+        );
+        assert_eq!(
+            validate_diagnose_url("https://[2001:db8::1]/").unwrap(),
+            "https://[2001:db8::1]/"
+        );
+        for bad in [
+            "",
+            "   ",
+            "example.com",
+            "ftp://example.com",
+            "https://",
+            "https://example.com:99999/",
+            "https://example.com:abc/",
+            "https://exa mple.com/",
+            "https://example.com/\npath",
+            "https://[2001:db8::1/",
+            "https:///path",
+        ] {
+            assert!(
+                validate_diagnose_url(bad).is_err(),
+                "URL «{bad}» должен быть отклонён"
+            );
+        }
+        assert_eq!(
+            custom_site_diagnose_url(&["instagram.com".to_owned(), "fb.com".to_owned()]),
+            Some("https://instagram.com/".to_owned())
+        );
+        assert_eq!(custom_site_diagnose_url(&[]), None);
+        assert!(NETGUARD_EMPTY_TEXT.contains("Снимков пока нет"));
+        assert_eq!(UPDATES_PLACEHOLDER_TEXT, "Обновления появятся в M7");
+    }
+
+    #[test]
+    fn diagnosis_actions_steps_and_support_text() {
+        let report = DiagnosisReport::from_verdict(
+            "diag-1",
+            "service:youtube",
+            "service",
+            Some("2026-12-31T10:00:00Z".to_owned()),
+            "2026-12-31T10:00:05Z",
+            perehod_common::RouteSnapshot::default(),
+            vec![
+                DiagnosisStep {
+                    id: "l0_link".to_owned(),
+                    title: "Локальная сеть".to_owned(),
+                    status: StepStatus::Pass,
+                    class: None,
+                    detail: "интерфейс поднят".to_owned(),
+                    latency_ms: Some(3),
+                },
+                DiagnosisStep {
+                    id: "l4_tls".to_owned(),
+                    title: "TLS".to_owned(),
+                    status: StepStatus::Fail,
+                    class: Some(BlockerClass::SniReset),
+                    detail: "соединение сброшено".to_owned(),
+                    latency_ms: Some(42),
+                },
+            ],
+            BlockerClass::SniReset,
+            vec![perehod_common::Evidence {
+                label: "DNS".to_owned(),
+                value: "192.0.2.1".to_owned(),
+            }],
+            None,
+        );
+        let actions = &report.actions;
+        assert_eq!(
+            diagnosis_action_button(&actions[0], "service", "service:youtube"),
+            DiagnosisActionButton::PickRule {
+                service: Some("youtube".to_owned())
+            }
+        );
+        let dns_action = SuggestedAction {
+            id: "a".to_owned(),
+            title: "Включите DNS-щит".to_owned(),
+            kind: "enable_dns_guard".to_owned(),
+            payload: None,
+        };
+        assert_eq!(
+            diagnosis_action_button(&dns_action, "url", "https://example.com/••••"),
+            DiagnosisActionButton::EnableDnsShield
+        );
+        let repeat = SuggestedAction {
+            id: "r".to_owned(),
+            title: "Повторите".to_owned(),
+            kind: "repeat_diagnose".to_owned(),
+            payload: None,
+        };
+        assert_eq!(
+            diagnosis_action_button(&repeat, "url", "https://example.com/••••"),
+            DiagnosisActionButton::Retry
+        );
+        let other = SuggestedAction {
+            id: "o".to_owned(),
+            title: "Ничего".to_owned(),
+            kind: "none".to_owned(),
+            payload: None,
+        };
+        assert_eq!(
+            diagnosis_action_button(&other, "service", "service:youtube"),
+            DiagnosisActionButton::None
+        );
+        let pick_url = SuggestedAction {
+            id: "p".to_owned(),
+            title: "Подобрать".to_owned(),
+            kind: "pick_for_service".to_owned(),
+            payload: None,
+        };
+        assert_eq!(
+            diagnosis_action_button(&pick_url, "url", "https://example.com/••••"),
+            DiagnosisActionButton::PickRule { service: None }
+        );
+        assert_eq!(
+            diagnosis_pick_label(Some("youtube")),
+            "Подобрать правило для YouTube"
+        );
+        assert_eq!(diagnosis_pick_label(None), "Подобрать правило");
+
+        assert_eq!(diagnosis_step_icon(StepStatus::Pass), "✓");
+        assert_eq!(diagnosis_step_icon(StepStatus::Fail), "✕");
+        assert_eq!(diagnosis_step_icon(StepStatus::Warn), "!");
+        assert_eq!(diagnosis_step_icon(StepStatus::Skip), "–");
+        assert_eq!(diagnosis_step_color(StepStatus::Fail), StatusColor::Red);
+        assert_eq!(
+            diagnosis_step_line(&report.steps[0]),
+            "✓ Локальная сеть — интерфейс поднят · 3 мс"
+        );
+        let text = diagnosis_support_text(&report);
+        assert!(text.contains("service:youtube"));
+        assert!(text.contains("Сброс TLS (SNI)"));
+        assert!(text.contains("[OK]"));
+        assert!(text.contains("[ОШИБКА]"));
+        assert!(text.contains("DNS: 192.0.2.1"));
+        assert!(!text.contains("tg://"));
+    }
+
+    #[test]
+    fn telegram_smart_and_incident_formatting_helpers() {
+        use perehod_common::{IncidentAction, IncidentOutcome};
+        let health = TelegramCfHealth::from_results(
+            Some("2026-12-31T10:00:00Z".to_owned()),
+            vec![
+                TelegramCfHostCheck {
+                    host: "kws2.example.com".to_owned(),
+                    ok: true,
+                    latency_ms: Some(95),
+                    error: None,
+                },
+                TelegramCfHostCheck {
+                    host: "kws4.example.com".to_owned(),
+                    ok: false,
+                    latency_ms: Some(3000),
+                    error: Some("таймаут".to_owned()),
+                },
+            ],
+        );
+        assert_eq!(
+            telegram_cf_verdict_color(health.verdict),
+            StatusColor::Yellow
+        );
+        assert_eq!(
+            telegram_cf_host_line(&health.hosts[0]),
+            "✓ kws2.example.com · 95 мс"
+        );
+        assert_eq!(
+            telegram_cf_host_line(&health.hosts[1]),
+            "✕ kws4.example.com · таймаут"
+        );
+        assert!(telegram_cf_health_line(&health).contains("1 из 2"));
+
+        let status = perehod_common::build_telegram_smart_status(
+            &TelegramStatusView {
+                state: TelegramBridgeState::Running { pid: 1, port: 1443 },
+                port: 1443,
+                secret_configured: true,
+                client_stats: Some(TelegramClientStats {
+                    total: 3,
+                    active: 2,
+                    cf: 2,
+                    ..TelegramClientStats::default()
+                }),
+                client_seen: true,
+            },
+            Some(&health),
+            Some("example.com".to_owned()),
+            true,
+        );
+        assert_eq!(telegram_smart_color(&status), StatusColor::Green);
+
+        let incident = IncidentSummaryView {
+            id: "incident-20261231T100000Z.json".to_owned(),
+            at: "2026-12-31T10:00:00Z".to_owned(),
+            action: IncidentAction::CanaryFailure,
+            outcome: IncidentOutcome::SwitchedStandby,
+            active_strategy: Some("general".to_owned()),
+            candidate: None,
+            network_id: None,
+        };
+        let line = format_incident_summary(&incident);
+        assert!(line.contains("Провал канарейки"));
+        assert!(line.contains("переключились на резерв"));
+        assert!(line.contains("стратегия general"));
     }
 }

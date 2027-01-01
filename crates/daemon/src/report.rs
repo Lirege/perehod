@@ -323,6 +323,7 @@ mod tests {
                 },
                 netguard_snapshot_summary: None,
                 preflight_warnings: Vec::new(),
+                incidents_recent: Vec::new(),
             },
             engines: vec![EngineReportEntry {
                 id: "zapret".to_owned(),

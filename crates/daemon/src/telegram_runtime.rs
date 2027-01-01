@@ -3,21 +3,25 @@
 //! `perehod_win::session`, watchdog с backoff, статус/ссылка для IPC и
 //! фолбэк CIDR Telegram через proxy-outbound.
 
+use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant, SystemTime};
 
 use perehod_common::paths::{
-    perehod_local_app_data_dir, DEFAULT_TELEGRAM_PORT, TG_WS_PROXY_DIR_NAME,
+    perehod_local_app_data_dir, DEFAULT_TELEGRAM_PORT, TELEGRAM_SECRET_FILE, TG_WS_PROXY_DIR_NAME,
 };
+use perehod_common::redact::redact_text;
 use perehod_common::{
     tg_proxy_link, DaemonPaths, EngineManifest, EngineProcessStatus, SecretHex32,
-    TelegramBridgeState, TelegramClientStats, TelegramError, TelegramGetLinkResult,
-    TelegramStateResult, TelegramStatusView,
+    TelegramBridgeState, TelegramClientStats, TelegramConfig, TelegramError, TelegramGetLinkResult,
+    TelegramOptions, TelegramStateResult, TelegramStatusView, TgWsProxyConfig,
 };
 use perehod_engines::dpi::{LaunchError, LaunchSpec};
 use perehod_engines::telegram::{
-    generate_secret, TelegramAdapter, TelegramLaunchError, TelegramProcessLauncher, TG_WS_PROXY_EXE,
+    generate_secret, TelegramAdapter, TelegramLaunchError, TelegramProcessLauncher,
+    DEFAULT_START_TIMEOUT, DEFAULT_STOP_TIMEOUT, TG_WS_PROXY_EXE, TG_WS_PROXY_LOG_FILE,
+    TG_WS_PROXY_MARKER_FIRST_RUN, TG_WS_PROXY_MARKER_IPV6,
 };
 use perehod_win::process::WaitStatus;
 use perehod_win::secrets::SecretStore;
@@ -119,12 +123,21 @@ pub trait TelegramAdmin: Send + Sync {
     fn watchdog_tick(&self, now: SystemTime) -> bool;
     /// Включён ли фолбэк CIDR Telegram через proxy-outbound.
     fn cidr_fallback_enabled(&self) -> bool;
+    /// Текущие опции `config.json` tg-ws-proxy (без секрета).
+    fn telegram_options(&self) -> TelegramOptions;
+    /// Применяет пользовательский CF-домен (`None` — сброс) к конфигу моста
+    /// (атомарно, с бэкапом, секрет/остальные поля сохраняются) и перезапускает
+    /// мост, если он работал. Возвращает актуальный статус моста.
+    fn set_cf_domain(&self, domain: Option<String>) -> Result<TelegramStatusView, TelegramError>;
 }
 
 struct TelegramInner {
     adapter: TelegramAdapter<SessionTelegramLauncher>,
     store: SecretStore,
     paths: DaemonPaths,
+    install_dir: PathBuf,
+    options: TelegramOptions,
+    handle: Option<SessionProcess>,
     is_service: bool,
     host: String,
     port: u16,
@@ -371,6 +384,13 @@ fn read_manifest(paths: &DaemonPaths) -> Option<EngineManifest> {
         .and_then(|text| serde_json::from_str::<EngineManifest>(&text).ok())
 }
 
+/// Читает опции `tg-ws-proxy` из существующего `config.json` (секрет не
+/// используется и не логируется).
+fn read_options_file(path: &Path) -> Option<TelegramOptions> {
+    let text = std::fs::read_to_string(path).ok()?;
+    serde_json::from_str::<TelegramOptions>(&text).ok()
+}
+
 impl TelegramRuntime {
     /// Создаёт рантайм; загружает сохранённый `secret` из DPAPI (ошибки не
     /// фатальны — секрет будет создан при первом успешном `connect`).
@@ -408,16 +428,21 @@ impl TelegramRuntime {
         };
         let adapter = TelegramAdapter::new(
             SessionTelegramLauncher,
-            install_dir,
+            install_dir.clone(),
             data_dir,
             "127.0.0.1",
             port,
         );
+        // Пользовательский CF-домен и прочие опции переживают перезапуск службы.
+        let options = read_options_file(&adapter.config_path()).unwrap_or_default();
         Self {
             inner: Arc::new(Mutex::new(TelegramInner {
                 adapter,
                 store,
                 paths: paths.clone(),
+                install_dir,
+                options,
+                handle: None,
                 is_service,
                 host: "127.0.0.1".to_owned(),
                 port,
@@ -453,6 +478,237 @@ impl TelegramRuntime {
     pub fn engine_installed(&self) -> bool {
         let inner = lock_inner(&self.inner);
         inner.adapter.check_installed().is_ok()
+    }
+
+    /// Перечитывает опции из `config.json` текущего каталога данных (если файл
+    /// корректен; при отсутствии/ошибке текущие опции сохраняются).
+    fn reload_options(inner: &mut TelegramInner) {
+        let path = inner.adapter.config_path();
+        if let Some(options) = read_options_file(&path) {
+            inner.options = options;
+        }
+    }
+
+    /// Жив ли процесс моста, запущенный этим рантаймом.
+    fn bridge_alive(inner: &TelegramInner) -> bool {
+        let launcher = SessionTelegramLauncher;
+        inner
+            .handle
+            .as_ref()
+            .is_some_and(|handle| launcher.is_alive(handle))
+    }
+
+    /// PID процесса моста (если запущен).
+    fn bridge_pid(inner: &TelegramInner) -> Option<u32> {
+        let launcher = SessionTelegramLauncher;
+        inner
+            .handle
+            .as_ref()
+            .and_then(|handle| launcher.pid(handle))
+    }
+
+    /// Удаляет протухшие `<pid>.lock` после остановки моста.
+    fn cleanup_lock_files(inner: &TelegramInner) {
+        let data = inner.adapter.portable_data_dir();
+        if let Ok(entries) = std::fs::read_dir(&data) {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.extension().and_then(|ext| ext.to_str()) == Some("lock") {
+                    let _ = std::fs::remove_file(path);
+                }
+            }
+        }
+    }
+
+    /// Красный хвост `proxy.log` (≤ 4 КиБ, после redaction) для ошибки запуска.
+    fn read_log_tail_redacted(path: &Path) -> String {
+        match std::fs::read(path) {
+            Ok(bytes) => {
+                let start = bytes.len().saturating_sub(4096);
+                let tail = String::from_utf8_lossy(&bytes[start..]);
+                redact_text(&tail)
+            }
+            Err(_) => String::new(),
+        }
+    }
+
+    /// Применяет пользовательский CF-домен к опциям и, если `config.json` уже
+    /// существует, обновляет в нём только поля домена (секрет и остальные поля
+    /// сохраняются; бэкап `config.json.bak`, атомарная запись).
+    fn apply_cf_user_domain(
+        inner: &mut TelegramInner,
+        domain: Option<&str>,
+    ) -> Result<(), TelegramError> {
+        inner.options.cfproxy_user_domain_enabled = domain.is_some();
+        inner.options.cfproxy_user_domain = match domain {
+            Some(domain) => vec![domain.to_owned()],
+            None => Vec::new(),
+        };
+        let path = inner.adapter.config_path();
+        if !path.is_file() {
+            return Ok(());
+        }
+        let original =
+            std::fs::read_to_string(&path).map_err(|_| TelegramError::ConfigWriteFailed)?;
+        let mut value: serde_json::Value =
+            serde_json::from_str(&original).map_err(|_| TelegramError::ConfigWriteFailed)?;
+        let Some(object) = value.as_object_mut() else {
+            return Err(TelegramError::ConfigWriteFailed);
+        };
+        object.insert(
+            "cfproxy_user_domain_enabled".to_owned(),
+            serde_json::Value::Bool(inner.options.cfproxy_user_domain_enabled),
+        );
+        object.insert(
+            "cfproxy_user_domain".to_owned(),
+            serde_json::json!(inner.options.cfproxy_user_domain),
+        );
+        let json =
+            serde_json::to_vec_pretty(&value).map_err(|_| TelegramError::ConfigWriteFailed)?;
+        let backup = path.with_extension("json.bak");
+        std::fs::write(&backup, &original).map_err(|_| TelegramError::ConfigWriteFailed)?;
+        let temp = path.with_extension("json.tmp");
+        let write_result = (|| -> std::io::Result<()> {
+            let mut file = std::fs::File::create(&temp)?;
+            std::io::Write::write_all(&mut file, &json)?;
+            file.sync_all()?;
+            Ok(())
+        })();
+        if write_result.is_err() {
+            let _ = std::fs::remove_file(&temp);
+            return Err(TelegramError::ConfigWriteFailed);
+        }
+        if std::fs::rename(&temp, &path).is_err() {
+            let _ = std::fs::remove_file(&temp);
+            return Err(TelegramError::ConfigWriteFailed);
+        }
+        Ok(())
+    }
+
+    /// Пишет `config.json` portable-режима с опциями (включая CF-домен) и
+    /// маркеры первого запуска; старый backup лога удаляется.
+    fn write_bridge_config(
+        inner: &TelegramInner,
+        secret: SecretHex32,
+    ) -> Result<(), TelegramError> {
+        let data = inner.adapter.portable_data_dir();
+        std::fs::create_dir_all(&data).map_err(|_| TelegramError::ConfigWriteFailed)?;
+        let config = TelegramConfig {
+            install_dir: inner.install_dir.clone(),
+            data_dir: inner.adapter.data_dir().to_path_buf(),
+            host: inner.host.clone(),
+            port: inner.port,
+            secret_ref: TELEGRAM_SECRET_FILE.to_owned(),
+            options: inner.options.clone(),
+        };
+        let tg_config = TgWsProxyConfig::from_config(&config, secret);
+        let json =
+            serde_json::to_vec_pretty(&tg_config).map_err(|_| TelegramError::ConfigWriteFailed)?;
+        let config_path = inner.adapter.config_path();
+        let temp = config_path.with_extension("json.tmp");
+        std::fs::write(&temp, &json).map_err(|_| TelegramError::ConfigWriteFailed)?;
+        if std::fs::rename(&temp, &config_path).is_err() {
+            let _ = std::fs::remove_file(&temp);
+            return Err(TelegramError::ConfigWriteFailed);
+        }
+        for marker in [TG_WS_PROXY_MARKER_FIRST_RUN, TG_WS_PROXY_MARKER_IPV6] {
+            std::fs::write(data.join(marker), b"").map_err(|_| TelegramError::ConfigWriteFailed)?;
+        }
+        let _ = std::fs::remove_file(data.join(format!("{TG_WS_PROXY_LOG_FILE}.1")));
+        Ok(())
+    }
+
+    /// Копирует exe в каталог данных, пишет конфиг/маркеры и запускает мост в
+    /// сессии пользователя, ожидая готовности порта.
+    fn launch_bridge(
+        inner: &mut TelegramInner,
+        secret: SecretHex32,
+    ) -> Result<(Option<u32>, u16), TelegramError> {
+        if Self::bridge_alive(inner) {
+            return Err(TelegramError::AlreadyRunning);
+        }
+        inner.handle = None;
+        inner.adapter.check_installed()?;
+        match TcpListener::bind(("127.0.0.1", inner.port)) {
+            Ok(listener) => drop(listener),
+            Err(_) => return Err(TelegramError::PortBusy),
+        }
+        let source = inner.install_dir.join(TG_WS_PROXY_EXE);
+        if !source.is_file() {
+            return Err(TelegramError::EngineNotInstalled);
+        }
+        std::fs::create_dir_all(inner.adapter.data_dir())
+            .map_err(|_| TelegramError::ConfigWriteFailed)?;
+        let target = inner.adapter.runtime_exe_path();
+        let needs_copy = match (std::fs::metadata(&source), std::fs::metadata(&target)) {
+            (Ok(src), Ok(dst)) => src.len() != dst.len(),
+            (Ok(_), Err(_)) => true,
+            _ => false,
+        };
+        if needs_copy {
+            std::fs::copy(&source, &target).map_err(|_| TelegramError::ConfigWriteFailed)?;
+        }
+        Self::write_bridge_config(inner, secret)?;
+        let spec = LaunchSpec {
+            program: target,
+            args: vec!["--portable".to_owned()],
+            cwd: inner.adapter.data_dir().to_path_buf(),
+        };
+        let mut launcher = SessionTelegramLauncher;
+        let handle = launcher.launch(&spec).map_err(TelegramError::from)?;
+        let deadline = Instant::now() + DEFAULT_START_TIMEOUT;
+        let address = SocketAddr::from(([127, 0, 0, 1], inner.port));
+        let ready = loop {
+            if !launcher.is_alive(&handle) {
+                let log_tail = Self::read_log_tail_redacted(&inner.adapter.log_path());
+                return Err(TelegramError::ProcessExited {
+                    code: -1,
+                    log_tail_redacted: log_tail,
+                });
+            }
+            if TcpStream::connect_timeout(&address, Duration::from_millis(200)).is_ok() {
+                break true;
+            }
+            if Instant::now() >= deadline {
+                break false;
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        };
+        if !ready {
+            let _ = launcher.terminate(&handle);
+            let _ = launcher.wait_exit(&handle, Duration::from_millis(500));
+            return Err(TelegramError::StartTimeout);
+        }
+        let pid = launcher.pid(&handle);
+        inner.handle = Some(handle);
+        Ok((pid, inner.port))
+    }
+
+    /// Останавливает мост (идемпотентно) и чистит протухшие lock-файлы.
+    fn stop_bridge(inner: &mut TelegramInner) -> Result<(), TelegramError> {
+        let Some(handle) = inner.handle.take() else {
+            return Ok(());
+        };
+        let mut launcher = SessionTelegramLauncher;
+        if !launcher.is_alive(&handle) {
+            Self::cleanup_lock_files(inner);
+            return Ok(());
+        }
+        if launcher.terminate(&handle).is_err() {
+            inner.handle = Some(handle);
+            return Err(TelegramError::StopTimeout);
+        }
+        if launcher.wait_exit(&handle, DEFAULT_STOP_TIMEOUT) {
+            Self::cleanup_lock_files(inner);
+            return Ok(());
+        }
+        let _ = launcher.terminate(&handle);
+        if launcher.wait_exit(&handle, Duration::from_millis(500)) {
+            Self::cleanup_lock_files(inner);
+            return Ok(());
+        }
+        inner.handle = Some(handle);
+        Err(TelegramError::StopTimeout)
     }
 
     /// Гарантирует наличие постоянного секрета (создаёт и сохраняет при
@@ -532,6 +788,9 @@ impl TelegramRuntime {
                 resolved.display()
             );
             inner.adapter.set_data_dir(resolved);
+            // Пользовательский CF-домен и опции из конфига профиля пользователя
+            // (если файл уже есть; иначе остаются текущие значения в памяти).
+            Self::reload_options(inner);
         }
     }
 
@@ -583,31 +842,19 @@ impl TelegramRuntime {
         // Убираем возможные хвосты прошлого запуска до проверки/занятия порта.
         Self::cleanup_stale_bridge(inner.adapter.data_dir());
         inner.state = TelegramBridgeState::Starting;
-        match inner.adapter.start(secret) {
-            Ok(running) => {
-                // Проверяем, что адаптер сохранил запущенный мост и корректную
-                // ссылку (саму ссылку не логируем — в ней секрет).
-                match inner.adapter.running() {
-                    Some(active) => {
-                        let expected_link = tg_proxy_link(&inner.host, inner.port, &secret);
-                        if active.link != expected_link || active.port != running.port {
-                            tracing::warn!(
-                                "Telegram-мост: параметры запущенного моста не совпадают с ожидаемыми"
-                            );
-                        }
-                    }
-                    None => {
-                        tracing::warn!("Telegram-мост: адаптер не сохранил запущенный мост");
-                    }
+        match Self::launch_bridge(inner, secret) {
+            Ok((pid, port)) => {
+                let expected_link = tg_proxy_link(&inner.host, inner.port, &secret);
+                let actual_link = tg_proxy_link(&inner.host, port, &secret);
+                if actual_link != expected_link {
+                    tracing::warn!(
+                        "Telegram-мост: параметры запущенного моста не совпадают с ожидаемыми"
+                    );
                 }
-                tracing::info!(
-                    "Telegram-мост запущен: pid {:?}, порт {}",
-                    running.pid,
-                    running.port
-                );
+                tracing::info!("Telegram-мост запущен: pid {:?}, порт {port}", pid);
                 inner.state = TelegramBridgeState::Running {
-                    pid: running.pid.unwrap_or(0),
-                    port: running.port,
+                    pid: pid.unwrap_or(0),
+                    port,
                 };
                 inner.restart_attempts = 0;
                 inner.next_retry = None;
@@ -627,13 +874,12 @@ impl TelegramAdmin for TelegramRuntime {
         let mut inner = lock_inner(&self.inner);
         // Ручной connect начинает расписание повторных попыток заново.
         clear_session_retry(&mut inner);
-        if inner.adapter.is_running() {
-            if let Some(running) = inner.adapter.running() {
-                inner.state = TelegramBridgeState::Running {
-                    pid: running.pid.unwrap_or(0),
-                    port: running.port,
-                };
-            }
+        if Self::bridge_alive(&inner) {
+            let pid = Self::bridge_pid(&inner).unwrap_or(0);
+            inner.state = TelegramBridgeState::Running {
+                pid,
+                port: inner.port,
+            };
             return Ok(TelegramStateResult {
                 state: inner.state.clone(),
             });
@@ -658,9 +904,9 @@ impl TelegramAdmin for TelegramRuntime {
         clear_session_retry(&mut inner);
         inner.client_stats = None;
         inner.last_stats_at = None;
-        match inner.adapter.stop() {
+        match Self::stop_bridge(&mut inner) {
             Ok(()) => {
-                // Добиваем возможные оставшиеся процессы (например, если адаптер
+                // Добиваем возможные оставшиеся процессы (например, если рантайм
                 // не отслеживал процесс после PortBusy/прошлого сбоя).
                 Self::cleanup_stale_bridge(inner.adapter.data_dir());
                 inner.state = TelegramBridgeState::Stopped;
@@ -680,15 +926,7 @@ impl TelegramAdmin for TelegramRuntime {
 
     fn status(&self) -> TelegramStatusView {
         let inner = lock_inner(&self.inner);
-        let stats = inner.client_stats.clone();
-        let seen = client_seen(stats.as_ref());
-        TelegramStatusView {
-            state: inner.state.clone(),
-            port: inner.port,
-            secret_configured: inner.secret.is_some(),
-            client_stats: stats,
-            client_seen: seen,
-        }
+        Self::status_locked(&inner)
     }
 
     fn link(&self) -> Option<TelegramGetLinkResult> {
@@ -707,7 +945,7 @@ impl TelegramAdmin for TelegramRuntime {
     fn engine_status(&self) -> EngineProcessStatus {
         let inner = lock_inner(&self.inner);
         let installed = inner.adapter.check_installed().is_ok();
-        let running = inner.adapter.is_running();
+        let running = Self::bridge_alive(&inner);
         let detail = if !installed {
             Some(format!(
                 "движок tg-ws-proxy не установлен ({})",
@@ -723,7 +961,7 @@ impl TelegramAdmin for TelegramRuntime {
         };
         EngineProcessStatus {
             running,
-            pid: inner.adapter.pid(),
+            pid: Self::bridge_pid(&inner),
             version: Some(DEFAULT_TELEGRAM_VERSION.to_owned()),
             detail,
         }
@@ -733,7 +971,7 @@ impl TelegramAdmin for TelegramRuntime {
         let mut inner = lock_inner(&self.inner);
         match inner.state.clone() {
             TelegramBridgeState::Running { .. } => {
-                if inner.adapter.is_running() {
+                if Self::bridge_alive(&inner) {
                     Self::refresh_client_stats_locked(&mut inner);
                     return false;
                 }
@@ -840,6 +1078,62 @@ impl TelegramAdmin for TelegramRuntime {
             inner.state,
             TelegramBridgeState::Running { .. } | TelegramBridgeState::Degraded { .. }
         )
+    }
+
+    fn telegram_options(&self) -> TelegramOptions {
+        let inner = lock_inner(&self.inner);
+        inner.options.clone()
+    }
+
+    fn set_cf_domain(&self, domain: Option<String>) -> Result<TelegramStatusView, TelegramError> {
+        let mut inner = lock_inner(&self.inner);
+        Self::refresh_service_data_dir(&mut inner);
+        let normalized = domain.map(|value| value.trim().to_ascii_lowercase());
+        Self::apply_cf_user_domain(
+            &mut inner,
+            normalized.as_deref().filter(|value| !value.is_empty()),
+        )?;
+        let was_running = matches!(inner.state, TelegramBridgeState::Running { .. })
+            || Self::bridge_alive(&inner);
+        if was_running {
+            inner.state = TelegramBridgeState::Stopping;
+            if let Err(error) = Self::stop_bridge(&mut inner) {
+                let reason = describe_error_for_port(&error, inner.port);
+                inner.state = TelegramBridgeState::Failed { reason };
+                return Err(error);
+            }
+            Self::cleanup_stale_bridge(inner.adapter.data_dir());
+            inner.state = TelegramBridgeState::Stopped;
+            inner.restart_attempts = 0;
+            inner.next_retry = None;
+            clear_session_retry(&mut inner);
+            inner.client_stats = None;
+            inner.last_stats_at = None;
+            if let Err(error) = Self::start_locked(&mut inner, true) {
+                tracing::warn!(
+                    "Telegram-мост: перезапуск после смены CF-домена не удался: {}",
+                    redact_text(&error.to_string())
+                );
+                return Ok(Self::status_locked(&inner));
+            }
+            tracing::info!("Telegram-мост перезапущен после смены CF-домена");
+        }
+        Ok(Self::status_locked(&inner))
+    }
+}
+
+impl TelegramRuntime {
+    /// Собирает `TelegramStatusView` по уже захваченному внутреннему состоянию.
+    fn status_locked(inner: &TelegramInner) -> TelegramStatusView {
+        let stats = inner.client_stats.clone();
+        let seen = client_seen(stats.as_ref());
+        TelegramStatusView {
+            state: inner.state.clone(),
+            port: inner.port,
+            secret_configured: inner.secret.is_some(),
+            client_stats: stats,
+            client_seen: seen,
+        }
     }
 }
 
@@ -1358,5 +1652,148 @@ mod tests {
         let (dir_default, version_default) = resolve_telegram_install_dir(&paths, None);
         assert_eq!(version_default, "1.12.0");
         assert_eq!(dir_default, paths.engine_dir("tg-ws-proxy", "1.12.0"));
+    }
+
+    fn write_existing_tg_config(paths: &DaemonPaths) {
+        let data_dir = paths.local_app_data().join(TG_WS_PROXY_DIR_NAME);
+        let portable = data_dir.join(perehod_common::paths::TG_WS_PROXY_DATA_DIR_NAME);
+        std::fs::create_dir_all(&portable).unwrap();
+        let config = serde_json::json!({
+            "host": "127.0.0.1",
+            "port": 1443,
+            "secret": "00112233445566778899aabbccddeeff",
+            "cfproxy": true,
+            "cfproxy_user_domain_enabled": false,
+            "cfproxy_user_domain": [],
+            "keep_field": 42
+        });
+        std::fs::write(
+            portable.join("config.json"),
+            serde_json::to_string_pretty(&config).unwrap(),
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn set_cf_domain_updates_config_preserves_secret_and_survives_reopen() {
+        let dir = TempDir::new("cf-domain");
+        let paths = dir.paths();
+        write_existing_tg_config(&paths);
+        let runtime = TelegramRuntime::new(&paths, None, 1443);
+        let data_dir = paths.local_app_data().join(TG_WS_PROXY_DIR_NAME);
+        let config_path = data_dir
+            .join(perehod_common::paths::TG_WS_PROXY_DATA_DIR_NAME)
+            .join("config.json");
+
+        let status = runtime
+            .set_cf_domain(Some("Example.COM".to_owned()))
+            .unwrap();
+        assert_eq!(status.state, TelegramBridgeState::Stopped);
+        let options = runtime.telegram_options();
+        assert!(options.cfproxy_user_domain_enabled);
+        assert_eq!(options.cfproxy_user_domain, vec!["example.com"]);
+
+        let text = std::fs::read_to_string(&config_path).unwrap();
+        let value: serde_json::Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(value["secret"], "00112233445566778899aabbccddeeff");
+        assert_eq!(value["cfproxy"], true);
+        assert_eq!(value["keep_field"], 42);
+        assert_eq!(value["cfproxy_user_domain_enabled"], true);
+        assert_eq!(
+            value["cfproxy_user_domain"],
+            serde_json::json!(["example.com"])
+        );
+        let backup = std::fs::read_to_string(config_path.with_extension("json.bak")).unwrap();
+        assert!(backup.contains("00112233445566778899aabbccddeeff"));
+        assert!(backup.contains("\"cfproxy_user_domain_enabled\": false"));
+        assert!(!text.contains("tg://"));
+
+        // Опции переживают пересоздание рантайма (загрузка из config.json).
+        let reopened = TelegramRuntime::new(&paths, None, 1443);
+        let options = reopened.telegram_options();
+        assert!(options.cfproxy_user_domain_enabled);
+        assert_eq!(options.cfproxy_user_domain, vec!["example.com"]);
+
+        // Сброс на домен по умолчанию.
+        reopened.set_cf_domain(None).unwrap();
+        let options = reopened.telegram_options();
+        assert!(!options.cfproxy_user_domain_enabled);
+        assert!(options.cfproxy_user_domain.is_empty());
+        let value: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&config_path).unwrap()).unwrap();
+        assert_eq!(value["secret"], "00112233445566778899aabbccddeeff");
+        assert_eq!(value["cfproxy_user_domain_enabled"], false);
+    }
+
+    #[test]
+    fn write_bridge_config_uses_options_secret_and_markers() {
+        let dir = TempDir::new("tg-config");
+        let paths = dir.paths();
+        let runtime = TelegramRuntime::new(&paths, None, 1443);
+        let secret = SecretHex32::from_hex("00112233445566778899aabbccddeeff").unwrap();
+        {
+            let mut inner = lock_inner(&runtime.inner);
+            inner.options.cfproxy_user_domain_enabled = true;
+            inner.options.cfproxy_user_domain = vec!["example.com".to_owned()];
+            let portable = inner.adapter.portable_data_dir();
+            std::fs::create_dir_all(&portable).unwrap();
+            std::fs::write(portable.join("proxy.log.1"), b"old secret").unwrap();
+            TelegramRuntime::write_bridge_config(&inner, secret).unwrap();
+        }
+        let data_dir = paths.local_app_data().join(TG_WS_PROXY_DIR_NAME);
+        let portable = data_dir.join(perehod_common::paths::TG_WS_PROXY_DATA_DIR_NAME);
+        let text = std::fs::read_to_string(portable.join("config.json")).unwrap();
+        let value: serde_json::Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(value["secret"], "00112233445566778899aabbccddeeff");
+        assert_eq!(value["host"], "127.0.0.1");
+        assert_eq!(value["port"], 1443);
+        assert_eq!(value["cfproxy_user_domain_enabled"], true);
+        assert_eq!(
+            value["cfproxy_user_domain"],
+            serde_json::json!(["example.com"])
+        );
+        assert!(portable.join(".first_run_done_mtproto").is_file());
+        assert!(portable.join(".ipv6_warned").is_file());
+        assert!(!portable.join("proxy.log.1").exists());
+        assert!(!portable.join("config.json.tmp").exists());
+    }
+
+    #[test]
+    fn set_cf_domain_restarts_running_bridge_without_secret_loss() {
+        let dir = TempDir::new("cf-restart");
+        let paths = dir.paths();
+        write_existing_tg_config(&paths);
+        let runtime = TelegramRuntime::new(&paths, None, 1443);
+        {
+            let mut inner = lock_inner(&runtime.inner);
+            inner.secret = Some(SecretHex32::from_hex("00112233445566778899aabbccddeeff").unwrap());
+            inner.state = TelegramBridgeState::Running { pid: 1, port: 1443 };
+            inner.client_stats = Some(TelegramClientStats {
+                total: 5,
+                active: 1,
+                ..TelegramClientStats::default()
+            });
+        }
+        // Движок не установлен: после остановки перезапуск не удастся,
+        // состояние станет Failed с понятной причиной, но конфиг/секрет целы.
+        let status = runtime
+            .set_cf_domain(Some("example.com".to_owned()))
+            .unwrap();
+        assert!(matches!(status.state, TelegramBridgeState::Failed { .. }));
+        assert!(status.secret_configured);
+        assert!(runtime.telegram_options().cfproxy_user_domain_enabled);
+        assert_eq!(
+            runtime.telegram_options().cfproxy_user_domain,
+            vec!["example.com"]
+        );
+        let config_path = paths
+            .local_app_data()
+            .join(TG_WS_PROXY_DIR_NAME)
+            .join(perehod_common::paths::TG_WS_PROXY_DATA_DIR_NAME)
+            .join("config.json");
+        let value: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(config_path).unwrap()).unwrap();
+        assert_eq!(value["secret"], "00112233445566778899aabbccddeeff");
+        assert_eq!(value["cfproxy_user_domain_enabled"], true);
     }
 }

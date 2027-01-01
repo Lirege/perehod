@@ -11,19 +11,19 @@ use perehod_common::{
     BlockerClass, CompareResult, CoreState, CustomSiteExportResult, CustomSiteImportSkip,
     CustomSiteKind, CustomSitePreset, CustomSiteView, DiagnosisReport, DiagnosticsResult,
     DnsStatusView, EngineStatus, ExportReportResult, FragmentRef, FragmentView, GetStateDnsGuard,
-    GetStateOptimization, GetStateResult, HealthSummary, HelloResult, Ipv6StatusView, LogEvent,
-    LogLevel, MeasurementRunSummary, MetricsErrorEvent, MetricsGetStateResult,
-    MetricsHistoryResult, MetricsJobState, MetricsJobView, MetricsProgressEvent, MetricsSuite,
-    Mode, NetworkKind, NetworkProfilesResult, OptimizeApplyResult, OptimizePlanResult,
-    OptimizeProposal, OptimizeRecord, OptimizeState, OptimizeStatusResult, PassportErrorEvent,
-    PassportExportFormat, PassportExportResult, PassportGetResult, PassportHistoryEntry,
-    PassportJobState, PassportJobView, PassportProgressEvent, PassportReport, PassportScanResult,
-    PickCancelResult, PickProgress, PickProgressState, PoisonCheckResult, ProbeRecord, ProbeResult,
-    ProbeResultEvent, QualityScore, QuicPolicy, RiskLevel, ScenarioApplyResult, ScenarioPreview,
-    ScenariosListResult, ServiceRoute, ServiceRuntime, ServiceStateView, ServiceStatusEvent,
-    StateEvent, StrategyFragmentsResult, StrategyPreviewResult, StrategyRecipe,
-    StrategyRecomposeResult, TelegramBridgeState, TelegramStatusView, ToastEvent, ToastLevel,
-    DEFAULT_TELEGRAM_PORT,
+    GetStateOptimization, GetStateResult, HealthSummary, HelloResult, IncidentSummaryView,
+    Ipv6StatusView, LogEvent, LogLevel, MeasurementRunSummary, MetricsErrorEvent,
+    MetricsGetStateResult, MetricsHistoryResult, MetricsJobState, MetricsJobView,
+    MetricsProgressEvent, MetricsSuite, Mode, NetworkKind, NetworkProfilesResult,
+    OptimizeApplyResult, OptimizePlanResult, OptimizeProposal, OptimizeRecord, OptimizeState,
+    OptimizeStatusResult, PassportErrorEvent, PassportExportFormat, PassportExportResult,
+    PassportGetResult, PassportHistoryEntry, PassportJobState, PassportJobView,
+    PassportProgressEvent, PassportReport, PassportScanResult, PickCancelResult, PickProgress,
+    PickProgressState, PoisonCheckResult, ProbeRecord, ProbeResult, ProbeResultEvent, QualityScore,
+    QuicPolicy, RiskLevel, ScenarioApplyResult, ScenarioPreview, ScenariosListResult, ServiceRoute,
+    ServiceRuntime, ServiceStateView, ServiceStatusEvent, StateEvent, StrategyFragmentsResult,
+    StrategyPreviewResult, StrategyRecipe, StrategyRecomposeResult, TelegramBridgeState,
+    TelegramSmartStatus, TelegramStatusView, ToastEvent, ToastLevel, DEFAULT_TELEGRAM_PORT,
 };
 
 pub use crate::home_model::{
@@ -1849,6 +1849,207 @@ impl PassportUi {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Центр диагностики (M6.2, T6.2.9): состояние «Почему не работает?»,
+// инциденты и сводки технических блоков.
+// ---------------------------------------------------------------------------
+
+/// Вид цели в «Почему не работает?».
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum DiagnosticsTargetKind {
+    /// Сервис из каталога.
+    #[default]
+    Service,
+    /// Свой сайт из «Моих сайтов».
+    CustomSite,
+    /// Произвольный URL.
+    Url,
+    /// Telegram (сервис каталога `telegram`).
+    Telegram,
+}
+
+impl DiagnosticsTargetKind {
+    /// Короткая русская подпись вкладки/сегмента.
+    pub fn label_ru(&self) -> &'static str {
+        match self {
+            Self::Service => "Сервис",
+            Self::CustomSite => "Свой сайт",
+            Self::Url => "Ссылка",
+            Self::Telegram => "Telegram",
+        }
+    }
+}
+
+/// Запрос `diagnose` для повтора («Повторить»).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DiagnoseRequest {
+    /// Сервис из каталога (`service`).
+    Service(String),
+    /// Произвольный URL (`url`).
+    Url(String),
+}
+
+impl DiagnoseRequest {
+    /// Короткая подпись цели для сообщений (без секретов).
+    pub fn label_ru(&self) -> String {
+        match self {
+            Self::Service(service) => crate::view_model::service_title(service),
+            Self::Url(url) => perehod_common::mask_url(url),
+        }
+    }
+}
+
+/// Состояние Центра диагностики («Почему не работает?», инциденты, ошибки).
+#[derive(Debug, Clone, Default)]
+pub struct DiagnosticsUi {
+    /// Идёт запрос `diagnose`.
+    pub running: bool,
+    /// Последний отчёт диагностики.
+    pub report: Option<DiagnosisReport>,
+    /// Ошибка последнего `diagnose` (показывается с «Повторить»).
+    pub error: Option<String>,
+    /// Последний запрос для «Повторить».
+    pub last_request: Option<DiagnoseRequest>,
+    /// Развёрнут блок «Подробности» (шаги L0–L8).
+    pub details_open: bool,
+    /// Ошибка загрузки `get_diagnostics` (показывается с «Повторить»).
+    pub diagnostics_error: Option<String>,
+    /// Предупреждения preflight-проверки из `get_diagnostics`.
+    pub preflight_warnings: Vec<String>,
+    /// Последние 5 инцидентов из `get_diagnostics.incidents_recent`.
+    pub incidents_recent: Vec<IncidentSummaryView>,
+}
+
+impl DiagnosticsUi {
+    /// Отметка отправки `diagnose`.
+    pub fn mark_diagnose_sent(&mut self, request: DiagnoseRequest) {
+        self.running = true;
+        self.error = None;
+        self.last_request = Some(request);
+    }
+
+    /// Применяет ответ `diagnose`.
+    pub fn apply_report(&mut self, report: DiagnosisReport) {
+        self.running = false;
+        self.error = None;
+        self.details_open = false;
+        self.report = Some(report);
+    }
+
+    /// Ошибка `diagnose` (сохраняет прошлый отчёт для контекста).
+    pub fn apply_error(&mut self, message: &str) {
+        self.running = false;
+        self.error = Some(message.to_owned());
+    }
+
+    /// Применяет `get_diagnostics` (пробы/движки/сеть/инциденты/preflight).
+    pub fn apply_diagnostics(&mut self, mut diagnostics: DiagnosticsResult) {
+        self.diagnostics_error = None;
+        self.preflight_warnings = std::mem::take(&mut diagnostics.preflight_warnings);
+        diagnostics.incidents_recent.truncate(5);
+        self.incidents_recent = diagnostics.incidents_recent;
+    }
+
+    /// Ошибка `get_diagnostics`.
+    pub fn apply_diagnostics_error(&mut self, message: &str) {
+        self.diagnostics_error = Some(message.to_owned());
+    }
+
+    /// Сброс незавершённых команд при обрыве/переподключении.
+    pub fn reset_transient(&mut self) {
+        self.running = false;
+        self.error = None;
+        self.diagnostics_error = None;
+    }
+
+    /// Сброс при отключении от службы.
+    pub fn on_disconnected(&mut self) {
+        self.reset_transient();
+        self.preflight_warnings.clear();
+        self.incidents_recent.clear();
+    }
+}
+
+/// Состояние Telegram Smart Mode (health CF-фронтов, свой домен, ошибки).
+#[derive(Debug, Clone, Default)]
+pub struct TelegramSmartUi {
+    /// Последний `telegram.smart_status`/`telegram.health_check`.
+    pub status: Option<TelegramSmartStatus>,
+    /// Идёт запрос `telegram.smart_status`.
+    pub loading: bool,
+    /// Ошибка запроса статуса/health.
+    pub error: Option<String>,
+    /// Идёт `telegram.health_check` («Проверить домены»).
+    pub health_pending: bool,
+    /// Идёт `telegram.set_cf_domain` (сохранение домена).
+    pub cf_pending: bool,
+    /// Ошибка валидации/сохранения домена (inline у поля).
+    pub cf_error: Option<String>,
+}
+
+impl TelegramSmartUi {
+    /// Отметка отправки `telegram.smart_status`.
+    pub fn mark_status_sent(&mut self) {
+        self.loading = true;
+        self.error = None;
+    }
+
+    /// Применяет статус (ответ smart_status/health_check/set_cf_domain).
+    pub fn apply_status(&mut self, status: TelegramSmartStatus) {
+        self.status = Some(status);
+        self.loading = false;
+        self.health_pending = false;
+        self.cf_pending = false;
+        self.error = None;
+        self.cf_error = None;
+    }
+
+    /// Ошибка запроса статуса.
+    pub fn apply_status_error(&mut self, message: &str) {
+        self.loading = false;
+        self.error = Some(message.to_owned());
+    }
+
+    /// Отметка отправки `telegram.health_check`.
+    pub fn mark_health_sent(&mut self) {
+        self.health_pending = true;
+        self.error = None;
+    }
+
+    /// Ошибка `telegram.health_check`.
+    pub fn apply_health_error(&mut self, message: &str) {
+        self.health_pending = false;
+        self.error = Some(message.to_owned());
+    }
+
+    /// Отметка отправки `telegram.set_cf_domain`.
+    pub fn mark_cf_sent(&mut self) {
+        self.cf_pending = true;
+        self.cf_error = None;
+    }
+
+    /// Ошибка `telegram.set_cf_domain` (валидация сервера/запись/перезапуск).
+    pub fn apply_cf_error(&mut self, message: &str) {
+        self.cf_pending = false;
+        self.cf_error = Some(message.to_owned());
+    }
+
+    /// Сброс незавершённых команд.
+    pub fn reset_transient(&mut self) {
+        self.loading = false;
+        self.health_pending = false;
+        self.cf_pending = false;
+    }
+
+    /// Сброс при отключении от службы.
+    pub fn on_disconnected(&mut self) {
+        self.reset_transient();
+        self.status = None;
+        self.error = None;
+        self.cf_error = None;
+    }
+}
+
 /// Модель состояния приложения для отрисовки экранов и трея.
 #[derive(Debug, Clone)]
 pub struct UiModel {
@@ -1970,6 +2171,10 @@ pub struct UiModel {
     pub ipv6_pending: bool,
     /// Ошибка IPv6-политики (inline в Диагностике).
     pub ipv6_error: Option<String>,
+    /// Центр диагностики: «Почему не работает?», инциденты, ошибки.
+    pub diagnostics: DiagnosticsUi,
+    /// Telegram Smart Mode: статус, health CF-фронтов, свой домен.
+    pub telegram_smart: TelegramSmartUi,
     next_toast_id: u64,
 }
 
@@ -2034,6 +2239,8 @@ impl Default for UiModel {
             ipv6_loading: false,
             ipv6_pending: false,
             ipv6_error: None,
+            diagnostics: DiagnosticsUi::default(),
+            telegram_smart: TelegramSmartUi::default(),
             next_toast_id: 1,
         }
     }
@@ -2083,6 +2290,8 @@ impl UiModel {
             self.passport.on_disconnected();
             self.onboarding.on_disconnected();
             self.optimize.on_disconnected();
+            self.diagnostics.on_disconnected();
+            self.telegram_smart.on_disconnected();
             self.ipv6_status = None;
             self.ipv6_loading = false;
             self.ipv6_pending = false;
@@ -2141,6 +2350,8 @@ impl UiModel {
         self.passport.reset_transient();
         self.onboarding.apply_in_flight = false;
         self.optimize.reset_transient();
+        self.diagnostics.reset_transient();
+        self.telegram_smart.reset_transient();
         self.ipv6_loading = false;
         self.ipv6_pending = false;
     }
@@ -3063,12 +3274,56 @@ impl UiModel {
         });
     }
 
-    /// Применяет результат `get_diagnostics` (заменяет пробы/статусы движков).
+    /// Применяет результат `get_diagnostics` (заменяет пробы/статусы движков,
+    /// инциденты и preflight-предупреждения).
     pub fn apply_diagnostics(&mut self, diagnostics: DiagnosticsResult) {
-        self.last_probes = diagnostics.last_probes;
+        self.last_probes = diagnostics.last_probes.clone();
         self.last_probes.truncate(MAX_PROBES);
-        self.engine_status = diagnostics.engine_status;
-        self.netguard_summary = diagnostics.netguard_snapshot_summary;
+        self.engine_status = diagnostics.engine_status.clone();
+        self.netguard_summary = diagnostics.netguard_snapshot_summary.clone();
+        self.diagnostics.apply_diagnostics(diagnostics);
+        self.diagnostics_loading = false;
+    }
+
+    /// Ошибка `get_diagnostics` (показывается в Центре диагностики с «Повторить»).
+    pub fn apply_diagnostics_error(&mut self, message: &str) {
+        self.diagnostics_loading = false;
+        self.diagnostics.apply_diagnostics_error(message);
+    }
+
+    /// Отметка отправки `diagnose` из Центра диагностики.
+    pub fn mark_diagnose_sent(&mut self, request: DiagnoseRequest) {
+        self.diagnostics.mark_diagnose_sent(request);
+    }
+
+    /// Применяет ответ `diagnose` из Центра диагностики.
+    pub fn apply_diagnose_report(&mut self, report: DiagnosisReport) {
+        self.diagnostics.apply_report(report);
+    }
+
+    /// Ошибка `diagnose` из Центра диагностики (inline, с «Повторить»).
+    pub fn apply_diagnose_error(&mut self, message: &str) {
+        self.diagnostics.apply_error(message);
+    }
+
+    /// Применяет `telegram.smart_status`/`telegram.health_check`/`telegram.set_cf_domain`.
+    pub fn apply_telegram_smart(&mut self, status: TelegramSmartStatus) {
+        self.telegram_smart.apply_status(status);
+    }
+
+    /// Ошибка `telegram.smart_status`.
+    pub fn apply_telegram_smart_error(&mut self, message: &str) {
+        self.telegram_smart.apply_status_error(message);
+    }
+
+    /// Ошибка `telegram.health_check`.
+    pub fn apply_telegram_health_error(&mut self, message: &str) {
+        self.telegram_smart.apply_health_error(message);
+    }
+
+    /// Ошибка `telegram.set_cf_domain`.
+    pub fn apply_telegram_cf_error(&mut self, message: &str) {
+        self.telegram_smart.apply_cf_error(message);
     }
 
     /// Добавляет запись журнала (новые в начале, размер ограничен).
@@ -3565,6 +3820,7 @@ mod tests {
             },
             netguard_snapshot_summary: Some("ok".to_owned()),
             preflight_warnings: Vec::new(),
+            incidents_recent: Vec::new(),
         });
         assert_eq!(model.last_probes.len(), 1);
         assert_eq!(model.last_probes[0].service_id, "discord");
@@ -6280,5 +6536,155 @@ mod home_integration_tests {
         assert!(model.ipv6_error.is_none());
         assert!(!model.ipv6_loading);
         assert!(!model.ipv6_pending);
+    }
+
+    #[test]
+    fn diagnostics_center_model_flow_and_errors() {
+        let mut model = UiModel::new();
+        model.mark_diagnose_sent(DiagnoseRequest::Service("youtube".to_owned()));
+        assert!(model.diagnostics.running);
+        assert!(model.diagnostics.error.is_none());
+        assert_eq!(
+            model.diagnostics.last_request,
+            Some(DiagnoseRequest::Service("youtube".to_owned()))
+        );
+        assert_eq!(
+            model
+                .diagnostics
+                .last_request
+                .as_ref()
+                .map(|r| r.label_ru()),
+            Some("YouTube".to_owned())
+        );
+
+        let report = report(BlockerClass::SniReset);
+        model.apply_diagnose_report(report.clone());
+        assert!(!model.diagnostics.running);
+        assert!(!model.diagnostics.details_open);
+        assert_eq!(model.diagnostics.report, Some(report));
+
+        // Ошибка не теряет прошлый отчёт; последний запрос остаётся для повтора.
+        model.apply_diagnose_error("таймаут");
+        assert!(!model.diagnostics.running);
+        assert_eq!(model.diagnostics.error.as_deref(), Some("таймаут"));
+        assert!(model.diagnostics.report.is_some());
+
+        model.mark_diagnose_sent(DiagnoseRequest::Url("https://example.com/".to_owned()));
+        assert!(model.diagnostics.error.is_none());
+        assert_eq!(
+            model
+                .diagnostics
+                .last_request
+                .as_ref()
+                .map(|r| r.label_ru())
+                .as_deref(),
+            Some("https://example.com/••••")
+        );
+
+        // get_diagnostics: инциденты (≤5), preflight, сброс ошибки.
+        let incidents: Vec<IncidentSummaryView> = (0..7)
+            .map(|index| IncidentSummaryView {
+                id: format!("incident-{index}.json"),
+                at: "2026-12-31T10:00:00Z".to_owned(),
+                action: perehod_common::IncidentAction::CanaryFailure,
+                outcome: perehod_common::IncidentOutcome::SwitchedStandby,
+                active_strategy: Some("general".to_owned()),
+                candidate: None,
+                network_id: None,
+            })
+            .collect();
+        model.diagnostics.diagnostics_error = Some("ошибка".to_owned());
+        model.apply_diagnostics(DiagnosticsResult {
+            last_probes: Vec::new(),
+            engine_status: EngineStatus::default(),
+            netguard_snapshot_summary: None,
+            preflight_warnings: vec!["сторонний VPN".to_owned()],
+            incidents_recent: incidents,
+        });
+        assert!(!model.diagnostics_loading);
+        assert!(model.diagnostics.diagnostics_error.is_none());
+        assert_eq!(model.diagnostics.incidents_recent.len(), 5);
+        assert_eq!(model.diagnostics.preflight_warnings, vec!["сторонний VPN"]);
+        assert_eq!(model.netguard_summary, None);
+
+        model.apply_diagnostics_error("служба недоступна");
+        assert_eq!(
+            model.diagnostics.diagnostics_error.as_deref(),
+            Some("служба недоступна")
+        );
+        model.mark_diagnose_sent(DiagnoseRequest::Service("discord".to_owned()));
+        model.set_connection(ConnectionState::Disconnected {
+            reason: "служба остановлена".to_owned(),
+        });
+        assert!(!model.diagnostics.running);
+        assert!(model.diagnostics.error.is_none());
+        assert!(model.diagnostics.diagnostics_error.is_none());
+        assert!(model.diagnostics.incidents_recent.is_empty());
+        assert!(model.diagnostics.preflight_warnings.is_empty());
+    }
+
+    #[test]
+    fn telegram_smart_model_flow_errors_and_disconnect() {
+        use perehod_common::TelegramClientStats;
+        let mut model = UiModel::new();
+        model.telegram_smart.mark_status_sent();
+        assert!(model.telegram_smart.loading);
+        model.telegram_smart.mark_health_sent();
+        assert!(model.telegram_smart.health_pending);
+
+        let status = perehod_common::build_telegram_smart_status(
+            &TelegramStatusView {
+                state: TelegramBridgeState::Running { pid: 1, port: 1443 },
+                port: 1443,
+                secret_configured: true,
+                client_stats: Some(TelegramClientStats {
+                    total: 2,
+                    active: 1,
+                    cf: 1,
+                    ..TelegramClientStats::default()
+                }),
+                client_seen: true,
+            },
+            None,
+            Some("example.com".to_owned()),
+            true,
+        );
+        model.apply_telegram_smart(status.clone());
+        assert_eq!(model.telegram_smart.status, Some(status));
+        assert!(!model.telegram_smart.loading);
+        assert!(!model.telegram_smart.health_pending);
+        assert!(!model.telegram_smart.cf_pending);
+        assert!(model.telegram_smart.error.is_none());
+        assert!(model.telegram_smart.cf_error.is_none());
+
+        model.telegram_smart.mark_cf_sent();
+        model.apply_telegram_cf_error("домен занят");
+        assert!(!model.telegram_smart.cf_pending);
+        assert_eq!(
+            model.telegram_smart.cf_error.as_deref(),
+            Some("домен занят")
+        );
+        model.telegram_smart.mark_health_sent();
+        model.apply_telegram_health_error("таймаут");
+        assert!(!model.telegram_smart.health_pending);
+        assert_eq!(model.telegram_smart.error.as_deref(), Some("таймаут"));
+
+        model.telegram_smart.mark_status_sent();
+        model.apply_telegram_smart_error("неизвестный метод");
+        assert!(!model.telegram_smart.loading);
+        assert_eq!(
+            model.telegram_smart.error.as_deref(),
+            Some("неизвестный метод")
+        );
+
+        model.set_connection(ConnectionState::Disconnected {
+            reason: "служба остановлена".to_owned(),
+        });
+        assert!(model.telegram_smart.status.is_none());
+        assert!(model.telegram_smart.error.is_none());
+        assert!(model.telegram_smart.cf_error.is_none());
+        assert!(!model.telegram_smart.loading);
+        assert!(!model.telegram_smart.health_pending);
+        assert!(!model.telegram_smart.cf_pending);
     }
 }

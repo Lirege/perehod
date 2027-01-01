@@ -182,4 +182,24 @@ pub(crate) enum UiAction {
     PassportExport(perehod_common::PassportExportFormat),
     /// Повторить загрузку паспорта (`passport.get`).
     PassportRetryLoad,
+    /// Центр диагностики: запустить `diagnose { service | url }`.
+    DiagnosticsRun {
+        /// Идентификатор сервиса каталога.
+        service: Option<String>,
+        /// Произвольный URL.
+        url: Option<String>,
+    },
+    /// Центр диагностики: повторить последний `diagnose`.
+    DiagnosticsRetry,
+    /// Центр диагностики: обновить статусы/кэши (get_diagnostics и др.).
+    DiagnosticsRefresh,
+    /// Центр диагностики: свернуть/развернуть «Подробности».
+    DiagnosticsToggleDetails,
+    /// Центр диагностики: «Включить DNS-щит» (открыть подтверждение).
+    DiagnosticsEnableDnsShield,
+    /// Центр диагностики: «Подобрать правило» (переход в «Оптимизацию»).
+    DiagnosticsPickRule {
+        /// Идентификатор сервиса (если цель — сервис).
+        service: Option<String>,
+    },
 }

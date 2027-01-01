@@ -4765,6 +4765,7 @@ mod tests {
                 engine_status: perehod_common::EngineStatus::default(),
                 netguard_snapshot_summary: Some("timestamps=enabled".into()),
                 preflight_warnings: Vec::new(),
+                incidents_recent: Vec::new(),
             })
             .unwrap())],
             calls: vec![],

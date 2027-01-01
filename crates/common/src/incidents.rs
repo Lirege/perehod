@@ -54,6 +54,22 @@ impl IncidentAction {
             Self::Recovery => "recovery",
         }
     }
+
+    /// Понятная русская подпись действия для UI.
+    pub fn label_ru(&self) -> &'static str {
+        match self {
+            Self::CanaryFailure => "Провал канарейки",
+            Self::ControlFailure => "Провал контрольной пробы",
+            Self::HealthFailure => "Сбой по health-циклу",
+            Self::EngineLost => "Потеря движка",
+            Self::StandbySwitch => "Переключение на резервную стратегию",
+            Self::FullPick => "Полный подбор стратегии",
+            Self::DirectFallback => "Переход напрямую",
+            Self::Rollback => "Откат стратегии",
+            Self::NoInternet => "Нет интернета",
+            Self::Recovery => "Восстановление",
+        }
+    }
 }
 
 /// Исход действия инцидента.
@@ -90,6 +106,20 @@ impl IncidentOutcome {
             Self::RolledBack => "rolled_back",
             Self::NoInternet => "no_internet",
             Self::Ignored => "ignored",
+        }
+    }
+
+    /// Понятная русская подпись исхода для UI.
+    pub fn label_ru(&self) -> &'static str {
+        match self {
+            Self::SwitchedStandby => "переключились на резерв",
+            Self::Picked => "стратегия подобрана",
+            Self::Restored => "стратегия восстановлена",
+            Self::Direct => "напрямую",
+            Self::Failed => "не удалось",
+            Self::RolledBack => "откат",
+            Self::NoInternet => "нет интернета",
+            Self::Ignored => "проигнорировано",
         }
     }
 }
@@ -244,6 +274,29 @@ impl IncidentRecord {
             log_tail: Vec::new(),
         }
     }
+}
+
+/// Краткая сводка последнего инцидента для `get_diagnostics.incidents_recent`
+/// и UI (без хвоста лога, проб и секретов).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IncidentSummaryView {
+    /// Имя файла инцидента (идентификатор).
+    pub id: String,
+    /// Время события (RFC3339 UTC).
+    pub at: String,
+    /// Действие.
+    pub action: IncidentAction,
+    /// Исход.
+    pub outcome: IncidentOutcome,
+    /// Активная стратегия на момент события (если известна).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_strategy: Option<String>,
+    /// Кандидат/стратегия (если известна).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub candidate: Option<String>,
+    /// Идентификатор сетевого профиля (если известен).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub network_id: Option<String>,
 }
 
 #[cfg(test)]

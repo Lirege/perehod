@@ -25,6 +25,7 @@ use perehod_common::{
     ProxyRemoveSubscriptionParams, ResponseError, ScenarioIdParams, ScenarioPreviewResult,
     SetModeParams, SetQuicPolicyParams, SetServiceParams, StopDaemonParams, SubscribeParams,
     SubscribeTopic, TelegramConnectParams, TelegramDisconnectParams, TelegramGetLinkParams,
+    TelegramHealthCheckParams, TelegramSetCfDomainParams, TelegramSmartStatusParams,
     TelegramStatusParams,
 };
 use perehod_core::orchestrator::{DpiEngine, ProbeExecutor, ProxyStub};
@@ -601,6 +602,21 @@ where
         }
         methods::TELEGRAM_STATUS => {
             with_params::<TelegramStatusParams, _, _>(params, |_parsed| shared.op_telegram_status())
+        }
+        methods::TELEGRAM_SMART_STATUS => {
+            with_params::<TelegramSmartStatusParams, _, _>(params, |_parsed| {
+                shared.op_telegram_smart_status()
+            })
+        }
+        methods::TELEGRAM_HEALTH_CHECK => {
+            with_params::<TelegramHealthCheckParams, _, _>(params, |_parsed| {
+                shared.op_telegram_health_check()
+            })
+        }
+        methods::TELEGRAM_SET_CF_DOMAIN => {
+            with_params::<TelegramSetCfDomainParams, _, _>(params, |parsed| {
+                shared.op_telegram_set_cf_domain(parsed.domain.as_deref())
+            })
         }
         methods::PROXY_IMPORT_SUBSCRIPTION => {
             with_params::<ProxyImportSubscriptionParams, _, _>(params, |parsed| {

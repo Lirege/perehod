@@ -10,6 +10,7 @@ use serde_json::Value;
 use crate::dns::PoisonCheckResult;
 use crate::error::{InstallError, IpcValidationError, SubscriptionError, TelegramError};
 use crate::fragment::{FragmentDef, FragmentPriority};
+use crate::incidents::IncidentSummaryView;
 use crate::metrics::{
     CompareResult, DnsBenchEntry, MeasurementKind, MeasurementRunSummary, QualityScore,
 };
@@ -22,7 +23,7 @@ use crate::profile::StrategyProfile;
 use crate::recipe::StrategyRecipe;
 use crate::state::{CoreState, HealthSummary, Mode, QuicPolicy, ServiceRoute, ServiceRuntime};
 use crate::subscription::{SubscriptionInput, SubscriptionView};
-use crate::telegram::TelegramBridgeState;
+use crate::telegram::{TelegramBridgeState, TelegramSmartStatus};
 
 /// Вид IPC-сообщения (`kind` в конверте).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -872,6 +873,9 @@ pub struct DiagnosticsResult {
     /// Предупреждения preflight-проверки конфликтов (сторонние VPN/WinDivert; без секретов).
     #[serde(default)]
     pub preflight_warnings: Vec<String>,
+    /// Последние 5 инцидентов «чёрного ящика» (сводки без хвоста лога/секретов; M6.2).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub incidents_recent: Vec<IncidentSummaryView>,
 }
 
 /// Результат `export_report`.
@@ -924,6 +928,26 @@ pub struct TelegramStatusView {
     /// Был ли клиент Telegram подключён (по безопасной статистике).
     #[serde(default)]
     pub client_seen: bool,
+}
+
+/// Результат `telegram.smart_status` и `telegram.health_check` (`{"status": ...}`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TelegramSmartStatusResult {
+    /// Понятный статус Telegram Smart Mode (без секретов).
+    pub status: TelegramSmartStatus,
+}
+
+/// Параметры `telegram.smart_status` (`{}`).
+pub type TelegramSmartStatusParams = EmptyParams;
+/// Параметры `telegram.health_check` (`{}`).
+pub type TelegramHealthCheckParams = EmptyParams;
+
+/// Параметры `telegram.set_cf_domain {domain?}`.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct TelegramSetCfDomainParams {
+    /// Свой домен Cloudflare (без схемы/пути/порта); `None`/пустая строка — сброс.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub domain: Option<String>,
 }
 
 /// Результат `telegram.connect`/`disconnect`/`status` (`{"state": ...}`).
@@ -1910,6 +1934,12 @@ pub mod methods {
     pub const TELEGRAM_GET_LINK: &str = "telegram.get_link";
     /// `telegram.status`.
     pub const TELEGRAM_STATUS: &str = "telegram.status";
+    /// `telegram.smart_status` — понятный статус Smart Mode (M6.2).
+    pub const TELEGRAM_SMART_STATUS: &str = "telegram.smart_status";
+    /// `telegram.health_check` — проверка доступности CF-фронтов (M6.2).
+    pub const TELEGRAM_HEALTH_CHECK: &str = "telegram.health_check";
+    /// `telegram.set_cf_domain` — смена пользовательского CF-домена (M6.2).
+    pub const TELEGRAM_SET_CF_DOMAIN: &str = "telegram.set_cf_domain";
     /// `proxy.import_subscription`.
     pub const PROXY_IMPORT_SUBSCRIPTION: &str = "proxy.import_subscription";
     /// `proxy.remove_subscription`.
@@ -2333,6 +2363,7 @@ mod tests {
             },
             netguard_snapshot_summary: Some("ok".to_owned()),
             preflight_warnings: vec!["сторонний адаптер".to_owned()],
+            incidents_recent: Vec::new(),
         };
         let value = serde_json::to_value(&diagnostics).unwrap();
         assert_eq!(

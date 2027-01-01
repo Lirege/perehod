@@ -39,13 +39,13 @@ use perehod_common::{
     SetModeParams, SetQuicPolicyParams, SetQuicPolicyResult, SetServiceParams, SetServiceResult,
     StateEvent, StateResult, StrategyFragmentsResult, StrategyPreviewParams, StrategyPreviewResult,
     StrategyRecipe, StrategyRecomposeParams, StrategyRecomposeResult, SubscribeParams,
-    SubscribeTopic, SubscriptionInput, TelegramGetLinkResult, TelegramStateResult, ToastEvent,
-    ToastLevel, PIPE_NAME,
+    SubscribeTopic, SubscriptionInput, TelegramGetLinkResult, TelegramSetCfDomainParams,
+    TelegramSmartStatusResult, TelegramStateResult, ToastEvent, ToastLevel, PIPE_NAME,
 };
 use perehod_win::{PipeClient, PipeError};
 
 use crate::model::{
-    ConnectionState, MobileExportInfo, SiteCheckTarget, UiModel, MANUAL_PROBE_NAME,
+    ConnectionState, DiagnoseRequest, MobileExportInfo, SiteCheckTarget, UiModel, MANUAL_PROBE_NAME,
 };
 
 /// Команда UI к службе (сериализуется в вызов IPC-метода).
@@ -95,6 +95,15 @@ pub enum IpcCommand {
     TelegramDisconnect,
     /// `telegram.get_link {}` (M2; ссылка с секретом не сохраняется в модели).
     TelegramGetLink,
+    /// `telegram.smart_status {}` — понятный статус Telegram Smart Mode (M6.2).
+    TelegramSmartStatus,
+    /// `telegram.health_check {}` — проверка доступности CF-фронтов (M6.2).
+    TelegramHealthCheck,
+    /// `telegram.set_cf_domain { domain? }` — смена своего CF-домена (M6.2).
+    TelegramSetCfDomain {
+        /// Новый домен (без схемы/пути); `None` — сброс на домен по умолчанию.
+        domain: Option<String>,
+    },
     /// `proxy.import_subscription { secret }` (M2; секрет передаётся только в службу).
     ProxyImport(SubscriptionInput),
     /// `proxy.refresh_subscription {}` (M2).
@@ -157,6 +166,13 @@ pub enum IpcCommand {
         site_id: String,
         /// URL первого домена записи (`https://<домен>/`).
         url: String,
+    },
+    /// `diagnose { service? | url? }` — диагностика из Центра диагностики.
+    DiagnosticsDiagnose {
+        /// Идентификатор сервиса каталога (если цель — сервис).
+        service: Option<String>,
+        /// Произвольный URL (`http://`/`https://`).
+        url: Option<String>,
     },
     /// `metrics.get_state {}` — последний замер и оценка качества.
     MetricsGetState,
@@ -302,6 +318,9 @@ impl IpcCommand {
             Self::TelegramConnect => methods::TELEGRAM_CONNECT,
             Self::TelegramDisconnect => methods::TELEGRAM_DISCONNECT,
             Self::TelegramGetLink => methods::TELEGRAM_GET_LINK,
+            Self::TelegramSmartStatus => methods::TELEGRAM_SMART_STATUS,
+            Self::TelegramHealthCheck => methods::TELEGRAM_HEALTH_CHECK,
+            Self::TelegramSetCfDomain { .. } => methods::TELEGRAM_SET_CF_DOMAIN,
             Self::ProxyImport(_) => methods::PROXY_IMPORT_SUBSCRIPTION,
             Self::ProxyRefreshSubscription => methods::PROXY_REFRESH_SUBSCRIPTION,
             Self::ProxyRemoveSubscription => methods::PROXY_REMOVE_SUBSCRIPTION,
@@ -315,6 +334,7 @@ impl IpcCommand {
             Self::CustomSiteImport { .. } => methods::CUSTOM_SITES_IMPORT,
             Self::CustomSitePresets => methods::CUSTOM_SITES_PRESETS,
             Self::DiagnoseSite { .. } => methods::DIAGNOSE,
+            Self::DiagnosticsDiagnose { .. } => methods::DIAGNOSE,
             Self::MetricsGetState => methods::METRICS_GET_STATE,
             Self::MetricsHistory { .. } => methods::METRICS_HISTORY,
             Self::MetricsCompare { .. } => methods::METRICS_COMPARE,
@@ -364,6 +384,9 @@ impl IpcCommand {
             Self::TelegramConnect => "подключение Telegram",
             Self::TelegramDisconnect => "отключение Telegram",
             Self::TelegramGetLink => "получение ссылки Telegram",
+            Self::TelegramSmartStatus => "статус Telegram",
+            Self::TelegramHealthCheck => "проверка CF-фронтов Telegram",
+            Self::TelegramSetCfDomain { .. } => "сохранение домена Cloudflare",
             Self::ProxyImport(_) => "импорт подписки",
             Self::ProxyRefreshSubscription => "обновление подписки",
             Self::ProxyRemoveSubscription => "удаление подписки",
@@ -377,6 +400,7 @@ impl IpcCommand {
             Self::CustomSiteImport { .. } => "импорт своих сайтов",
             Self::CustomSitePresets => "загрузка пресетов",
             Self::DiagnoseSite { .. } => "уточнение причины блокировки",
+            Self::DiagnosticsDiagnose { .. } => "диагностика",
             Self::MetricsGetState => "загрузка последних замеров",
             Self::MetricsHistory { .. } => "загрузка истории замеров",
             Self::MetricsCompare { .. } => "сравнение замеров",
@@ -435,6 +459,8 @@ impl IpcCommand {
             | Self::TelegramConnect
             | Self::TelegramDisconnect
             | Self::TelegramGetLink
+            | Self::TelegramSmartStatus
+            | Self::TelegramHealthCheck
             | Self::StrategyFragments
             | Self::DnsStatus
             | Self::DnsDisable
@@ -529,6 +555,15 @@ impl IpcCommand {
                 service: None,
                 url: Some(url.clone()),
             }),
+            Self::DiagnosticsDiagnose { service, url } => serde_json::to_value(DiagnoseParams {
+                service: service.clone(),
+                url: url.clone(),
+            }),
+            Self::TelegramSetCfDomain { domain } => {
+                serde_json::to_value(TelegramSetCfDomainParams {
+                    domain: domain.clone(),
+                })
+            }
             Self::MetricsGetState => serde_json::to_value(EmptyParams {}),
             Self::MetricsHistory { kind, limit } => serde_json::to_value(MetricsHistoryParams {
                 kind: *kind,
@@ -879,6 +914,16 @@ pub(crate) fn mark_command_sent(model: &mut UiModel, command: &IpcCommand) {
         IpcCommand::TelegramConnect
         | IpcCommand::TelegramDisconnect
         | IpcCommand::TelegramGetLink => model.telegram_pending = true,
+        IpcCommand::TelegramSmartStatus => model.telegram_smart.mark_status_sent(),
+        IpcCommand::TelegramHealthCheck => model.telegram_smart.mark_health_sent(),
+        IpcCommand::TelegramSetCfDomain { .. } => model.telegram_smart.mark_cf_sent(),
+        IpcCommand::DiagnosticsDiagnose { service, url } => {
+            if let Some(service) = service {
+                model.mark_diagnose_sent(DiagnoseRequest::Service(service.clone()));
+            } else if let Some(url) = url {
+                model.mark_diagnose_sent(DiagnoseRequest::Url(url.clone()));
+            }
+        }
         IpcCommand::ProxyImport(_)
         | IpcCommand::ProxyRefreshSubscription
         | IpcCommand::ProxyRemoveSubscription => model.subscription_pending = true,
@@ -983,6 +1028,10 @@ pub(crate) fn clear_command_pending(model: &mut UiModel, command: &IpcCommand) {
         IpcCommand::TelegramConnect
         | IpcCommand::TelegramDisconnect
         | IpcCommand::TelegramGetLink => model.telegram_pending = false,
+        IpcCommand::TelegramSmartStatus => model.telegram_smart.loading = false,
+        IpcCommand::TelegramHealthCheck => model.telegram_smart.health_pending = false,
+        IpcCommand::TelegramSetCfDomain { .. } => model.telegram_smart.cf_pending = false,
+        IpcCommand::DiagnosticsDiagnose { .. } => model.diagnostics.running = false,
         IpcCommand::ProxyImport(_)
         | IpcCommand::ProxyRefreshSubscription
         | IpcCommand::ProxyRemoveSubscription => model.subscription_pending = false,
@@ -1290,6 +1339,17 @@ fn fail_pending(pending: &mut HashMap<String, PendingRequest>, ctx: &SessionCont
                     IpcCommand::CustomSitesList => {
                         state.custom_sites_error = Some(text);
                     }
+                    IpcCommand::DiagnosticsDiagnose { .. } => {
+                        state.apply_diagnose_error(&text);
+                    }
+                    IpcCommand::TelegramSmartStatus => {}
+                    IpcCommand::TelegramHealthCheck => {
+                        state.apply_telegram_health_error(&text);
+                    }
+                    IpcCommand::TelegramSetCfDomain { .. } => {
+                        state.apply_telegram_cf_error(&text);
+                        state.push_notice(ToastLevel::Error, text);
+                    }
                     _ => state.push_notice(ToastLevel::Error, text),
                 }
             });
@@ -1347,6 +1407,39 @@ fn handle_command_failure(
             ctx.update(|state| {
                 clear_command_pending(state, command);
                 state.clear_custom_site_diagnosing(site_id);
+            });
+        }
+        IpcCommand::DiagnosticsDiagnose { .. } => {
+            ctx.update(|state| {
+                clear_command_pending(state, command);
+                state.apply_diagnose_error(message);
+                state.push_command_error(command.label_ru(), message);
+            });
+        }
+        IpcCommand::TelegramSmartStatus => {
+            let unsupported = code == Some(ErrorCode::UnknownMethod);
+            ctx.update(|state| {
+                clear_command_pending(state, command);
+                if !unsupported {
+                    state.apply_telegram_smart_error(message);
+                }
+            });
+        }
+        IpcCommand::TelegramHealthCheck => {
+            let unsupported = code == Some(ErrorCode::UnknownMethod);
+            ctx.update(|state| {
+                clear_command_pending(state, command);
+                state.apply_telegram_health_error(message);
+                if !unsupported {
+                    state.push_command_error(command.label_ru(), message);
+                }
+            });
+        }
+        IpcCommand::TelegramSetCfDomain { .. } => {
+            ctx.update(|state| {
+                clear_command_pending(state, command);
+                state.apply_telegram_cf_error(message);
+                state.push_command_error(command.label_ru(), message);
             });
         }
         IpcCommand::CustomSitesList => {
@@ -1639,6 +1732,33 @@ fn handle_command_timeout(command: &IpcCommand, ctx: &SessionContext<'_>) {
             ctx.update(|state| {
                 clear_command_pending(state, command);
                 state.clear_custom_site_diagnosing(site_id);
+            });
+        }
+        IpcCommand::DiagnosticsDiagnose { .. } => {
+            ctx.update(|state| {
+                clear_command_pending(state, command);
+                state.apply_diagnose_error(&text);
+                state.push_notice(ToastLevel::Error, text);
+            });
+        }
+        IpcCommand::TelegramSmartStatus => {
+            ctx.update(|state| {
+                clear_command_pending(state, command);
+                state.apply_telegram_smart_error(&text);
+            });
+        }
+        IpcCommand::TelegramHealthCheck => {
+            ctx.update(|state| {
+                clear_command_pending(state, command);
+                state.apply_telegram_health_error(&text);
+                state.push_notice(ToastLevel::Error, text);
+            });
+        }
+        IpcCommand::TelegramSetCfDomain { .. } => {
+            ctx.update(|state| {
+                clear_command_pending(state, command);
+                state.apply_telegram_cf_error(&text);
+                state.push_notice(ToastLevel::Error, text);
             });
         }
         IpcCommand::CustomSitesList => {
@@ -1993,7 +2113,9 @@ fn run_session(
                     let method = command.method();
                     let timeout = if matches!(
                         command,
-                        IpcCommand::DiagnoseSite { .. } | IpcCommand::DiagnoseService { .. }
+                        IpcCommand::DiagnoseSite { .. }
+                            | IpcCommand::DiagnoseService { .. }
+                            | IpcCommand::DiagnosticsDiagnose { .. }
                     ) {
                         config.request_timeout.max(DIAGNOSE_SITE_TIMEOUT)
                     } else if matches!(
@@ -2003,6 +2125,10 @@ fn run_session(
                             | IpcCommand::DnsPoisonCheck
                     ) {
                         config.request_timeout.max(DNS_SHIELD_COMMAND_TIMEOUT)
+                    } else if matches!(command, IpcCommand::TelegramHealthCheck) {
+                        config.request_timeout.max(TELEGRAM_HEALTH_COMMAND_TIMEOUT)
+                    } else if matches!(command, IpcCommand::TelegramSetCfDomain { .. }) {
+                        config.request_timeout.max(TELEGRAM_SET_DOMAIN_TIMEOUT)
                     } else {
                         config.request_timeout
                     };
@@ -2435,13 +2561,65 @@ fn apply_command_result(
         }
         IpcCommand::TelegramConnect | IpcCommand::TelegramDisconnect => {
             match serde_json::from_value::<TelegramStateResult>(result) {
-                Ok(response) => ctx.update(|state| {
-                    state.telegram_pending = false;
-                    state.apply_telegram_state(response.state);
-                }),
+                Ok(response) => {
+                    ctx.update(|state| {
+                        state.telegram_pending = false;
+                        state.apply_telegram_state(response.state);
+                    });
+                    // Обновить понятный статус/подсказки после смены состояния моста.
+                    *follow_up = Some(IpcCommand::TelegramSmartStatus);
+                }
                 Err(err) => ctx.update(|state| {
                     state.telegram_pending = false;
                     state.push_command_error("состояние Telegram", &err.to_string());
+                }),
+            }
+        }
+        IpcCommand::TelegramSmartStatus => {
+            match serde_json::from_value::<TelegramSmartStatusResult>(result) {
+                Ok(response) => ctx.update(|state| state.apply_telegram_smart(response.status)),
+                Err(err) => ctx.update(|state| {
+                    state.apply_telegram_smart_error(&format!("некорректный ответ службы: {err}"));
+                }),
+            }
+        }
+        IpcCommand::TelegramHealthCheck => {
+            match serde_json::from_value::<TelegramSmartStatusResult>(result) {
+                Ok(response) => {
+                    let line =
+                        crate::view_model::telegram_cf_health_line(&response.status.cf_health);
+                    ctx.update(|state| {
+                        state.apply_telegram_smart(response.status);
+                        state.push_notice(ToastLevel::Info, line);
+                    });
+                }
+                Err(err) => ctx.update(|state| {
+                    state.apply_telegram_health_error(&format!("некорректный ответ службы: {err}"));
+                }),
+            }
+        }
+        IpcCommand::TelegramSetCfDomain { ref domain } => {
+            match serde_json::from_value::<TelegramSmartStatusResult>(result) {
+                Ok(response) => {
+                    let text = match domain {
+                        Some(domain) => format!("Домен Cloudflare сохранён: {domain}"),
+                        None => "Домен Cloudflare сброшен на домен по умолчанию".to_owned(),
+                    };
+                    ctx.update(|state| {
+                        state.apply_telegram_smart(response.status);
+                        state.push_notice(ToastLevel::Info, text);
+                    });
+                }
+                Err(err) => ctx.update(|state| {
+                    state.apply_telegram_cf_error(&format!("некорректный ответ службы: {err}"));
+                }),
+            }
+        }
+        IpcCommand::DiagnosticsDiagnose { .. } => {
+            match serde_json::from_value::<DiagnosisReport>(result) {
+                Ok(report) => ctx.update(|state| state.apply_diagnose_report(report)),
+                Err(err) => ctx.update(|state| {
+                    state.apply_diagnose_error(&format!("некорректный ответ службы: {err}"));
                 }),
             }
         }
@@ -3003,3 +3181,7 @@ fn apply_command_result(
 const DIAGNOSE_SITE_TIMEOUT: Duration = Duration::from_secs(20);
 /// Таймаут команд DNS-щита (`enable`/`disable`/`poison_check`).
 const DNS_SHIELD_COMMAND_TIMEOUT: Duration = Duration::from_secs(15);
+/// Таймаут ручной проверки CF-фронтов Telegram (`telegram.health_check`).
+const TELEGRAM_HEALTH_COMMAND_TIMEOUT: Duration = Duration::from_secs(15);
+/// Таймаут смены CF-домена Telegram (запись конфига + перезапуск моста).
+const TELEGRAM_SET_DOMAIN_TIMEOUT: Duration = Duration::from_secs(25);

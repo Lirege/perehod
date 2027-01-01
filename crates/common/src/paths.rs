@@ -107,6 +107,8 @@ pub const TG_WS_PROXY_DATA_DIR_NAME: &str = "TgWsProxy_data";
 pub const UI_LOG_FILE: &str = "ui.log";
 /// Имя файла лога службы.
 pub const DAEMON_LOG_FILE: &str = "daemon.log";
+/// Имя файла кэша health CF-фронтов Telegram (`telegram_health.json`, M6.2).
+pub const TELEGRAM_HEALTH_FILE: &str = "telegram_health.json";
 /// Имя персистентного снапшота NetGuard (`run\netguard-snapshot.json`).
 pub const NETGUARD_SNAPSHOT_FILE: &str = "netguard-snapshot.json";
 /// Имя персистентного состояния DNS-щита (`run\dns-shield.json`, M6.2).
@@ -163,6 +165,11 @@ impl DaemonPaths {
     /// Путь к `network-profiles.json`.
     pub fn network_profiles_file(&self) -> PathBuf {
         self.program_data.join(NETWORK_PROFILES_FILE_NAME)
+    }
+
+    /// Путь к кэшу health CF-фронтов Telegram (`telegram_health.json`).
+    pub fn telegram_health_file(&self) -> PathBuf {
+        self.program_data.join(TELEGRAM_HEALTH_FILE)
     }
 
     /// Каталог секретов (`secrets`).

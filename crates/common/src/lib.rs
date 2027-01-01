@@ -68,6 +68,7 @@ pub use fragment::{
 };
 pub use incidents::{
     IncidentAction, IncidentDraft, IncidentNetwork, IncidentOutcome, IncidentProbe, IncidentRecord,
+    IncidentSummaryView,
 };
 pub use ipc::{
     validate_envelope, ClientKind, CustomSiteAddParams, CustomSiteExportResult,
@@ -101,9 +102,10 @@ pub use ipc::{
     StrategyFragmentsResult, StrategyPreviewParams, StrategyPreviewResult, StrategyRecomposeParams,
     StrategyRecomposeResult, SubscribeParams, SubscribeTopic, SubscriptionStatusView,
     TelegramClientStats, TelegramConnectParams, TelegramDisconnectParams, TelegramGetLinkParams,
-    TelegramGetLinkResult, TelegramStateResult, TelegramStatusParams, TelegramStatusView,
-    ToastEvent, ToastLevel, UpdatesApplyParams, UpdatesCheckParams, UpdatesCheckResult,
-    MAX_METRICS_TARGETS,
+    TelegramGetLinkResult, TelegramHealthCheckParams, TelegramSetCfDomainParams,
+    TelegramSmartStatusParams, TelegramSmartStatusResult, TelegramStateResult,
+    TelegramStatusParams, TelegramStatusView, ToastEvent, ToastLevel, UpdatesApplyParams,
+    UpdatesCheckParams, UpdatesCheckResult, MAX_METRICS_TARGETS,
 };
 pub use ipv6::{
     effective_ipv6_mode, effective_prefer_ipv4_domains, ipv6_status_hint, ipv6_target_domains,
@@ -201,6 +203,9 @@ pub use subscription::{
     Transport, TrojanServer, Utls, VlessServer, VmessServer, WireGuardEndpoint, WireGuardPeer,
 };
 pub use telegram::{
-    tg_proxy_link, tg_proxy_link_from_hex, SecretHex32, TelegramBridgeState, TelegramConfig,
-    TelegramOptions, TgWsProxyConfig,
+    build_telegram_smart_status, tg_proxy_link, tg_proxy_link_from_hex, validate_cf_domain,
+    validate_cf_domains, SecretHex32, TelegramBridgeState, TelegramCfHealth, TelegramCfHostCheck,
+    TelegramCfVerdict, TelegramClientState, TelegramConfig, TelegramOptions, TelegramSmartStatus,
+    TgWsProxyConfig, MAX_CF_USER_DOMAINS, TELEGRAM_CF_DEFAULT_DOMAINS,
+    TELEGRAM_CF_DOMAIN_MAX_CHARS, TELEGRAM_HEALTH_MAX_HOSTS,
 };

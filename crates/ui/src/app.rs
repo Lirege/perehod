@@ -12,16 +12,18 @@ use perehod_common::{MetricsSuite, Mode, ToastLevel};
 use crate::actions::UiAction;
 use crate::home_model::{OnboardingCommand, OnboardingRunStage, OnboardingStep};
 use crate::ipc_client::{IpcClient, IpcClientConfig, IpcCommand};
-use crate::model::{AutoOptimizeRequest, MonitorTick, UiModel, OPTIMIZE_HISTORY_LIMIT};
+use crate::model::{
+    AutoOptimizeRequest, DiagnoseRequest, MonitorTick, UiModel, OPTIMIZE_HISTORY_LIMIT,
+};
 use crate::panels::compact::compact_view;
 use crate::panels::custom_sites::SiteFormState;
-use crate::panels::diagnostics::diagnostics_tab;
+use crate::panels::diagnostics::{diagnostics_tab, DiagnosticsPanelState};
 use crate::panels::onboarding::onboarding_modal;
 use crate::panels::optimize::optimize_tab;
 use crate::panels::services::services_tab;
 use crate::panels::settings::{settings_tab, SettingsTabContext};
 use crate::panels::status::{mobile_export_modal, site_check_targets, status_tab};
-use crate::panels::telegram::telegram_tab;
+use crate::panels::telegram::{telegram_tab, TelegramPanelState};
 use crate::settings::{
     self, Accent, AutostartStatus, ServiceAction, ThemeMode, UiSettings, ONBOARDING_VERSION,
     UI_SETTINGS_SCHEMA_VERSION,
@@ -85,6 +87,12 @@ pub struct PerehodApp {
     last_system_theme_check: Instant,
     /// Момент последнего опроса `network_profiles` на вкладке «Диагностика».
     last_diag_network_poll_at: Option<Instant>,
+    /// Локальное состояние Центра диагностики (выбор цели/URL).
+    diagnostics_panel: DiagnosticsPanelState,
+    /// Локальное состояние панели Telegram (поле CF-домена/подтверждение).
+    telegram_panel: TelegramPanelState,
+    /// Время последнего опроса `telegram.smart_status` на вкладке Telegram.
+    last_telegram_smart_poll_at: Option<Instant>,
 }
 
 impl PerehodApp {
@@ -189,6 +197,9 @@ impl PerehodApp {
             show_on_first_logic,
             last_system_theme_check: Instant::now(),
             last_diag_network_poll_at: None,
+            diagnostics_panel: DiagnosticsPanelState::default(),
+            telegram_panel: TelegramPanelState::default(),
+            last_telegram_smart_poll_at: None,
         }
     }
 
@@ -317,6 +328,33 @@ impl PerehodApp {
             let _ = self.client.send(IpcCommand::PassportGet);
         }
         if need_get || need_profiles {
+            ctx.request_repaint();
+        }
+    }
+
+    /// Опрос `telegram.smart_status` на вкладке Telegram (раз в 5 с, без
+    /// блокировки UI; health CF-фронтов обновляется службой сама).
+    fn poll_telegram_smart_requests(&mut self, ctx: &egui::Context) {
+        if self.tab != Tab::Telegram {
+            return;
+        }
+        let now = Instant::now();
+        let (connected, should_send) = {
+            let model = lock_model(&self.model);
+            (
+                model.is_connected(),
+                !model.telegram_smart.loading && !model.telegram_smart.health_pending,
+            )
+        };
+        if !connected || !should_send {
+            return;
+        }
+        let due = self
+            .last_telegram_smart_poll_at
+            .is_none_or(|last| now.duration_since(last) >= Duration::from_secs(5));
+        if due {
+            let _ = self.client.send(IpcCommand::TelegramSmartStatus);
+            self.last_telegram_smart_poll_at = Some(now);
             ctx.request_repaint();
         }
     }
@@ -811,10 +849,17 @@ impl PerehodApp {
                             // (отчёт остаётся видимым до ответа).
                             model.passport.loaded = false;
                             model.passport.error = None;
+                            model.diagnostics.diagnostics_error = None;
                             drop(model);
                             let _ = self.client.send(IpcCommand::GetDiagnostics);
                             let _ = self.client.send(IpcCommand::Ipv6Status);
                             let _ = self.client.send(IpcCommand::DnsStatus);
+                        }
+                    }
+                    if tab == Tab::Telegram {
+                        self.last_telegram_smart_poll_at = None;
+                        if lock_model(&self.model).is_connected() {
+                            let _ = self.client.send(IpcCommand::TelegramSmartStatus);
                         }
                     }
                     self.tab = tab;
@@ -823,6 +868,8 @@ impl PerehodApp {
                     let is_cancel_pick = matches!(command, IpcCommand::CancelPick);
                     let is_proxy_import = matches!(command, IpcCommand::ProxyImport(_));
                     let is_telegram_disconnect = matches!(command, IpcCommand::TelegramDisconnect);
+                    let is_cf_domain_set =
+                        matches!(command, IpcCommand::TelegramSetCfDomain { .. });
                     let wake_state_poll = matches!(
                         command,
                         IpcCommand::SetMode(_)
@@ -855,6 +902,10 @@ impl PerehodApp {
                             if is_cancel_pick {
                                 // Сразу показываем «Отмена…», не дожидаясь ответа службы.
                                 model.pick_cancel_requested = true;
+                            }
+                            drop(model);
+                            if is_cf_domain_set {
+                                self.telegram_panel.cf_input_edited = false;
                             }
                         }
                         Err(err) => {
@@ -1350,6 +1401,115 @@ impl PerehodApp {
                         );
                     }
                 }
+                UiAction::DiagnosticsRun { service, url } => {
+                    let connected = lock_model(&self.model).is_connected();
+                    if !connected {
+                        lock_model(&self.model).push_notice(
+                            ToastLevel::Error,
+                            "Служба недоступна — диагностика сейчас не запустится",
+                        );
+                    } else if let Err(err) = self
+                        .client
+                        .send(IpcCommand::DiagnosticsDiagnose { service, url })
+                    {
+                        lock_model(&self.model).push_notice(
+                            ToastLevel::Error,
+                            format!("Не удалось запустить диагностику: {err}"),
+                        );
+                    }
+                }
+                UiAction::DiagnosticsRetry => {
+                    let request = lock_model(&self.model).diagnostics.last_request.clone();
+                    let connected = lock_model(&self.model).is_connected();
+                    if !connected {
+                        lock_model(&self.model).push_notice(
+                            ToastLevel::Error,
+                            "Служба недоступна — повторить диагностику сейчас нельзя",
+                        );
+                    } else if let Some(request) = request {
+                        let command = match request {
+                            DiagnoseRequest::Service(service) => IpcCommand::DiagnosticsDiagnose {
+                                service: Some(service),
+                                url: None,
+                            },
+                            DiagnoseRequest::Url(url) => IpcCommand::DiagnosticsDiagnose {
+                                service: None,
+                                url: Some(url),
+                            },
+                        };
+                        if let Err(err) = self.client.send(command) {
+                            lock_model(&self.model).push_notice(
+                                ToastLevel::Error,
+                                format!("Не удалось повторить диагностику: {err}"),
+                            );
+                        }
+                    } else {
+                        lock_model(&self.model).push_notice(
+                            ToastLevel::Info,
+                            "Сначала выберите цель и нажмите «Проверить»",
+                        );
+                    }
+                }
+                UiAction::DiagnosticsRefresh => {
+                    {
+                        let mut model = lock_model(&self.model);
+                        model.diagnostics.diagnostics_error = None;
+                        model.passport.error = None;
+                        model.passport.loaded = false;
+                    }
+                    for command in [
+                        IpcCommand::GetDiagnostics,
+                        IpcCommand::GetState,
+                        IpcCommand::Ipv6Status,
+                        IpcCommand::DnsStatus,
+                        IpcCommand::PassportGet,
+                        IpcCommand::NetworkProfiles,
+                        IpcCommand::TelegramSmartStatus,
+                    ] {
+                        let _ = self.client.send(command);
+                    }
+                    self.last_diag_network_poll_at = Some(Instant::now());
+                }
+                UiAction::DiagnosticsToggleDetails => {
+                    let mut model = lock_model(&self.model);
+                    model.diagnostics.details_open = !model.diagnostics.details_open;
+                }
+                UiAction::DiagnosticsEnableDnsShield => {
+                    let connected = lock_model(&self.model).is_connected();
+                    if connected {
+                        lock_model(&self.model).optimize.open_dns_confirm();
+                        self.tab = Tab::Optimize;
+                    } else {
+                        lock_model(&self.model).push_notice(
+                            ToastLevel::Error,
+                            "Служба недоступна — DNS-щит сейчас не включить",
+                        );
+                    }
+                }
+                UiAction::DiagnosticsPickRule { service } => {
+                    let connected = lock_model(&self.model).is_connected();
+                    if !connected {
+                        lock_model(&self.model).push_notice(
+                            ToastLevel::Error,
+                            "Служба недоступна — подбор сейчас не запустить",
+                        );
+                    } else {
+                        self.tab = Tab::Optimize;
+                        let result = self.client.send(IpcCommand::PickStrategy {
+                            services: service.map(|service| vec![service]),
+                        });
+                        match result {
+                            Ok(()) => {
+                                self.last_state_poll_at = None;
+                                self.pending_state_poll = None;
+                            }
+                            Err(err) => lock_model(&self.model).push_notice(
+                                ToastLevel::Error,
+                                format!("Не удалось запустить подбор правила: {err}"),
+                            ),
+                        }
+                    }
+                }
 
                 UiAction::SetAccent(accent) => self.apply_accent(ctx, accent),
                 UiAction::CompactToggle(enable) => {
@@ -1561,6 +1721,7 @@ impl eframe::App for PerehodApp {
         self.poll_optimize_requests(ctx);
         self.poll_home_requests(ctx);
         self.poll_passport_requests(ctx);
+        self.poll_telegram_smart_requests(ctx);
         self.poll_monitor(ctx);
         self.poll_site_check(ctx);
         self.poll_onboarding(ctx);
@@ -1735,6 +1896,7 @@ impl eframe::App for PerehodApp {
             if model.mobile_export.confirm_open && !model.mobile_export.pending {
                 actions.push(UiAction::MobileExportCancel);
             }
+            self.telegram_panel.reset_modal();
             {
                 let mut model = lock_model(&self.model);
                 model.optimize.cancel_risk_confirm();
@@ -1837,10 +1999,16 @@ impl eframe::App for PerehodApp {
                                 Tab::Telegram => telegram_tab(
                                     ui,
                                     &model,
+                                    &mut self.telegram_panel,
                                     &mut self.confirm_service_action,
                                     &mut actions,
                                 ),
-                                Tab::Diagnostics => diagnostics_tab(ui, &model, &mut actions),
+                                Tab::Diagnostics => diagnostics_tab(
+                                    ui,
+                                    &model,
+                                    &mut self.diagnostics_panel,
+                                    &mut actions,
+                                ),
                                 Tab::Settings => {
                                     let mut ctx = SettingsTabContext {
                                         theme_mode: self.theme_mode,
