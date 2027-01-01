@@ -7,11 +7,12 @@
 //! выполняются здесь же; реальный job supervisor (`perehod-win`, T1.6) позже
 //! подключается реализацией [`ProcessLauncher`].
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::{Mutex, MutexGuard};
+use std::sync::{Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
 
 use perehod_common::StrategyProfile;
@@ -34,6 +35,172 @@ pub const DEFAULT_STOP_TIMEOUT: Duration = Duration::from_secs(4);
 
 /// Дополнительное ожидание после повторной попытки завершения процесса.
 const STOP_RETRY_GRACE: Duration = Duration::from_millis(500);
+/// Таймаут одной пробы `winws2.exe --help`/`--version` (3 с).
+const CAPABILITY_PROBE_TIMEOUT: Duration = Duration::from_secs(3);
+
+/// Возможности установленного `winws2.exe` (capability-детект, M6.2 T6.2.7).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct Winws2Capability {
+    /// Поддерживает ли бинарь `--applist`/`--filter-applist` (winws2 ≥ 1.0.9).
+    pub applist: bool,
+    /// Версия бинаря из `--version` (например, `1.0.9`), если распознана.
+    pub version: Option<String>,
+}
+
+type CapabilityKey = (PathBuf, u64, u128);
+
+static CAPABILITY_CACHE: OnceLock<Mutex<HashMap<CapabilityKey, Winws2Capability>>> =
+    OnceLock::new();
+
+/// Проверяет текст help/usage winws2 на наличие опций applist.
+pub fn parse_help_supports_applist(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    lower.contains("applist") || lower.contains("filter-app")
+}
+
+/// Извлекает версию вида `1.0.9` (или `v1.0.9`) из вывода `--version`/help.
+pub fn parse_winws2_version(text: &str) -> Option<String> {
+    for raw in text.split_whitespace() {
+        let token = raw
+            .trim_matches(|c: char| !c.is_ascii_alphanumeric() && c != '.' && c != 'v' && c != 'V');
+        let digits = token
+            .strip_prefix('v')
+            .or_else(|| token.strip_prefix('V'))
+            .unwrap_or(token);
+        let parts: Vec<&str> = digits.split('.').collect();
+        if !(2..=4).contains(&parts.len()) {
+            continue;
+        }
+        if parts.iter().all(|part| {
+            !part.is_empty() && part.len() <= 4 && part.chars().all(|c| c.is_ascii_digit())
+        }) {
+            return Some(digits.to_owned());
+        }
+    }
+    None
+}
+
+/// Проверяет, что версия winws2 поддерживает applist (≥ 1.0.9).
+pub fn version_supports_applist(version: &str) -> bool {
+    let mut nums = version
+        .trim_start_matches('v')
+        .split('.')
+        .filter_map(|part| part.parse::<u32>().ok());
+    let major = nums.next().unwrap_or(0);
+    let minor = nums.next().unwrap_or(0);
+    let patch = nums.next().unwrap_or(0);
+    (major, minor, patch) >= (1, 0, 9)
+}
+
+/// Проба `winws2.exe --help`/`--version` с таймаутом (без кэша).
+pub fn probe_winws2_capability(engine_root: &Path) -> Winws2Capability {
+    let exe = engine_root.join("bin").join("winws2.exe");
+    if !exe.is_file() {
+        return Winws2Capability::default();
+    }
+    let help = run_winws2_probe(&exe, &["--help"]);
+    let version_text = run_winws2_probe(&exe, &["--version"]);
+    let version = parse_winws2_version(&version_text).or_else(|| parse_winws2_version(&help));
+    let applist = parse_help_supports_applist(&help)
+        || version.as_deref().is_some_and(version_supports_applist);
+    Winws2Capability { applist, version }
+}
+
+/// Capability-детект с кэшем в памяти (ключ — путь, размер и mtime бинаря).
+pub fn detect_winws2_capability(engine_root: &Path) -> Winws2Capability {
+    let exe = engine_root.join("bin").join("winws2.exe");
+    let metadata = match fs::metadata(&exe) {
+        Ok(metadata) => metadata,
+        Err(_) => return Winws2Capability::default(),
+    };
+    let modified = metadata
+        .modified()
+        .ok()
+        .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|duration| duration.as_nanos())
+        .unwrap_or(0);
+    let key = (exe, metadata.len(), modified);
+    let cache = CAPABILITY_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Some(found) = lock_cache(cache).get(&key).cloned() {
+        return found;
+    }
+    let capability = probe_winws2_capability(engine_root);
+    lock_cache(cache).insert(key, capability.clone());
+    capability
+}
+
+/// Очищает кэш capability-детекта (для тестов/диагностики).
+pub fn clear_capability_cache() {
+    if let Some(cache) = CAPABILITY_CACHE.get() {
+        lock_cache(cache).clear();
+    }
+}
+
+fn lock_cache(
+    mutex: &Mutex<HashMap<CapabilityKey, Winws2Capability>>,
+) -> MutexGuard<'_, HashMap<CapabilityKey, Winws2Capability>> {
+    mutex
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+fn run_winws2_probe(exe: &Path, args: &[&str]) -> String {
+    let mut command = Command::new(exe);
+    command
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    #[cfg(windows)]
+    command.creation_flags(CREATE_NO_WINDOW);
+    let mut child = match command.spawn() {
+        Ok(child) => child,
+        Err(_) => return String::new(),
+    };
+    let stdout = child.stdout.take();
+    let stderr = child.stderr.take();
+    std::thread::scope(|scope| {
+        let read_out = scope.spawn(move || {
+            let mut buf = Vec::new();
+            if let Some(mut pipe) = stdout {
+                let _ = pipe.read_to_end(&mut buf);
+            }
+            buf
+        });
+        let read_err = scope.spawn(move || {
+            let mut buf = Vec::new();
+            if let Some(mut pipe) = stderr {
+                let _ = pipe.read_to_end(&mut buf);
+            }
+            buf
+        });
+        let deadline = Instant::now() + CAPABILITY_PROBE_TIMEOUT;
+        loop {
+            match child.try_wait() {
+                Ok(Some(_)) => break,
+                Ok(None) => {
+                    if Instant::now() >= deadline {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(15));
+                }
+                Err(_) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    break;
+                }
+            }
+        }
+        let out = read_out.join().unwrap_or_default();
+        let err = read_err.join().unwrap_or_default();
+        let mut text = String::from_utf8_lossy(&out).into_owned();
+        text.push('\n');
+        text.push_str(&String::from_utf8_lossy(&err));
+        text
+    })
+}
 
 /// Флаг `CREATE_NO_WINDOW` для `std::process::Command` на Windows.
 #[cfg(windows)]
@@ -296,6 +463,7 @@ pub struct DpiAdapter<L: ProcessLauncher> {
     engine_root: PathBuf,
     stop_timeout: Duration,
     running: Option<RunningProcess<L::Handle>>,
+    last_app_filter_warning: Option<String>,
 }
 
 impl<L: ProcessLauncher> DpiAdapter<L> {
@@ -307,7 +475,19 @@ impl<L: ProcessLauncher> DpiAdapter<L> {
             engine_root: engine_root.into(),
             stop_timeout: DEFAULT_STOP_TIMEOUT,
             running: None,
+            last_app_filter_warning: None,
         }
+    }
+
+    /// Capability-детект установленного `winws2.exe` (кэшируется в памяти).
+    pub fn capability(&self) -> Winws2Capability {
+        detect_winws2_capability(&self.engine_root)
+    }
+
+    /// Предупреждение о проигнорированном `app_filter` (если движок не поддерживает
+    /// applist): забирает и сбрасывает последнее значение для лога демона.
+    pub fn take_app_filter_warning(&mut self) -> Option<String> {
+        self.last_app_filter_warning.take()
     }
 
     /// Задаёт таймаут ожидания остановки (по умолчанию [`DEFAULT_STOP_TIMEOUT`]).
@@ -332,12 +512,39 @@ impl<L: ProcessLauncher> DpiAdapter<L> {
         self.start_with_context(profile, Some(&ctx))
     }
 
+    /// То же, что [`Self::start`], но с уже определённым capability движка
+    /// (чтобы не выполнять пробу повторно при каждом запуске стратегии).
+    pub fn start_with_capability(
+        &mut self,
+        profile: &StrategyProfile,
+        capability: &Winws2Capability,
+    ) -> Result<RunningStrategy, EngineError> {
+        let ctx = validation_context_from_engine(&self.engine_root)?;
+        self.start_with_context_and_capability(profile, Some(&ctx), capability)
+    }
+
     /// То же, что [`Self::start`], но с явно переданным [`ValidationContext`]
     /// (`None` — компиляция без проверки существования списков).
     pub fn start_with_context(
         &mut self,
         profile: &StrategyProfile,
         ctx: Option<&ValidationContext<'_>>,
+    ) -> Result<RunningStrategy, EngineError> {
+        let capability = detect_winws2_capability(&self.engine_root);
+        self.start_with_context_and_capability(profile, ctx, &capability)
+    }
+
+    /// То же, что [`Self::start_with_context`], с явным capability-детектом
+    /// (используется тестами и [`CoreDpiEngine`]).
+    ///
+    /// Если движок не поддерживает applist (winws2 < 1.0.9), `app_filter` профиля
+    /// игнорируется с предупреждением ([`Self::take_app_filter_warning`]), чтобы
+    /// базовый обход продолжал работать.
+    pub fn start_with_context_and_capability(
+        &mut self,
+        profile: &StrategyProfile,
+        ctx: Option<&ValidationContext<'_>>,
+        capability: &Winws2Capability,
     ) -> Result<RunningStrategy, EngineError> {
         for relative in REQUIRED_DPI_FILES {
             if !engine_file_exists(&self.engine_root, relative) {
@@ -356,7 +563,19 @@ impl<L: ProcessLauncher> DpiAdapter<L> {
             self.running = None;
         }
 
-        let command = compile(profile, &self.engine_root, ctx)?;
+        let mut effective = profile.clone();
+        if effective.app_filter.is_some() && !capability.applist {
+            self.last_app_filter_warning = Some(format!(
+                "движок winws2 {} не поддерживает фильтр приложений — app_filter профиля «{}» проигнорирован",
+                capability
+                    .version
+                    .as_deref()
+                    .unwrap_or("(версия неизвестна)"),
+                profile.id
+            ));
+            effective.app_filter = None;
+        }
+        let command = compile(&effective, &self.engine_root, ctx)?;
         let spec = LaunchSpec {
             program: command.program,
             args: command.args,
@@ -998,5 +1217,100 @@ mod tests {
         let ctx = validation_context_from_engine(missing.path()).unwrap();
         assert!(ctx.available_lists.is_empty());
         assert!(ctx.list_contents.is_empty());
+    }
+
+    #[test]
+    fn capability_parsers_detect_applist_and_version() {
+        let help_v107 = "winws2 1.0.7 usage: --wf-tcp-out=... --filter-l3=...";
+        assert!(!parse_help_supports_applist(help_v107));
+        let help_v109 = "APPLIST:\n  --applist=<name>:(@<filename>|process1[,process2])\n  --filter-applist=name[,name,...]\n  --filter-app-status=known|unknown";
+        assert!(parse_help_supports_applist(help_v109));
+        assert!(!parse_help_supports_applist(""));
+        assert!(parse_help_supports_applist("--filter-app-status=known"));
+
+        assert_eq!(
+            parse_winws2_version("winws2.exe v1.0.9 (2f6ef759) lua_compat_ver 6\n"),
+            Some("1.0.9".to_owned())
+        );
+        assert_eq!(
+            parse_winws2_version("github version v1.0.7 (038c97e5) lua_compat_ver 6"),
+            Some("1.0.7".to_owned())
+        );
+        assert_eq!(parse_winws2_version("no version here"), None);
+        assert_eq!(parse_winws2_version("lua_compat_ver 6"), None);
+
+        assert!(!version_supports_applist("1.0.7"));
+        assert!(!version_supports_applist("v1.0.8"));
+        assert!(version_supports_applist("1.0.9"));
+        assert!(version_supports_applist("v1.1.0"));
+        assert!(version_supports_applist("2.0.0"));
+        assert!(!version_supports_applist("0.9.9"));
+    }
+
+    #[test]
+    fn capability_probe_without_executable_is_unsupported_and_cached() {
+        let engine = fake_engine("capability-stub");
+        // «stub» — не исполняемый файл: проба не падает, applist=false.
+        let cap = detect_winws2_capability(engine.path());
+        assert!(!cap.applist);
+        assert_eq!(cap.version, None);
+        let again = detect_winws2_capability(engine.path());
+        assert_eq!(cap, again);
+        let missing = TestDir::new("capability-missing");
+        assert_eq!(
+            detect_winws2_capability(missing.path()),
+            Winws2Capability::default()
+        );
+        clear_capability_cache();
+    }
+
+    #[test]
+    fn app_filter_ignored_unsupported_and_emitted_supported() {
+        let engine = fake_engine("appfilter-capability");
+        let ctx = validation_context_from_engine(engine.path()).unwrap();
+        let mut profile = load_general_profile();
+        profile.schema_version = 2;
+        profile.app_filter = Some(perehod_common::AppFilter {
+            mode: "exclude".to_owned(),
+            processes: vec!["curl.exe".to_owned()],
+            unknown: Some("skip".to_owned()),
+        });
+
+        let unsupported = Winws2Capability {
+            applist: false,
+            version: Some("1.0.7".to_owned()),
+        };
+        let mock = MockLauncher::new();
+        let mut adapter = DpiAdapter::new(mock.clone(), engine.path());
+        adapter
+            .start_with_context_and_capability(&profile, Some(&ctx), &unsupported)
+            .unwrap();
+        let warning = adapter.take_app_filter_warning().expect("предупреждение");
+        assert!(warning.contains("1.0.7"), "{warning}");
+        assert!(warning.contains("app_filter"), "{warning}");
+        assert!(warning.contains(&profile.id), "{warning}");
+        let args = &mock.specs()[0].args;
+        assert!(!args.iter().any(|arg| arg.contains("applist")));
+        assert!(args.contains(&"--name=general-1".to_owned()));
+        assert!(adapter.take_app_filter_warning().is_none());
+        adapter.stop().unwrap();
+
+        let supported = Winws2Capability {
+            applist: true,
+            version: Some("1.0.9".to_owned()),
+        };
+        let mock2 = MockLauncher::new();
+        let mut adapter2 = DpiAdapter::new(mock2.clone(), engine.path());
+        adapter2
+            .start_with_context_and_capability(&profile, Some(&ctx), &supported)
+            .unwrap();
+        assert!(adapter2.take_app_filter_warning().is_none());
+        let args = &mock2.specs()[0].args;
+        assert!(args.contains(&"--applist=skip:curl.exe".to_owned()));
+        assert!(args.contains(&"--filter-applist=skip".to_owned()));
+        assert!(args.contains(&"--filter-app-status=unknown".to_owned()));
+        assert!(args.contains(&"--name=general-skip".to_owned()));
+        assert!(args.contains(&"--name=general-unknown".to_owned()));
+        adapter2.stop().unwrap();
     }
 }

@@ -31,6 +31,41 @@ impl ArchiveKind {
     }
 }
 
+/// Оверлей бинаря `winws2.exe` (например, Flowseal main v1.0.9 с поддержкой
+/// applist) поверх базового zip-движка zapret.
+///
+/// Устанавливается в тот же каталог `engines/zapret/<version>/bin/winws2.exe`
+/// после проверки размера и SHA-256; остальные файлы (Lua, списки, WinDivert)
+/// остаются от базового архива. Если загрузка/проверка оверлея не удалась,
+/// установщик оставляет базовый `winws2.exe` (fail-open).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Winws2Override {
+    /// Версия бинаря (например, `1.0.9`).
+    pub version: String,
+    /// Коммит Flowseal, из которого взят бинарь.
+    pub commit: String,
+    /// Pinned HTTPS URL сырого `bin/winws2.exe`.
+    pub url: String,
+    /// Точный размер файла, байт.
+    pub size: u64,
+    /// SHA-256 нижнего регистра, 64 hex-символа.
+    pub sha256: String,
+}
+
+impl Winws2Override {
+    /// Проверяет, что `sha256` — 64 hex-символа нижнего регистра.
+    pub fn has_valid_sha256(&self) -> bool {
+        is_valid_sha256(&self.sha256)
+    }
+}
+
+fn is_valid_sha256(value: &str) -> bool {
+    value.len() == 64
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
 /// Запись движка в `engines.json`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EngineEntry {
@@ -61,16 +96,15 @@ pub struct EngineEntry {
     /// Примечания/оговорки.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub notes: Option<String>,
+    /// Опциональный оверлей `winws2.exe` (zapret; M6.2 T6.2.7).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub winws2_override: Option<Winws2Override>,
 }
 
 impl EngineEntry {
     /// Проверяет, что `sha256` — 64 hex-символа нижнего регистра.
     pub fn has_valid_sha256(&self) -> bool {
-        self.sha256.len() == 64
-            && self
-                .sha256
-                .bytes()
-                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        is_valid_sha256(&self.sha256)
     }
 
     /// Проверяет относительный путь `entry` (не пустой, не абсолютный, без `..` и `:`).
@@ -156,9 +190,52 @@ impl EngineManifest {
                     path: entry.entry.clone(),
                 });
             }
+            if let Some(overlay) = &entry.winws2_override {
+                validate_winws2_override(entry, overlay)?;
+            }
         }
         Ok(())
     }
+}
+
+fn validate_winws2_override(
+    entry: &EngineEntry,
+    overlay: &Winws2Override,
+) -> Result<(), InstallError> {
+    if entry.id != "zapret" || entry.archive != ArchiveKind::Zip {
+        return Err(InstallError::InvalidManifest {
+            reason: format!(
+                "winws2_override допустим только для zip-движка zapret ({})",
+                entry.id
+            ),
+        });
+    }
+    if overlay.version.trim().is_empty() {
+        return Err(InstallError::InvalidManifest {
+            reason: "winws2_override: пустая версия".to_owned(),
+        });
+    }
+    if overlay.commit.trim().is_empty() {
+        return Err(InstallError::InvalidManifest {
+            reason: "winws2_override: пустой commit".to_owned(),
+        });
+    }
+    if !overlay.url.starts_with("https://") {
+        return Err(InstallError::InvalidManifest {
+            reason: "winws2_override: url не https".to_owned(),
+        });
+    }
+    if overlay.size == 0 {
+        return Err(InstallError::InvalidManifest {
+            reason: "winws2_override: нулевой size".to_owned(),
+        });
+    }
+    if !overlay.has_valid_sha256() {
+        return Err(InstallError::InvalidManifest {
+            reason: "winws2_override: некорректный sha256".to_owned(),
+        });
+    }
+    Ok(())
 }
 
 fn validate_install_dir(entry: &EngineEntry) -> Result<(), InstallError> {
@@ -257,6 +334,7 @@ mod tests {
             source: "https://example.com/repo".to_owned(),
             commit: Some("abc".to_owned()),
             notes: Some("note".to_owned()),
+            winws2_override: None,
         }
     }
 
@@ -306,6 +384,47 @@ mod tests {
             bad.validate(),
             Err(InstallError::InvalidManifest { .. })
         ));
+    }
+
+    #[test]
+    fn winws2_override_validation() {
+        let mut entry = sample_entry();
+        entry.winws2_override = Some(Winws2Override {
+            version: "1.0.9".to_owned(),
+            commit: "2f6ef759a704e86c94b7e3556de09cb519892f61".to_owned(),
+            url: "https://example.invalid/bin/winws2.exe".to_owned(),
+            size: 667136,
+            sha256: "a".repeat(64),
+        });
+        let manifest = |entry: EngineEntry| EngineManifest {
+            schema_version: 1,
+            updated_at: "2027-01-02".to_owned(),
+            engines: vec![entry],
+        };
+        manifest(entry.clone()).validate().unwrap();
+
+        let mut bad_url = entry.clone();
+        bad_url.winws2_override.as_mut().unwrap().url =
+            "http://example.invalid/winws2.exe".to_owned();
+        assert!(manifest(bad_url).validate().is_err());
+
+        let mut bad_sha = entry.clone();
+        bad_sha.winws2_override.as_mut().unwrap().sha256 = "ABC".to_owned();
+        assert!(manifest(bad_sha).validate().is_err());
+
+        let mut zero_size = entry.clone();
+        zero_size.winws2_override.as_mut().unwrap().size = 0;
+        assert!(manifest(zero_size).validate().is_err());
+
+        let mut wrong_engine = entry.clone();
+        wrong_engine.id = "sing-box".to_owned();
+        wrong_engine.install_dir = "engines/sing-box/2.0.0".to_owned();
+        assert!(manifest(wrong_engine).validate().is_err());
+
+        let mut wrong_archive = entry;
+        wrong_archive.archive = ArchiveKind::Exe;
+        wrong_archive.archive_root = None;
+        assert!(manifest(wrong_archive).validate().is_err());
     }
 
     #[test]

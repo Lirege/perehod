@@ -1213,6 +1213,7 @@ mod tests {
                 source: "https://example.invalid".to_owned(),
                 commit: None,
                 notes: None,
+                winws2_override: None,
             }],
         }
     }
@@ -1644,6 +1645,7 @@ mod tests {
                 source: "https://example.invalid".to_owned(),
                 commit: None,
                 notes: None,
+                winws2_override: None,
             }],
         };
         let (dir, version) = resolve_telegram_install_dir(&paths, Some(&manifest));

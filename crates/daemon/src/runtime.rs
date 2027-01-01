@@ -4,19 +4,21 @@
 use std::fmt;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
 use perehod_common::{
-    seed_services, Config, DaemonPaths, EngineManifest, EngineProcessStatus, FragmentDef,
-    QuicPolicy, ServicesManifest, StrategyProfile,
+    seed_services, AppFilterConfig, Config, DaemonPaths, EngineManifest, EngineProcessStatus,
+    FragmentDef, QuicPolicy, ServicesManifest, StrategyProfile,
 };
 use perehod_core::dpi::{validate_with_stem, ValidationContext, PROTECTED_DOMAINS};
 use perehod_core::fragments::{load_fragments_dir, seed_fragments};
 use perehod_core::orchestrator::{DpiEngine, EngineError as CoreEngineError, ProxyStub};
 use perehod_engines::dpi::{
-    validation_context_from_engine, DpiAdapter, EngineError as DpiEngineError, LaunchError,
-    LaunchSpec, ProcessLauncher, REQUIRED_DPI_FILES,
+    detect_winws2_capability, validation_context_from_engine, DpiAdapter,
+    EngineError as DpiEngineError, LaunchError, LaunchSpec, ProcessLauncher, Winws2Capability,
+    REQUIRED_DPI_FILES,
 };
 use perehod_engines::profile_pack::{ProfilePackStore, PROFILE_PACKS_DIR};
 use perehod_win::job::{JobSupervisor, ManagedProcess};
@@ -598,12 +600,20 @@ fn lock_quic_policy(mutex: &Mutex<QuicPolicy>) -> MutexGuard<'_, QuicPolicy> {
         .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
+fn lock_app_filter(mutex: &Mutex<AppFilterConfig>) -> MutexGuard<'_, AppFilterConfig> {
+    mutex
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
 /// DPI-движок оркестратора поверх [`DpiAdapter`] и [`JobLauncher`].
 pub struct CoreDpiEngine {
     adapter: DpiAdapter<JobLauncher>,
     profiles: Vec<StrategyProfile>,
     engine_version: String,
     quic_policy: Arc<Mutex<QuicPolicy>>,
+    app_filter: Arc<Mutex<AppFilterConfig>>,
+    applist_warning_logged: AtomicBool,
 }
 
 impl CoreDpiEngine {
@@ -618,6 +628,8 @@ impl CoreDpiEngine {
             profiles,
             engine_version: engine_version.into(),
             quic_policy: Arc::new(Mutex::new(QuicPolicy::default())),
+            app_filter: Arc::new(Mutex::new(AppFilterConfig::default())),
+            applist_warning_logged: AtomicBool::new(false),
         }
     }
 
@@ -629,14 +641,37 @@ impl CoreDpiEngine {
         self
     }
 
+    /// Задаёт начальный per-app фильтр (из `config.app_filter`).
+    pub fn with_app_filter(self, app_filter: AppFilterConfig) -> Self {
+        *lock_app_filter(&self.app_filter) = app_filter;
+        self
+    }
+
     /// Разделяемый handle актуальной политики QUIC: daemon обновляет его через
     /// `set_quic_policy`, а [`DpiEngine::start`] читает при каждом запуске движка.
     pub fn quic_policy_handle(&self) -> Arc<Mutex<QuicPolicy>> {
         Arc::clone(&self.quic_policy)
     }
 
-    /// Профиль стратегии с применённой текущей политикой QUIC (читает handle).
+    /// Разделяемый handle per-app фильтра: daemon обновляет его через
+    /// `app_filter.set`/`scenarios.apply`, а старт движка читает актуальное значение.
+    pub fn app_filter_handle(&self) -> Arc<Mutex<AppFilterConfig>> {
+        Arc::clone(&self.app_filter)
+    }
+
+    /// Профиль стратегии с применённой текущей политикой QUIC и per-app
+    /// фильтром (читает handle; capability определяется по установленному движку).
+    #[cfg(test)]
     fn effective_profile(&self, strategy_id: &str) -> Result<StrategyProfile, CoreEngineError> {
+        let capability = detect_winws2_capability(self.adapter.engine_root());
+        self.effective_profile_with_capability(strategy_id, &capability)
+    }
+
+    fn effective_profile_with_capability(
+        &self,
+        strategy_id: &str,
+        capability: &Winws2Capability,
+    ) -> Result<StrategyProfile, CoreEngineError> {
         let Some(profile) = self
             .profiles
             .iter()
@@ -648,8 +683,28 @@ impl CoreDpiEngine {
             )));
         };
         let policy = *lock_quic_policy(&self.quic_policy);
-        perehod_core::dpi::apply_quic_policy(&profile, policy)
-            .map_err(|error| CoreEngineError::Start(error.to_string()))
+        let mut effective = perehod_core::dpi::apply_quic_policy(&profile, policy)
+            .map_err(|error| CoreEngineError::Start(error.to_string()))?;
+        if effective.app_filter.is_none() {
+            let app_filter = lock_app_filter(&self.app_filter).clone();
+            if app_filter.enabled {
+                if capability.applist {
+                    if let Some(profile_filter) = app_filter.to_profile_app_filter() {
+                        if effective.schema_version < 2 {
+                            effective.schema_version = 2;
+                        }
+                        effective.app_filter = Some(profile_filter);
+                    }
+                } else if !self.applist_warning_logged.load(Ordering::Relaxed) {
+                    self.applist_warning_logged.store(true, Ordering::Relaxed);
+                    tracing::warn!(
+                        "фильтр приложений включён, но winws2 {} не поддерживает applist — фильтр не применяется (обновите движки)",
+                        capability.version.as_deref().unwrap_or("(версия неизвестна)")
+                    );
+                }
+            }
+        }
+        Ok(effective)
     }
 
     /// Корень установленного движка.
@@ -686,11 +741,17 @@ fn map_engine_error(error: DpiEngineError) -> CoreEngineError {
 
 impl DpiEngine for CoreDpiEngine {
     fn start(&mut self, strategy_id: &str) -> Result<(), CoreEngineError> {
-        let profile = self.effective_profile(strategy_id)?;
-        self.adapter
-            .start(&profile)
+        let capability = detect_winws2_capability(self.adapter.engine_root());
+        let profile = self.effective_profile_with_capability(strategy_id, &capability)?;
+        let result = self
+            .adapter
+            .start_with_capability(&profile, &capability)
             .map(|_| ())
-            .map_err(map_engine_error)
+            .map_err(map_engine_error);
+        if let Some(warning) = self.adapter.take_app_filter_warning() {
+            tracing::warn!("{warning}");
+        }
+        result
     }
 
     fn stop(&mut self) -> Result<(), CoreEngineError> {
@@ -1159,5 +1220,68 @@ mod tests {
         // Seed-профиль тоже обновляется по id.
         engine.register_profile(&general);
         assert_eq!(engine.profiles.len(), before + 1);
+    }
+
+    #[test]
+    fn app_filter_handle_applies_to_effective_profile_only_when_supported() {
+        use perehod_common::{AppFilterConfig, AppFilterMode};
+        let dir = TempDir::new("app-filter-effective");
+        let paths = dir.paths();
+        copy_asset_seed(&paths);
+        let seed = load_seed(&paths, &Config::default());
+        let cfg = AppFilterConfig {
+            enabled: true,
+            mode: AppFilterMode::Exclude,
+            processes: vec!["CS2.EXE".to_owned()],
+        };
+        let engine = CoreDpiEngine::new(&seed.engine_root, "2.0.0", seed.profiles)
+            .with_app_filter(cfg.clone());
+
+        let unsupported = Winws2Capability {
+            applist: false,
+            version: Some("1.0.7".to_owned()),
+        };
+        let profile = engine
+            .effective_profile_with_capability("general", &unsupported)
+            .expect("general");
+        assert!(profile.app_filter.is_none());
+
+        let supported = Winws2Capability {
+            applist: true,
+            version: Some("1.0.9".to_owned()),
+        };
+        let profile = engine
+            .effective_profile_with_capability("general", &supported)
+            .expect("general");
+        let app = profile.app_filter.expect("app_filter из конфига");
+        assert_eq!(app.mode, "exclude");
+        assert_eq!(app.processes, vec!["cs2.exe"]);
+        assert_eq!(app.unknown, None);
+        assert_eq!(profile.schema_version, 2);
+
+        // only из handle: unknown=skip.
+        let handle = engine.app_filter_handle();
+        *lock_app_filter(&handle) = AppFilterConfig {
+            enabled: true,
+            mode: AppFilterMode::Only,
+            processes: vec!["Firefox.exe".to_owned()],
+        };
+        let profile = engine
+            .effective_profile_with_capability("general", &supported)
+            .expect("general");
+        let app = profile.app_filter.expect("app_filter only");
+        assert_eq!(app.mode, "only");
+        assert_eq!(app.processes, vec!["firefox.exe"]);
+        assert_eq!(app.unknown.as_deref(), Some("skip"));
+
+        // Выключенный фильтр не добавляется, даже если движок поддерживает.
+        *lock_app_filter(&handle) = AppFilterConfig {
+            enabled: false,
+            ..cfg
+        };
+        let profile = engine
+            .effective_profile_with_capability("general", &supported)
+            .expect("general");
+        assert!(profile.app_filter.is_none());
     }
 }

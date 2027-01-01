@@ -2033,6 +2033,10 @@ pub mod methods {
     pub const IPV6_STATUS: &str = "ipv6.status";
     /// `ipv6.set_policy` — сменить IPv6-политику (не опасный, как настройки).
     pub const IPV6_SET_POLICY: &str = "ipv6.set_policy";
+    /// `app_filter.status` — статус per-app фильтра DPI (M6.2).
+    pub const APP_FILTER_STATUS: &str = "app_filter.status";
+    /// `app_filter.set` — изменение per-app фильтра DPI (M6.2).
+    pub const APP_FILTER_SET: &str = "app_filter.set";
 }
 
 /// Имена событий IPC.

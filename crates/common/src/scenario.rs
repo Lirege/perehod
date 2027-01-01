@@ -10,6 +10,10 @@ use std::collections::HashSet;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+use crate::app_filter::{
+    is_valid_preset_id, normalize_app_processes, validate_app_filter_config, AppFilterConfig,
+    AppFilterMode, AppPreset,
+};
 use crate::service::{is_valid_service_id, ServiceDef};
 use crate::state::{Config, Mode, QuicPolicy, ServiceConfig, ServiceRoute};
 
@@ -109,6 +113,9 @@ pub enum ScenarioValidationError {
         /// Повторяющийся сервис.
         service: String,
     },
+    /// Некорректный фильтр приложений сценария.
+    #[error("Некорректный фильтр приложений сценария: {0}")]
+    InvalidAppFilter(String),
 }
 
 /// Описание сценария из seed `scenarios.json`.
@@ -141,6 +148,75 @@ pub struct ScenarioDef {
     /// Рекомендации/подсказки для UI.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub recommendations: Vec<String>,
+    /// Фильтр приложений сценария (M6.2; например, «Игры» — exclude игровых
+    /// процессов). Если не задан, сценарий выключает фильтр при применении.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub app_filter: Option<ScenarioAppFilter>,
+}
+
+/// Фильтр приложений, заданный сценарием: пресет из `app-presets.json`
+/// (например, `games`) и/или дополнительные процессы.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScenarioAppFilter {
+    /// Включать ли фильтр при применении сценария.
+    #[serde(default)]
+    pub enabled: bool,
+    /// Режим фильтра (`exclude`/`only`).
+    #[serde(default)]
+    pub mode: AppFilterMode,
+    /// Идентификатор пресета из `app-presets.json` (опционально).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preset: Option<String>,
+    /// Дополнительные процессы сверх пресета.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub processes: Vec<String>,
+}
+
+impl ScenarioAppFilter {
+    /// Структурная проверка (без проверки существования пресета).
+    pub fn validate(&self) -> Result<(), String> {
+        if let Some(preset) = &self.preset {
+            if !is_valid_preset_id(preset) {
+                return Err(format!(
+                    "некорректный id пресета приложений «{preset}» (ожидается [a-z0-9-]+)"
+                ));
+            }
+        }
+        normalize_app_processes(&self.processes)?;
+        if self.enabled && self.preset.is_none() && self.processes.is_empty() {
+            return Err(
+                "включённый фильтр приложений сценария требует пресет или процессы".to_owned(),
+            );
+        }
+        Ok(())
+    }
+
+    /// Проверяет, что указанный пресет существует в каталоге.
+    pub fn validate_presets(&self, presets: &[AppPreset]) -> Result<(), String> {
+        if let Some(preset) = &self.preset {
+            if !presets.iter().any(|item| item.id == *preset) {
+                return Err(format!("пресет приложений «{preset}» не найден"));
+            }
+        }
+        Ok(())
+    }
+
+    /// Разрешает сценарий в конфиг `app_filter` (пресет + доп. процессы).
+    pub fn resolve(&self, presets: &[AppPreset]) -> Result<AppFilterConfig, String> {
+        let mut processes: Vec<String> = Vec::new();
+        if let Some(preset_id) = &self.preset {
+            let Some(preset) = presets.iter().find(|item| item.id == *preset_id) else {
+                return Err(format!("пресет приложений «{preset_id}» не найден"));
+            };
+            processes.extend(preset.processes.iter().cloned());
+        }
+        processes.extend(self.processes.iter().cloned());
+        validate_app_filter_config(&AppFilterConfig {
+            enabled: self.enabled,
+            mode: self.mode,
+            processes,
+        })
+    }
 }
 
 impl ScenarioDef {
@@ -172,6 +248,11 @@ impl ScenarioDef {
                 id: self.id.clone(),
                 mode: self.mode.as_str().to_owned(),
             });
+        }
+        if let Some(app_filter) = &self.app_filter {
+            app_filter
+                .validate()
+                .map_err(ScenarioValidationError::InvalidAppFilter)?;
         }
         let mut seen = HashSet::new();
         for service_id in &self.enabled_services {
@@ -254,6 +335,18 @@ impl ScenariosManifest {
         }
         Ok(())
     }
+
+    /// Проверяет, что пресеты приложений, используемые сценариями, есть в каталоге.
+    pub fn validate_presets(&self, presets: &[AppPreset]) -> Result<(), ScenarioValidationError> {
+        for scenario in &self.scenarios {
+            if let Some(app_filter) = &scenario.app_filter {
+                app_filter
+                    .validate_presets(presets)
+                    .map_err(ScenarioValidationError::InvalidAppFilter)?;
+            }
+        }
+        Ok(())
+    }
 }
 
 /// Встроенный набор сценариев (fallback при отсутствии/повреждении файла).
@@ -317,6 +410,15 @@ pub struct ScenarioChange {
     pub to: String,
 }
 
+/// Изменение фильтра приложений в предпросмотре сценария.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AppFilterChange {
+    /// Текущий фильтр приложений.
+    pub from: AppFilterConfig,
+    /// Фильтр приложений после применения сценария.
+    pub to: AppFilterConfig,
+}
+
 /// Предпросмотр изменений сценария (без мутации состояния).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ScenarioPreview {
@@ -340,6 +442,9 @@ pub struct ScenarioPreview {
     /// Изменение активного сценария, если отличается.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scenario_change: Option<ScenarioChange>,
+    /// Изменение фильтра приложений (`app_filter`), если отличается.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub app_filter_change: Option<AppFilterChange>,
     /// Напоминание, что пользовательские данные не меняются.
     pub preserved_note: String,
     /// Примечания сценария.
@@ -409,6 +514,7 @@ pub fn build_scenario_preview(
     def: &ScenarioDef,
     current_config: &Config,
     services: &[ServiceDef],
+    presets: &[AppPreset],
 ) -> ScenarioPreview {
     let mut services_enable = Vec::new();
     let mut services_disable = Vec::new();
@@ -442,6 +548,12 @@ pub fn build_scenario_preview(
         from: current_config.scenario.clone(),
         to: def.id.clone(),
     });
+    let target_app_filter = target_app_filter_config(def, presets);
+    let app_filter_change =
+        (current_config.app_filter != target_app_filter).then(|| AppFilterChange {
+            from: current_config.app_filter.clone(),
+            to: target_app_filter,
+        });
     ScenarioPreview {
         scenario: def.view(),
         mode_change,
@@ -450,9 +562,18 @@ pub fn build_scenario_preview(
         telegram_enabled_change,
         quic_policy_change,
         scenario_change,
+        app_filter_change,
         preserved_note: SCENARIO_PRESERVED_NOTE.to_owned(),
         notes: def.notes.clone(),
         recommendations: def.recommendations.clone(),
+    }
+}
+
+/// Целевой конфиг `app_filter` сценария (без побочных эффектов).
+fn target_app_filter_config(def: &ScenarioDef, presets: &[AppPreset]) -> AppFilterConfig {
+    match &def.app_filter {
+        Some(app) => app.resolve(presets).unwrap_or_default(),
+        None => AppFilterConfig::default(),
     }
 }
 
@@ -470,6 +591,7 @@ pub fn apply_scenario_to_config(
     def: &ScenarioDef,
     current: &Config,
     services: &[ServiceDef],
+    presets: &[AppPreset],
 ) -> Config {
     let mut next = current.clone();
     if def.is_direct {
@@ -491,6 +613,7 @@ pub fn apply_scenario_to_config(
     next.mode = def.mode;
     next.quic_policy = def.quic_policy;
     next.telegram.enabled = def.telegram_enabled;
+    next.app_filter = target_app_filter_config(def, presets);
     for service in services {
         if service.policy.protected {
             continue;
@@ -525,6 +648,7 @@ pub fn scenario_changes_effective_config(
         || current.mode != next.mode
         || current.quic_policy != next.quic_policy
         || current.telegram.enabled != next.telegram.enabled
+        || current.app_filter != next.app_filter
     {
         return true;
     }
@@ -559,6 +683,10 @@ mod tests {
             .iter()
             .find(|scenario| scenario.id == id)
             .unwrap_or_else(|| panic!("сценарий {id}"))
+    }
+
+    fn presets() -> Vec<AppPreset> {
+        crate::seed_app_presets()
     }
 
     #[test]
@@ -600,6 +728,20 @@ mod tests {
         assert!(!games.telegram_enabled);
         assert_eq!(games.quic_policy, QuicPolicy::Fake);
         assert!(games.notes.iter().any(|note| note.contains("античит")));
+        assert!(games
+            .notes
+            .iter()
+            .any(|note| note.contains("QoS") && note.contains("не предлагается")));
+        let games_filter = games.app_filter.as_ref().expect("app_filter Игр");
+        assert!(games_filter.enabled);
+        assert_eq!(games_filter.mode, AppFilterMode::Exclude);
+        assert_eq!(games_filter.preset.as_deref(), Some("games"));
+        manifest.validate_presets(&presets()).unwrap();
+        for scenario in &manifest.scenarios {
+            if scenario.id != "games" {
+                assert!(scenario.app_filter.is_none(), "{}", scenario.id);
+            }
+        }
 
         let streaming = scenario_by_id(&manifest, "streaming");
         assert_eq!(streaming.mode, Mode::Auto);
@@ -780,6 +922,69 @@ mod tests {
             empty_desc.validate(&services),
             Err(ScenarioValidationError::EmptyDescription(_))
         ));
+
+        let mut bad_filter = manifest();
+        let games = bad_filter
+            .scenarios
+            .iter_mut()
+            .find(|scenario| scenario.id == "games")
+            .unwrap();
+        games.app_filter = Some(ScenarioAppFilter {
+            enabled: true,
+            mode: AppFilterMode::Exclude,
+            preset: None,
+            processes: vec!["curl".to_owned()],
+        });
+        let err = bad_filter.validate(&services).unwrap_err();
+        assert!(matches!(err, ScenarioValidationError::InvalidAppFilter(_)));
+        assert!(err.to_string().contains("curl"));
+
+        let mut empty_filter = manifest();
+        let games = empty_filter
+            .scenarios
+            .iter_mut()
+            .find(|scenario| scenario.id == "games")
+            .unwrap();
+        games.app_filter = Some(ScenarioAppFilter {
+            enabled: true,
+            mode: AppFilterMode::Only,
+            preset: None,
+            processes: Vec::new(),
+        });
+        assert!(matches!(
+            empty_filter.validate(&services),
+            Err(ScenarioValidationError::InvalidAppFilter(_))
+        ));
+
+        let mut unknown_preset = manifest();
+        let games = unknown_preset
+            .scenarios
+            .iter_mut()
+            .find(|scenario| scenario.id == "games")
+            .unwrap();
+        games.app_filter = Some(ScenarioAppFilter {
+            enabled: true,
+            mode: AppFilterMode::Exclude,
+            preset: Some("nope".to_owned()),
+            processes: Vec::new(),
+        });
+        unknown_preset.validate(&services).unwrap();
+        let err = unknown_preset.validate_presets(&presets()).unwrap_err();
+        assert!(err.to_string().contains("nope"));
+
+        // resolve: пресет + дополнительные процессы, нормализация регистра.
+        let resolved = ScenarioAppFilter {
+            enabled: true,
+            mode: AppFilterMode::Only,
+            preset: Some("browsers".to_owned()),
+            processes: vec!["Telegram.EXE".to_owned()],
+        }
+        .resolve(&presets())
+        .unwrap();
+        assert!(resolved.enabled);
+        assert_eq!(resolved.mode, AppFilterMode::Only);
+        assert!(resolved.processes.contains(&"firefox.exe".to_owned()));
+        assert!(resolved.processes.contains(&"telegram.exe".to_owned()));
     }
 
     #[test]
@@ -789,8 +994,9 @@ mod tests {
         let config = Config::default();
         let before = config.clone();
 
+        let prs = presets();
         let preview_auto =
-            build_scenario_preview(scenario_by_id(&manifest, "auto"), &config, &services);
+            build_scenario_preview(scenario_by_id(&manifest, "auto"), &config, &services, &prs);
         assert!(preview_auto.scenario_change.is_none());
         assert!(preview_auto.mode_change.is_none());
         assert!(preview_auto.telegram_enabled_change.is_none());
@@ -799,8 +1005,12 @@ mod tests {
         assert!(preview_auto.services_disable.is_empty());
         assert_eq!(preview_auto.preserved_note, SCENARIO_PRESERVED_NOTE);
 
-        let preview_streaming =
-            build_scenario_preview(scenario_by_id(&manifest, "streaming"), &config, &services);
+        let preview_streaming = build_scenario_preview(
+            scenario_by_id(&manifest, "streaming"),
+            &config,
+            &services,
+            &prs,
+        );
         assert_eq!(
             preview_streaming.scenario_change,
             Some(ScenarioChange {
@@ -816,8 +1026,12 @@ mod tests {
         assert!(!preview_streaming.notes.is_empty());
         assert!(!preview_streaming.recommendations.is_empty());
 
-        let preview_direct =
-            build_scenario_preview(scenario_by_id(&manifest, "direct"), &config, &services);
+        let preview_direct = build_scenario_preview(
+            scenario_by_id(&manifest, "direct"),
+            &config,
+            &services,
+            &prs,
+        );
         assert_eq!(
             preview_direct.mode_change,
             Some(ModeChange {
@@ -852,8 +1066,21 @@ mod tests {
         let mut block_config = config.clone();
         block_config.quic_policy = QuicPolicy::BlockUdp443;
         block_config.mode = Mode::Dpi;
-        let preview_games =
-            build_scenario_preview(scenario_by_id(&manifest, "games"), &block_config, &services);
+        let preview_games = build_scenario_preview(
+            scenario_by_id(&manifest, "games"),
+            &block_config,
+            &services,
+            &prs,
+        );
+        let app_change = preview_games
+            .app_filter_change
+            .as_ref()
+            .expect("Игры включают фильтр приложений");
+        assert!(!app_change.from.enabled);
+        assert!(app_change.to.enabled);
+        assert_eq!(app_change.to.mode, AppFilterMode::Exclude);
+        assert!(app_change.to.processes.contains(&"cs2.exe".to_owned()));
+        assert!(preview_auto.app_filter_change.is_none());
         assert_eq!(
             preview_games.quic_policy_change,
             Some(QuicPolicyChange {
@@ -895,8 +1122,13 @@ mod tests {
         current.subscription.display_name = Some("Подписка".to_owned());
         current.telegram.port = 2443;
 
-        let streaming =
-            apply_scenario_to_config(scenario_by_id(&manifest, "streaming"), &current, &services);
+        let prs = presets();
+        let streaming = apply_scenario_to_config(
+            scenario_by_id(&manifest, "streaming"),
+            &current,
+            &services,
+            &prs,
+        );
         assert_eq!(streaming.scenario, "streaming");
         assert_eq!(streaming.previous_scenario, None);
         assert_eq!(streaming.mode, Mode::Auto);
@@ -927,6 +1159,7 @@ mod tests {
             scenario_by_id(&manifest, "streaming"),
             &streaming,
             &services,
+            &prs,
         );
         assert_eq!(again, streaming);
         assert!(!scenario_changes_effective_config(
@@ -934,8 +1167,12 @@ mod tests {
         ));
 
         // Стриминг → Напрямую: previous=streaming, mode=off, сервисы выключены.
-        let direct =
-            apply_scenario_to_config(scenario_by_id(&manifest, "direct"), &streaming, &services);
+        let direct = apply_scenario_to_config(
+            scenario_by_id(&manifest, "direct"),
+            &streaming,
+            &services,
+            &prs,
+        );
         assert_eq!(direct.scenario, "direct");
         assert_eq!(direct.previous_scenario.as_deref(), Some("streaming"));
         assert_eq!(direct.mode, Mode::Off);
@@ -947,15 +1184,23 @@ mod tests {
         assert_eq!(direct.services["github"], current.services["github"]);
 
         // Повторное «Напрямую» сохраняет previous, не перезаписывая на direct.
-        let direct_again =
-            apply_scenario_to_config(scenario_by_id(&manifest, "direct"), &direct, &services);
+        let direct_again = apply_scenario_to_config(
+            scenario_by_id(&manifest, "direct"),
+            &direct,
+            &services,
+            &prs,
+        );
         assert_eq!(direct_again.scenario, "direct");
         assert_eq!(direct_again.previous_scenario.as_deref(), Some("streaming"));
         assert_eq!(direct_again, direct);
 
         // Возврат (direct → streaming через apply previous): previous очищается.
-        let back =
-            apply_scenario_to_config(scenario_by_id(&manifest, "streaming"), &direct, &services);
+        let back = apply_scenario_to_config(
+            scenario_by_id(&manifest, "streaming"),
+            &direct,
+            &services,
+            &prs,
+        );
         assert_eq!(back.scenario, "streaming");
         assert_eq!(back.previous_scenario, None);
         assert_eq!(back.mode, Mode::Auto);
@@ -970,11 +1215,33 @@ mod tests {
             },
         );
         let games =
-            apply_scenario_to_config(scenario_by_id(&manifest, "games"), &manual, &services);
+            apply_scenario_to_config(scenario_by_id(&manifest, "games"), &manual, &services, &prs);
         assert!(!games.services["instagram"].enabled);
         assert_eq!(games.services["instagram"].route, ServiceRoute::Vpn);
         assert!(games.services["discord"].enabled);
         assert!(!games.services["youtube"].enabled);
+        // «Игры» включают app_filter exclude по пресету games.
+        assert!(games.app_filter.enabled);
+        assert_eq!(games.app_filter.mode, AppFilterMode::Exclude);
+        assert!(games.app_filter.processes.contains(&"cs2.exe".to_owned()));
+        assert!(scenario_changes_effective_config(
+            &manual, &games, &services
+        ));
+        // Следующий сценарий (например, «Авто») выключает фильтр.
+        let auto =
+            apply_scenario_to_config(scenario_by_id(&manifest, "auto"), &games, &services, &prs);
+        assert_eq!(auto.app_filter, AppFilterConfig::default());
+        assert!(!auto.app_filter.enabled);
+        assert!(scenario_changes_effective_config(&games, &auto, &services));
+        // Повторное «Игры» идемпотентно.
+        let games_again =
+            apply_scenario_to_config(scenario_by_id(&manifest, "games"), &games, &services, &prs);
+        assert_eq!(games_again, games);
+        assert!(!scenario_changes_effective_config(
+            &games,
+            &games_again,
+            &services
+        ));
     }
 
     #[test]
@@ -1004,6 +1271,14 @@ mod tests {
                 from: "games".to_owned(),
                 to: "auto".to_owned(),
             }),
+            app_filter_change: Some(AppFilterChange {
+                from: AppFilterConfig {
+                    enabled: true,
+                    mode: AppFilterMode::Exclude,
+                    processes: vec!["cs2.exe".to_owned()],
+                },
+                to: AppFilterConfig::default(),
+            }),
             preserved_note: SCENARIO_PRESERVED_NOTE.to_owned(),
             notes: vec!["Заметка".to_owned()],
             recommendations: vec![],
@@ -1015,6 +1290,11 @@ mod tests {
         assert_eq!(value["telegram_enabled_change"], json!(true));
         assert_eq!(value["quic_policy_change"]["from"], json!("block_udp443"));
         assert_eq!(value["scenario_change"]["to"], json!("auto"));
+        assert_eq!(value["app_filter_change"]["to"]["enabled"], json!(false));
+        assert_eq!(
+            value["app_filter_change"]["from"]["processes"],
+            json!(["cs2.exe"])
+        );
         assert_eq!(value["preserved_note"], json!(SCENARIO_PRESERVED_NOTE));
         let back: ScenarioPreview = serde_json::from_value(value).unwrap();
         assert_eq!(back, preview);

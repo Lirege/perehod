@@ -1,6 +1,6 @@
 {
   "schema_version": 1,
-  "updated_at": "2026-12-27",
+  "updated_at": "2027-01-02",
   "engines": [
     {
       "id": "zapret",
@@ -15,7 +15,14 @@
       "entry": "bin/winws2.exe",
       "source": "https://github.com/Flowseal/zapret-discord-youtube",
       "commit": "7c8937de28e0cf6534e565f2ee3820450018e7f0",
-      "notes": "winws2 + Lua (blobs.lua, zapret-lib.lua, zapret-antidpi.lua и др.), WinDivert, списки. В release zip нет LICENSE.txt — положить рядом копию LICENSE.txt из репозитория (MIT + оговорка WinDivert). При установке ipset-all.txt заменить на 203.0.113.113/32 (none); GameFilter и YouTube WS выключены (profiles/ не используют их)."
+      "notes": "winws2 + Lua (blobs.lua, zapret-lib.lua, zapret-antidpi.lua и др.), WinDivert, списки. В release zip нет LICENSE.txt — положить рядом копию LICENSE.txt из репозитория (MIT + оговорка WinDivert). При установке ipset-all.txt заменить на 203.0.113.113/32 (none); GameFilter и YouTube WS выключены (profiles/ не используют их). Оверлей winws2_override — Flowseal main v1.0.9 (коммит 2f6ef759, applist); при недоступности остаётся базовый winws2 2.0.0.",
+      "winws2_override": {
+        "version": "1.0.9",
+        "commit": "2f6ef759a704e86c94b7e3556de09cb519892f61",
+        "url": "https://raw.githubusercontent.com/Flowseal/zapret-discord-youtube/2f6ef759a704e86c94b7e3556de09cb519892f61/bin/winws2.exe",
+        "size": 667136,
+        "sha256": "9f03a077ddf22cc5704176bd5c2bcbf54246f83bf3f04d001301f91e2408ed2d"
+      }
     },
     {
       "id": "sing-box",

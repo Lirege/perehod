@@ -19,6 +19,7 @@
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
 
+pub mod app_filter;
 pub mod diagnose;
 pub mod dns;
 pub mod engine;
@@ -45,6 +46,13 @@ pub mod state;
 pub mod subscription;
 pub mod telegram;
 
+pub use app_filter::{
+    is_valid_preset_id, normalize_app_processes, seed_app_presets, validate_app_filter_config,
+    validate_process_name, AppFilterConfig, AppFilterMode, AppFilterPresetView, AppFilterSetParams,
+    AppFilterSetResult, AppFilterStatusResult, AppPreset, AppPresetsManifest,
+    APP_FILTER_MAX_PROCESSES, APP_PRESETS_FILE_NAME, APP_PRESETS_SCHEMA_VERSION,
+    SEED_APP_PRESETS_JSON,
+};
 pub use diagnose::{
     format_rfc3339_utc, BlockerClass, DiagnosisReport, DiagnosisStep, Evidence, InterfaceKind,
     NetInterface, RouteSnapshot, StepStatus, SuggestedAction, SystemNetworkInfo,
@@ -56,7 +64,7 @@ pub use dns::{
     MAX_BOOTSTRAP_IPS, MAX_DNS_HOST_CHARS, MAX_DNS_PROVIDERS, MAX_DNS_PROVIDER_ID_CHARS,
     MAX_TEST_DOMAINS,
 };
-pub use engine::{ArchiveKind, EngineEntry, EngineManifest, InstallLayout};
+pub use engine::{ArchiveKind, EngineEntry, EngineManifest, InstallLayout, Winws2Override};
 pub use error::{
     InstallError, IpcValidationError, SecretHexError, ServiceValidationError, SubscriptionError,
     TelegramError,
@@ -175,10 +183,11 @@ pub use redact::{mask_crypt1, mask_link, mask_url, redact_text, SecretString, MA
 pub use scenario::{
     apply_scenario_to_config, build_scenario_preview, default_scenario_id,
     effective_service_config, scenario_changes_effective_config, scenario_services_differ,
-    seed_scenarios, ModeChange, QuicPolicyChange, ScenarioApplyResult, ScenarioChange, ScenarioDef,
-    ScenarioIdParams, ScenarioPreview, ScenarioPreviewResult, ScenarioValidationError,
-    ScenarioView, ScenariosListResult, ScenariosManifest, DEFAULT_SCENARIO_ID, DIRECT_SCENARIO_ID,
-    SCENARIOS_FILE_NAME, SCENARIOS_SCHEMA_VERSION, SCENARIO_PRESERVED_NOTE, SEED_SCENARIOS_JSON,
+    seed_scenarios, AppFilterChange, ModeChange, QuicPolicyChange, ScenarioAppFilter,
+    ScenarioApplyResult, ScenarioChange, ScenarioDef, ScenarioIdParams, ScenarioPreview,
+    ScenarioPreviewResult, ScenarioValidationError, ScenarioView, ScenariosListResult,
+    ScenariosManifest, DEFAULT_SCENARIO_ID, DIRECT_SCENARIO_ID, SCENARIOS_FILE_NAME,
+    SCENARIOS_SCHEMA_VERSION, SCENARIO_PRESERVED_NOTE, SEED_SCENARIOS_JSON,
 };
 pub use service::{
     is_valid_service_id, seed_services, validate_services, ProbeDef, ProbeFamily, ServiceDef,

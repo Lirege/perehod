@@ -17,6 +17,8 @@ pub enum ReapplyKind {
     QuicPolicy,
     /// Смена DNS-политики (задел на DNS-щит).
     DnsPolicy,
+    /// Смена per-app фильтра (`app_filter.set`, M6.2).
+    AppFilter,
     /// Прочее изменение с произвольным ключом.
     Other(String),
 }
@@ -28,6 +30,7 @@ impl ReapplyKind {
             Self::CustomSites => "custom_sites",
             Self::QuicPolicy => "quic_policy",
             Self::DnsPolicy => "dns_policy",
+            Self::AppFilter => "app_filter",
             Self::Other(key) => key.as_str(),
         }
     }

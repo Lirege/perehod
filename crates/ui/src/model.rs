@@ -8,13 +8,13 @@ use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::time::{Duration, Instant};
 
 use perehod_common::{
-    BlockerClass, CompareResult, CoreState, CustomSiteExportResult, CustomSiteImportSkip,
-    CustomSiteKind, CustomSitePreset, CustomSiteView, DiagnosisReport, DiagnosticsResult,
-    DnsStatusView, EngineStatus, ExportReportResult, FragmentRef, FragmentView, GetStateDnsGuard,
-    GetStateOptimization, GetStateResult, HealthSummary, HelloResult, IncidentSummaryView,
-    Ipv6StatusView, LogEvent, LogLevel, MeasurementRunSummary, MetricsErrorEvent,
-    MetricsGetStateResult, MetricsHistoryResult, MetricsJobState, MetricsJobView,
-    MetricsProgressEvent, MetricsSuite, Mode, NetworkKind, NetworkProfilesResult,
+    AppFilterStatusResult, BlockerClass, CompareResult, CoreState, CustomSiteExportResult,
+    CustomSiteImportSkip, CustomSiteKind, CustomSitePreset, CustomSiteView, DiagnosisReport,
+    DiagnosticsResult, DnsStatusView, EngineStatus, ExportReportResult, FragmentRef, FragmentView,
+    GetStateDnsGuard, GetStateOptimization, GetStateResult, HealthSummary, HelloResult,
+    IncidentSummaryView, Ipv6StatusView, LogEvent, LogLevel, MeasurementRunSummary,
+    MetricsErrorEvent, MetricsGetStateResult, MetricsHistoryResult, MetricsJobState,
+    MetricsJobView, MetricsProgressEvent, MetricsSuite, Mode, NetworkKind, NetworkProfilesResult,
     OptimizeApplyResult, OptimizePlanResult, OptimizeProposal, OptimizeRecord, OptimizeState,
     OptimizeStatusResult, PassportErrorEvent, PassportExportFormat, PassportExportResult,
     PassportGetResult, PassportHistoryEntry, PassportJobState, PassportJobView,
@@ -385,6 +385,14 @@ pub struct OptimizeUi {
     pub dns_error: Option<String>,
     /// Открыта ли модалка подтверждения включения DNS-щита.
     pub dns_confirm_open: bool,
+    /// Статус per-app фильтра DPI (`app_filter.status`/`app_filter.set`).
+    pub app_filter: Option<AppFilterStatusResult>,
+    /// Идёт запрос `app_filter.status`.
+    pub app_filter_loading: bool,
+    /// Идёт команда `app_filter.set`.
+    pub app_filter_pending: bool,
+    /// Ошибка фильтра приложений для inline-показа в блоке «Игровой режим».
+    pub app_filter_error: Option<String>,
 }
 
 impl OptimizeUi {
@@ -546,6 +554,8 @@ impl OptimizeUi {
         self.strategy_builder.apply_pending = false;
         self.dns_loading = false;
         self.dns_pending = false;
+        self.app_filter_loading = false;
+        self.app_filter_pending = false;
     }
 
     /// Сбрасывает незавершённые команды/монитор при потере связи.
@@ -580,6 +590,37 @@ impl OptimizeUi {
         self.dns_status = None;
         self.dns_error = None;
         self.dns_confirm_open = false;
+        self.app_filter = None;
+        self.app_filter_error = None;
+    }
+
+    // --- Per-app фильтр / игровой режим (M6.2) --------------------------
+
+    /// Команда `app_filter.status` отправлена.
+    pub fn mark_app_filter_status_sent(&mut self) {
+        self.app_filter_loading = true;
+        self.app_filter_error = None;
+    }
+
+    /// Команда `app_filter.set` отправлена.
+    pub fn mark_app_filter_action_sent(&mut self) {
+        self.app_filter_pending = true;
+        self.app_filter_error = None;
+    }
+
+    /// Ответ `app_filter.status`/`app_filter.set` со статусом фильтра.
+    pub fn apply_app_filter_status(&mut self, status: AppFilterStatusResult) {
+        self.app_filter = Some(status);
+        self.app_filter_loading = false;
+        self.app_filter_pending = false;
+        self.app_filter_error = None;
+    }
+
+    /// Ошибка фильтра приложений (inline + тост на уровне IPC-клиента).
+    pub fn apply_app_filter_error(&mut self, message: String) {
+        self.app_filter_loading = false;
+        self.app_filter_pending = false;
+        self.app_filter_error = Some(message);
     }
 
     // --- DNS-щит (M6.2) -------------------------------------------------
@@ -2964,6 +3005,11 @@ impl UiModel {
     /// событие `dns.state`, `get_state.dns_guard`).
     pub fn apply_dns_status(&mut self, status: DnsStatusView) {
         self.optimize.apply_dns_status(status);
+    }
+
+    /// Применяет статус per-app фильтра (`app_filter.status`/`app_filter.set`).
+    pub fn apply_app_filter_status(&mut self, status: AppFilterStatusResult) {
+        self.optimize.apply_app_filter_status(status);
     }
 
     /// Ошибка команды DNS-щита.
@@ -5545,6 +5591,7 @@ mod home_integration_tests {
                 telegram_enabled_change: Some(false),
                 quic_policy_change: None,
                 scenario_change: None,
+                app_filter_change: None,
                 preserved_note: perehod_common::SCENARIO_PRESERVED_NOTE.to_owned(),
                 notes: Vec::new(),
                 recommendations: Vec::new(),
@@ -5818,6 +5865,7 @@ mod home_integration_tests {
                 telegram_enabled_change: None,
                 quic_policy_change: None,
                 scenario_change: None,
+                app_filter_change: None,
                 preserved_note: perehod_common::SCENARIO_PRESERVED_NOTE.to_owned(),
                 notes: Vec::new(),
                 recommendations: Vec::new(),
@@ -6686,5 +6734,47 @@ mod home_integration_tests {
         assert!(!model.telegram_smart.loading);
         assert!(!model.telegram_smart.health_pending);
         assert!(!model.telegram_smart.cf_pending);
+    }
+
+    #[test]
+    fn app_filter_status_marks_apply_errors_and_disconnect_reset() {
+        use perehod_common::{AppFilterMode, AppFilterStatusResult};
+
+        let mut model = UiModel::new();
+        model.set_connection(ConnectionState::Connected);
+        model.optimize.mark_app_filter_status_sent();
+        assert!(model.optimize.app_filter_loading);
+        let status = AppFilterStatusResult {
+            supported: true,
+            engine_version: Some("1.0.9".to_owned()),
+            enabled: true,
+            mode: AppFilterMode::Exclude,
+            processes: vec!["cs2.exe".to_owned()],
+            presets: Vec::new(),
+        };
+        model.apply_app_filter_status(status.clone());
+        assert_eq!(model.optimize.app_filter, Some(status.clone()));
+        assert!(!model.optimize.app_filter_loading);
+        assert!(!model.optimize.app_filter_pending);
+        assert!(model.optimize.app_filter_error.is_none());
+
+        model.optimize.mark_app_filter_action_sent();
+        assert!(model.optimize.app_filter_pending);
+        model
+            .optimize
+            .apply_app_filter_error("пресет не найден".to_owned());
+        assert!(!model.optimize.app_filter_pending);
+        assert_eq!(
+            model.optimize.app_filter_error.as_deref(),
+            Some("пресет не найден")
+        );
+
+        model.set_connection(ConnectionState::Disconnected {
+            reason: "служба остановлена".to_owned(),
+        });
+        assert!(model.optimize.app_filter.is_none());
+        assert!(model.optimize.app_filter_error.is_none());
+        assert!(!model.optimize.app_filter_loading);
+        assert!(!model.optimize.app_filter_pending);
     }
 }

@@ -838,6 +838,12 @@ where
         self.config.ipv6_policy = policy;
     }
 
+    /// Устанавливает per-app фильтр DPI в конфигурации (`config.app_filter`,
+    /// M6.2). Применение к движку выполняет daemon (handle `CoreDpiEngine`).
+    pub fn set_app_filter(&mut self, app_filter: perehod_common::AppFilterConfig) {
+        self.config.app_filter = app_filter;
+    }
+
     /// Устанавливает активный и предыдущий сценарий в конфигурации
     /// (`config.scenario`/`config.previous_scenario`).
     pub fn set_scenario(&mut self, scenario: String, previous_scenario: Option<String>) {

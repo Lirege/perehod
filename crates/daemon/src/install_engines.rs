@@ -82,6 +82,12 @@ pub fn install_and_report(
                 ""
             }
         );
+        if let Some(version) = &outcome.winws2_override_version {
+            let _ = writeln!(out, "  winws2.exe: оверлей {version}");
+        }
+        if let Some(warning) = &outcome.override_warning {
+            let _ = writeln!(out, "  внимание: {warning}");
+        }
         outcomes.push(outcome);
     }
     match perehod_engines::install::install_wintun_for_singbox(manifest, layout) {
@@ -201,6 +207,7 @@ mod tests {
             source: "https://example.invalid".to_owned(),
             commit: None,
             notes: None,
+            winws2_override: None,
         }
     }
 

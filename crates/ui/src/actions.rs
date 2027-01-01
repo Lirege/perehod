@@ -202,4 +202,6 @@ pub(crate) enum UiAction {
         /// Идентификатор сервиса (если цель — сервис).
         service: Option<String>,
     },
+    /// Задать per-app фильтр DPI (`app_filter.set`, блок 7 «Игровой режим»).
+    AppFilterSet(perehod_common::AppFilterSetParams),
 }

@@ -60,6 +60,8 @@ pub const ZAPRET_REQUIRED_LUA: [&str; 3] = [
 ];
 /// Имя файла-маркера установленного zip-движка (содержит SHA-256 архива).
 pub const INSTALL_MARKER_FILE: &str = ".installed";
+/// Имя файла с пином применённого оверлея `winws2.exe` (версия/коммит/SHA-256).
+pub const WINWS2_OVERRIDE_FILE: &str = "winws2-override.txt";
 
 /// Имена файлов лицензии, наличие которых в каталоге движка достаточно.
 const LICENSE_FILE_NAMES: [&str; 4] = ["LICENSE", "LICENSE.txt", "LICENSE.md", "license.txt"];
@@ -328,6 +330,10 @@ pub struct InstallOutcome {
     pub already_installed: bool,
     /// Ожидаемый SHA-256 ассета из манифеста.
     pub sha256: String,
+    /// Версия применённого оверлея `winws2.exe` (если задан и установлен).
+    pub winws2_override_version: Option<String>,
+    /// Предупреждение, если оверлей не применён (остался базовый `winws2.exe`).
+    pub override_warning: Option<String>,
 }
 
 /// Устанавливает движок по записи манифеста.
@@ -351,7 +357,17 @@ pub fn install_entry(
         ArchiveKind::Zip => zip_already_installed(entry, &install_dir)?,
     };
     if already {
-        return Ok(make_outcome(entry, &install_dir, &entry_path, true));
+        return Ok(make_outcome(
+            entry,
+            &install_dir,
+            &entry_path,
+            true,
+            entry
+                .winws2_override
+                .as_ref()
+                .map(|overlay| overlay.version.clone()),
+            None,
+        ));
     }
 
     let run_dir = layout.data_root().join(RUN_DIR_NAME);
@@ -367,6 +383,8 @@ pub fn install_entry(
         .map_err(InstallError::from)?;
     verify_file(&temp_download, entry.size, &entry.sha256)?;
 
+    let mut override_version = None;
+    let mut override_warning = None;
     match entry.archive {
         ArchiveKind::Exe => {
             fs::create_dir_all(&install_dir)
@@ -389,13 +407,68 @@ pub fn install_entry(
             if entry.id == "zapret" {
                 apply_zapret_post_install(&staging_dir)?;
             }
+            if let Some(overlay) = &entry.winws2_override {
+                match apply_winws2_override(entry, overlay, fetcher, &run_dir, &token, &staging_dir)
+                {
+                    Ok(()) => override_version = Some(overlay.version.clone()),
+                    Err(error) => {
+                        // Fail-open: базовый winws2 из архива остаётся рабочим.
+                        override_warning = Some(format!(
+                            "оверлей winws2 {} не применён ({error}) — используется базовый winws2 {}",
+                            overlay.version, entry.version
+                        ));
+                    }
+                }
+            }
             ensure_license_note(&staging_dir, entry)?;
             write_marker(&staging_dir, &entry.sha256)?;
             replace_install_dir(&staging_dir, &install_dir, &run_dir, &token)?;
         }
     }
 
-    Ok(make_outcome(entry, &install_dir, &entry_path, false))
+    Ok(make_outcome(
+        entry,
+        &install_dir,
+        &entry_path,
+        false,
+        override_version,
+        override_warning,
+    ))
+}
+
+/// Скачивает, проверяет (размер + SHA-256) и атомарно подкладывает оверлей
+/// `winws2.exe` в staging-каталог установки zapret; пишет файл-пин
+/// [`WINWS2_OVERRIDE_FILE`]. При ошибке staging не меняется (кроме временных
+/// файлов, удаляемых RAII).
+fn apply_winws2_override(
+    entry: &EngineEntry,
+    overlay: &perehod_common::Winws2Override,
+    fetcher: &mut dyn Fetcher,
+    run_dir: &Path,
+    token: &str,
+    staging_dir: &Path,
+) -> Result<(), InstallError> {
+    let safe_version = file_token(&overlay.version);
+    let temp_download = run_dir.join(format!("override-winws2-{safe_version}-{token}.part"));
+    let _cleanup = CleanupGuard::file(temp_download.clone());
+    fetcher
+        .fetch(&overlay.url, &temp_download)
+        .map_err(InstallError::from)?;
+    verify_file(&temp_download, overlay.size, &overlay.sha256)?;
+    let target = safe_join(staging_dir, &entry.entry)?;
+    replace_file(&temp_download, &target)?;
+    let pin = format!(
+        "winws2.exe overlay {}\ncommit: {}\nsource: {}\nurl: {}\nsha256: {}\nsize: {}\nlicense: {}\n",
+        overlay.version,
+        overlay.commit,
+        entry.source,
+        overlay.url,
+        overlay.sha256,
+        overlay.size,
+        entry.license
+    );
+    write_bytes(&staging_dir.join(WINWS2_OVERRIDE_FILE), pin.as_bytes())?;
+    Ok(())
 }
 
 /// Устанавливает все движки манифеста последовательно (останавливается на первой ошибке).
@@ -458,6 +531,20 @@ fn validate_entry(entry: &EngineEntry, layout: &InstallLayout) -> Result<(), Ins
         return Err(InstallError::InvalidManifest {
             reason: format!("некорректный sha256 движка {}", entry.id),
         });
+    }
+    if let Some(overlay) = &entry.winws2_override {
+        let valid = entry.id == "zapret"
+            && entry.archive == ArchiveKind::Zip
+            && !overlay.version.trim().is_empty()
+            && !overlay.commit.trim().is_empty()
+            && overlay.url.starts_with("https://")
+            && overlay.size > 0
+            && overlay.has_valid_sha256();
+        if !valid {
+            return Err(InstallError::InvalidManifest {
+                reason: format!("некорректный winws2_override движка {}", entry.id),
+            });
+        }
     }
     if entry.size == 0 {
         return Err(InstallError::InvalidManifest {
@@ -530,6 +617,15 @@ fn zip_already_installed(entry: &EngineEntry, install_dir: &Path) -> Result<bool
             _ => return Ok(false),
         }
     }
+    if let Some(overlay) = &entry.winws2_override {
+        let target = safe_join(install_dir, &entry.entry)?;
+        if verify_file(&target, overlay.size, &overlay.sha256).is_err() {
+            return Ok(false);
+        }
+        if !install_dir.join(WINWS2_OVERRIDE_FILE).is_file() {
+            return Ok(false);
+        }
+    }
     ensure_license_note(install_dir, entry)?;
     Ok(true)
 }
@@ -539,6 +635,8 @@ fn make_outcome(
     install_dir: &Path,
     entry_path: &Path,
     already_installed: bool,
+    winws2_override_version: Option<String>,
+    override_warning: Option<String>,
 ) -> InstallOutcome {
     InstallOutcome {
         engine_id: entry.id.clone(),
@@ -547,6 +645,8 @@ fn make_outcome(
         entry_path: entry_path.to_path_buf(),
         already_installed,
         sha256: entry.sha256.clone(),
+        winws2_override_version,
+        override_warning,
     }
 }
 
@@ -1099,7 +1199,19 @@ mod tests {
             source: format!("https://example.invalid/{id}"),
             commit: Some("deadbeef".to_owned()),
             notes: None,
+            winws2_override: None,
         }
+    }
+
+    fn with_override(mut entry: EngineEntry, bytes: &[u8]) -> EngineEntry {
+        entry.winws2_override = Some(perehod_common::Winws2Override {
+            version: "1.0.9".to_owned(),
+            commit: "2f6ef759a704e86c94b7e3556de09cb519892f61".to_owned(),
+            url: "https://example.invalid/winws2-1.0.9.exe".to_owned(),
+            size: bytes.len() as u64,
+            sha256: sha256_hex(bytes),
+        });
+        entry
     }
 
     fn zapret_fixture() -> (Vec<u8>, EngineEntry) {
@@ -1269,6 +1381,105 @@ mod tests {
             ZAPRET_IPSET_NONE
         );
         assert!(run_dir_entries(&layout).is_empty());
+    }
+
+    #[test]
+    fn install_zapret_with_winws2_override_and_idempotency() {
+        let dir = TestDir::new("override-ok");
+        let layout = layout_for(&dir);
+        let (zip, base_entry) = zapret_fixture();
+        let overlay_bytes = b"MZ winws2 v1.0.9 overlay".to_vec();
+        let entry = with_override(base_entry, &overlay_bytes);
+        let overlay_url = entry.winws2_override.as_ref().unwrap().url.clone();
+        let fetcher = MockFetcher::new()
+            .with_payload(&entry.url, &zip)
+            .with_payload(&overlay_url, &overlay_bytes);
+        let outcome = install_entry(&entry, &mut fetcher.clone(), &layout).unwrap();
+
+        assert!(!outcome.already_installed);
+        assert_eq!(outcome.winws2_override_version.as_deref(), Some("1.0.9"));
+        assert!(outcome.override_warning.is_none());
+        assert_eq!(fs::read(&outcome.entry_path).unwrap(), overlay_bytes);
+        let pin = fs::read_to_string(outcome.install_dir.join(WINWS2_OVERRIDE_FILE)).unwrap();
+        assert!(pin.contains("overlay 1.0.9"), "{pin}");
+        assert!(
+            pin.contains("2f6ef759a704e86c94b7e3556de09cb519892f61"),
+            "{pin}"
+        );
+        assert!(
+            pin.contains(&entry.winws2_override.as_ref().unwrap().sha256),
+            "{pin}"
+        );
+        assert!(outcome.install_dir.join("LICENSE.txt").is_file());
+        assert!(outcome.install_dir.join("lua/zapret-lib.lua").is_file());
+        assert_eq!(
+            fetcher.calls(),
+            vec![entry.url.clone(), overlay_url.clone()]
+        );
+        assert!(run_dir_entries(&layout).is_empty());
+
+        // Повторная установка не скачивает ни архив, ни оверлей.
+        let second = MockFetcher::new();
+        let again = install_entry(&entry, &mut second.clone(), &layout).unwrap();
+        assert!(again.already_installed);
+        assert_eq!(again.winws2_override_version.as_deref(), Some("1.0.9"));
+        assert!(second.calls().is_empty());
+
+        // Подмена бинаря оверлея приводит к переустановке и восстановлению оверлея.
+        fs::write(&outcome.entry_path, b"tampered").unwrap();
+        let third = MockFetcher::new()
+            .with_payload(&entry.url, &zip)
+            .with_payload(&overlay_url, &overlay_bytes);
+        let reinstalled = install_entry(&entry, &mut third.clone(), &layout).unwrap();
+        assert!(!reinstalled.already_installed);
+        assert_eq!(fs::read(&reinstalled.entry_path).unwrap(), overlay_bytes);
+    }
+
+    #[test]
+    fn install_zapret_override_failure_falls_back_to_base_winws2() {
+        let dir = TestDir::new("override-fallback");
+        let layout = layout_for(&dir);
+        let (zip, base_entry) = zapret_fixture();
+        let overlay_bytes = b"MZ winws2 v1.0.9 overlay".to_vec();
+        let entry = with_override(base_entry, &overlay_bytes);
+        // Оверлей недоступен: в mock только базовый архив.
+        let fetcher = MockFetcher::new().with_payload(&entry.url, &zip);
+        let outcome = install_entry(&entry, &mut fetcher.clone(), &layout).unwrap();
+        assert!(!outcome.already_installed);
+        assert!(outcome.winws2_override_version.is_none());
+        let warning = outcome.override_warning.as_deref().unwrap_or("");
+        assert!(warning.contains("1.0.9"), "{warning}");
+        assert_eq!(fs::read(&outcome.entry_path).unwrap(), b"MZ fake winws2");
+        assert!(!outcome.install_dir.join(WINWS2_OVERRIDE_FILE).exists());
+        assert!(outcome.install_dir.join("LICENSE.txt").is_file());
+        assert!(run_dir_entries(&layout).is_empty());
+
+        // Неверный SHA оверлея — тоже fallback на базовый бинарь.
+        let dir2 = TestDir::new("override-badhash");
+        let layout2 = layout_for(&dir2);
+        let (zip2, base2) = zapret_fixture();
+        let mut bad = with_override(base2, &overlay_bytes);
+        bad.winws2_override.as_mut().unwrap().sha256 = "0".repeat(64);
+        let overlay_url = bad.winws2_override.as_ref().unwrap().url.clone();
+        let fetcher = MockFetcher::new()
+            .with_payload(&bad.url, &zip2)
+            .with_payload(&overlay_url, &overlay_bytes);
+        let outcome = install_entry(&bad, &mut fetcher.clone(), &layout2).unwrap();
+        assert!(outcome.winws2_override_version.is_none());
+        assert!(outcome
+            .override_warning
+            .unwrap_or_default()
+            .contains("SHA-256"));
+        assert_eq!(fs::read(&outcome.entry_path).unwrap(), b"MZ fake winws2");
+
+        // При следующей попытке с доступным оверлеем он применяется.
+        let good = with_override(entry.clone(), &overlay_bytes);
+        let fetcher = MockFetcher::new()
+            .with_payload(&good.url, &zip)
+            .with_payload(&overlay_url, &overlay_bytes);
+        let retried = install_entry(&good, &mut fetcher.clone(), &layout).unwrap();
+        assert_eq!(retried.winws2_override_version.as_deref(), Some("1.0.9"));
+        assert_eq!(fs::read(&retried.entry_path).unwrap(), overlay_bytes);
     }
 
     fn assert_no_staging(layout: &InstallLayout) {

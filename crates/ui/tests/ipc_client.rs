@@ -7,6 +7,11 @@ use std::time::{Duration, Instant};
 
 use perehod_common::ipc::{events, methods};
 use perehod_common::{
+    AppFilterMode, AppFilterPresetView, AppFilterSetParams, AppFilterSetResult,
+    AppFilterStatusResult, DnsEnableParams, DnsFlushResult, DnsPoisonCheckResult, DnsShieldState,
+    DnsStateEvent, DnsStatusResult, DnsStatusView, PoisonCheckResult,
+};
+use perehod_common::{
     BlockerClass, CompareDelta, CompareResult, CompareVerdict, CoreState, CustomSiteAddParams,
     CustomSiteExportResult, CustomSiteImportParams, CustomSiteImportResult, CustomSiteImportSkip,
     CustomSiteKind, CustomSiteParams, CustomSitePreset, CustomSitePresetsResult, CustomSiteResult,
@@ -37,10 +42,6 @@ use perehod_common::{
     SubscribeParams, TelegramBridgeState, TelegramCfHealth, TelegramCfHostCheck,
     TelegramClientStats, TelegramGetLinkResult, TelegramSetCfDomainParams, TelegramSmartStatus,
     TelegramSmartStatusResult, TelegramStateResult, TelegramStatusView, ToastEvent, ToastLevel,
-};
-use perehod_common::{
-    DnsEnableParams, DnsFlushResult, DnsPoisonCheckResult, DnsShieldState, DnsStateEvent,
-    DnsStatusResult, DnsStatusView, PoisonCheckResult,
 };
 use perehod_win::{PipeEvent, PipeServer, PipeServerHandle};
 
@@ -91,6 +92,8 @@ struct MockState {
     strategy_composition: Mutex<Option<StrategyCompositionView>>,
     dns_status: Mutex<DnsStatusView>,
     dns_fail: AtomicBool,
+    app_filter: Mutex<AppFilterStatusResult>,
+    app_filter_reject: AtomicBool,
     passport_report: Mutex<Option<PassportReport>>,
     passport_history: Mutex<Vec<PassportHistoryEntry>>,
     passport_job: Mutex<Option<PassportJobView>>,
@@ -161,6 +164,26 @@ impl MockState {
                 ipv6_mode: None,
             }),
             dns_fail: AtomicBool::new(false),
+            app_filter: Mutex::new(AppFilterStatusResult {
+                supported: true,
+                engine_version: Some("1.0.9".to_owned()),
+                enabled: false,
+                mode: AppFilterMode::Exclude,
+                processes: Vec::new(),
+                presets: vec![
+                    AppFilterPresetView {
+                        id: "games".to_owned(),
+                        name: "Игры".to_owned(),
+                        processes: vec!["cs2.exe".to_owned(), "dota2.exe".to_owned()],
+                    },
+                    AppFilterPresetView {
+                        id: "browsers".to_owned(),
+                        name: "Браузеры".to_owned(),
+                        processes: vec!["firefox.exe".to_owned()],
+                    },
+                ],
+            }),
+            app_filter_reject: AtomicBool::new(false),
             passport_report: Mutex::new(None),
             passport_history: Mutex::new(Vec::new()),
             passport_job: Mutex::new(None),
@@ -1013,6 +1036,7 @@ fn build_reply(state: &MockState, envelope: &Envelope) -> Result<Envelope, serde
                 telegram_enabled_change: None,
                 quic_policy_change: None,
                 scenario_change: None,
+                app_filter_change: None,
                 preserved_note: perehod_common::SCENARIO_PRESERVED_NOTE.to_owned(),
                 notes: vec!["Заметка".to_owned()],
                 recommendations: vec!["Рекомендация".to_owned()],
@@ -1062,6 +1086,7 @@ fn build_reply(state: &MockState, envelope: &Envelope) -> Result<Envelope, serde
                 telegram_enabled_change: None,
                 quic_policy_change: None,
                 scenario_change: None,
+                app_filter_change: None,
                 preserved_note: perehod_common::SCENARIO_PRESERVED_NOTE.to_owned(),
                 notes: Vec::new(),
                 recommendations: Vec::new(),
@@ -1370,6 +1395,65 @@ fn build_reply(state: &MockState, envelope: &Envelope) -> Result<Envelope, serde
             }
             let result = serde_json::to_value(StrategyRecomposeResult {
                 job_id: "job-strategy-1".to_owned(),
+            })?;
+            Envelope::response_ok(id, method, &result)
+        }
+        methods::APP_FILTER_STATUS => {
+            let status = state.app_filter.lock().unwrap().clone();
+            let result = serde_json::to_value(status)?;
+            Envelope::response_ok(id, method, &result)
+        }
+        methods::APP_FILTER_SET => {
+            let params: AppFilterSetParams =
+                serde_json::from_value(envelope.params.clone()).expect("app_filter.set params");
+            if state.app_filter_reject.load(Ordering::SeqCst) {
+                return Envelope::response_error(
+                    id,
+                    method,
+                    ResponseError::new(ErrorBody::new(
+                        ErrorCode::BadRequest,
+                        "движок winws2 не поддерживает фильтр приложений — обновите движки",
+                    )),
+                );
+            }
+            let mut status = state.app_filter.lock().unwrap();
+            if let Some(preset_id) = params.preset_id {
+                let Some(preset) = status.presets.iter().find(|p| p.id == preset_id) else {
+                    return Envelope::response_error(
+                        id,
+                        method,
+                        ResponseError::new(ErrorBody::new(
+                            ErrorCode::BadRequest,
+                            format!("пресет приложений «{preset_id}» не найден"),
+                        )),
+                    );
+                };
+                status.processes = preset.processes.clone();
+            }
+            if let Some(mode) = params.mode {
+                status.mode = mode;
+            }
+            if let Some(processes) = params.processes {
+                status.processes = processes
+                    .into_iter()
+                    .map(|p| p.to_ascii_lowercase())
+                    .collect();
+            }
+            if let Some(enabled) = params.enabled {
+                if enabled && status.processes.is_empty() {
+                    return Envelope::response_error(
+                        id,
+                        method,
+                        ResponseError::new(ErrorBody::new(
+                            ErrorCode::BadRequest,
+                            "выберите хотя бы один процесс для фильтра приложений",
+                        )),
+                    );
+                }
+                status.enabled = enabled;
+            }
+            let result = serde_json::to_value(AppFilterSetResult {
+                status: status.clone(),
             })?;
             Envelope::response_ok(id, method, &result)
         }
@@ -4322,6 +4406,126 @@ fn strategy_commands_update_model_and_surface_errors() {
 
     drop(client);
     drop(server);
+}
+
+#[test]
+fn app_filter_flow_status_set_error_and_toast() {
+    let pipe = unique_pipe("app-filter");
+    let state = Arc::new(MockState::new("0.5.0-test"));
+    let _server = spawn_mock_server(&pipe, state.clone());
+    let model = Arc::new(Mutex::new(UiModel::new()));
+    let client = IpcClient::start(fast_config(&pipe), model.clone(), None);
+    wait_for(Duration::from_secs(3), "Connected", || {
+        with_model(&model, |m| m.connection == ConnectionState::Connected)
+    });
+    wait_for(Duration::from_secs(3), "снимок get_state", || {
+        with_model(&model, |m| m.snapshot.is_some())
+    });
+
+    client
+        .send(IpcCommand::AppFilterStatus)
+        .expect("app_filter.status");
+    wait_for(Duration::from_secs(3), "app_filter.status", || {
+        with_model(&model, |m| {
+            m.optimize.app_filter.is_some() && !m.optimize.app_filter_loading
+        })
+    });
+    with_model(&model, |m| {
+        let status = m.optimize.app_filter.as_ref().unwrap();
+        assert!(status.supported);
+        assert_eq!(status.engine_version.as_deref(), Some("1.0.9"));
+        assert!(!status.enabled);
+        assert_eq!(status.presets.len(), 2);
+        assert!(m.optimize.app_filter_error.is_none());
+    });
+
+    client
+        .send(IpcCommand::AppFilterSet {
+            enabled: Some(true),
+            mode: Some(AppFilterMode::Exclude),
+            processes: None,
+            preset_id: Some("games".to_owned()),
+        })
+        .expect("app_filter.set preset");
+    wait_for(Duration::from_secs(3), "app_filter.set preset", || {
+        with_model(&model, |m| {
+            m.optimize
+                .app_filter
+                .as_ref()
+                .is_some_and(|s| s.enabled && s.processes.contains(&"cs2.exe".to_owned()))
+                && !m.optimize.app_filter_pending
+        })
+    });
+    with_model(&model, |m| {
+        let status = m.optimize.app_filter.as_ref().unwrap();
+        assert_eq!(status.mode, AppFilterMode::Exclude);
+        assert_eq!(
+            status.processes,
+            vec!["cs2.exe".to_owned(), "dota2.exe".to_owned()]
+        );
+    });
+    let request = find_last_request(&state, methods::APP_FILTER_SET);
+    assert_eq!(
+        request.params,
+        serde_json::json!({
+            "enabled": true,
+            "mode": "exclude",
+            "preset_id": "games"
+        })
+    );
+
+    client
+        .send(IpcCommand::AppFilterSet {
+            enabled: None,
+            mode: Some(AppFilterMode::Only),
+            processes: Some(vec!["Firefox.EXE".to_owned()]),
+            preset_id: None,
+        })
+        .expect("app_filter.set only");
+    wait_for(Duration::from_secs(3), "app_filter.set only", || {
+        with_model(&model, |m| {
+            m.optimize
+                .app_filter
+                .as_ref()
+                .is_some_and(|s| s.mode == AppFilterMode::Only)
+                && !m.optimize.app_filter_pending
+        })
+    });
+    with_model(&model, |m| {
+        let status = m.optimize.app_filter.as_ref().unwrap();
+        assert_eq!(status.processes, vec!["firefox.exe".to_owned()]);
+        assert!(status.enabled);
+    });
+
+    // Ошибка BadRequest: inline-ошибка + тост, статус не ломается.
+    state.app_filter_reject.store(true, Ordering::SeqCst);
+    client
+        .send(IpcCommand::AppFilterSet {
+            enabled: Some(false),
+            mode: None,
+            processes: None,
+            preset_id: None,
+        })
+        .expect("app_filter.set reject");
+    wait_for(Duration::from_secs(3), "app_filter.set error", || {
+        with_model(&model, |m| {
+            !m.optimize.app_filter_pending && m.optimize.app_filter_error.is_some()
+        })
+    });
+    with_model(&model, |m| {
+        assert!(m
+            .optimize
+            .app_filter_error
+            .as_deref()
+            .unwrap_or("")
+            .contains("не поддерживает фильтр приложений"));
+        assert!(m
+            .toasts
+            .iter()
+            .any(|toast| toast.text.contains("фильтра приложений")));
+        let status = m.optimize.app_filter.as_ref().unwrap();
+        assert!(status.enabled, "статус не должен сбрасываться при ошибке");
+    });
 }
 
 #[test]

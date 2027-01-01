@@ -18,7 +18,8 @@ use std::time::{Duration, Instant};
 use crate::model::CustomSiteImportReport;
 use perehod_common::ipc::{events, methods};
 use perehod_common::{
-    ClientKind, CompareResult, CustomSiteAddParams, CustomSiteExportResult, CustomSiteImportParams,
+    AppFilterMode, AppFilterSetParams, AppFilterSetResult, AppFilterStatusResult, ClientKind,
+    CompareResult, CustomSiteAddParams, CustomSiteExportResult, CustomSiteImportParams,
     CustomSiteImportResult, CustomSiteKind, CustomSiteParams, CustomSitePresetsResult,
     CustomSiteResult, CustomSiteSetEnabledParams, CustomSiteUpdateParams, CustomSitesListResult,
     CustomSitesParams, DiagnoseParams, DiagnosisReport, DiagnosticsResult, DnsEnableParams,
@@ -298,6 +299,19 @@ pub enum IpcCommand {
     },
     /// `passport.invalidate {}` — очистить кэш паспорта текущей сети.
     PassportInvalidate,
+    /// `app_filter.status {}` — статус per-app фильтра DPI (M6.2).
+    AppFilterStatus,
+    /// `app_filter.set { enabled?, mode?, processes?, preset_id? }` (M6.2).
+    AppFilterSet {
+        /// Новое значение `enabled`.
+        enabled: Option<bool>,
+        /// Новый режим (`exclude`/`only`).
+        mode: Option<AppFilterMode>,
+        /// Новый список процессов.
+        processes: Option<Vec<String>>,
+        /// Идентификатор пресета приложений.
+        preset_id: Option<String>,
+    },
 }
 
 impl IpcCommand {
@@ -364,6 +378,8 @@ impl IpcCommand {
             Self::PassportScan { .. } => methods::PASSPORT_SCAN,
             Self::PassportExport { .. } => methods::PASSPORT_EXPORT,
             Self::PassportInvalidate => methods::PASSPORT_INVALIDATE,
+            Self::AppFilterStatus => methods::APP_FILTER_STATUS,
+            Self::AppFilterSet { .. } => methods::APP_FILTER_SET,
         }
     }
 
@@ -430,6 +446,8 @@ impl IpcCommand {
             Self::PassportScan { .. } => "построение паспорта сети",
             Self::PassportExport { .. } => "экспорт паспорта сети",
             Self::PassportInvalidate => "очистка кэша паспорта",
+            Self::AppFilterStatus => "запрос фильтра приложений",
+            Self::AppFilterSet { .. } => "настройка фильтра приложений",
         }
     }
 
@@ -468,7 +486,19 @@ impl IpcCommand {
             | Self::DnsPoisonCheck
             | Self::Ipv6Status
             | Self::PassportGet
-            | Self::PassportInvalidate => serde_json::to_value(EmptyParams {}),
+            | Self::PassportInvalidate
+            | Self::AppFilterStatus => serde_json::to_value(EmptyParams {}),
+            Self::AppFilterSet {
+                enabled,
+                mode,
+                processes,
+                preset_id,
+            } => serde_json::to_value(AppFilterSetParams {
+                enabled: *enabled,
+                mode: *mode,
+                processes: processes.clone(),
+                preset_id: preset_id.clone(),
+            }),
             Self::Ipv6SetPolicy { mode, domains } => serde_json::to_value(Ipv6SetPolicyParams {
                 mode: *mode,
                 domains: domains.clone(),
@@ -1014,6 +1044,8 @@ pub(crate) fn mark_command_sent(model: &mut UiModel, command: &IpcCommand) {
         } => model.passport.mark_scan_sent(*fast, *include_custom),
         IpcCommand::PassportExport { format } => model.passport.mark_export_sent(*format),
         IpcCommand::PassportInvalidate => {}
+        IpcCommand::AppFilterStatus => model.optimize.mark_app_filter_status_sent(),
+        IpcCommand::AppFilterSet { .. } => model.optimize.mark_app_filter_action_sent(),
         _ => {}
     }
 }
@@ -1077,6 +1109,8 @@ pub(crate) fn clear_command_pending(model: &mut UiModel, command: &IpcCommand) {
         IpcCommand::PassportScan { .. } => model.passport.scan_pending = false,
         IpcCommand::PassportExport { .. } => model.passport.export_pending = None,
         IpcCommand::PassportInvalidate => {}
+        IpcCommand::AppFilterStatus => model.optimize.app_filter_loading = false,
+        IpcCommand::AppFilterSet { .. } => model.optimize.app_filter_pending = false,
         IpcCommand::MobileExportProfile => model.mobile_export.pending = false,
         IpcCommand::NetworkProfiles => model.home.network_profiles_loading = false,
         IpcCommand::DiagnoseService { service, .. }
@@ -1655,6 +1689,31 @@ fn handle_command_failure(
                 state.push_command_error(command.label_ru(), message);
             });
         }
+        IpcCommand::AppFilterStatus => {
+            let unsupported = code == Some(ErrorCode::UnknownMethod);
+            ctx.update(|state| {
+                clear_command_pending(state, command);
+                if unsupported {
+                    state.apply_app_filter_status(AppFilterStatusResult {
+                        supported: false,
+                        engine_version: None,
+                        enabled: false,
+                        mode: AppFilterMode::Exclude,
+                        processes: Vec::new(),
+                        presets: Vec::new(),
+                    });
+                } else {
+                    state.optimize.apply_app_filter_error(message.to_owned());
+                }
+            });
+        }
+        IpcCommand::AppFilterSet { .. } => {
+            ctx.update(|state| {
+                clear_command_pending(state, command);
+                state.optimize.apply_app_filter_error(message.to_owned());
+                state.push_command_error(command.label_ru(), message);
+            });
+        }
         IpcCommand::ProbeService { id } => {
             ctx.update(|state| {
                 clear_command_pending(state, command);
@@ -1921,6 +1980,18 @@ fn handle_command_timeout(command: &IpcCommand, ctx: &SessionContext<'_>) {
         IpcCommand::PassportInvalidate => {
             ctx.update(|state| {
                 clear_command_pending(state, command);
+                state.push_notice(ToastLevel::Error, text);
+            });
+        }
+        IpcCommand::AppFilterStatus => {
+            ctx.update(|state| {
+                clear_command_pending(state, command);
+            });
+        }
+        IpcCommand::AppFilterSet { .. } => {
+            ctx.update(|state| {
+                clear_command_pending(state, command);
+                state.optimize.apply_app_filter_error(text.clone());
                 state.push_notice(ToastLevel::Error, text);
             });
         }
@@ -2866,6 +2937,29 @@ fn apply_command_result(
                 Err(err) => ctx.update(|state| {
                     state.optimize.optimize_loading = false;
                     state.push_command_error("запрос статуса оптимизации", &err.to_string());
+                }),
+            }
+        }
+        IpcCommand::AppFilterStatus => {
+            match serde_json::from_value::<AppFilterStatusResult>(result) {
+                Ok(status) => ctx.update(|state| state.apply_app_filter_status(status)),
+                Err(err) => ctx.update(|state| {
+                    state
+                        .optimize
+                        .apply_app_filter_error(format!("некорректный ответ службы: {err}"));
+                }),
+            }
+        }
+        IpcCommand::AppFilterSet { .. } => {
+            match serde_json::from_value::<AppFilterSetResult>(result) {
+                Ok(response) => ctx.update(|state| {
+                    state.apply_app_filter_status(response.status);
+                }),
+                Err(err) => ctx.update(|state| {
+                    state.optimize.app_filter_pending = false;
+                    state
+                        .optimize
+                        .apply_app_filter_error(format!("некорректный ответ службы: {err}"));
                 }),
             }
         }

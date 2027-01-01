@@ -15,7 +15,8 @@ use std::time::Duration;
 use perehod_common::ipc::{events, methods};
 use perehod_common::redact::redact_text;
 use perehod_common::{
-    ClientKind, CompareResult, CoreState, DiagnoseParams, DiagnosisReport, DiagnosticsResult,
+    AppFilterMode, AppFilterSetParams, AppFilterSetResult, AppFilterStatusResult, ClientKind,
+    CompareResult, CoreState, DiagnoseParams, DiagnosisReport, DiagnosticsResult,
     DnsBenchmarkParams, DnsBenchmarkResult, DnsDisableParams, DnsEnableParams, DnsFlushParams,
     DnsFlushResult, DnsPoisonCheckParams, DnsPoisonCheckResult, DnsStatusResult, DnsStatusView,
     EmptyParams, Envelope, EnvelopeKind, ErrorBody, ExportReportResult, GetStateResult,
@@ -115,6 +116,11 @@ perehod-ctl — управление службой Perehod (perehod-daemon)
                                 экспортировать мобильный профиль sing-box
                                 (perehod-mobile.json; содержит секреты подписки;
                                 без --force существующий файл не перезаписывается)
+  app-filter status             статус per-app фильтра DPI (поддержка winws2, режим, процессы)
+  app-filter list               список пресетов приложений (игры, браузеры, Telegram, свой)
+  app-filter set [--enable|--disable] [--mode exclude|only]
+                 [--preset <id>] [--processes a.exe,b.exe]
+                                задать фильтр приложений (исключить из DPI / только выбранные)
   updates <check|apply>         проверка/установка обновлений
   stop                          остановить демон (в консольном режиме; служба — sc stop)
 
@@ -260,6 +266,21 @@ pub enum Command {
     StrategyRecompose {
         /// Целевые сервисы (пусто — все активные не-protected).
         targets: Vec<String>,
+    },
+    /// `app-filter status` — статус per-app фильтра DPI.
+    AppFilterStatus,
+    /// `app-filter list` — список пресетов приложений.
+    AppFilterList,
+    /// `app-filter set ...` — изменение фильтра приложений.
+    AppFilterSet {
+        /// Новое значение `enabled`.
+        enabled: Option<bool>,
+        /// Новый режим (`exclude`/`only`).
+        mode: Option<AppFilterMode>,
+        /// Новый список процессов (заменяет текущий).
+        processes: Option<Vec<String>>,
+        /// Идентификатор пресета приложений.
+        preset_id: Option<String>,
     },
     /// `pick [--services ...]`.
     Pick {
@@ -500,6 +521,9 @@ where
     let mut dns_upstreams: Option<Vec<String>> = None;
     let mut dns_prefer_ipv4: Option<Vec<String>> = None;
     let mut ipv6_domains: Option<Vec<String>> = None;
+    let mut app_filter_mode: Option<AppFilterMode> = None;
+    let mut app_filter_processes: Option<Vec<String>> = None;
+    let mut app_filter_preset: Option<String> = None;
 
     while let Some(arg) = iter.next() {
         let (flag, inline) = match arg.split_once('=') {
@@ -727,6 +751,51 @@ where
                 })?;
                 passport_format = Some(format);
             }
+            "--mode" => {
+                let value = match inline {
+                    Some(value) => value,
+                    None => require_value(&mut iter, "--mode")?,
+                };
+                let mode = AppFilterMode::parse(&value).ok_or_else(|| {
+                    CtlError::Cli(format!(
+                        "--mode: неизвестный режим «{value}» (ожидается exclude или only)"
+                    ))
+                })?;
+                app_filter_mode = Some(mode);
+            }
+            "--preset" => {
+                let value = match inline {
+                    Some(value) => value,
+                    None => require_value(&mut iter, "--preset")?,
+                };
+                let trimmed = value.trim();
+                if !perehod_common::is_valid_preset_id(trimmed) {
+                    return Err(CtlError::Cli(format!(
+                        "--preset: некорректный id пресета «{trimmed}» (ожидается [a-z0-9-]+)"
+                    )));
+                }
+                app_filter_preset = Some(trimmed.to_owned());
+            }
+            "--processes" => {
+                let value = match inline {
+                    Some(value) => value,
+                    None => require_value(&mut iter, "--processes")?,
+                };
+                let mut processes = Vec::new();
+                for item in value.split(',') {
+                    let trimmed = item.trim();
+                    if trimmed.is_empty() {
+                        continue;
+                    }
+                    processes.push(trimmed.to_owned());
+                }
+                if processes.is_empty() {
+                    return Err(CtlError::Cli(
+                        "--processes: укажите хотя бы один процесс (например, cs2.exe)".to_owned(),
+                    ));
+                }
+                app_filter_processes = Some(processes);
+            }
             "--version" | "-V" => {
                 options.command = Command::Version;
                 return Ok(options);
@@ -831,6 +900,48 @@ where
                 other => {
                     return Err(CtlError::Cli(format!(
                         "scenario: неизвестная подкоманда «{other}» (list, preview, apply)"
+                    )))
+                }
+            }
+        }
+        "app-filter" | "appfilter" => {
+            let Some(sub) = rest.first() else {
+                return Err(CtlError::Cli(
+                    "использование: app-filter <status|list|set> [опции]".to_owned(),
+                ));
+            };
+            let sub_args = &rest[1..];
+            match sub.as_str() {
+                "status" => {
+                    ensure_no_args(sub_args, "app-filter status")?;
+                    Command::AppFilterStatus
+                }
+                "list" => {
+                    ensure_no_args(sub_args, "app-filter list")?;
+                    Command::AppFilterList
+                }
+                "set" => {
+                    ensure_no_args(sub_args, "app-filter set")?;
+                    if service_enable.is_none()
+                        && app_filter_mode.is_none()
+                        && app_filter_processes.is_none()
+                        && app_filter_preset.is_none()
+                    {
+                        return Err(CtlError::Cli(
+                            "app-filter set: укажите --enable/--disable, --mode, --preset или --processes"
+                                .to_owned(),
+                        ));
+                    }
+                    Command::AppFilterSet {
+                        enabled: service_enable,
+                        mode: app_filter_mode,
+                        processes: app_filter_processes.clone(),
+                        preset_id: app_filter_preset.clone(),
+                    }
+                }
+                other => {
+                    return Err(CtlError::Cli(format!(
+                        "app-filter: неизвестная подкоманда «{other}» (status, list, set)"
                     )))
                 }
             }
@@ -2047,6 +2158,18 @@ fn print_scenario_preview_details(
         None => "без изменений".to_owned(),
     };
     writeln!(out, "QUIC: {quic}")?;
+    if let Some(change) = &preview.app_filter_change {
+        if change.to.enabled {
+            writeln!(
+                out,
+                "Фильтр приложений: включится ({}; процессов: {})",
+                app_filter_mode_ru(change.to.mode),
+                change.to.processes.len()
+            )?;
+        } else {
+            writeln!(out, "Фильтр приложений: выключится")?;
+        }
+    }
     writeln!(out, "{}", preview.preserved_note)?;
     for note in &preview.notes {
         writeln!(out, "Примечание: {note}")?;
@@ -2088,6 +2211,70 @@ fn print_scenario_apply(applied: &ScenarioApplyResult, out: &mut dyn Write) -> s
     if applied.changed {
         writeln!(out, "Изменения:")?;
         print_scenario_preview_details(&applied.preview, out)?;
+    }
+    Ok(())
+}
+
+fn app_filter_mode_ru(mode: AppFilterMode) -> &'static str {
+    match mode {
+        AppFilterMode::Exclude => "исключить из обхода DPI",
+        AppFilterMode::Only => "только выбранные приложения",
+    }
+}
+
+fn print_app_filter_status(
+    status: &AppFilterStatusResult,
+    out: &mut dyn Write,
+) -> std::io::Result<()> {
+    if status.supported {
+        match &status.engine_version {
+            Some(version) => writeln!(out, "Фильтр приложений: поддерживается (winws2 {version})")?,
+            None => writeln!(out, "Фильтр приложений: поддерживается")?,
+        }
+    } else {
+        writeln!(
+            out,
+            "Фильтр приложений: не поддерживается — движок winws2 не поддерживает applist, обновите движки"
+        )?;
+    }
+    writeln!(
+        out,
+        "Состояние: {} · режим: {} · процессов: {}",
+        if status.enabled {
+            "включён"
+        } else {
+            "выключен"
+        },
+        app_filter_mode_ru(status.mode),
+        status.processes.len()
+    )?;
+    if !status.processes.is_empty() {
+        writeln!(out, "Процессы: {}", status.processes.join(", "))?;
+    }
+    Ok(())
+}
+
+fn print_app_filter_presets(
+    status: &AppFilterStatusResult,
+    out: &mut dyn Write,
+) -> std::io::Result<()> {
+    writeln!(out, "Пресеты приложений ({}):", status.presets.len())?;
+    for preset in &status.presets {
+        if preset.processes.is_empty() {
+            writeln!(
+                out,
+                "  {} ({}): пустой список — укажите свои процессы",
+                preset.name, preset.id
+            )?;
+        } else {
+            writeln!(
+                out,
+                "  {} ({}): {}",
+                preset.name,
+                preset.id,
+                preset.processes.join(", ")
+            )?;
+        }
     }
     Ok(())
 }
@@ -3684,6 +3871,23 @@ pub fn run_with_io<C: CtlTransport>(
             methods::STRATEGY_FRAGMENTS,
             json!(perehod_common::StrategyFragmentsParams {}),
         ),
+        Command::AppFilterStatus | Command::AppFilterList => {
+            (methods::APP_FILTER_STATUS, json!(EmptyParams {}))
+        }
+        Command::AppFilterSet {
+            enabled,
+            mode,
+            processes,
+            preset_id,
+        } => (
+            methods::APP_FILTER_SET,
+            json!(AppFilterSetParams {
+                enabled: *enabled,
+                mode: *mode,
+                processes: processes.clone(),
+                preset_id: preset_id.clone(),
+            }),
+        ),
         Command::StrategyPreview { source } => (
             methods::STRATEGY_PREVIEW,
             json!(StrategyPreviewParams {
@@ -3887,6 +4091,18 @@ pub fn run_with_io<C: CtlTransport>(
         Command::StrategyFragments => {
             let fragments: StrategyFragmentsResult = from_value(result, "strategy.fragments")?;
             print_strategy_fragments(&fragments, out).ok();
+        }
+        Command::AppFilterStatus => {
+            let status: AppFilterStatusResult = from_value(result, "app_filter.status")?;
+            print_app_filter_status(&status, out).ok();
+        }
+        Command::AppFilterList => {
+            let status: AppFilterStatusResult = from_value(result, "app_filter.status")?;
+            print_app_filter_presets(&status, out).ok();
+        }
+        Command::AppFilterSet { .. } => {
+            let set: AppFilterSetResult = from_value(result, "app_filter.set")?;
+            print_app_filter_status(&set.status, out).ok();
         }
         Command::StrategyPreview { .. } => {
             let preview: StrategyPreviewResult = from_value(result, "strategy.preview")?;
@@ -4382,6 +4598,7 @@ mod tests {
                 from: "auto".into(),
                 to: "streaming".into(),
             }),
+            app_filter_change: None,
             preserved_note: perehod_common::SCENARIO_PRESERVED_NOTE.to_owned(),
             notes: vec!["Заметка сценария".into()],
             recommendations: vec!["Рекомендация сценария".into()],
@@ -7069,5 +7286,173 @@ mod tests {
         let mut out = Vec::new();
         let error = run_with(&mut transport, &options, &mut out).unwrap_err();
         assert_eq!(error.exit_code(), 2);
+    }
+
+    fn sample_app_filter_status() -> AppFilterStatusResult {
+        AppFilterStatusResult {
+            supported: true,
+            engine_version: Some("1.0.9".into()),
+            enabled: true,
+            mode: AppFilterMode::Exclude,
+            processes: vec!["cs2.exe".into(), "dota2.exe".into()],
+            presets: vec![
+                perehod_common::AppFilterPresetView {
+                    id: "games".into(),
+                    name: "Игры".into(),
+                    processes: vec!["cs2.exe".into(), "dota2.exe".into()],
+                },
+                perehod_common::AppFilterPresetView {
+                    id: "custom".into(),
+                    name: "Свой список".into(),
+                    processes: vec![],
+                },
+            ],
+        }
+    }
+
+    #[test]
+    fn parse_app_filter_commands_and_errors() {
+        assert!(USAGE.contains("app-filter status"));
+        assert!(USAGE.contains("app-filter set"));
+        assert_eq!(
+            parse(&["app-filter", "status"]).unwrap().command,
+            Command::AppFilterStatus
+        );
+        assert_eq!(
+            parse(&["app-filter", "list"]).unwrap().command,
+            Command::AppFilterList
+        );
+        assert_eq!(
+            parse(&[
+                "app-filter",
+                "set",
+                "--enable",
+                "--preset",
+                "games",
+                "--mode",
+                "exclude",
+                "--processes",
+                "cs2.exe, dota2.exe"
+            ])
+            .unwrap()
+            .command,
+            Command::AppFilterSet {
+                enabled: Some(true),
+                mode: Some(AppFilterMode::Exclude),
+                processes: Some(vec!["cs2.exe".into(), "dota2.exe".into()]),
+                preset_id: Some("games".into()),
+            }
+        );
+        assert_eq!(
+            parse(&["app-filter", "set", "--disable"]).unwrap().command,
+            Command::AppFilterSet {
+                enabled: Some(false),
+                mode: None,
+                processes: None,
+                preset_id: None,
+            }
+        );
+        assert!(parse(&["app-filter"]).is_err());
+        assert!(parse(&["app-filter", "nope"]).is_err());
+        assert!(parse(&["app-filter", "set"]).is_err());
+        assert!(parse(&["app-filter", "set", "--mode", "bogus"]).is_err());
+        assert!(parse(&["app-filter", "set", "--preset", "Bad ID"]).is_err());
+        assert!(parse(&["app-filter", "set", "--processes", " , "]).is_err());
+        assert!(parse(&["app-filter", "status", "extra"]).is_err());
+    }
+
+    #[test]
+    fn run_app_filter_status_list_and_set() {
+        let status = sample_app_filter_status();
+
+        let mut transport = MockTransport {
+            responses: vec![Ok(serde_json::to_value(&status).unwrap())],
+            calls: vec![],
+        };
+        let options = parse(&["app-filter", "status"]).unwrap();
+        let mut out = Vec::new();
+        run_with(&mut transport, &options, &mut out).unwrap();
+        let text = String::from_utf8(out).unwrap();
+        assert!(text.contains("поддерживается (winws2 1.0.9)"), "{text}");
+        assert!(text.contains("включён"), "{text}");
+        assert!(text.contains("cs2.exe, dota2.exe"), "{text}");
+        assert_eq!(transport.calls[0].0, methods::APP_FILTER_STATUS);
+
+        let mut transport = MockTransport {
+            responses: vec![Ok(serde_json::to_value(&status).unwrap())],
+            calls: vec![],
+        };
+        let options = parse(&["app-filter", "list"]).unwrap();
+        let mut out = Vec::new();
+        run_with(&mut transport, &options, &mut out).unwrap();
+        let text = String::from_utf8(out).unwrap();
+        assert!(text.contains("Пресеты приложений (2)"), "{text}");
+        assert!(text.contains("Игры (games): cs2.exe, dota2.exe"), "{text}");
+        assert!(text.contains("Свой список (custom)"), "{text}");
+        assert_eq!(transport.calls[0].0, methods::APP_FILTER_STATUS);
+
+        let set_result = AppFilterSetResult {
+            status: status.clone(),
+        };
+        let mut transport = MockTransport {
+            responses: vec![Ok(serde_json::to_value(&set_result).unwrap())],
+            calls: vec![],
+        };
+        let options = parse(&[
+            "app-filter",
+            "set",
+            "--enable",
+            "--mode",
+            "only",
+            "--preset",
+            "games",
+        ])
+        .unwrap();
+        let mut out = Vec::new();
+        run_with(&mut transport, &options, &mut out).unwrap();
+        assert_eq!(transport.calls[0].0, methods::APP_FILTER_SET);
+        assert_eq!(
+            transport.calls[0].1,
+            json!({
+                "enabled": true,
+                "mode": "only",
+                "preset_id": "games"
+            })
+        );
+        assert!(String::from_utf8(out).unwrap().contains("поддерживается"));
+
+        // Неподдерживаемый движок и BadRequest от службы.
+        let unsupported = AppFilterStatusResult {
+            supported: false,
+            engine_version: None,
+            enabled: false,
+            mode: AppFilterMode::Exclude,
+            processes: vec![],
+            presets: vec![],
+        };
+        let mut transport = MockTransport {
+            responses: vec![Ok(serde_json::to_value(&unsupported).unwrap())],
+            calls: vec![],
+        };
+        let options = parse(&["app-filter", "status"]).unwrap();
+        let mut out = Vec::new();
+        run_with(&mut transport, &options, &mut out).unwrap();
+        let text = String::from_utf8(out).unwrap();
+        assert!(text.contains("не поддерживается"), "{text}");
+        assert!(text.contains("обновите движки"), "{text}");
+
+        let mut transport = MockTransport {
+            responses: vec![Err(CtlError::Daemon {
+                code: "bad_request".into(),
+                message: "движок winws2 не поддерживает фильтр приложений — обновите движки".into(),
+                detail_code: None,
+            })],
+            calls: vec![],
+        };
+        let options = parse(&["app-filter", "set", "--enable", "--preset", "games"]).unwrap();
+        let mut out = Vec::new();
+        let error = run_with(&mut transport, &options, &mut out).unwrap_err();
+        assert_eq!(error.exit_code(), 2);
+        assert!(error.to_string().contains("не поддерживает"));
     }
 }

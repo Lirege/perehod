@@ -204,6 +204,9 @@ pub struct Config {
     /// Настройки IPv6-политики (M6.2; старые `config.json` читаются с `auto`).
     #[serde(default)]
     pub ipv6_policy: crate::ipv6::Ipv6PolicyConfig,
+    /// Per-app фильтр DPI (M6.2; старые `config.json` читаются выключенным).
+    #[serde(default)]
+    pub app_filter: crate::app_filter::AppFilterConfig,
 }
 
 impl Default for Config {
@@ -222,6 +225,7 @@ impl Default for Config {
             previous_scenario: None,
             dns_guard: DnsGuardConfig::default(),
             ipv6_policy: crate::ipv6::Ipv6PolicyConfig::default(),
+            app_filter: crate::app_filter::AppFilterConfig::default(),
         }
     }
 }
@@ -548,6 +552,12 @@ mod tests {
         assert_eq!(config.ipv6_policy.mode, crate::ipv6::Ipv6Mode::Auto);
         assert!(config.ipv6_policy.domains.is_empty());
         assert!(config.ipv6_policy.auto_on_broken);
+        assert!(!config.app_filter.enabled);
+        assert_eq!(
+            config.app_filter.mode,
+            crate::app_filter::AppFilterMode::Exclude
+        );
+        assert!(config.app_filter.processes.is_empty());
 
         let value = serde_json::to_value(&config).unwrap();
         assert_eq!(
@@ -573,6 +583,11 @@ mod tests {
                     "mode": "auto",
                     "domains": [],
                     "auto_on_broken": true
+                },
+                "app_filter": {
+                    "enabled": false,
+                    "mode": "exclude",
+                    "processes": []
                 }
             })
         );

@@ -16,17 +16,17 @@ use std::time::Duration;
 use perehod_common::ipc::{methods, ExportReportParams};
 use perehod_common::redact::redact_text;
 use perehod_common::{
-    validate_envelope, CustomSiteAddParams, CustomSiteImportParams, CustomSiteParams,
-    CustomSiteSetEnabledParams, CustomSiteUpdateParams, CustomSitesParams, DiagnoseParams,
-    EmptyParams, Envelope, EnvelopeKind, ErrorBody, ErrorCode, GetDiagnosticsParams, HelloParams,
-    HelloResult, MetricsCompareParams, MetricsHistoryParams, OkResult, OptimizeApplyParams,
-    OptimizePlanParams, OptimizeRecordParams, PauseParams, PickCancelParams, PickStrategyParams,
-    ProbeServiceParams, ProxyImportSubscriptionParams, ProxyRefreshSubscriptionParams,
-    ProxyRemoveSubscriptionParams, ResponseError, ScenarioIdParams, ScenarioPreviewResult,
-    SetModeParams, SetQuicPolicyParams, SetServiceParams, StopDaemonParams, SubscribeParams,
-    SubscribeTopic, TelegramConnectParams, TelegramDisconnectParams, TelegramGetLinkParams,
-    TelegramHealthCheckParams, TelegramSetCfDomainParams, TelegramSmartStatusParams,
-    TelegramStatusParams,
+    validate_envelope, AppFilterSetParams, CustomSiteAddParams, CustomSiteImportParams,
+    CustomSiteParams, CustomSiteSetEnabledParams, CustomSiteUpdateParams, CustomSitesParams,
+    DiagnoseParams, EmptyParams, Envelope, EnvelopeKind, ErrorBody, ErrorCode,
+    GetDiagnosticsParams, HelloParams, HelloResult, MetricsCompareParams, MetricsHistoryParams,
+    OkResult, OptimizeApplyParams, OptimizePlanParams, OptimizeRecordParams, PauseParams,
+    PickCancelParams, PickStrategyParams, ProbeServiceParams, ProxyImportSubscriptionParams,
+    ProxyRefreshSubscriptionParams, ProxyRemoveSubscriptionParams, ResponseError, ScenarioIdParams,
+    ScenarioPreviewResult, SetModeParams, SetQuicPolicyParams, SetServiceParams, StopDaemonParams,
+    SubscribeParams, SubscribeTopic, TelegramConnectParams, TelegramDisconnectParams,
+    TelegramGetLinkParams, TelegramHealthCheckParams, TelegramSetCfDomainParams,
+    TelegramSmartStatusParams, TelegramStatusParams,
 };
 use perehod_core::orchestrator::{DpiEngine, ProbeExecutor, ProxyStub};
 use perehod_win::pipe::{
@@ -432,6 +432,12 @@ where
         }
         methods::SET_QUIC_POLICY => with_params::<SetQuicPolicyParams, _, _>(params, |parsed| {
             shared.op_set_quic_policy(parsed.policy)
+        }),
+        methods::APP_FILTER_STATUS => {
+            with_params::<EmptyParams, _, _>(params, |_| Ok(shared.op_app_filter_status()))
+        }
+        methods::APP_FILTER_SET => with_params::<AppFilterSetParams, _, _>(params, |parsed| {
+            shared.op_app_filter_set(&parsed)
         }),
         methods::SET_SERVICE => with_params::<SetServiceParams, _, _>(params, |parsed| {
             shared.op_set_service(&parsed.id, parsed.enabled, parsed.route)

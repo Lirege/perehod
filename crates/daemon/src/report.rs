@@ -555,6 +555,7 @@ mod tests {
                 source: "https://example.com".to_owned(),
                 commit: None,
                 notes: None,
+                winws2_override: None,
             }],
         };
         let entries = engine_report_entries(Some(&manifest), &dir.path, true);

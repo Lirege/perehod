@@ -598,6 +598,103 @@ fn app_filter_only_golden_argv() {
 }
 
 #[test]
+fn app_filter_from_config_golden_argv_exclude_only_and_unknown() {
+    use perehod_common::{AppFilterConfig, AppFilterMode};
+    let root = engine_root();
+    let ctx = seeds_ctx();
+
+    // exclude из Config.app_filter: преамбула skip, без unknown-профиля (bypass).
+    let mut excl = base_profile();
+    excl.id = "cfg-exclude".to_owned();
+    excl.schema_version = 2;
+    excl.app_filter = Some(
+        AppFilterConfig {
+            enabled: true,
+            mode: AppFilterMode::Exclude,
+            processes: vec!["CS2.EXE".to_owned(), "cs2.exe".to_owned()],
+        }
+        .to_profile_app_filter()
+        .expect("фильтр exclude"),
+    );
+    validate(&excl, &ctx).unwrap();
+    let cmd = compile(&excl, &root, Some(&ctx)).unwrap();
+    let expected_head = vec![
+        "--wf-tcp-out=443".to_owned(),
+        "--applist=skip:cs2.exe".to_owned(),
+        lua_init(&root, "blobs.lua"),
+        lua_init(&root, "zapret-lib.lua"),
+        lua_init(&root, "zapret-antidpi.lua"),
+        "--name=cfg-exclude-skip".to_owned(),
+        "--filter-applist=skip".to_owned(),
+        "--new".to_owned(),
+        "--name=cfg-exclude-1".to_owned(),
+        "--filter-tcp=443".to_owned(),
+    ];
+    assert_eq!(&cmd.args[..expected_head.len()], expected_head.as_slice());
+    assert!(!cmd
+        .args
+        .iter()
+        .any(|arg| arg.contains("filter-app-status") || arg.contains("-unknown")));
+
+    // exclude с unknown=skip: добавляется пустой unknown-профиль.
+    let mut excl_skip = excl.clone();
+    excl_skip.id = "cfg-exclude-unknown".to_owned();
+    if let Some(app) = excl_skip.app_filter.as_mut() {
+        app.unknown = Some("skip".to_owned());
+    }
+    validate(&excl_skip, &ctx).unwrap();
+    let cmd = compile(&excl_skip, &root, Some(&ctx)).unwrap();
+    let skip_profile = [
+        "--name=cfg-exclude-unknown-skip".to_owned(),
+        "--filter-applist=skip".to_owned(),
+        "--new".to_owned(),
+        "--name=cfg-exclude-unknown-unknown".to_owned(),
+        "--filter-app-status=unknown".to_owned(),
+        "--new".to_owned(),
+    ];
+    let pos = cmd
+        .args
+        .windows(skip_profile.len())
+        .position(|window| window == skip_profile)
+        .expect("unknown-преамбула");
+
+    // only из Config.app_filter: not-listed + unknown + --filter-applist=only на рабочих фильтрах.
+    let mut only = base_profile();
+    only.id = "cfg-only".to_owned();
+    only.schema_version = 2;
+    only.app_filter = Some(
+        AppFilterConfig {
+            enabled: true,
+            mode: AppFilterMode::Only,
+            processes: vec!["Firefox.exe".to_owned()],
+        }
+        .to_profile_app_filter()
+        .expect("фильтр only"),
+    );
+    validate(&only, &ctx).unwrap();
+    let cmd = compile(&only, &root, Some(&ctx)).unwrap();
+    let expected = vec![
+        "--wf-tcp-out=443".to_owned(),
+        "--applist=only:firefox.exe".to_owned(),
+        lua_init(&root, "blobs.lua"),
+        lua_init(&root, "zapret-lib.lua"),
+        lua_init(&root, "zapret-antidpi.lua"),
+        "--name=cfg-only-not-listed".to_owned(),
+        "--filter-applist=only".to_owned(),
+        "--filter-applist-neg=1".to_owned(),
+        "--new".to_owned(),
+        "--name=cfg-only-unknown".to_owned(),
+        "--filter-app-status=unknown".to_owned(),
+        "--new".to_owned(),
+        "--name=cfg-only-1".to_owned(),
+        "--filter-tcp=443".to_owned(),
+        "--filter-applist=only".to_owned(),
+    ];
+    assert_eq!(&cmd.args[..expected.len()], expected.as_slice());
+    assert!(pos > 0);
+}
+
+#[test]
 fn app_filter_process_validation_and_limits() {
     let ctx = seeds_ctx();
 

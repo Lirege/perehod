@@ -1,8 +1,8 @@
 use std::path::Path;
 
 use perehod_common::{
-    AppFilter, FilterL7, FilterSpec, PayloadType, PortSpec, Protocol, StrategyProfile,
-    PROFILE_MAX_FILTERS,
+    validate_process_name, AppFilter, FilterL7, FilterSpec, PayloadType, PortSpec, Protocol,
+    StrategyProfile, PROFILE_MAX_FILTERS,
 };
 use serde_json::Value;
 
@@ -144,39 +144,6 @@ fn validate_app_filter(app: &AppFilter) -> Result<(), ProfileError> {
                 reason,
             });
         }
-    }
-    Ok(())
-}
-
-/// Проверяет имя процесса: `[A-Za-z0-9._-]{1,64}\.exe` (без путей/пробелов/`:`).
-fn validate_process_name(raw: &str) -> Result<(), &'static str> {
-    if raw.is_empty() {
-        return Err("пустое имя");
-    }
-    if raw.contains('/') || raw.contains('\\') || raw.contains(':') {
-        return Err("пути и разделители запрещены");
-    }
-    if raw.chars().any(|c| c.is_whitespace() || c.is_control()) {
-        return Err("пробелы и управляющие символы запрещены");
-    }
-    let lower = raw.to_ascii_lowercase();
-    let Some(base) = lower.strip_suffix(".exe") else {
-        return Err("требуется расширение .exe");
-    };
-    if base.is_empty() {
-        return Err("пустое имя перед .exe");
-    }
-    if base.len() > 64 {
-        return Err("имя до .exe длиннее 64 символов");
-    }
-    if base.contains("..") {
-        return Err("«..» в имени запрещено");
-    }
-    if !base
-        .chars()
-        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
-    {
-        return Err("допустимы только символы [A-Za-z0-9._-]");
     }
     Ok(())
 }

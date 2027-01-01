@@ -583,6 +583,7 @@ mod tests {
                 source: "https://example.invalid".to_owned(),
                 commit: None,
                 notes: None,
+                winws2_override: None,
             }],
             revoked_engines: vec![RevokedEngine {
                 id: "zapret".to_owned(),

@@ -4,20 +4,20 @@
 //! подписи, строки и цвета статуса; тестируется без открытия окна.
 
 use perehod_common::{
-    BlockerClass, BufferbloatGrade, CompareDelta, CompareVerdict, CoreState, CustomSiteKind,
-    CustomSitePreset, DiagnosisReport, DiagnosisStep, DnsBenchEntry, DnsResolverKind,
-    DnsShieldState, DnsStatusView, EngineProcessStatus, EngineStatus, FragmentPriority,
-    FragmentView, GetStateResult, HealthSummary, IncidentSummaryView, Ipv6EffectiveMode, Ipv6Mode,
-    Ipv6StatusView, LogLevel, MeasurementKind, MeasurementRunSummary, MetricsJobState,
-    MetricsJobView, MetricsRouteSnapshot, MetricsSuite, Mode, OptimizeOutcome, OptimizeProposal,
-    OptimizeProposalKind, OptimizeRecord, OptimizeState, PickProgress, PickProgressState,
-    PingSeries, PoisonCheckResult, ProbeClass, ProbeFamily, ProbeRecord, ProbeResult, QualityScore,
-    QuicPolicy, RiskLevel, ScenarioApplyResult, ScenarioPreview, ScenarioView, ServiceRoute,
-    ServiceRuntime, ServiceStateView, SpeedResult, StepStatus, StrategyCompositionView,
-    StrategyPreviewResult, SubscriptionStatusView, SuggestedAction, TelegramBridgeState,
-    TelegramCfHealth, TelegramCfHostCheck, TelegramCfVerdict, TelegramClientStats,
-    TelegramSmartStatus, TelegramStatusView, ToastLevel, TraceHop, MAX_METRICS_TARGETS,
-    PING_BUCKET_COUNT, PING_BUCKET_UPPER_MS,
+    AppFilterMode, AppFilterStatusResult, BlockerClass, BufferbloatGrade, CompareDelta,
+    CompareVerdict, CoreState, CustomSiteKind, CustomSitePreset, DiagnosisReport, DiagnosisStep,
+    DnsBenchEntry, DnsResolverKind, DnsShieldState, DnsStatusView, EngineProcessStatus,
+    EngineStatus, FragmentPriority, FragmentView, GetStateResult, HealthSummary,
+    IncidentSummaryView, Ipv6EffectiveMode, Ipv6Mode, Ipv6StatusView, LogLevel, MeasurementKind,
+    MeasurementRunSummary, MetricsJobState, MetricsJobView, MetricsRouteSnapshot, MetricsSuite,
+    Mode, OptimizeOutcome, OptimizeProposal, OptimizeProposalKind, OptimizeRecord, OptimizeState,
+    PickProgress, PickProgressState, PingSeries, PoisonCheckResult, ProbeClass, ProbeFamily,
+    ProbeRecord, ProbeResult, QualityScore, QuicPolicy, RiskLevel, ScenarioApplyResult,
+    ScenarioPreview, ScenarioView, ServiceRoute, ServiceRuntime, ServiceStateView, SpeedResult,
+    StepStatus, StrategyCompositionView, StrategyPreviewResult, SubscriptionStatusView,
+    SuggestedAction, TelegramBridgeState, TelegramCfHealth, TelegramCfHostCheck, TelegramCfVerdict,
+    TelegramClientStats, TelegramSmartStatus, TelegramStatusView, ToastLevel, TraceHop,
+    MAX_METRICS_TARGETS, PING_BUCKET_COUNT, PING_BUCKET_UPPER_MS,
 };
 
 use crate::home_model::{CheckStatus, OnboardingProbeResult, SiteCheckState};
@@ -3249,6 +3249,8 @@ pub struct ScenarioPreviewSummary {
     pub enable: Vec<String>,
     /// Названия выключаемых сервисов.
     pub disable: Vec<String>,
+    /// Строка изменения фильтра приложений (если сценарий его меняет).
+    pub app_filter: Option<String>,
 }
 
 /// Готовит строки предпросмотра сценария из `ScenarioPreview`.
@@ -3280,6 +3282,199 @@ pub fn scenario_preview_summary(preview: &ScenarioPreview) -> ScenarioPreviewSum
             .iter()
             .map(|id| service_title(id))
             .collect(),
+        app_filter: app_filter_preview_line(preview),
+    }
+}
+
+/// Заголовок блока 7 вкладки «Оптимизация».
+pub const GAME_BLOCK_TITLE: &str = "Игровой режим";
+/// Честная пометка S5 (No-Go QoS) — тумблера QoS в UI нет.
+pub const GAME_QOS_NOTE: &str = "QoS/DSCP не влияет на этой сети — не предлагается.";
+/// Пояснение, если движок winws2 не поддерживает applist.
+pub const APP_FILTER_UNSUPPORTED_NOTE: &str =
+    "Движок winws2 не поддерживает фильтр приложений — обновите движки (нужен winws2 1.0.9 или новее).";
+/// Пометка о сохранении античит-паузы.
+pub const GAME_ANTICHEAT_NOTE: &str = "Античит-пауза сохраняется: при запуске Vanguard/FACEIT/ESEA обход приостанавливается автоматически.";
+/// Подсказка про пинг-цель в блоке 2.
+pub const GAME_PING_HINT: &str = "Проверить пинг до игровых серверов можно в блоке «Пинг и стабильность» (добавьте цель вручную).";
+/// Описание сценария «Игры» в блоке 7.
+pub const GAME_SCENARIO_HINT: &str =
+    "Сценарий «Игры»: Discord через DPI, игровые процессы исключены из DPI, Telegram-мост выключен.";
+/// Кнопка применения сценария «Игры».
+pub const GAME_SCENARIO_BUTTON: &str = "Включить сценарий «Игры»";
+/// Подпись тумблера «не трогать игры».
+pub const APP_FILTER_GAMES_TOGGLE: &str = "Не трогать игры (исключить игровые процессы из DPI)";
+/// Подпись поля своего списка процессов.
+pub const APP_FILTER_CUSTOM_LABEL: &str =
+    "Свой список процессов (через запятую, например cs2.exe, dota2.exe)";
+/// Кнопка применения своего списка процессов.
+pub const APP_FILTER_APPLY_CUSTOM: &str = "Применить список";
+/// Ошибка пустого своего списка процессов.
+pub const APP_FILTER_EMPTY_CUSTOM: &str = "Укажите хотя бы один процесс в формате name.exe";
+
+/// Подпись режима фильтра приложений.
+pub fn app_filter_mode_label(mode: AppFilterMode) -> &'static str {
+    match mode {
+        AppFilterMode::Exclude => "исключить из обхода DPI",
+        AppFilterMode::Only => "только выбранные приложения",
+    }
+}
+
+/// Краткая строка состояния per-app фильтра для блока «Игровой режим».
+pub fn app_filter_status_line(status: Option<&AppFilterStatusResult>) -> String {
+    match status {
+        None => "Фильтр приложений: нет данных".to_owned(),
+        Some(status) if !status.supported => {
+            "Фильтр приложений: не поддерживается движком — обновите движки".to_owned()
+        }
+        Some(status) => format!(
+            "Фильтр приложений: {} · {} · процессов: {}",
+            if status.enabled {
+                "включён"
+            } else {
+                "выключен"
+            },
+            app_filter_mode_label(status.mode),
+            status.processes.len()
+        ),
+    }
+}
+
+/// Список процессов фильтра строкой (или «—»).
+pub fn app_filter_processes_text(status: &AppFilterStatusResult) -> String {
+    if status.processes.is_empty() {
+        "—".to_owned()
+    } else {
+        status.processes.join(", ")
+    }
+}
+
+/// Строка предпросмотра сценария про фильтр приложений (если меняется).
+pub fn app_filter_preview_line(preview: &ScenarioPreview) -> Option<String> {
+    let change = preview.app_filter_change.as_ref()?;
+    if change.to.enabled {
+        Some(format!(
+            "включится — {} (процессов: {})",
+            app_filter_mode_label(change.to.mode),
+            change.to.processes.len()
+        ))
+    } else {
+        Some("выключится".to_owned())
+    }
+}
+
+#[cfg(test)]
+mod app_filter_view_tests {
+    use super::*;
+    use perehod_common::{AppFilterChange, AppFilterConfig, AppFilterPresetView};
+
+    fn status(supported: bool, enabled: bool, mode: AppFilterMode) -> AppFilterStatusResult {
+        AppFilterStatusResult {
+            supported,
+            engine_version: Some("1.0.9".to_owned()),
+            enabled,
+            mode,
+            processes: vec!["cs2.exe".to_owned(), "dota2.exe".to_owned()],
+            presets: vec![AppFilterPresetView {
+                id: "games".to_owned(),
+                name: "Игры".to_owned(),
+                processes: vec!["cs2.exe".to_owned()],
+            }],
+        }
+    }
+
+    #[test]
+    fn app_filter_status_lines_and_labels_are_honest() {
+        assert!(app_filter_status_line(None).contains("нет данных"));
+        let unsupported = status(false, false, AppFilterMode::Exclude);
+        let line = app_filter_status_line(Some(&unsupported));
+        assert!(line.contains("не поддерживается"), "{line}");
+        assert!(line.contains("обновите движки"), "{line}");
+
+        let enabled = status(true, true, AppFilterMode::Exclude);
+        let line = app_filter_status_line(Some(&enabled));
+        assert!(line.contains("включён"), "{line}");
+        assert!(line.contains("исключить из обхода DPI"), "{line}");
+        assert!(line.contains("процессов: 2"), "{line}");
+        assert_eq!(app_filter_processes_text(&enabled), "cs2.exe, dota2.exe");
+
+        let only = status(true, false, AppFilterMode::Only);
+        let line = app_filter_status_line(Some(&only));
+        assert!(line.contains("выключен"), "{line}");
+        assert!(line.contains("только выбранные приложения"), "{line}");
+        assert_eq!(
+            app_filter_mode_label(AppFilterMode::Only),
+            "только выбранные приложения"
+        );
+        assert_eq!(
+            app_filter_mode_label(AppFilterMode::Exclude),
+            "исключить из обхода DPI"
+        );
+        assert_eq!(
+            app_filter_processes_text(&AppFilterStatusResult {
+                processes: Vec::new(),
+                ..enabled
+            }),
+            "—"
+        );
+
+        assert!(GAME_QOS_NOTE.contains("QoS/DSCP"));
+        assert!(GAME_QOS_NOTE.contains("не предлагается"));
+        assert!(APP_FILTER_UNSUPPORTED_NOTE.contains("обновите движки"));
+        assert!(GAME_BLOCK_TITLE.contains("Игровой режим"));
+    }
+
+    #[test]
+    fn scenario_preview_app_filter_line_on_enable_and_disable() {
+        let view = |id: &str| ScenarioView {
+            id: id.to_owned(),
+            name: "Игры".to_owned(),
+            description: "Описание".to_owned(),
+            mode: Mode::Auto,
+            enabled_services: vec!["discord".to_owned()],
+            telegram_enabled: false,
+            quic_policy: QuicPolicy::Fake,
+            is_direct: false,
+            notes: Vec::new(),
+            recommendations: Vec::new(),
+        };
+        let base_preview = |change: Option<AppFilterChange>| ScenarioPreview {
+            scenario: view("games"),
+            mode_change: None,
+            services_enable: Vec::new(),
+            services_disable: Vec::new(),
+            telegram_enabled_change: None,
+            quic_policy_change: None,
+            scenario_change: None,
+            app_filter_change: change,
+            preserved_note: perehod_common::SCENARIO_PRESERVED_NOTE.to_owned(),
+            notes: Vec::new(),
+            recommendations: Vec::new(),
+        };
+        let on = AppFilterConfig {
+            enabled: true,
+            mode: AppFilterMode::Exclude,
+            processes: vec!["cs2.exe".to_owned(), "dota2.exe".to_owned()],
+        };
+        let enabled_line = app_filter_preview_line(&base_preview(Some(AppFilterChange {
+            from: AppFilterConfig::default(),
+            to: on.clone(),
+        })))
+        .expect("строка включения");
+        assert!(enabled_line.contains("включится"), "{enabled_line}");
+        assert!(enabled_line.contains("процессов: 2"), "{enabled_line}");
+        assert!(
+            enabled_line.contains("исключить из обхода DPI"),
+            "{enabled_line}"
+        );
+
+        let disabled_line = app_filter_preview_line(&base_preview(Some(AppFilterChange {
+            from: on,
+            to: AppFilterConfig::default(),
+        })))
+        .expect("строка выключения");
+        assert!(disabled_line.contains("выключится"), "{disabled_line}");
+        assert!(app_filter_preview_line(&base_preview(None)).is_none());
     }
 }
 
@@ -7023,6 +7218,14 @@ mod home_view_tests {
                 to: QuicPolicy::Fake,
             }),
             scenario_change: None,
+            app_filter_change: Some(perehod_common::AppFilterChange {
+                from: perehod_common::AppFilterConfig::default(),
+                to: perehod_common::AppFilterConfig {
+                    enabled: true,
+                    mode: AppFilterMode::Exclude,
+                    processes: vec!["cs2.exe".to_owned(), "dota2.exe".to_owned()],
+                },
+            }),
             preserved_note: perehod_common::SCENARIO_PRESERVED_NOTE.to_owned(),
             notes: Vec::new(),
             recommendations: Vec::new(),
@@ -7036,6 +7239,10 @@ mod home_view_tests {
             summary.disable,
             vec!["YouTube".to_owned(), "Twitch".to_owned()]
         );
+        let app_filter = summary.app_filter.expect("строка фильтра приложений");
+        assert!(app_filter.contains("включится"), "{app_filter}");
+        assert!(app_filter.contains("исключить"), "{app_filter}");
+        assert!(app_filter.contains("процессов: 2"), "{app_filter}");
 
         let result = ScenarioApplyResult {
             current: "games".to_owned(),

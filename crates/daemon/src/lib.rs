@@ -17,6 +17,7 @@
 #![warn(missing_docs)]
 
 pub mod app;
+pub mod app_presets;
 pub mod cli;
 pub mod config;
 /// Пользовательские сайты/приложения (домены в `list-general-user.txt`).

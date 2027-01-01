@@ -36,29 +36,31 @@ use perehod_common::scenario::{
 };
 use perehod_common::{
     build_telegram_smart_status, effective_ipv6_mode, effective_prefer_ipv4_domains,
-    ipv6_status_hint, ipv6_target_domains, validate_cf_domain, validate_ipv6_policy_domains,
-    BackupKind, CompareResult, Config, CoreState, CustomSiteExportResult, CustomSiteImportResult,
-    CustomSiteKind, CustomSitePresetsResult, CustomSiteResult, CustomSitesListResult, DaemonPaths,
-    DiagnosisReport, DiagnosticsResult, DnsBenchmarkResult, DnsEnableParams, DnsFlushResult,
-    DnsGuardConfig, DnsPoisonCheckResult, DnsStateEvent, DnsStatusResult, DnsStatusView,
-    EngineManifest, EngineProcessStatus, EngineStatus, Envelope, ErrorBody, ErrorCode,
-    ExportReportResult, FragmentView, GetStateDnsGuard, GetStateResult, IncidentSummaryView,
-    Ipv6SetPolicyParams, Ipv6StateEvent, Ipv6StatusView, LogEvent, LogLevel, MeasurementKind,
-    MeasurementRunSummary, MeasurementSnapshot, MetricsErrorEvent, MetricsGetStateResult,
-    MetricsHistoryResult, MetricsJobState, MetricsJobView, MetricsProgressEvent,
-    MetricsResultEvent, MetricsRunParams, MetricsRunResult, MobileExportResult, Mode,
-    NetworkObservation, NetworkProfilesResult, NetworkRenameProfileResult, PassportCustomTarget,
-    PassportErrorEvent, PassportExportParams, PassportExportResult, PassportGetResult,
-    PassportInvalidateResult, PassportJobState, PassportJobView, PassportProgressEvent,
-    PassportReport, PassportResultEvent, PassportScanParams, PassportScanResult, PickCancelResult,
-    PickProgress, PickProgressState, PickStrategyResult, ProbeDef, ProbeKind, ProbeRecord,
-    ProbeResult, ProbeResultEvent, ProbeServiceResult, ProxyServer, ProxySubscriptionResult,
-    QuicPolicy, RouteSnapshot, ScenarioApplyResult, ScenarioDef, ScenarioPreview,
-    ScenariosListResult, ServiceDef, ServiceRoute, SetQuicPolicyResult, SetServiceResult, State,
-    StateEvent, StateResult, StrategyFragmentsResult, StrategyPreviewResult, StrategyProfile,
-    StrategyRecipe, StrategyRecomposeResult, SubscribeTopic, SubscriptionInput,
-    SubscriptionStatusView, TelegramBridgeState, TelegramCfHealth, TelegramGetLinkResult,
-    TelegramSmartStatusResult, TelegramStateResult, TelegramStatusView, ToastEvent, ToastLevel,
+    ipv6_status_hint, ipv6_target_domains, validate_app_filter_config, validate_cf_domain,
+    validate_ipv6_policy_domains, AppFilterConfig, AppFilterPresetView, AppFilterSetParams,
+    AppFilterSetResult, AppFilterStatusResult, AppPreset, BackupKind, CompareResult, Config,
+    CoreState, CustomSiteExportResult, CustomSiteImportResult, CustomSiteKind,
+    CustomSitePresetsResult, CustomSiteResult, CustomSitesListResult, DaemonPaths, DiagnosisReport,
+    DiagnosticsResult, DnsBenchmarkResult, DnsEnableParams, DnsFlushResult, DnsGuardConfig,
+    DnsPoisonCheckResult, DnsStateEvent, DnsStatusResult, DnsStatusView, EngineManifest,
+    EngineProcessStatus, EngineStatus, Envelope, ErrorBody, ErrorCode, ExportReportResult,
+    FragmentView, GetStateDnsGuard, GetStateResult, IncidentSummaryView, Ipv6SetPolicyParams,
+    Ipv6StateEvent, Ipv6StatusView, LogEvent, LogLevel, MeasurementKind, MeasurementRunSummary,
+    MeasurementSnapshot, MetricsErrorEvent, MetricsGetStateResult, MetricsHistoryResult,
+    MetricsJobState, MetricsJobView, MetricsProgressEvent, MetricsResultEvent, MetricsRunParams,
+    MetricsRunResult, MobileExportResult, Mode, NetworkObservation, NetworkProfilesResult,
+    NetworkRenameProfileResult, PassportCustomTarget, PassportErrorEvent, PassportExportParams,
+    PassportExportResult, PassportGetResult, PassportInvalidateResult, PassportJobState,
+    PassportJobView, PassportProgressEvent, PassportReport, PassportResultEvent,
+    PassportScanParams, PassportScanResult, PickCancelResult, PickProgress, PickProgressState,
+    PickStrategyResult, ProbeDef, ProbeKind, ProbeRecord, ProbeResult, ProbeResultEvent,
+    ProbeServiceResult, ProxyServer, ProxySubscriptionResult, QuicPolicy, RouteSnapshot,
+    ScenarioApplyResult, ScenarioDef, ScenarioPreview, ScenariosListResult, ServiceDef,
+    ServiceRoute, SetQuicPolicyResult, SetServiceResult, State, StateEvent, StateResult,
+    StrategyFragmentsResult, StrategyPreviewResult, StrategyProfile, StrategyRecipe,
+    StrategyRecomposeResult, SubscribeTopic, SubscriptionInput, SubscriptionStatusView,
+    TelegramBridgeState, TelegramCfHealth, TelegramGetLinkResult, TelegramSmartStatusResult,
+    TelegramStateResult, TelegramStatusView, ToastEvent, ToastLevel,
 };
 use perehod_core::dns_bench::DnsBenchOptions;
 use perehod_core::orchestrator::{
@@ -68,6 +70,7 @@ use perehod_core::orchestrator::{
 use perehod_core::probes::ProbeEngine;
 use perehod_core::scoring::probe_pass;
 use perehod_core::SCORING_RUNS;
+use perehod_engines::dpi::Winws2Capability;
 use perehod_mobile_core::{build_mobile_config, normalized_options, MobileOptions};
 use perehod_win::mutex::{AcquireError, SingleInstance};
 use perehod_win::netguard::{
@@ -82,6 +85,7 @@ use serde_json::{Map, Value};
 use thiserror::Error;
 use tracing_subscriber::filter::LevelFilter;
 
+use crate::app_presets::load_app_presets;
 use crate::cli::RunOptions;
 use crate::config::{resolve_paths, ConfigStore};
 use crate::custom_sites::{custom_site_presets_result, CustomSitesStore, UserListSyncOutcome};
@@ -667,6 +671,10 @@ pub struct DaemonInit {
     pub ipv6_probe: Option<Ipv6Probe>,
     /// Зонд health CF-фронтов Telegram (`None` — системный через `curl.exe`/TCP).
     pub telegram_cf_prober: Option<Arc<dyn TelegramCfProber>>,
+    /// Разделяемый handle per-app фильтра DPI-движка (`None` — тесты/mock).
+    pub app_filter_handle: Option<Arc<Mutex<AppFilterConfig>>>,
+    /// Переопределение capability winws2 для тестов (`None` — проба/кэш движка).
+    pub winws2_capability: Option<Winws2Capability>,
 }
 
 impl fmt::Debug for DaemonInit {
@@ -697,6 +705,8 @@ impl fmt::Debug for DaemonInit {
             .field("passport_backend", &self.passport_backend.is_some())
             .field("ipv6_probe", &self.ipv6_probe.is_some())
             .field("telegram_cf_prober", &self.telegram_cf_prober.is_some())
+            .field("app_filter_handle", &self.app_filter_handle.is_some())
+            .field("winws2_capability", &self.winws2_capability)
             .finish_non_exhaustive()
     }
 }
@@ -728,6 +738,8 @@ impl DaemonInit {
             passport_backend: None,
             ipv6_probe: None,
             telegram_cf_prober: None,
+            app_filter_handle: None,
+            winws2_capability: None,
         }
     }
 
@@ -876,6 +888,10 @@ where
     telegram_cf_prober: Arc<dyn TelegramCfProber>,
     telegram_health_in_progress: AtomicBool,
     telegram_health_last_attempt: Mutex<Option<SystemTime>>,
+    engine_root: Option<PathBuf>,
+    winws2_capability: Option<Winws2Capability>,
+    app_filter_handle: Arc<Mutex<AppFilterConfig>>,
+    app_presets: Vec<AppPreset>,
 }
 
 #[derive(Default)]
@@ -1004,6 +1020,17 @@ where
         for notice in custom_sites.notices() {
             tracing::warn!("{notice}");
         }
+        let app_filter_handle = match init.app_filter_handle.clone() {
+            Some(handle) => {
+                *lock_unpoisoned(&handle) = config.app_filter.clone();
+                handle
+            }
+            None => Arc::new(Mutex::new(config.app_filter.clone())),
+        };
+        let app_presets_load = load_app_presets(&init.paths);
+        for notice in &app_presets_load.notices {
+            tracing::warn!("{notice}");
+        }
         let network_profiles = NetworkProfilesStore::open(&init.paths);
         let metrics_store = MetricsStore::open(&init.paths);
         let passport_store = PassportStore::open(&init.paths);
@@ -1062,7 +1089,8 @@ where
         ));
         let service_ids = services.iter().map(|service| service.id.clone()).collect();
         let service_defs = services.clone();
-        let scenarios_load = crate::scenarios::load_scenarios(&init.paths, &service_defs);
+        let scenarios_load =
+            crate::scenarios::load_scenarios(&init.paths, &service_defs, &app_presets_load.presets);
         for notice in &scenarios_load.notices {
             tracing::warn!("{notice}");
         }
@@ -1148,6 +1176,108 @@ where
                 .unwrap_or_else(|| Arc::new(SystemTelegramCfProber)),
             telegram_health_in_progress: AtomicBool::new(false),
             telegram_health_last_attempt: Mutex::new(None),
+            engine_root: init.engine_root,
+            winws2_capability: init.winws2_capability,
+            app_filter_handle,
+            app_presets: app_presets_load.presets,
+        })
+    }
+
+    /// Capability установленного winws2 (applist/версия): переопределение тестов
+    /// или проба `--help`/`--version` с кэшем в памяти.
+    fn current_winws2_capability(&self) -> Winws2Capability {
+        if let Some(capability) = &self.winws2_capability {
+            return capability.clone();
+        }
+        self.engine_root
+            .as_deref()
+            .map(perehod_engines::dpi::detect_winws2_capability)
+            .unwrap_or_default()
+    }
+
+    /// Статус per-app фильтра (`app_filter.status`).
+    pub fn op_app_filter_status(&self) -> AppFilterStatusResult {
+        let capability = self.current_winws2_capability();
+        let cfg = {
+            let core = lock_unpoisoned(&self.core);
+            core.orchestrator.config().app_filter.clone()
+        };
+        AppFilterStatusResult {
+            supported: capability.applist,
+            engine_version: capability.version,
+            enabled: cfg.enabled,
+            mode: cfg.mode,
+            processes: cfg.processes,
+            presets: self
+                .app_presets
+                .iter()
+                .map(AppPreset::view)
+                .collect::<Vec<AppFilterPresetView>>(),
+        }
+    }
+
+    /// `app_filter.set`: частично меняет `config.app_filter`, валидирует имена
+    /// процессов, сохраняет `config.json` и при активной DPI-стратегии ставит
+    /// пере-применение через очередь (`ReapplyQueue`).
+    ///
+    /// Если установленный winws2 не поддерживает applist (`supported=false`) —
+    /// `BadRequest` с понятным текстом; фича не применяется.
+    pub fn op_app_filter_set(
+        self: &Arc<Self>,
+        params: &AppFilterSetParams,
+    ) -> Result<AppFilterSetResult, ErrorBody> {
+        let capability = self.current_winws2_capability();
+        if !capability.applist {
+            return Err(ErrorBody::new(
+                ErrorCode::BadRequest,
+                "движок winws2 не поддерживает фильтр приложений — обновите движки",
+            ));
+        }
+        let mut saved: Option<AppFilterConfig> = None;
+        {
+            let mut core = lock_unpoisoned(&self.core);
+            let current = core.orchestrator.config().app_filter.clone();
+            let mut next = current.clone();
+            if let Some(preset_id) = &params.preset_id {
+                let preset_id = preset_id.trim();
+                let Some(preset) = self.app_presets.iter().find(|item| item.id == preset_id) else {
+                    return Err(ErrorBody::new(
+                        ErrorCode::BadRequest,
+                        format!("пресет приложений «{preset_id}» не найден"),
+                    ));
+                };
+                next.processes = preset.processes.clone();
+            }
+            if let Some(mode) = params.mode {
+                next.mode = mode;
+            }
+            if let Some(processes) = &params.processes {
+                next.processes = processes.clone();
+            }
+            if let Some(enabled) = params.enabled {
+                next.enabled = enabled;
+            }
+            let next = validate_app_filter_config(&next)
+                .map_err(|message| ErrorBody::new(ErrorCode::BadRequest, message))?;
+            if next != current {
+                core.orchestrator.set_app_filter(next.clone());
+                *lock_unpoisoned(&self.app_filter_handle) = next.clone();
+                let now = SystemTime::now();
+                self.finish_mutation(&mut core, now, PersistFlags::CONFIG);
+                saved = Some(next);
+            }
+        }
+        if let Some(saved) = saved {
+            tracing::info!(
+                "фильтр приложений: enabled={}, mode={}, процессов={}",
+                saved.enabled,
+                saved.mode.as_str(),
+                saved.processes.len()
+            );
+            self.reapply_active_dpi_if_needed("app_filter.set", ReapplyKind::AppFilter);
+        }
+        Ok(AppFilterSetResult {
+            status: self.op_app_filter_status(),
         })
     }
 
@@ -2056,7 +2186,12 @@ where
             let core = lock_unpoisoned(&self.core);
             core.orchestrator.config().clone()
         };
-        Ok(build_scenario_preview(def, &config, &self.service_defs))
+        Ok(build_scenario_preview(
+            def,
+            &config,
+            &self.service_defs,
+            &self.app_presets,
+        ))
     }
 
     /// `scenarios.apply`: применяет сценарий к сервисам/режиму/QUIC/Telegram.
@@ -2094,11 +2229,23 @@ where
         if def.is_direct {
             self.pick_cancel.store(true, Ordering::SeqCst);
         }
+        let app_filter_unsupported = def.app_filter.as_ref().is_some_and(|filter| filter.enabled)
+            && !self.current_winws2_capability().applist;
         let outcome = {
             let mut core = lock_unpoisoned(&self.core);
             let current_config = core.orchestrator.config().clone();
-            let preview = build_scenario_preview(&def, &current_config, &self.service_defs);
-            let next_config = apply_scenario_to_config(&def, &current_config, &self.service_defs);
+            let preview = build_scenario_preview(
+                &def,
+                &current_config,
+                &self.service_defs,
+                &self.app_presets,
+            );
+            let next_config = apply_scenario_to_config(
+                &def,
+                &current_config,
+                &self.service_defs,
+                &self.app_presets,
+            );
             let changed = scenario_changes_effective_config(
                 &current_config,
                 &next_config,
@@ -2114,6 +2261,7 @@ where
             }
             let engine_changed = current_config.mode != next_config.mode
                 || current_config.quic_policy != next_config.quic_policy
+                || current_config.app_filter != next_config.app_filter
                 || scenario_services_differ(&current_config, &next_config, &self.service_defs);
             let telegram_flag_changed =
                 current_config.telegram.enabled != next_config.telegram.enabled;
@@ -2142,6 +2290,11 @@ where
             if next_config.quic_policy != current_config.quic_policy {
                 core.orchestrator.set_quic_policy(next_config.quic_policy);
                 *lock_unpoisoned(&self.quic_policy_handle) = next_config.quic_policy;
+            }
+            if next_config.app_filter != current_config.app_filter {
+                core.orchestrator
+                    .set_app_filter(next_config.app_filter.clone());
+                *lock_unpoisoned(&self.app_filter_handle) = next_config.app_filter.clone();
             }
             if telegram_flag_changed {
                 let port = core.orchestrator.config().telegram.port;
@@ -2212,6 +2365,12 @@ where
         };
 
         self.try_sync_ipv6_policy();
+        if app_filter_unsupported {
+            tracing::warn!(
+                "сценарий «{}»: фильтр приложений включён в конфиге, но winws2 не поддерживает applist — фильтр не применяется (обновите движки)",
+                def.id
+            );
+        }
         tracing::info!(
             "сценарий применён: {} ({}) — режим {}, сервисов {}, Telegram {}",
             def.name,
@@ -5618,8 +5777,10 @@ pub fn run_daemon(
         &seed.engine_version,
         seed.profiles.clone(),
     )
-    .with_quic_policy(config.quic_policy);
+    .with_quic_policy(config.quic_policy)
+    .with_app_filter(config.app_filter.clone());
     let quic_policy_handle = engine.quic_policy_handle();
+    let app_filter_handle = engine.app_filter_handle();
     let probes = ProbeEngine::new(perehod_core::probes::SystemTransport::new());
     let proxy_runtime = RuntimeProxy::for_paths(&paths, seed.services.clone());
     let telegram_runtime =
@@ -5650,6 +5811,7 @@ pub fn run_daemon(
         telegram_admin: Some(telegram_admin),
         proxy_runtime: Some(proxy_runtime.clone()),
         quic_policy_handle: Some(quic_policy_handle),
+        app_filter_handle: Some(app_filter_handle),
         diagnose_runner: None,
         network_source: None,
         preflight_provider: None,
@@ -5661,6 +5823,7 @@ pub fn run_daemon(
         passport_backend: None,
         ipv6_probe: Some(system_ipv6_probe()),
         telegram_cf_prober: None,
+        winws2_capability: None,
     };
     let shared = DaemonShared::new(
         init,

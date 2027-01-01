@@ -13,8 +13,8 @@ use eframe::egui::{
     Stroke, Ui, Vec2,
 };
 use perehod_common::{
-    BufferbloatGrade, DnsBenchEntry, GetStateResult, MetricsSuite, OptimizeProposal,
-    OptimizeRecord, PingSeries, SpeedResult,
+    AppFilterMode, AppFilterSetParams, BufferbloatGrade, DnsBenchEntry, GetStateResult,
+    MetricsSuite, OptimizeProposal, OptimizeRecord, PingSeries, SpeedResult,
 };
 
 use crate::actions::UiAction;
@@ -164,6 +164,7 @@ pub(crate) fn optimize_tab(
     ui: &mut Ui,
     model: &UiModel,
     target_input: &mut String,
+    app_filter_input: &mut String,
     confirm_service: &mut Option<ServiceAction>,
     actions: &mut Vec<UiAction>,
 ) {
@@ -207,6 +208,9 @@ pub(crate) fn optimize_tab(
     ui.add_space(12.0);
 
     reserve_block(ui, snapshot, actions);
+    ui.add_space(12.0);
+
+    game_block(ui, opt, model, app_filter_input, actions);
     ui.add_space(12.0);
 
     recommendations_block(ui, opt, model, can_run, now_secs, actions);
@@ -1885,6 +1889,296 @@ fn reserve_block(ui: &mut Ui, snapshot: &GetStateResult, actions: &mut Vec<UiAct
     });
 }
 
+fn game_block(
+    ui: &mut Ui,
+    opt: &OptimizeUi,
+    model: &UiModel,
+    custom_input: &mut String,
+    actions: &mut Vec<UiAction>,
+) {
+    let p = theme::palette(ui.ctx());
+    let connected = model.connection.is_connected();
+    let current_scenario = model
+        .snapshot
+        .as_ref()
+        .map(|snapshot| snapshot.scenario.as_str())
+        .unwrap_or("");
+    theme::card(ui, |ui| {
+        theme::section_title(ui, view_model::GAME_BLOCK_TITLE);
+        ui.add_space(8.0);
+        ui.add(
+            egui::Label::new(
+                RichText::new(view_model::GAME_SCENARIO_HINT)
+                    .size(12.5)
+                    .color(p.text_muted),
+            )
+            .wrap(),
+        );
+        ui.add_space(4.0);
+        ui.horizontal_wrapped(|ui| {
+            if current_scenario == "games" {
+                theme::status_dot(ui, StatusColor::Green, 9.0);
+                ui.label(
+                    RichText::new("Сценарий «Игры» активен")
+                        .size(13.0)
+                        .color(p.green),
+                );
+            } else if theme::secondary_button(
+                ui,
+                view_model::GAME_SCENARIO_BUTTON,
+                connected && !opt.app_filter_pending,
+                Vec2::new(0.0, 32.0),
+            )
+            .clicked()
+            {
+                actions.push(UiAction::ScenarioPreview("games".to_owned()));
+            }
+        });
+        ui.add_space(6.0);
+
+        let pending = opt.app_filter_pending;
+        match &opt.app_filter {
+            None => {
+                if opt.app_filter_loading {
+                    ui.horizontal(|ui| {
+                        ui.spinner();
+                        ui.label(
+                            RichText::new("Загрузка статуса фильтра приложений…")
+                                .size(12.5)
+                                .color(p.text_muted),
+                        );
+                    });
+                } else {
+                    theme::caption(ui, &view_model::app_filter_status_line(None));
+                }
+                if let Some(error) = &opt.app_filter_error {
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(format!("Ошибка фильтра приложений: {error}"))
+                                .size(12.5)
+                                .color(p.yellow),
+                        )
+                        .wrap(),
+                    );
+                }
+            }
+            Some(status) if !status.supported => {
+                ui.horizontal_wrapped(|ui| {
+                    theme::status_dot(ui, StatusColor::Gray, 9.0);
+                    ui.label(
+                        RichText::new(view_model::app_filter_status_line(Some(status)))
+                            .size(13.0)
+                            .color(p.text_soft),
+                    );
+                });
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(view_model::APP_FILTER_UNSUPPORTED_NOTE)
+                            .size(12.5)
+                            .color(p.yellow),
+                    )
+                    .wrap(),
+                );
+                // Честные неактивные контролы: фича не применяется на старом движке.
+                let mut disabled_enabled = status.enabled;
+                ui.add_enabled(
+                    false,
+                    egui::Checkbox::new(
+                        &mut disabled_enabled,
+                        RichText::new(view_model::APP_FILTER_GAMES_TOGGLE).size(13.0),
+                    ),
+                );
+                let labels: Vec<&str> = status.presets.iter().map(|p| p.name.as_str()).collect();
+                if !labels.is_empty() {
+                    let _ = theme::segmented(ui, &labels, usize::MAX, false);
+                }
+            }
+            Some(status) => {
+                ui.horizontal_wrapped(|ui| {
+                    theme::status_dot(
+                        ui,
+                        if status.enabled {
+                            StatusColor::Green
+                        } else {
+                            StatusColor::Gray
+                        },
+                        9.0,
+                    );
+                    ui.label(
+                        RichText::new(view_model::app_filter_status_line(Some(status)))
+                            .size(13.0)
+                            .color(p.text_soft),
+                    );
+                });
+                if let Some(error) = &opt.app_filter_error {
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(format!("Ошибка фильтра приложений: {error}"))
+                                .size(12.5)
+                                .color(p.yellow),
+                        )
+                        .wrap(),
+                    );
+                }
+                ui.add_space(4.0);
+                let mut enabled = status.enabled;
+                let toggle = ui.add_enabled(
+                    !pending,
+                    egui::Checkbox::new(
+                        &mut enabled,
+                        RichText::new(view_model::APP_FILTER_GAMES_TOGGLE).size(13.0),
+                    ),
+                );
+                if toggle.changed() {
+                    if enabled && status.processes.is_empty() {
+                        actions.push(UiAction::AppFilterSet(AppFilterSetParams {
+                            enabled: Some(true),
+                            mode: Some(AppFilterMode::Exclude),
+                            processes: None,
+                            preset_id: Some("games".to_owned()),
+                        }));
+                    } else {
+                        actions.push(UiAction::AppFilterSet(AppFilterSetParams {
+                            enabled: Some(enabled),
+                            mode: None,
+                            processes: None,
+                            preset_id: None,
+                        }));
+                    }
+                }
+                ui.add_space(4.0);
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(RichText::new("Режим:").size(12.5).color(p.text_muted));
+                    let labels = ["Исключить выбранные из DPI", "Только выбранные приложения"];
+                    let selected = match status.mode {
+                        AppFilterMode::Exclude => 0,
+                        AppFilterMode::Only => 1,
+                    };
+                    if let Some(index) = theme::segmented(ui, &labels, selected, !pending) {
+                        let new_mode = if index == 0 {
+                            AppFilterMode::Exclude
+                        } else {
+                            AppFilterMode::Only
+                        };
+                        if new_mode != status.mode {
+                            actions.push(UiAction::AppFilterSet(AppFilterSetParams {
+                                enabled: Some(status.enabled),
+                                mode: Some(new_mode),
+                                processes: None,
+                                preset_id: None,
+                            }));
+                        }
+                    }
+                });
+                ui.add_space(4.0);
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(RichText::new("Пресеты:").size(12.5).color(p.text_muted));
+                    let labels: Vec<&str> =
+                        status.presets.iter().map(|p| p.name.as_str()).collect();
+                    let selected = status
+                        .presets
+                        .iter()
+                        .position(|p| !p.processes.is_empty() && p.processes == status.processes)
+                        .unwrap_or(usize::MAX);
+                    if !labels.is_empty() {
+                        if let Some(index) = theme::segmented(ui, &labels, selected, !pending) {
+                            if let Some(preset) = status.presets.get(index) {
+                                actions.push(UiAction::AppFilterSet(AppFilterSetParams {
+                                    enabled: Some(true),
+                                    mode: None,
+                                    processes: None,
+                                    preset_id: Some(preset.id.clone()),
+                                }));
+                            }
+                        }
+                    }
+                });
+                if !status.processes.is_empty() {
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(format!(
+                                "Процессы: {}",
+                                view_model::app_filter_processes_text(status)
+                            ))
+                            .size(12.0)
+                            .color(p.text_muted),
+                        )
+                        .wrap(),
+                    );
+                }
+                ui.add_space(4.0);
+                theme::caption(ui, view_model::APP_FILTER_CUSTOM_LABEL);
+                ui.horizontal_wrapped(|ui| {
+                    ui.add_enabled(
+                        !pending,
+                        egui::TextEdit::singleline(custom_input)
+                            .desired_width(300.0)
+                            .hint_text("cs2.exe, dota2.exe"),
+                    );
+                    if ui
+                        .add_enabled(
+                            !pending,
+                            egui::Button::new(view_model::APP_FILTER_APPLY_CUSTOM),
+                        )
+                        .clicked()
+                    {
+                        let processes: Vec<String> = custom_input
+                            .split(',')
+                            .map(str::trim)
+                            .filter(|item| !item.is_empty())
+                            .map(str::to_owned)
+                            .collect();
+                        if processes.is_empty() {
+                            actions.push(UiAction::Notice(
+                                view_model::APP_FILTER_EMPTY_CUSTOM.to_owned(),
+                            ));
+                        } else {
+                            actions.push(UiAction::AppFilterSet(AppFilterSetParams {
+                                enabled: Some(true),
+                                mode: Some(status.mode),
+                                processes: Some(processes),
+                                preset_id: None,
+                            }));
+                            custom_input.clear();
+                        }
+                    }
+                    if pending {
+                        ui.spinner();
+                    }
+                });
+            }
+        }
+
+        ui.add_space(8.0);
+        ui.add(
+            egui::Label::new(
+                RichText::new(view_model::GAME_ANTICHEAT_NOTE)
+                    .size(12.5)
+                    .color(p.text_soft),
+            )
+            .wrap(),
+        );
+        ui.add_space(2.0);
+        ui.horizontal_wrapped(|ui| {
+            theme::status_dot(ui, StatusColor::Gray, 8.0);
+            ui.label(
+                RichText::new(view_model::GAME_QOS_NOTE)
+                    .size(12.5)
+                    .color(p.text_muted),
+            );
+        });
+        ui.add_space(2.0);
+        ui.add(
+            egui::Label::new(
+                RichText::new(view_model::GAME_PING_HINT)
+                    .size(12.5)
+                    .color(p.text_muted),
+            )
+            .wrap(),
+        );
+    });
+}
+
 fn recommendations_block(
     ui: &mut Ui,
     opt: &OptimizeUi,
@@ -3121,5 +3415,137 @@ mod tests {
         );
         assert!(all.contains("таймаут службы"), "{all}");
         assert!(texts.iter().any(|text| text.contains("Повторить")), "{all}");
+    }
+
+    fn render_game_block_texts(model: &UiModel) -> Vec<String> {
+        let ctx = egui::Context::default();
+        crate::theme::setup_style(&ctx, crate::theme::Theme::Dark);
+        let base = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1280.0, 1400.0),
+            )),
+            ..Default::default()
+        };
+        let mut time = 0.0_f64;
+        let mut texts = Vec::new();
+        let mut input_text = String::new();
+        for _ in 0..3 {
+            time += 0.05;
+            let mut input = base.clone();
+            input.time = Some(time);
+            let mut actions = Vec::new();
+            let mut output = ctx.run_ui(input, |ui| {
+                egui::CentralPanel::default()
+                    .frame(Frame::new().inner_margin(Margin::same(0)))
+                    .show(ui, |ui| {
+                        ScrollArea::vertical()
+                            .id_salt("game_test_scroll")
+                            .show(ui, |ui| {
+                                game_block(
+                                    ui,
+                                    &model.optimize,
+                                    model,
+                                    &mut input_text,
+                                    &mut actions,
+                                );
+                            });
+                    });
+            });
+            output.textures_delta.clear();
+            assert!(actions.is_empty(), "без кликов действий быть не должно");
+            texts.clear();
+            for clipped in &output.shapes {
+                if let egui::Shape::Text(text) = &clipped.shape {
+                    texts.push(text.galley.text().to_owned());
+                }
+            }
+        }
+        texts
+    }
+
+    #[test]
+    fn game_block_renders_supported_controls_and_qos_no_go_text() {
+        use perehod_common::{AppFilterMode, AppFilterPresetView, AppFilterStatusResult};
+        let mut model = strategy_ui_model(false);
+        model.optimize.app_filter = Some(AppFilterStatusResult {
+            supported: true,
+            engine_version: Some("1.0.9".to_owned()),
+            enabled: true,
+            mode: AppFilterMode::Exclude,
+            processes: vec!["cs2.exe".to_owned(), "dota2.exe".to_owned()],
+            presets: vec![
+                AppFilterPresetView {
+                    id: "games".to_owned(),
+                    name: "Игры".to_owned(),
+                    processes: vec!["cs2.exe".to_owned(), "dota2.exe".to_owned()],
+                },
+                AppFilterPresetView {
+                    id: "browsers".to_owned(),
+                    name: "Браузеры".to_owned(),
+                    processes: vec!["firefox.exe".to_owned()],
+                },
+            ],
+        });
+        let texts = render_game_block_texts(&model);
+        let all = texts.join("\n");
+        assert!(all.contains(view_model::GAME_BLOCK_TITLE), "{all}");
+        assert!(all.contains("Не трогать игры"), "{all}");
+        assert!(all.contains("Фильтр приложений: включён"), "{all}");
+        assert!(all.contains("Исключить выбранные из DPI"), "{all}");
+        assert!(all.contains("Только выбранные приложения"), "{all}");
+        assert!(all.contains("Пресеты:"), "{all}");
+        assert!(all.contains("Игры") && all.contains("Браузеры"), "{all}");
+        assert!(all.contains("Процессы: cs2.exe, dota2.exe"), "{all}");
+        assert!(all.contains("Применить список"), "{all}");
+        assert!(all.contains(view_model::GAME_ANTICHEAT_NOTE), "{all}");
+        assert!(all.contains(view_model::GAME_QOS_NOTE), "{all}");
+        assert!(all.contains(view_model::GAME_PING_HINT), "{all}");
+        // QoS-тумблера нет — только честная пометка S5 No-Go.
+        assert!(
+            !all.to_lowercase().contains("qos/dscp (экспериментально)"),
+            "{all}"
+        );
+        assert!(
+            !texts
+                .iter()
+                .any(|text| text.contains("QoS/DSCP (экспериментально)")),
+            "{all}"
+        );
+
+        // Если активен не сценарий «Игры» — доступна кнопка его применения.
+        assert!(all.contains(view_model::GAME_SCENARIO_BUTTON), "{all}");
+    }
+
+    #[test]
+    fn game_block_renders_unsupported_engine_explanation_and_disabled_controls() {
+        use perehod_common::{AppFilterMode, AppFilterPresetView, AppFilterStatusResult};
+        let mut model = strategy_ui_model(false);
+        model.snapshot.as_mut().unwrap().scenario = "games".to_owned();
+        model.optimize.app_filter = Some(AppFilterStatusResult {
+            supported: false,
+            engine_version: Some("1.0.7".to_owned()),
+            enabled: false,
+            mode: AppFilterMode::Exclude,
+            processes: Vec::new(),
+            presets: vec![AppFilterPresetView {
+                id: "games".to_owned(),
+                name: "Игры".to_owned(),
+                processes: vec!["cs2.exe".to_owned()],
+            }],
+        });
+        let texts = render_game_block_texts(&model);
+        let all = texts.join("\n");
+        assert!(all.contains("не поддерживается"), "{all}");
+        assert!(all.contains("обновите движки"), "{all}");
+        assert!(
+            all.contains(view_model::APP_FILTER_UNSUPPORTED_NOTE),
+            "{all}"
+        );
+        // Неактивные контролы всё ещё подписаны (честно, без ложных обещаний).
+        assert!(all.contains("Не трогать игры"), "{all}");
+        assert!(all.contains("Игры"), "{all}");
+        assert!(all.contains("Сценарий «Игры» активен"), "{all}");
+        assert!(all.contains(view_model::GAME_QOS_NOTE), "{all}");
     }
 }

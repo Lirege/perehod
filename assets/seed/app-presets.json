@@ -1,0 +1,52 @@
+{
+  "schema_version": 1,
+  "presets": [
+    {
+      "id": "games",
+      "name": "Игры",
+      "processes": [
+        "cs2.exe",
+        "csgo.exe",
+        "dota2.exe",
+        "valorant.exe",
+        "gta5.exe",
+        "gta5_enhanced.exe",
+        "r5apex.exe",
+        "rainbowsix.exe",
+        "fortniteclient-win64-shipping.exe",
+        "overwatch.exe",
+        "wow.exe",
+        "worldoftanks.exe",
+        "warface.exe",
+        "minecraft.exe",
+        "robloxplayerbeta.exe",
+        "steam.exe",
+        "steamwebhelper.exe"
+      ]
+    },
+    {
+      "id": "browsers",
+      "name": "Браузеры",
+      "processes": [
+        "firefox.exe",
+        "chrome.exe",
+        "msedge.exe",
+        "opera.exe",
+        "brave.exe",
+        "yandex.exe"
+      ]
+    },
+    {
+      "id": "telegram",
+      "name": "Telegram",
+      "processes": [
+        "telegram.exe"
+      ]
+    },
+    {
+      "id": "custom",
+      "name": "Свой список",
+      "processes": []
+    }
+  ]
+}

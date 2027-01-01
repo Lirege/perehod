@@ -1146,6 +1146,9 @@ fn scenario_preview_modal(
             bullet(ui, "Режим:", summary.mode);
             bullet(ui, "Telegram:", summary.telegram);
             bullet(ui, "QUIC:", summary.quic);
+            if let Some(app_filter) = &summary.app_filter {
+                bullet(ui, "Фильтр приложений:", app_filter.clone());
+            }
             ui.add_space(8.0);
             ui.add(
                 egui::Label::new(

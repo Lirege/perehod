@@ -952,6 +952,7 @@ mod tests {
             telegram_enabled_change: None,
             quic_policy_change: None,
             scenario_change: None,
+            app_filter_change: None,
             preserved_note: perehod_common::SCENARIO_PRESERVED_NOTE.to_owned(),
             notes: Vec::new(),
             recommendations: Vec::new(),

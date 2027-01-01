@@ -70,6 +70,8 @@ pub struct PerehodApp {
     site_form: SiteFormState,
     /// Поле ввода своей цели пинга на вкладке «Оптимизация».
     optimize_target_input: String,
+    /// Поле ввода своего списка процессов per-app фильтра (блок 7).
+    app_filter_processes_input: String,
     confirm_delete_site: Option<String>,
     confirm_remove_subscription: bool,
     /// Подтверждение действия со службой (Start/Stop/Restart).
@@ -187,6 +189,7 @@ impl PerehodApp {
             autostart_status,
             site_form: SiteFormState::default(),
             optimize_target_input: String::new(),
+            app_filter_processes_input: String::new(),
             confirm_delete_site: None,
             confirm_remove_subscription: false,
             confirm_service_action: None,
@@ -295,6 +298,7 @@ impl PerehodApp {
         });
         let _ = self.client.send(IpcCommand::OptimizeStatus);
         let _ = self.client.send(IpcCommand::DnsStatus);
+        let _ = self.client.send(IpcCommand::AppFilterStatus);
     }
 
     /// Догрузка «Паспорта сети» и текущей сети на вкладке «Диагностика»
@@ -1486,6 +1490,25 @@ impl PerehodApp {
                         );
                     }
                 }
+                UiAction::AppFilterSet(params) => {
+                    let connected = lock_model(&self.model).is_connected();
+                    if !connected {
+                        lock_model(&self.model).push_notice(
+                            ToastLevel::Error,
+                            "Служба недоступна — фильтр приложений сейчас не изменить",
+                        );
+                    } else if let Err(err) = self.client.send(IpcCommand::AppFilterSet {
+                        enabled: params.enabled,
+                        mode: params.mode,
+                        processes: params.processes,
+                        preset_id: params.preset_id,
+                    }) {
+                        lock_model(&self.model).push_notice(
+                            ToastLevel::Error,
+                            format!("Не удалось изменить фильтр приложений: {err}"),
+                        );
+                    }
+                }
                 UiAction::DiagnosticsPickRule { service } => {
                     let connected = lock_model(&self.model).is_connected();
                     if !connected {
@@ -1985,6 +2008,7 @@ impl eframe::App for PerehodApp {
                                     ui,
                                     &model,
                                     &mut self.optimize_target_input,
+                                    &mut self.app_filter_processes_input,
                                     &mut self.confirm_service_action,
                                     &mut actions,
                                 ),

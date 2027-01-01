@@ -134,8 +134,9 @@ pub const OPTS_KEYS: &[&str] = &[
     "tcp_md5",
 ];
 
-/// Максимальное число имён процессов в `app_filter.processes`.
-pub const APP_FILTER_MAX_PROCESSES: usize = 100;
+/// Максимальное число имён процессов в `app_filter.processes` (единый лимит с
+/// `perehod-common`).
+pub use perehod_common::APP_FILTER_MAX_PROCESSES;
 
 /// Корень движка, используемый валидатором для оценки длины argv (в `validate` нет
 /// пути установки движка; компилятор дополнительно проверяет реальный путь).

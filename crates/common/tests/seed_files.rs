@@ -151,7 +151,7 @@ fn engines_manifest_has_four_entries_and_roundtrips() {
     let manifest: EngineManifest =
         serde_json::from_str(&text).expect("EngineManifest должен читаться");
     assert_eq!(manifest.schema_version, 1);
-    assert_eq!(manifest.updated_at, "2026-12-27");
+    assert_eq!(manifest.updated_at, "2027-01-02");
     assert_eq!(manifest.engines.len(), 4);
     let ids: Vec<&str> = manifest.engines.iter().map(|e| e.id.as_str()).collect();
     assert_eq!(ids, ["zapret", "sing-box", "wintun", "tg-ws-proxy"]);
@@ -177,6 +177,20 @@ fn engines_manifest_has_four_entries_and_roundtrips() {
     assert_eq!(zapret.entry, "bin/winws2.exe");
     assert!(zapret.commit.is_some());
     assert!(zapret.notes.is_some());
+    let overlay = zapret
+        .winws2_override
+        .as_ref()
+        .expect("оверлей winws2 1.0.9");
+    assert_eq!(overlay.version, "1.0.9");
+    assert_eq!(overlay.commit, "2f6ef759a704e86c94b7e3556de09cb519892f61");
+    assert_eq!(overlay.size, 667136);
+    assert_eq!(
+        overlay.sha256,
+        "9f03a077ddf22cc5704176bd5c2bcbf54246f83bf3f04d001301f91e2408ed2d"
+    );
+    assert!(overlay.url.starts_with(
+        "https://raw.githubusercontent.com/Flowseal/zapret-discord-youtube/2f6ef759a704e86c94b7e3556de09cb519892f61/"
+    ));
 
     let sing_box = manifest.find("sing-box").unwrap();
     assert_eq!(sing_box.version, "1.14.11");

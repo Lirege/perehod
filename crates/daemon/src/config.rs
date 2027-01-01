@@ -37,6 +37,7 @@ const KNOWN_CONFIG_KEYS: &[&str] = &[
     "previous_scenario",
     "dns_guard",
     "ipv6_policy",
+    "app_filter",
 ];
 
 /// Известные ключи схемы `state.json` (версия 1).
