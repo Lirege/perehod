@@ -25,7 +25,7 @@ env:
 jobs:
   mobile-core-ios:
     name: mobile-core (iOS device + simulator staticlibs)
-    runs-on: macos-15
+    runs-on: macos-26
     steps:
       - name: Checkout
         uses: actions/checkout@v5
@@ -65,12 +65,16 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: mobile-core-ios
-          path: dist/PerehodMobileCore.xcframework
+          # Загружаем каталог dist целиком: upload-artifact@v4 для одного
+          # каталога сохраняет содержимое без имени каталога, поэтому
+          # path: dist/PerehodMobileCore.xcframework потерял бы обёртку
+          # .xcframework при скачивании в mobile/ios/vendor.
+          path: dist
           retention-days: 7
 
   libbox-xcframework:
     name: Libbox.xcframework (sing-box v1.14.11, device + simulator)
-    runs-on: macos-15
+    runs-on: macos-26
     timeout-minutes: 120
     steps:
       - name: Checkout Perehod
@@ -148,7 +152,9 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: libbox-xcframework
-          path: dist/Libbox.xcframework
+          # path: dist сохраняет каталог Libbox.xcframework внутри артефакта
+          # (см. комментарий в mobile-core-ios).
+          path: dist
           retention-days: 7
 
   ios-unsigned:
@@ -156,7 +162,7 @@ jobs:
     needs:
       - mobile-core-ios
       - libbox-xcframework
-    runs-on: macos-15
+    runs-on: macos-26
     timeout-minutes: 45
     steps:
       - name: Checkout

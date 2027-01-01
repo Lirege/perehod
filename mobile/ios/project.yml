@@ -38,6 +38,7 @@ settings:
       - "Security"
       - "-framework"
       - "CoreFoundation"
+      - "-lc++"
     # Для подписи владельцем: укажите Team ID (или выберите Team в Xcode).
     # DEVELOPMENT_TEAM: XXXXXXXXXX
 
