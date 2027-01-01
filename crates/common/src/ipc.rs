@@ -8,11 +8,14 @@ use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
 
 use crate::error::{InstallError, IpcValidationError, SubscriptionError, TelegramError};
+use crate::fragment::{FragmentDef, FragmentPriority};
 use crate::metrics::{CompareResult, MeasurementKind, MeasurementRunSummary, QualityScore};
 use crate::network_profile::NetworkProfile;
 use crate::optimize::{OptimizeProposal, OptimizeRecord};
 use crate::paths::{ENVELOPE_VERSION, IPC_MAX_MESSAGE_BYTES, IPC_PROTOCOL_VERSION};
 use crate::probe::ProbeResult;
+use crate::profile::StrategyProfile;
+use crate::recipe::StrategyRecipe;
 use crate::state::{CoreState, HealthSummary, Mode, QuicPolicy, ServiceRoute, ServiceRuntime};
 use crate::subscription::{SubscriptionInput, SubscriptionView};
 use crate::telegram::TelegramBridgeState;
@@ -488,6 +491,116 @@ pub struct PickCancelResult {
     pub cancelled: bool,
 }
 
+/// Параметры `strategy.fragments` (`{}`).
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct StrategyFragmentsParams {}
+
+/// Представление фрагмента правил для IPC/UI/CLI (без внутренних фильтров).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FragmentView {
+    /// Идентификатор фрагмента (`assets/seed/fragments/<id>.json`).
+    pub id: String,
+    /// Русский заголовок.
+    pub title: String,
+    /// Русское описание правила.
+    pub description: String,
+    /// Приоритет фрагмента в композиции.
+    pub priority: FragmentPriority,
+    /// Теги (`youtube`, `discord`, `general`, `quic`, …).
+    #[serde(default)]
+    pub tags: Vec<String>,
+    /// Сервисы, к которым применим фрагмент (id сервисов + `general`).
+    #[serde(default)]
+    pub for_services: Vec<String>,
+    /// Происхождение: источник/профиль/версия движка.
+    pub provenance: String,
+}
+
+impl FragmentView {
+    /// Строит представление из полного определения фрагмента.
+    pub fn from_def(fragment: &FragmentDef) -> Self {
+        Self {
+            id: fragment.id.clone(),
+            title: fragment.title.clone(),
+            description: fragment.description.clone(),
+            priority: fragment.priority,
+            tags: fragment.tags.clone(),
+            for_services: fragment.for_services.clone(),
+            provenance: fragment.provenance.clone(),
+        }
+    }
+}
+
+/// Результат `strategy.fragments` (`{"fragments": [...]}`).
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct StrategyFragmentsResult {
+    /// Библиотека фрагментов в порядке загрузки.
+    #[serde(default)]
+    pub fragments: Vec<FragmentView>,
+}
+
+/// Параметры `strategy.preview` (`{"recipe": StrategyRecipe}`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StrategyPreviewParams {
+    /// Рецепт композиции для предпросмотра.
+    pub recipe: StrategyRecipe,
+}
+
+/// Результат `strategy.preview`: собранный профиль, provenance, argv и оценка.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct StrategyPreviewResult {
+    /// Идентификатор собранного профиля (`profile.id`, обычно `composed-<hash8>`).
+    pub profile_id: String,
+    /// Собранный и провалидированный профиль стратегии.
+    pub profile: StrategyProfile,
+    /// Реально использованные фрагменты (provenance).
+    #[serde(default)]
+    pub fragment_ids: Vec<String>,
+    /// Предупреждения композиции (конфликты/неприменимость/пустые сервисы).
+    #[serde(default)]
+    pub warnings: Vec<String>,
+    /// Аргументы `winws2` для предпросмотра.
+    #[serde(default)]
+    pub argv: Vec<String>,
+    /// Лучший известный `score_v2` из истории для этого профиля (если есть).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub best_score_v2: Option<f64>,
+}
+
+/// Параметры `strategy.recompose` (`{"targets": [...]}`).
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct StrategyRecomposeParams {
+    /// Целевые сервисы (если не заданы — все активные не-protected).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub targets: Option<Vec<String>>,
+}
+
+/// Результат `strategy.recompose` (`{"job_id": ...}`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StrategyRecomposeResult {
+    /// Идентификатор фоновой задачи пересборки (прогресс — в `get_state.pick`).
+    pub job_id: String,
+}
+
+/// Состав активной составной стратегии для `get_state` (без секретов).
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct StrategyCompositionView {
+    /// Идентификатор активной стратегии (`composed-…`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub strategy_id: Option<String>,
+    /// Использованные фрагменты в детерминированном порядке.
+    #[serde(default)]
+    pub fragments: Vec<String>,
+    /// Идентификатор рецепта (`best_recipe_id`/`recipe.id`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recipe_id: Option<String>,
+    /// Предупреждения композиции (если известны).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
+}
+
 /// Параметры `probe_service`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProbeServiceParams {
@@ -880,6 +993,9 @@ pub struct GetStateResult {
     /// Предыдущий сценарий перед «Напрямую» (если есть; аддитивно).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub previous_scenario: Option<String>,
+    /// Состав активной составной стратегии (M6.2, аддитивно; `None` — seed/нет).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub strategy_composition: Option<StrategyCompositionView>,
 }
 
 /// Сводка оптимизатора для `get_state.optimization` (без секретов).
@@ -1499,6 +1615,12 @@ pub mod methods {
     pub const SCENARIOS_PREVIEW: &str = "scenarios.preview";
     /// `scenarios.apply` — применение сценария (сервисы/режим/QUIC/Telegram).
     pub const SCENARIOS_APPLY: &str = "scenarios.apply";
+    /// `strategy.fragments` — библиотека фрагментов правил (конструктор).
+    pub const STRATEGY_FRAGMENTS: &str = "strategy.fragments";
+    /// `strategy.preview` — предпросмотр композиции по рецепту.
+    pub const STRATEGY_PREVIEW: &str = "strategy.preview";
+    /// `strategy.recompose` — пересборка стратегии из фрагментов в фоне.
+    pub const STRATEGY_RECOMPOSE: &str = "strategy.recompose";
 }
 
 /// Имена событий IPC.
@@ -1982,11 +2104,13 @@ mod tests {
             optimization: None,
             scenario: "auto".to_owned(),
             previous_scenario: None,
+            strategy_composition: None,
         };
 
         let value = serde_json::to_value(&result).unwrap();
         assert_eq!(value["scenario"], json!("auto"));
         assert!(value.get("previous_scenario").is_none());
+        assert!(value.get("strategy_composition").is_none());
         assert!(value.get("pick").is_none(), "pick=None не сериализуется");
         assert!(
             value.get("metrics_job").is_none(),
@@ -2927,5 +3051,130 @@ mod tests {
         assert!(old.optimization.is_none());
         let value = serde_json::to_value(&old).unwrap();
         assert!(value.get("optimization").is_none());
+    }
+
+    #[test]
+    fn strategy_ipc_types_serde_and_defaults() {
+        let fragment = crate::fragment::FragmentDef {
+            schema_version: 2,
+            id: "youtube-frag".to_owned(),
+            title: "YouTube правило".to_owned(),
+            description: "Описание".to_owned(),
+            provenance: "seed".to_owned(),
+            priority: crate::fragment::FragmentPriority::High,
+            tags: vec!["youtube".to_owned()],
+            for_services: vec!["youtube".to_owned()],
+            filters: Vec::new(),
+            notes: None,
+        };
+        let view = FragmentView::from_def(&fragment);
+        let value = serde_json::to_value(&view).unwrap();
+        assert_eq!(value["id"], json!("youtube-frag"));
+        assert_eq!(value["priority"], json!("high"));
+        assert_eq!(value["for_services"], json!(["youtube"]));
+        assert!(value.get("filters").is_none());
+        assert!(value.get("notes").is_none());
+        let back: FragmentView = serde_json::from_value(value).unwrap();
+        assert_eq!(back, view);
+        assert_eq!(
+            serde_json::to_value(StrategyFragmentsResult::default()).unwrap(),
+            json!({"fragments": []})
+        );
+
+        let recipe: StrategyRecipe =
+            serde_json::from_str(r#"{"per_service":{"youtube":[{"fragment_id":"youtube-frag"}]}}"#)
+                .unwrap();
+        let preview = StrategyPreviewResult {
+            profile_id: "composed-12345678".to_owned(),
+            profile: StrategyProfile {
+                id: "composed-12345678".to_owned(),
+                engine: "winws2".to_owned(),
+                title: "Композиция".to_owned(),
+                for_services: vec!["youtube".to_owned()],
+                isp_hints: Vec::new(),
+                capture: crate::profile::CaptureSpec {
+                    tcp_out: Vec::new(),
+                    udp_out: Vec::new(),
+                },
+                filters: Vec::new(),
+                raw_args: None,
+                schema_version: 2,
+                app_filter: None,
+            },
+            fragment_ids: vec!["youtube-frag".to_owned()],
+            warnings: Vec::new(),
+            argv: vec!["winws2.exe".to_owned()],
+            best_score_v2: None,
+        };
+        let value = serde_json::to_value(&preview).unwrap();
+        assert!(value.get("best_score_v2").is_none());
+        let back: StrategyPreviewResult = serde_json::from_value(value).unwrap();
+        assert_eq!(back, preview);
+        let params = StrategyPreviewParams { recipe };
+        let back: StrategyPreviewParams =
+            serde_json::from_value(serde_json::to_value(&params).unwrap()).unwrap();
+        assert_eq!(back, params);
+
+        assert_eq!(
+            serde_json::to_value(StrategyRecomposeParams::default()).unwrap(),
+            json!({})
+        );
+        let params = StrategyRecomposeParams {
+            targets: Some(vec!["youtube".to_owned(), "discord".to_owned()]),
+        };
+        assert_eq!(
+            serde_json::to_value(&params).unwrap(),
+            json!({"targets": ["youtube", "discord"]})
+        );
+        let back: StrategyRecomposeParams = serde_json::from_value(json!({})).unwrap();
+        assert!(back.targets.is_none());
+        assert_eq!(
+            serde_json::to_value(StrategyRecomposeResult {
+                job_id: "job-1".to_owned()
+            })
+            .unwrap(),
+            json!({"job_id": "job-1"})
+        );
+        assert_eq!(
+            serde_json::to_value(StrategyCompositionView::default()).unwrap(),
+            json!({"fragments": []})
+        );
+        let composition = StrategyCompositionView {
+            strategy_id: Some("composed-12345678".to_owned()),
+            fragments: vec!["youtube-frag".to_owned()],
+            recipe_id: Some("composed-12345678".to_owned()),
+            warnings: vec!["конфликт".to_owned()],
+        };
+        let back: StrategyCompositionView =
+            serde_json::from_value(serde_json::to_value(&composition).unwrap()).unwrap();
+        assert_eq!(back, composition);
+        assert_eq!(methods::STRATEGY_FRAGMENTS, "strategy.fragments");
+        assert_eq!(methods::STRATEGY_PREVIEW, "strategy.preview");
+        assert_eq!(methods::STRATEGY_RECOMPOSE, "strategy.recompose");
+
+        // Старый get_state без strategy_composition читается (None), с полем — roundtrip.
+        let mut state_value = json!({
+            "core_state": {"state": "active"},
+            "mode": "auto",
+            "services": [],
+            "health": {"healthy": true, "last_check_at": null, "last_failure": null},
+            "telegram": {
+                "state": {"status": "stopped"},
+                "port": 1443,
+                "secret_configured": false
+            },
+            "subscription": {
+                "configured": false,
+                "display_name": null,
+                "masked_source": null,
+                "updated_at": null,
+                "servers_count": 0
+            }
+        });
+        let old: GetStateResult = serde_json::from_value(state_value.clone()).unwrap();
+        assert!(old.strategy_composition.is_none());
+        state_value["strategy_composition"] = serde_json::to_value(&composition).unwrap();
+        let with_composition: GetStateResult = serde_json::from_value(state_value).unwrap();
+        assert_eq!(with_composition.strategy_composition, Some(composition));
     }
 }

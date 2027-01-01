@@ -12,24 +12,26 @@ use perehod_common::{
     CustomSiteKind, CustomSiteParams, CustomSitePreset, CustomSitePresetsResult, CustomSiteResult,
     CustomSiteSetEnabledParams, CustomSiteUpdateParams, CustomSiteView, CustomSitesListResult,
     DiagnoseParams, DiagnosisReport, DiagnosticsResult, EngineProcessStatus, EngineStatus,
-    Envelope, EnvelopeKind, ErrorBody, ErrorCode, ExportReportResult, GetStateOptimization,
-    GetStateResult, HealthSummary, HelloResult, LogEvent, LogLevel, MeasurementKind,
-    MeasurementRunSummary, MetricsCompareParams, MetricsErrorEvent, MetricsGetStateResult,
-    MetricsHistoryParams, MetricsHistoryResult, MetricsJobState, MetricsJobView,
-    MetricsProgressEvent, MetricsResultEvent, MetricsRunParams, MetricsRunResult, MetricsSuite,
-    MobileExportResult, Mode, NetworkProfilesResult, OkResult, OptimizeAction, OptimizeApplyParams,
-    OptimizeApplyResult, OptimizeOutcome, OptimizePlanParams, OptimizePlanResult, OptimizeProposal,
-    OptimizeProposalKind, OptimizeRecord, OptimizeRecordParams, OptimizeRecordResult,
-    OptimizeState, OptimizeStateEvent, OptimizeStatusResult, PauseParams, PickCancelParams,
-    PickCancelResult, PickProgress, PickProgressState, PickStrategyParams, PickStrategyResult,
-    PingRtt, PingSeries, ProbeFamily, ProbeRecord, ProbeResult, ProbeResultEvent,
-    ProbeServiceParams, ProbeServiceResult, QualityScore, QuicPolicy, ResponseError, RiskLevel,
-    RouteSnapshot, ScenarioApplyResult, ScenarioIdParams, ScenarioPreview, ScenarioPreviewResult,
-    ScenarioView, ScenariosListResult, ServiceRoute, ServiceRuntime, ServiceStateView,
-    ServiceStatusEvent, SetModeParams, SetQuicPolicyParams, SetQuicPolicyResult, SetServiceParams,
-    SetServiceResult, StateEvent, StateResult, StopDaemonParams, SubscribeParams,
-    TelegramBridgeState, TelegramClientStats, TelegramGetLinkResult, TelegramStateResult,
-    TelegramStatusView, ToastEvent, ToastLevel,
+    Envelope, EnvelopeKind, ErrorBody, ErrorCode, ExportReportResult, FragmentPriority,
+    FragmentView, GetStateOptimization, GetStateResult, HealthSummary, HelloResult, LogEvent,
+    LogLevel, MeasurementKind, MeasurementRunSummary, MetricsCompareParams, MetricsErrorEvent,
+    MetricsGetStateResult, MetricsHistoryParams, MetricsHistoryResult, MetricsJobState,
+    MetricsJobView, MetricsProgressEvent, MetricsResultEvent, MetricsRunParams, MetricsRunResult,
+    MetricsSuite, MobileExportResult, Mode, NetworkProfilesResult, OkResult, OptimizeAction,
+    OptimizeApplyParams, OptimizeApplyResult, OptimizeOutcome, OptimizePlanParams,
+    OptimizePlanResult, OptimizeProposal, OptimizeProposalKind, OptimizeRecord,
+    OptimizeRecordParams, OptimizeRecordResult, OptimizeState, OptimizeStateEvent,
+    OptimizeStatusResult, PauseParams, PickCancelParams, PickCancelResult, PickProgress,
+    PickProgressState, PickStrategyParams, PickStrategyResult, PingRtt, PingSeries, ProbeFamily,
+    ProbeRecord, ProbeResult, ProbeResultEvent, ProbeServiceParams, ProbeServiceResult,
+    QualityScore, QuicPolicy, ResponseError, RiskLevel, RouteSnapshot, ScenarioApplyResult,
+    ScenarioIdParams, ScenarioPreview, ScenarioPreviewResult, ScenarioView, ScenariosListResult,
+    ServiceRoute, ServiceRuntime, ServiceStateView, ServiceStatusEvent, SetModeParams,
+    SetQuicPolicyParams, SetQuicPolicyResult, SetServiceParams, SetServiceResult, StateEvent,
+    StateResult, StopDaemonParams, StrategyCompositionView, StrategyFragmentsResult,
+    StrategyPreviewParams, StrategyPreviewResult, StrategyProfile, StrategyRecomposeParams,
+    StrategyRecomposeResult, SubscribeParams, TelegramBridgeState, TelegramClientStats,
+    TelegramGetLinkResult, TelegramStateResult, TelegramStatusView, ToastEvent, ToastLevel,
 };
 use perehod_win::{PipeEvent, PipeServer, PipeServerHandle};
 
@@ -73,6 +75,11 @@ struct MockState {
     mobile_export: Mutex<Option<MobileExportResult>>,
     mobile_export_error: Mutex<Option<ErrorBody>>,
     network_label: Mutex<Option<String>>,
+    strategy_fragments: Mutex<Vec<FragmentView>>,
+    strategy_preview: Mutex<Option<StrategyPreviewResult>>,
+    strategy_preview_error: Mutex<Option<ErrorBody>>,
+    strategy_recompose_conflict: AtomicBool,
+    strategy_composition: Mutex<Option<StrategyCompositionView>>,
 }
 
 impl MockState {
@@ -119,6 +126,11 @@ impl MockState {
             })),
             mobile_export_error: Mutex::new(None),
             network_label: Mutex::new(Some("Домашний Wi-Fi".to_owned())),
+            strategy_fragments: Mutex::new(vec![sample_strategy_fragment()]),
+            strategy_preview: Mutex::new(Some(sample_strategy_preview())),
+            strategy_preview_error: Mutex::new(None),
+            strategy_recompose_conflict: AtomicBool::new(false),
+            strategy_composition: Mutex::new(None),
         }
     }
 
@@ -195,6 +207,45 @@ fn sample_state() -> GetStateResult {
         optimization: None,
         scenario: "auto".to_owned(),
         previous_scenario: None,
+        strategy_composition: None,
+    }
+}
+
+fn sample_strategy_fragment() -> FragmentView {
+    FragmentView {
+        id: "youtube-tls-zero-multidisorder".to_owned(),
+        title: "YouTube: TLS zero multidisorder".to_owned(),
+        description: "Описание фрагмента".to_owned(),
+        priority: FragmentPriority::High,
+        tags: vec!["youtube".to_owned(), "tls".to_owned()],
+        for_services: vec!["youtube".to_owned()],
+        provenance: "seed:general (Flowseal zapret 2.0.0)".to_owned(),
+    }
+}
+
+fn sample_strategy_preview() -> StrategyPreviewResult {
+    let profile = StrategyProfile {
+        id: "composed-12345678".to_owned(),
+        engine: "winws2".to_owned(),
+        title: "Композиция: youtube".to_owned(),
+        for_services: vec!["youtube".to_owned()],
+        isp_hints: Vec::new(),
+        capture: perehod_common::CaptureSpec {
+            tcp_out: vec![perehod_common::PortSpec::Port(443)],
+            udp_out: Vec::new(),
+        },
+        filters: Vec::new(),
+        raw_args: None,
+        schema_version: 2,
+        app_filter: None,
+    };
+    StrategyPreviewResult {
+        profile_id: profile.id.clone(),
+        profile,
+        fragment_ids: vec!["youtube-tls-zero-multidisorder".to_owned()],
+        warnings: vec!["предупреждение композиции".to_owned()],
+        argv: vec!["winws2.exe".to_owned(), "--wf-tcp-out=443".to_owned()],
+        best_score_v2: Some(0.87),
     }
 }
 
@@ -304,6 +355,7 @@ fn build_reply(state: &MockState, envelope: &Envelope) -> Result<Envelope, serde
             }
             snapshot.metrics_job = state.metrics_job.lock().unwrap().clone();
             snapshot.optimization = state.optimization.lock().unwrap().clone();
+            snapshot.strategy_composition = state.strategy_composition.lock().unwrap().clone();
             let result = serde_json::to_value(snapshot)?;
             Envelope::response_ok(id, method, &result)
         }
@@ -1141,6 +1193,46 @@ fn build_reply(state: &MockState, envelope: &Envelope) -> Result<Envelope, serde
             let result = serde_json::to_value(OptimizeStatusResult {
                 record: state.optimize_record.lock().unwrap().clone(),
                 pending: state.optimize_pending.lock().unwrap().clone(),
+            })?;
+            Envelope::response_ok(id, method, &result)
+        }
+        methods::STRATEGY_FRAGMENTS => {
+            let fragments = state.strategy_fragments.lock().unwrap().clone();
+            let result = serde_json::to_value(StrategyFragmentsResult { fragments })?;
+            Envelope::response_ok(id, method, &result)
+        }
+        methods::STRATEGY_PREVIEW => {
+            let params: StrategyPreviewParams =
+                serde_json::from_value(envelope.params.clone()).expect("strategy.preview params");
+            if params.recipe.per_service.is_empty() {
+                if let Some(error) = state.strategy_preview_error.lock().unwrap().clone() {
+                    return Envelope::response_error(id, method, ResponseError::new(error));
+                }
+            }
+            let preview = state
+                .strategy_preview
+                .lock()
+                .unwrap()
+                .clone()
+                .unwrap_or_else(sample_strategy_preview);
+            let result = serde_json::to_value(preview)?;
+            Envelope::response_ok(id, method, &result)
+        }
+        methods::STRATEGY_RECOMPOSE => {
+            let _: StrategyRecomposeParams =
+                serde_json::from_value(envelope.params.clone()).expect("strategy.recompose params");
+            if state.strategy_recompose_conflict.load(Ordering::SeqCst) {
+                return Envelope::response_error(
+                    id,
+                    method,
+                    ResponseError::new(ErrorBody::new(
+                        ErrorCode::Conflict,
+                        "подбор стратегии уже выполняется (job-1)",
+                    )),
+                );
+            }
+            let result = serde_json::to_value(StrategyRecomposeResult {
+                job_id: "job-strategy-1".to_owned(),
             })?;
             Envelope::response_ok(id, method, &result)
         }
@@ -3749,6 +3841,201 @@ fn probe_service_updates_site_check_and_toasts() {
         assert!(m.service_probing.is_none());
         assert!(m.latest_probe_for("youtube").is_some());
     });
+
+    drop(client);
+    drop(server);
+}
+
+#[test]
+fn strategy_commands_update_model_and_surface_errors() {
+    use perehod_common::{FragmentRef, StrategyRecipe};
+    use std::collections::BTreeMap;
+
+    let pipe = unique_pipe("strategy");
+    let state = Arc::new(MockState::new("0.4.1-strategy"));
+    let server = spawn_mock_server(&pipe, state.clone());
+    let model = Arc::new(Mutex::new(UiModel::new()));
+    let client = IpcClient::start(fast_config(&pipe), model.clone(), None);
+    wait_for(Duration::from_secs(3), "Connected", || {
+        with_model(&model, |m| m.connection == ConnectionState::Connected)
+    });
+
+    // strategy.fragments → кэш названий фрагментов в модели.
+    client
+        .send(IpcCommand::StrategyFragments)
+        .expect("strategy fragments");
+    wait_for(Duration::from_secs(3), "strategy fragments", || {
+        with_model(&model, |m| m.optimize.strategy_fragments_loaded)
+    });
+    with_model(&model, |m| {
+        assert_eq!(m.optimize.strategy_fragments.len(), 1);
+        assert_eq!(
+            m.optimize
+                .strategy_fragment_title("youtube-tls-zero-multidisorder"),
+            "YouTube: TLS zero multidisorder"
+        );
+        assert!(m.optimize.strategy_fragments_error.is_none());
+    });
+    assert_eq!(
+        find_request(&state, methods::STRATEGY_FRAGMENTS).params,
+        serde_json::json!({})
+    );
+
+    // strategy.preview → результат в состоянии конструктора.
+    let mut per_service = BTreeMap::new();
+    per_service.insert(
+        "youtube".to_owned(),
+        vec![FragmentRef::new("youtube-tls-zero-multidisorder")],
+    );
+    let recipe = StrategyRecipe::from_per_service(per_service);
+    client
+        .send(IpcCommand::StrategyPreview {
+            recipe: recipe.clone(),
+        })
+        .expect("strategy preview");
+    wait_for(Duration::from_secs(3), "strategy preview", || {
+        with_model(&model, |m| m.optimize.strategy_builder.preview.is_some())
+    });
+    with_model(&model, |m| {
+        let builder = &m.optimize.strategy_builder;
+        assert!(!builder.preview_loading);
+        assert!(builder.preview_error.is_none());
+        let preview = builder.preview.as_ref().unwrap();
+        assert_eq!(preview.profile_id, "composed-12345678");
+        assert_eq!(preview.fragment_ids, vec!["youtube-tls-zero-multidisorder"]);
+        assert_eq!(preview.warnings, vec!["предупреждение композиции"]);
+        assert_eq!(preview.best_score_v2, Some(0.87));
+    });
+    let request = find_request(&state, methods::STRATEGY_PREVIEW);
+    assert_eq!(
+        request.params["recipe"]["per_service"]["youtube"][0]["fragment_id"],
+        "youtube-tls-zero-multidisorder"
+    );
+
+    // Невалидный рецепт (BadRequest службы) → ошибка предпросмотра inline.
+    *state.strategy_preview_error.lock().unwrap() = Some(ErrorBody::new(
+        ErrorCode::BadRequest,
+        "рецепт композиции пуст: не задан ни один сервис",
+    ));
+    client
+        .send(IpcCommand::StrategyPreview {
+            recipe: StrategyRecipe::new(),
+        })
+        .expect("strategy preview invalid");
+    wait_for(Duration::from_secs(3), "strategy preview error", || {
+        with_model(&model, |m| {
+            m.optimize.strategy_builder.preview_error.is_some()
+        })
+    });
+    with_model(&model, |m| {
+        assert!(m.optimize.strategy_builder.preview.is_none());
+        assert!(m
+            .optimize
+            .strategy_builder
+            .preview_error
+            .as_deref()
+            .unwrap()
+            .contains("рецепт композиции пуст"));
+    });
+
+    // get_state со strategy_composition попадает в снимок модели.
+    *state.strategy_composition.lock().unwrap() = Some(StrategyCompositionView {
+        strategy_id: Some("composed-12345678".to_owned()),
+        fragments: vec!["youtube-tls-zero-multidisorder".to_owned()],
+        recipe_id: Some("composed-12345678".to_owned()),
+        warnings: Vec::new(),
+    });
+    client.send(IpcCommand::GetState).expect("get_state");
+    wait_for(Duration::from_secs(3), "state composition", || {
+        with_model(&model, |m| {
+            m.snapshot
+                .as_ref()
+                .is_some_and(|snapshot| snapshot.strategy_composition.is_some())
+        })
+    });
+    with_model(&model, |m| {
+        let composition = m
+            .snapshot
+            .as_ref()
+            .unwrap()
+            .strategy_composition
+            .as_ref()
+            .unwrap();
+        assert_eq!(
+            composition.strategy_id.as_deref(),
+            Some("composed-12345678")
+        );
+        assert_eq!(
+            composition.fragments,
+            vec!["youtube-tls-zero-multidisorder"]
+        );
+    });
+
+    // strategy.recompose → job_id, конструктор закрывается, тост, прогресс-флаг.
+    with_model_mut(&model, |m| {
+        m.optimize.open_strategy_builder(vec!["youtube".to_owned()]);
+    });
+    client
+        .send(IpcCommand::StrategyRecompose {
+            targets: Some(vec!["youtube".to_owned()]),
+        })
+        .expect("strategy recompose");
+    wait_for(
+        Duration::from_secs(3),
+        "strategy recompose accepted",
+        || {
+            with_model(&model, |m| {
+                m.optimize.strategy_recompose_job_id.as_deref() == Some("job-strategy-1")
+            })
+        },
+    );
+    with_model(&model, |m| {
+        assert!(m.pick_is_running());
+        assert_eq!(m.job_id.as_deref(), Some("job-strategy-1"));
+        assert!(!m.optimize.strategy_builder.open);
+        assert!(!m.optimize.strategy_builder.apply_pending);
+        assert!(m
+            .toasts
+            .iter()
+            .any(|toast| toast.text.contains("Пересборка стратегии запущена")));
+    });
+    let request = find_request(&state, methods::STRATEGY_RECOMPOSE);
+    assert_eq!(request.params["targets"], serde_json::json!(["youtube"]));
+
+    // Conflict (уже идёт подбор) → мягкий тост и ошибка в конструкторе.
+    state
+        .strategy_recompose_conflict
+        .store(true, Ordering::SeqCst);
+    with_model_mut(&model, |m| {
+        m.optimize.open_strategy_builder(vec!["youtube".to_owned()]);
+    });
+    client
+        .send(IpcCommand::StrategyRecompose { targets: None })
+        .expect("strategy recompose conflict");
+    wait_for(
+        Duration::from_secs(3),
+        "strategy recompose conflict",
+        || {
+            with_model(&model, |m| {
+                m.optimize.strategy_builder.apply_error.is_some()
+            })
+        },
+    );
+    with_model(&model, |m| {
+        assert!(m
+            .optimize
+            .strategy_builder
+            .apply_error
+            .as_deref()
+            .unwrap()
+            .contains("подбор стратегии уже выполняется"));
+        assert!(m
+            .toasts
+            .iter()
+            .any(|toast| toast.text.contains("Подбор уже идёт")));
+        assert!(!m.optimize.strategy_builder.apply_pending);
+    });
+    assert!(find_last_request(&state, methods::STRATEGY_RECOMPOSE).params["targets"].is_null());
 
     drop(client);
     drop(server);

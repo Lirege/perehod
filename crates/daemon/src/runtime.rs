@@ -8,10 +8,11 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
 use perehod_common::{
-    seed_services, Config, DaemonPaths, EngineManifest, EngineProcessStatus, QuicPolicy,
-    ServicesManifest, StrategyProfile,
+    seed_services, Config, DaemonPaths, EngineManifest, EngineProcessStatus, FragmentDef,
+    QuicPolicy, ServicesManifest, StrategyProfile,
 };
 use perehod_core::dpi::{validate_with_stem, ValidationContext, PROTECTED_DOMAINS};
+use perehod_core::fragments::{load_fragments_dir, seed_fragments};
 use perehod_core::orchestrator::{DpiEngine, EngineError as CoreEngineError, ProxyStub};
 use perehod_engines::dpi::{
     validation_context_from_engine, DpiAdapter, EngineError as DpiEngineError, LaunchError,
@@ -368,6 +369,137 @@ fn structural_context(profile: &StrategyProfile) -> ValidationContext<'static> {
     ctx
 }
 
+/// Структурный контекст для библиотеки фрагментов: все списки, упомянутые в
+/// фрагментах, считаются доступными без проверки файлов на диске.
+fn structural_fragment_context(fragments: &[FragmentDef]) -> ValidationContext<'static> {
+    let mut ctx = ValidationContext::new(PROTECTED_DOMAINS);
+    for fragment in fragments {
+        for filter in &fragment.filters {
+            for path in filter
+                .hostlist
+                .iter()
+                .flatten()
+                .chain(filter.hostlist_exclude.iter().flatten())
+            {
+                ctx.available_lists.insert(path.clone());
+            }
+        }
+    }
+    ctx
+}
+
+/// Дочитывает ссылки на списки из файлов каталога фрагментов (best-effort,
+/// до строгой валидации `load_fragments_dir`): нужно только для структурного
+/// контекста, когда движок не установлен.
+fn collect_dir_list_refs(dir: &Path, fragments: &mut Vec<FragmentDef>) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.extension().and_then(|ext| ext.to_str()) != Some("json") {
+            continue;
+        }
+        let Ok(text) = fs::read_to_string(&path) else {
+            continue;
+        };
+        if let Ok(fragment) = serde_json::from_str::<FragmentDef>(&text) {
+            fragments.push(fragment);
+        }
+    }
+}
+
+/// Загружает библиотеку фрагментов для демона и контекст валидации.
+///
+/// - базовый источник — встроенные [`seed_fragments`];
+/// - если существует `<seed>/fragments/`, используется он (строгая загрузка
+///   [`load_fragments_dir`] с реальными списками установленного движка);
+/// - при ошибке/пустом каталоге — откат на встроенные фрагменты с
+///   предупреждением в лог и возвращаемым уведомлением;
+/// - без установленного движка — структурная валидация (списки фрагментов
+///   считаются доступными без чтения файлов).
+pub fn load_fragment_library(
+    paths: &DaemonPaths,
+    engine_root: Option<&Path>,
+    engine_installed: bool,
+) -> (Vec<FragmentDef>, ValidationContext<'static>, Vec<String>) {
+    let mut notices: Vec<String> = Vec::new();
+    let builtin = match seed_fragments() {
+        Ok(fragments) => fragments,
+        Err(error) => {
+            let notice = format!(
+                "встроенные фрагменты стратегий не загружены: {error} — конструктор недоступен"
+            );
+            tracing::warn!("{notice}");
+            notices.push(notice);
+            Vec::new()
+        }
+    };
+    let real_ctx = if engine_installed {
+        engine_root.and_then(|root| match validation_context_from_engine(root) {
+            Ok(ctx) => Some(ctx),
+            Err(error) => {
+                let notice = format!(
+                    "не удалось прочитать списки движка для валидации фрагментов ({error}) — структурная проверка"
+                );
+                tracing::warn!("{notice}");
+                notices.push(notice);
+                None
+            }
+        })
+    } else {
+        None
+    };
+    let dir = paths.seed_dir().join("fragments");
+    let fragments = if dir.is_dir() {
+        let ctx = match &real_ctx {
+            Some(ctx) => ctx.clone(),
+            None => {
+                let mut scan = builtin.clone();
+                collect_dir_list_refs(&dir, &mut scan);
+                structural_fragment_context(&scan)
+            }
+        };
+        match load_fragments_dir(&dir, &ctx) {
+            Ok(loaded) if !loaded.is_empty() => loaded,
+            Ok(_) => {
+                let notice = format!(
+                    "каталог фрагментов {} пуст — используются встроенные фрагменты",
+                    dir.display()
+                );
+                tracing::warn!("{notice}");
+                notices.push(notice);
+                builtin
+            }
+            Err(error) => {
+                let notice = format!(
+                    "фрагменты из {} не загружены ({error}) — используются встроенные",
+                    dir.display()
+                );
+                tracing::warn!("{notice}");
+                notices.push(notice);
+                builtin
+            }
+        }
+    } else {
+        builtin
+    };
+    let validation = match real_ctx {
+        Some(ctx) => ctx,
+        None => structural_fragment_context(&fragments),
+    };
+    tracing::info!(
+        "seed: фрагментов {} (валидация: {})",
+        fragments.len(),
+        if engine_installed && engine_root.is_some() {
+            "списки движка"
+        } else {
+            "структурная"
+        }
+    );
+    (fragments, validation, notices)
+}
+
 /// Ошибки настройки движка (безопасные строки для логов/IPC).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EngineSetupError(pub String);
@@ -569,6 +701,18 @@ impl DpiEngine for CoreDpiEngine {
 
     fn running_strategy(&self) -> Option<&str> {
         self.adapter.running_strategy()
+    }
+
+    fn register_profile(&mut self, profile: &StrategyProfile) {
+        if let Some(existing) = self
+            .profiles
+            .iter_mut()
+            .find(|existing| existing.id == profile.id)
+        {
+            *existing = profile.clone();
+        } else {
+            self.profiles.push(profile.clone());
+        }
     }
 }
 
@@ -919,5 +1063,101 @@ mod tests {
         assert!(engine.stop().is_ok());
         let error = engine.start("no-such-profile").unwrap_err();
         assert!(matches!(error, CoreEngineError::Unavailable(_)));
+    }
+
+    fn copy_asset_fragments(paths: &DaemonPaths) {
+        let repo_fragments =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets/seed/fragments");
+        let target = paths.seed_dir().join("fragments");
+        fs::create_dir_all(&target).unwrap();
+        for entry in fs::read_dir(repo_fragments).unwrap() {
+            let entry = entry.unwrap();
+            if entry.path().extension().and_then(|e| e.to_str()) == Some("json") {
+                fs::copy(entry.path(), target.join(entry.file_name())).unwrap();
+            }
+        }
+    }
+
+    #[test]
+    fn load_fragment_library_uses_builtin_and_seed_dir_with_fallback() {
+        // Без каталога seed/fragments — встроенная библиотека и структурная валидация.
+        let dir = TempDir::new("fragments-builtin");
+        let paths = dir.paths();
+        let (fragments, validation, notices) = load_fragment_library(&paths, None, false);
+        assert_eq!(fragments.len(), 30);
+        assert!(notices.is_empty(), "{notices:?}");
+        assert!(fragments
+            .iter()
+            .any(|fragment| fragment.id == "youtube-tls-zero-multidisorder"));
+        assert!(validation
+            .available_lists
+            .contains("lists/list-general.txt"));
+        assert!(validation
+            .available_lists
+            .contains("lists/list-exclude.txt"));
+
+        // Каталог seed/fragments читается строго и заменяет встроенный набор.
+        let dir = TempDir::new("fragments-seed");
+        let paths = dir.paths();
+        copy_asset_fragments(&paths);
+        let (fragments, _validation, notices) = load_fragment_library(&paths, None, false);
+        assert_eq!(fragments.len(), 30);
+        assert!(notices.is_empty(), "{notices:?}");
+
+        // Битый файл в каталоге → откат на встроенные фрагменты + уведомление.
+        let broken = paths.seed_dir().join("fragments").join("broken.json");
+        fs::write(&broken, "{not json").unwrap();
+        let (fragments, _validation, notices) = load_fragment_library(&paths, None, false);
+        assert_eq!(fragments.len(), 30);
+        assert!(
+            notices
+                .iter()
+                .any(|notice| notice.contains("используются встроенные")),
+            "{notices:?}"
+        );
+    }
+
+    #[test]
+    fn register_profile_registers_and_updates_composed_profile() {
+        let dir = TempDir::new("register-profile");
+        let paths = dir.paths();
+        copy_asset_seed(&paths);
+        let seed = load_seed(&paths, &Config::default());
+        let general = seed
+            .profiles
+            .iter()
+            .find(|profile| profile.id == "general")
+            .cloned()
+            .expect("general profile");
+        let mut engine = CoreDpiEngine::new(&seed.engine_root, "2.0.0", seed.profiles);
+        let before = engine.profiles.len();
+        let mut composed = general.clone();
+        composed.id = "composed-test".to_owned();
+        composed.title = "Композиция: youtube".to_owned();
+        engine.register_profile(&composed);
+        assert!(engine.has_profile("composed-test"));
+        assert_eq!(engine.profiles.len(), before + 1);
+        assert_eq!(
+            engine
+                .effective_profile("composed-test")
+                .expect("зарегистрированный профиль")
+                .title,
+            "Композиция: youtube"
+        );
+        // Повторная регистрация обновляет профиль по id, не дублируя его.
+        let mut updated = composed.clone();
+        updated.title = "Композиция v2".to_owned();
+        engine.register_profile(&updated);
+        assert_eq!(engine.profiles.len(), before + 1);
+        assert_eq!(
+            engine
+                .effective_profile("composed-test")
+                .expect("обновлённый профиль")
+                .title,
+            "Композиция v2"
+        );
+        // Seed-профиль тоже обновляется по id.
+        engine.register_profile(&general);
+        assert_eq!(engine.profiles.len(), before + 1);
     }
 }

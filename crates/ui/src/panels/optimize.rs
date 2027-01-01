@@ -228,6 +228,9 @@ pub(crate) fn optimize_tab(
     if opt.candidates_open {
         candidates_modal(ui, snapshot, actions);
     }
+    if opt.strategy_builder.open {
+        strategy_builder_modal(ui, opt, snapshot, model, actions);
+    }
 }
 
 /// Строки окна «Сравнить кандидатов» по последнему подбору (`PickProgress`).
@@ -1241,6 +1244,45 @@ fn strategy_block(
             ui,
             "Столько включённых сервисов сейчас идут через DPI-обход.",
         );
+        if let Some(composition) = snapshot.strategy_composition.as_ref() {
+            if !composition.fragments.is_empty() || composition.recipe_id.is_some() {
+                ui.add_space(6.0);
+                if let Some(strategy_id) = composition.strategy_id.as_deref() {
+                    ui.label(
+                        RichText::new(format!("Состав стратегии {strategy_id}:"))
+                            .size(13.0)
+                            .color(p.text_soft),
+                    );
+                }
+                let lines =
+                    view_model::composition_fragment_lines(composition, &opt.strategy_fragments);
+                if lines.is_empty() {
+                    theme::caption(ui, "Фрагменты не указаны.");
+                } else {
+                    for line in &lines {
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(format!("• {line}")).size(12.5).color(p.text),
+                            )
+                            .wrap(),
+                        );
+                    }
+                }
+                if let Some(recipe_id) = composition.recipe_id.as_deref() {
+                    theme::caption(ui, &format!("Рецепт: {recipe_id}"));
+                }
+                for warning in &composition.warnings {
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(format!("Предупреждение: {warning}"))
+                                .size(12.0)
+                                .color(p.yellow),
+                        )
+                        .wrap(),
+                    );
+                }
+            }
+        }
         ui.add_space(6.0);
         match summary.score_v2 {
             Some(score) => {
@@ -1329,11 +1371,320 @@ fn strategy_block(
             {
                 actions.push(UiAction::Send(IpcCommand::PickStrategy { services: None }));
             }
+            if theme::secondary_button(ui, "Собрать стратегию", !pick_running, Vec2::new(0.0, 34.0))
+                .on_hover_text(
+                    "Конструктор: выбрать сервисы и фрагменты, предпросмотр и пересборка",
+                )
+                .clicked()
+            {
+                actions.push(UiAction::StrategyOpenBuilder);
+            }
+            if theme::secondary_button(
+                ui,
+                "Пересобрать из фрагментов",
+                enabled,
+                Vec2::new(0.0, 34.0),
+            )
+            .on_hover_text("Пересобрать стратегию из библиотеки фрагментов для текущих целей")
+            .clicked()
+            {
+                actions.push(UiAction::Send(IpcCommand::StrategyRecompose {
+                    targets: None,
+                }));
+            }
             if pick_running {
                 ui.spinner();
             }
         });
+        if let Some(error) = opt.strategy_fragments_error.as_deref() {
+            ui.add_space(4.0);
+            ui.label(
+                RichText::new(format!("Фрагменты стратегий не загружены: {error}"))
+                    .size(12.0)
+                    .color(p.yellow),
+            );
+        }
     });
+}
+
+fn strategy_builder_modal(
+    ui: &mut Ui,
+    opt: &OptimizeUi,
+    snapshot: &GetStateResult,
+    model: &UiModel,
+    actions: &mut Vec<UiAction>,
+) {
+    let p = theme::palette(ui.ctx());
+    let builder = &opt.strategy_builder;
+    let pick_running = model.pick_is_running();
+    egui::Window::new("Конструктор стратегии")
+        .collapsible(false)
+        .resizable(false)
+        .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
+        .order(egui::Order::Foreground)
+        .show(ui.ctx(), |ui| {
+            ui.set_max_width(600.0);
+            ui.add(
+                egui::Label::new(
+                    RichText::new(
+                        "Выберите целевые сервисы и фрагменты правил. Предпросмотр соберёт и проверит профиль без применения.",
+                    )
+                    .size(12.5)
+                    .color(p.text_muted),
+                )
+                .wrap(),
+            );
+            ui.add_space(6.0);
+            ScrollArea::vertical()
+                .id_salt("strategy_builder_scroll")
+                .max_height(380.0)
+                .show(ui, |ui| {
+                    if opt.strategy_fragments_loading && opt.strategy_fragments.is_empty() {
+                        ui.horizontal(|ui| {
+                            ui.spinner();
+                            ui.label(
+                                RichText::new("Загружаем фрагменты…")
+                                    .size(13.0)
+                                    .color(p.text_soft),
+                            );
+                        });
+                    } else if let Some(error) = opt.strategy_fragments_error.as_deref() {
+                        error_panel(ui, "Не удалось загрузить фрагменты", error);
+                        ui.add_space(4.0);
+                        if theme::secondary_button(ui, "Повторить", true, Vec2::new(0.0, 30.0))
+                            .clicked()
+                        {
+                            actions.push(UiAction::StrategyFragmentsRetry);
+                        }
+                    } else {
+                        ui.label(
+                            RichText::new("Целевые сервисы:")
+                                .size(13.0)
+                                .color(p.text_soft),
+                        );
+                        let service_ids = view_model::builder_service_ids(snapshot);
+                        if service_ids.is_empty() {
+                            theme::caption(ui, "В снимке состояния нет доступных сервисов.");
+                        } else {
+                            ui.horizontal_wrapped(|ui| {
+                                for service in &service_ids {
+                                    let mut checked =
+                                        builder.services.iter().any(|item| item == service);
+                                    if ui
+                                        .checkbox(
+                                            &mut checked,
+                                            RichText::new(view_model::service_title(service))
+                                                .size(12.5)
+                                                .color(p.text),
+                                        )
+                                        .changed()
+                                    {
+                                        actions.push(UiAction::StrategyToggleService(
+                                            service.clone(),
+                                        ));
+                                    }
+                                }
+                            });
+                        }
+                        if builder.services.is_empty() {
+                            ui.add_space(4.0);
+                            ui.label(
+                                RichText::new("Выберите хотя бы один сервис.")
+                                    .size(12.5)
+                                    .color(p.yellow),
+                            );
+                        }
+                        for service in &builder.services {
+                            ui.add_space(8.0);
+                            ui.label(
+                                RichText::new(format!(
+                                    "Фрагменты для «{}»:",
+                                    view_model::service_title(service)
+                                ))
+                                .size(13.0)
+                                .color(p.text_soft),
+                            );
+                            let fragments =
+                                view_model::fragments_for_service(&opt.strategy_fragments, service);
+                            if fragments.is_empty() {
+                                theme::caption(ui, "Подходящих фрагментов нет.");
+                            }
+                            let selected = opt.builder_selected_for(service);
+                            for fragment in fragments {
+                                let mut checked =
+                                    selected.iter().any(|id| id == &fragment.id);
+                                let label = format!(
+                                    "[{}] {} — {}",
+                                    view_model::fragment_priority_label(fragment.priority),
+                                    fragment.title,
+                                    fragment.id
+                                );
+                                let response = ui
+                                    .checkbox(
+                                        &mut checked,
+                                        RichText::new(label).size(12.5).color(p.text),
+                                    )
+                                    .on_hover_text(format!(
+                                        "{}\nТеги: {}\nСервисы: {}\nИсточник: {}",
+                                        fragment.description,
+                                        fragment.tags.join(", "),
+                                        fragment.for_services.join(", "),
+                                        fragment.provenance
+                                    ));
+                                if response.changed() {
+                                    actions.push(UiAction::StrategyToggleFragment {
+                                        service: service.clone(),
+                                        fragment_id: fragment.id.clone(),
+                                    });
+                                }
+                            }
+                        }
+                    }
+                });
+            ui.add_space(6.0);
+            if builder.preview_loading {
+                ui.horizontal(|ui| {
+                    ui.spinner();
+                    ui.label(
+                        RichText::new("Собираем предпросмотр…")
+                            .size(12.5)
+                            .color(p.text_soft),
+                    );
+                });
+            }
+            if let Some(error) = builder.preview_error.as_deref() {
+                ui.add_space(4.0);
+                error_panel(ui, "Предпросмотр не удался", error);
+            }
+            if let Some(preview) = builder.preview.as_ref() {
+                ui.add_space(6.0);
+                Frame::new()
+                    .fill(theme::tint(p.accent, 0.06))
+                    .stroke(Stroke::new(1.0, theme::tint(p.accent, 0.35)))
+                    .corner_radius(8)
+                    .inner_margin(Margin::same(10))
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.label(
+                            RichText::new(view_model::strategy_preview_summary(preview))
+                                .size(12.5)
+                                .color(p.text),
+                        );
+                        ui.label(
+                            RichText::new(format!(
+                                "{} · фильтров: {}",
+                                preview.profile.title,
+                                preview.profile.filters.len()
+                            ))
+                            .size(12.5)
+                            .color(p.text_soft),
+                        );
+                        if !preview.fragment_ids.is_empty() {
+                            let names: Vec<String> = preview
+                                .fragment_ids
+                                .iter()
+                                .map(|id| model.optimize.strategy_fragment_title(id))
+                                .collect();
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(format!("Фрагменты: {}", names.join("; ")))
+                                        .size(12.0)
+                                        .color(p.text_soft),
+                                )
+                                .wrap(),
+                            );
+                        }
+                        for warning in &preview.warnings {
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(format!("Предупреждение: {warning}"))
+                                        .size(12.0)
+                                        .color(p.yellow),
+                                )
+                                .wrap(),
+                            );
+                        }
+                        let lines = view_model::preview_argv_preview(&preview.argv, 8);
+                        if !lines.is_empty() {
+                            ui.add_space(4.0);
+                            ui.label(
+                                RichText::new(format!(
+                                    "Аргументы winws2 (показаны {} из {}):",
+                                    lines.len(),
+                                    preview.argv.len()
+                                ))
+                                .size(12.0)
+                                .color(p.text_muted),
+                            );
+                            for line in lines {
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(line)
+                                            .monospace()
+                                            .size(11.0)
+                                            .color(p.text_soft),
+                                    )
+                                    .wrap(),
+                                );
+                            }
+                        }
+                    });
+            }
+            if let Some(error) = builder.apply_error.as_deref() {
+                ui.add_space(4.0);
+                error_panel(ui, "Пересборка не запущена", error);
+            }
+            ui.add_space(8.0);
+            ui.horizontal_wrapped(|ui| {
+                if theme::secondary_button(
+                    ui,
+                    if builder.preview_loading {
+                        "Предпросмотр…"
+                    } else {
+                        "Предпросмотр"
+                    },
+                    !builder.preview_loading && !builder.apply_pending,
+                    Vec2::new(0.0, 34.0),
+                )
+                .clicked()
+                {
+                    actions.push(UiAction::StrategyPreviewRequest);
+                }
+                if theme::primary_button(
+                    ui,
+                    if builder.apply_pending {
+                        "Запускаем…"
+                    } else {
+                        "Пересобрать"
+                    },
+                    !builder.apply_pending && !pick_running,
+                    Vec2::new(0.0, 34.0),
+                )
+                .on_hover_text("Запустить пересборку стратегии для выбранных сервисов")
+                .clicked()
+                {
+                    actions.push(UiAction::StrategyRecomposeRequest);
+                }
+                if theme::button(
+                    ui,
+                    "Закрыть",
+                    ButtonStyle::Secondary,
+                    !builder.apply_pending,
+                    Vec2::new(0.0, 34.0),
+                )
+                .clicked()
+                {
+                    actions.push(UiAction::StrategyCloseBuilder);
+                }
+                if builder.apply_pending || pick_running {
+                    ui.spinner();
+                }
+            });
+            theme::caption(
+                ui,
+                "Пересборка подберёт и проверит лучшие фрагменты для выбранных сервисов; предпросмотр показывает выбранный вами состав.",
+            );
+        });
 }
 
 fn reserve_block(ui: &mut Ui, snapshot: &GetStateResult, actions: &mut Vec<UiAction>) {
@@ -2365,5 +2716,260 @@ mod tests {
         assert_eq!(get("score_v2"), "—");
         assert!(get("Длительность").contains("не указано") || get("Длительность").contains("идёт"));
         assert!(lines.iter().all(|(_, value)| !value.contains("NaN")));
+    }
+
+    fn strategy_ui_fragment(id: &str, title: &str) -> perehod_common::FragmentView {
+        perehod_common::FragmentView {
+            id: id.to_owned(),
+            title: title.to_owned(),
+            description: "Описание фрагмента".to_owned(),
+            priority: perehod_common::FragmentPriority::High,
+            tags: vec!["youtube".to_owned(), "general".to_owned()],
+            for_services: vec!["youtube".to_owned()],
+            provenance: "seed".to_owned(),
+        }
+    }
+
+    fn strategy_ui_preview() -> perehod_common::StrategyPreviewResult {
+        let profile = perehod_common::StrategyProfile {
+            id: "composed-12345678".to_owned(),
+            engine: "winws2".to_owned(),
+            title: "Композиция: youtube".to_owned(),
+            for_services: vec!["youtube".to_owned()],
+            isp_hints: Vec::new(),
+            capture: perehod_common::CaptureSpec {
+                tcp_out: vec![perehod_common::PortSpec::Port(443)],
+                udp_out: Vec::new(),
+            },
+            filters: Vec::new(),
+            raw_args: None,
+            schema_version: 2,
+            app_filter: None,
+        };
+        perehod_common::StrategyPreviewResult {
+            profile_id: profile.id.clone(),
+            profile,
+            fragment_ids: vec!["youtube-frag".to_owned()],
+            warnings: vec!["конфликт фильтров tcp/443".to_owned()],
+            argv: vec![
+                r"C:\ProgramData\Perehod\engines\zapret\2.0.0\winws2.exe".to_owned(),
+                "--wf-tcp-out=443".to_owned(),
+                "--lua-init=@blobs.lua".to_owned(),
+            ],
+            best_score_v2: Some(0.87),
+        }
+    }
+
+    fn strategy_ui_model(with_preview: bool) -> UiModel {
+        use crate::model::ConnectionState;
+        use perehod_common::{
+            CoreState, GetStateResult, HealthSummary, Mode, QuicPolicy, ServiceRoute,
+            ServiceRuntime, ServiceStateView, StrategyCompositionView, StrategyFragmentsResult,
+            TelegramBridgeState, TelegramStatusView,
+        };
+        let mut model = UiModel::new();
+        model.set_connection(ConnectionState::Connected);
+        model.apply_state(GetStateResult {
+            core_state: CoreState::Active,
+            mode: Mode::Auto,
+            services: vec![
+                ServiceStateView {
+                    id: "youtube".to_owned(),
+                    enabled: true,
+                    route: ServiceRoute::Auto,
+                    runtime: ServiceRuntime::Dpi {
+                        strategy_id: "composed-12345678".to_owned(),
+                    },
+                },
+                ServiceStateView {
+                    id: "discord".to_owned(),
+                    enabled: true,
+                    route: ServiceRoute::Auto,
+                    runtime: ServiceRuntime::Dpi {
+                        strategy_id: "composed-12345678".to_owned(),
+                    },
+                },
+            ],
+            health: HealthSummary {
+                healthy: true,
+                last_check_at: None,
+                last_failure: None,
+                ..HealthSummary::default()
+            },
+            telegram: TelegramStatusView {
+                state: TelegramBridgeState::Stopped,
+                port: 1443,
+                secret_configured: false,
+                client_stats: None,
+                client_seen: false,
+            },
+            subscription: Default::default(),
+            quic_policy: QuicPolicy::Fake,
+            pick: None,
+            metrics_job: None,
+            optimization: None,
+            scenario: "auto".to_owned(),
+            previous_scenario: None,
+            strategy_composition: Some(StrategyCompositionView {
+                strategy_id: Some("composed-12345678".to_owned()),
+                fragments: vec!["youtube-frag".to_owned()],
+                recipe_id: Some("composed-12345678".to_owned()),
+                warnings: vec!["конфликт фильтров tcp/443".to_owned()],
+            }),
+        });
+        model.apply_strategy_fragments(StrategyFragmentsResult {
+            fragments: vec![strategy_ui_fragment("youtube-frag", "YouTube правило")],
+        });
+        if with_preview {
+            model
+                .optimize
+                .open_strategy_builder(vec!["youtube".to_owned()]);
+            model
+                .optimize
+                .toggle_builder_fragment("youtube", "youtube-frag");
+            model.optimize.apply_strategy_preview(strategy_ui_preview());
+        }
+        model
+    }
+
+    fn render_optimize_texts(model: &UiModel) -> Vec<String> {
+        let ctx = egui::Context::default();
+        crate::theme::setup_style(&ctx, crate::theme::Theme::Dark);
+        let base = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1280.0, 1000.0),
+            )),
+            ..Default::default()
+        };
+        let mut time = 0.0_f64;
+        let mut texts = Vec::new();
+        for _ in 0..3 {
+            time += 0.05;
+            let mut input = base.clone();
+            input.time = Some(time);
+            let mut actions = Vec::new();
+            let mut output = ctx.run_ui(input, |ui| {
+                egui::CentralPanel::default()
+                    .frame(Frame::new().inner_margin(Margin::same(0)))
+                    .show(ui, |ui| {
+                        let opt = &model.optimize;
+                        let snapshot = model.snapshot.as_ref().expect("снимок");
+                        ScrollArea::vertical()
+                            .id_salt("optimize_test_scroll")
+                            .auto_shrink(egui::Vec2b::new(false, false))
+                            .show(ui, |ui| {
+                                strategy_block(ui, opt, snapshot, model, true, &mut actions);
+                                if opt.strategy_builder.open {
+                                    strategy_builder_modal(ui, opt, snapshot, model, &mut actions);
+                                }
+                            });
+                    });
+            });
+            output.textures_delta.clear();
+            assert!(actions.is_empty(), "без кликов действий быть не должно");
+            texts.clear();
+            for clipped in &output.shapes {
+                if let egui::Shape::Text(text) = &clipped.shape {
+                    texts.push(text.galley.text().to_owned());
+                }
+            }
+        }
+        texts
+    }
+
+    #[test]
+    fn strategy_composition_and_builder_modal_render_headless() {
+        // Закрытая модалка: блок 5 показывает состав активной стратегии и предупреждения.
+        let model = strategy_ui_model(false);
+        let texts = render_optimize_texts(&model);
+        let all = texts.join("\n");
+        assert!(all.contains("Стратегия обхода"), "{all}");
+        assert!(
+            texts
+                .iter()
+                .any(|text| text.contains("Состав стратегии composed-12345678:")),
+            "{all}"
+        );
+        assert!(
+            texts
+                .iter()
+                .any(|text| text.contains("YouTube правило (youtube-frag)")),
+            "{all}"
+        );
+        assert!(
+            texts
+                .iter()
+                .any(|text| text.contains("Рецепт: composed-12345678")),
+            "{all}"
+        );
+        assert!(
+            texts.iter().any(|text| text.contains("конфликт фильтров")),
+            "{all}"
+        );
+        assert!(
+            texts.iter().any(|text| text.contains("Собрать стратегию")),
+            "{all}"
+        );
+
+        // Открытая модалка с предпросмотром: профиль, фрагменты, предупреждения, argv.
+        let model = strategy_ui_model(true);
+        let texts = render_optimize_texts(&model);
+        let all = texts.join("\n");
+        assert!(all.contains("Конструктор стратегии"), "{all}");
+        assert!(all.contains("Целевые сервисы:"), "{all}");
+        assert!(all.contains("Фрагменты для «YouTube»:"), "{all}");
+        assert!(
+            all.contains("[high] YouTube правило — youtube-frag"),
+            "{all}"
+        );
+        assert!(
+            texts
+                .iter()
+                .any(|text| text.contains("Профиль: composed-12345678")),
+            "{all}"
+        );
+        assert!(all.contains("--wf-tcp-out=443"), "{all}");
+        assert!(
+            all.contains("Предупреждение: конфликт фильтров tcp/443"),
+            "{all}"
+        );
+        assert!(all.contains("Предпросмотр"), "{all}");
+        assert!(all.contains("Пересобрать"), "{all}");
+    }
+
+    #[test]
+    fn strategy_builder_modal_renders_validation_and_load_errors_headless() {
+        let mut model = strategy_ui_model(true);
+        model.optimize.strategy_builder.preview = None;
+        model.optimize.strategy_builder.preview_error =
+            Some("Выберите хотя бы один сервис для стратегии".to_owned());
+        model.optimize.strategy_builder.apply_error =
+            Some("подбор стратегии уже выполняется".to_owned());
+        let texts = render_optimize_texts(&model);
+        let all = texts.join("\n");
+        assert!(all.contains("Предпросмотр не удался"), "{all}");
+        assert!(
+            all.contains("Выберите хотя бы один сервис для стратегии"),
+            "{all}"
+        );
+        assert!(all.contains("Пересборка не запущена"), "{all}");
+        assert!(all.contains("подбор стратегии уже выполняется"), "{all}");
+
+        // Ошибка загрузки фрагментов: карточка с кнопкой «Повторить».
+        let mut model = strategy_ui_model(true);
+        model.optimize.strategy_fragments.clear();
+        model.optimize.strategy_fragments_loaded = true;
+        model.optimize.strategy_fragments_error = Some("таймаут службы".to_owned());
+        model.optimize.strategy_builder.preview = None;
+        model.optimize.strategy_builder.preview_error = None;
+        let texts = render_optimize_texts(&model);
+        let all = texts.join("\n");
+        assert!(
+            all.contains("Не удалось загрузить фрагменты"),
+            "ожидалась ошибка загрузки фрагментов: {all}"
+        );
+        assert!(all.contains("таймаут службы"), "{all}");
+        assert!(texts.iter().any(|text| text.contains("Повторить")), "{all}");
     }
 }

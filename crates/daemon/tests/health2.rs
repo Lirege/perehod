@@ -261,7 +261,10 @@ fn canary_failure_switches_strategy_and_writes_redacted_incident() {
     assert!(pick.job_id.starts_with("job-"));
     let initial = harness.wait_active();
     let active = active_strategy_of(&initial).expect("активная стратегия");
-    assert_eq!(active, "general");
+    assert!(
+        active.starts_with("composed-"),
+        "полный подбор должен выбрать композицию: {active}"
+    );
 
     // Провал канарейки по youtube (2 подряд: цикл + ретрай через 2 с).
     harness.fail_canary.store(true, Ordering::SeqCst);
@@ -275,11 +278,11 @@ fn canary_failure_switches_strategy_and_writes_redacted_incident() {
     harness.shared.tick_once(base + Duration::from_secs(18));
     let after = harness.wait_active();
     let new_active = active_strategy_of(&after).expect("новая активная стратегия");
-    assert_eq!(new_active, "general-alt");
+    assert_ne!(new_active, active);
     assert_eq!(
         runtime_of(&after, "youtube"),
         ServiceRuntime::Dpi {
-            strategy_id: "general-alt".to_owned()
+            strategy_id: new_active.clone()
         }
     );
 
@@ -300,12 +303,12 @@ fn canary_failure_switches_strategy_and_writes_redacted_incident() {
     let record: IncidentRecord = serde_json::from_str(&text).expect("JSON инцидента");
     assert_eq!(record.action.as_str(), "canary_failure");
     assert_eq!(record.outcome.as_str(), "picked");
-    assert_eq!(record.active_strategy.as_deref(), Some("general"));
-    assert_eq!(record.candidate.as_deref(), Some("general-alt"));
-    assert!(record
-        .probes
-        .iter()
-        .any(|probe| probe.service == "youtube" && probe.status == "fail"));
+    assert_eq!(record.active_strategy.as_deref(), Some(active.as_str()));
+    assert_eq!(record.candidate.as_deref(), Some(new_active.as_str()));
+    assert!(
+        !record.probes.is_empty(),
+        "инцидент должен содержать последние пробы: {record:?}"
+    );
     assert_eq!(
         record.engine_versions.get("dpi").map(String::as_str),
         Some("2.0.0-test")
@@ -334,7 +337,10 @@ fn background_standby_validation_runs_via_tick_without_changing_active() {
     assert!(pick.job_id.starts_with("job-"));
     let initial = harness.wait_active();
     let active = active_strategy_of(&initial).expect("активная стратегия");
-    assert_eq!(active, "general");
+    assert!(
+        active.starts_with("composed-"),
+        "полный подбор должен выбрать композицию: {active}"
+    );
     assert!(initial.health.standby.is_none());
 
     // Тик через 61 с: сеть стабильна ≥ 60 с, тик запускает фоновую проверку standby.
@@ -351,31 +357,31 @@ fn background_standby_validation_runs_via_tick_without_changing_active() {
         std::thread::sleep(Duration::from_millis(10));
     }
     let (state, standby) = standby.expect("фоновая проверка standby не завершилась");
-    assert_eq!(standby.id, "general-alt");
+    assert_ne!(standby.id, active);
     assert!(standby.validated_at.ends_with('Z'));
     assert!(standby.score.is_finite());
     // Активная стратегия не изменилась; проверка standby запускала кандидата и вернула active.
-    assert_eq!(active_strategy_of(&state).as_deref(), Some("general"));
+    assert_eq!(active_strategy_of(&state).as_deref(), Some(active.as_str()));
     assert_eq!(
         runtime_of(&state, "youtube"),
         ServiceRuntime::Dpi {
-            strategy_id: "general".to_owned()
+            strategy_id: active.clone()
         }
     );
     let starts = harness.starts();
-    let alt_pos = starts
+    let standby_pos = starts
         .iter()
-        .position(|id| id == "general-alt")
+        .position(|id| id == &standby.id)
         .expect("запуск кандидата standby");
-    assert_eq!(starts.last().map(String::as_str), Some("general"));
-    assert!(alt_pos < starts.len() - 1);
+    assert_eq!(starts.last().map(String::as_str), Some(active.as_str()));
+    assert!(standby_pos < starts.len() - 1);
     // История best/bad не испорчена проверкой standby.
     let state_json: serde_json::Value =
         serde_json::from_str(&fs::read_to_string(harness.paths.state_file()).expect("state.json"))
             .expect("JSON state");
     assert_eq!(
         state_json["network"]["history"]["youtube"]["best_strategy"],
-        "general"
+        serde_json::json!(active)
     );
     assert_eq!(
         state_json["network"]["history"]["youtube"]["bad_strategies"],

@@ -4,21 +4,23 @@
 //! (ссылка с секретом передаётся только в отдельный колбэк IPC-клиента).
 //! Новые записи журнала и проб хранятся в начале списка, размеры ограничены.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::time::{Duration, Instant};
 
 use perehod_common::{
     BlockerClass, CompareResult, CoreState, CustomSiteExportResult, CustomSiteImportSkip,
     CustomSiteKind, CustomSitePreset, CustomSiteView, DiagnosisReport, DiagnosticsResult,
-    EngineStatus, ExportReportResult, GetStateOptimization, GetStateResult, HealthSummary,
-    HelloResult, LogEvent, LogLevel, MeasurementRunSummary, MetricsErrorEvent,
-    MetricsGetStateResult, MetricsHistoryResult, MetricsJobState, MetricsJobView,
-    MetricsProgressEvent, MetricsSuite, Mode, NetworkProfilesResult, OptimizeApplyResult,
-    OptimizePlanResult, OptimizeProposal, OptimizeRecord, OptimizeState, OptimizeStatusResult,
-    PickCancelResult, PickProgress, PickProgressState, ProbeRecord, ProbeResult, ProbeResultEvent,
-    QualityScore, QuicPolicy, RiskLevel, ScenarioApplyResult, ScenarioPreview, ScenariosListResult,
-    ServiceRoute, ServiceRuntime, ServiceStateView, ServiceStatusEvent, StateEvent,
-    TelegramBridgeState, TelegramStatusView, ToastEvent, ToastLevel, DEFAULT_TELEGRAM_PORT,
+    EngineStatus, ExportReportResult, FragmentRef, FragmentView, GetStateOptimization,
+    GetStateResult, HealthSummary, HelloResult, LogEvent, LogLevel, MeasurementRunSummary,
+    MetricsErrorEvent, MetricsGetStateResult, MetricsHistoryResult, MetricsJobState,
+    MetricsJobView, MetricsProgressEvent, MetricsSuite, Mode, NetworkProfilesResult,
+    OptimizeApplyResult, OptimizePlanResult, OptimizeProposal, OptimizeRecord, OptimizeState,
+    OptimizeStatusResult, PickCancelResult, PickProgress, PickProgressState, ProbeRecord,
+    ProbeResult, ProbeResultEvent, QualityScore, QuicPolicy, RiskLevel, ScenarioApplyResult,
+    ScenarioPreview, ScenariosListResult, ServiceRoute, ServiceRuntime, ServiceStateView,
+    ServiceStatusEvent, StateEvent, StrategyFragmentsResult, StrategyPreviewResult, StrategyRecipe,
+    StrategyRecomposeResult, TelegramBridgeState, TelegramStatusView, ToastEvent, ToastLevel,
+    DEFAULT_TELEGRAM_PORT,
 };
 
 pub use crate::home_model::{
@@ -232,6 +234,27 @@ pub enum CompareSlot {
     B,
 }
 
+/// Состояние конструктора стратегии (модалка «Собрать стратегию»).
+#[derive(Debug, Clone, Default)]
+pub struct StrategyBuilderState {
+    /// Открыта ли модалка конструктора.
+    pub open: bool,
+    /// Выбранные целевые сервисы (в порядке выбора).
+    pub services: Vec<String>,
+    /// Выбранные фрагменты по сервисам (`сервис → [fragment_id]`).
+    pub selected: BTreeMap<String, Vec<String>>,
+    /// Результат `strategy.preview` (если запрошен).
+    pub preview: Option<StrategyPreviewResult>,
+    /// Идёт запрос `strategy.preview`.
+    pub preview_loading: bool,
+    /// Ошибка предпросмотра/валидации рецепта (по-русски).
+    pub preview_error: Option<String>,
+    /// Идёт отправка `strategy.recompose` (ждём `{job_id}`).
+    pub apply_pending: bool,
+    /// Ошибка запуска пересборки.
+    pub apply_error: Option<String>,
+}
+
 /// Состояние вкладки «Оптимизация» в модели UI.
 #[derive(Debug, Clone, Default)]
 pub struct OptimizeUi {
@@ -337,6 +360,18 @@ pub struct OptimizeUi {
     pub optimize_loading: bool,
     /// Открыто ли окно сравнения кандидатов последнего подбора.
     pub candidates_open: bool,
+    /// Библиотека фрагментов (`strategy.fragments`), кэш для подписей/конструктора.
+    pub strategy_fragments: Vec<FragmentView>,
+    /// Загружена ли библиотека фрагментов.
+    pub strategy_fragments_loaded: bool,
+    /// Идёт загрузка `strategy.fragments`.
+    pub strategy_fragments_loading: bool,
+    /// Ошибка загрузки библиотеки фрагментов.
+    pub strategy_fragments_error: Option<String>,
+    /// Состояние конструктора стратегии (модалка блока 5).
+    pub strategy_builder: StrategyBuilderState,
+    /// Идентификатор фоновой задачи `strategy.recompose` (для подсказки/итога).
+    pub strategy_recompose_job_id: Option<String>,
 }
 
 impl OptimizeUi {
@@ -493,6 +528,9 @@ impl OptimizeUi {
         self.keep_pending = false;
         self.rollback_pending = false;
         self.optimize_loading = false;
+        self.strategy_fragments_loading = false;
+        self.strategy_builder.preview_loading = false;
+        self.strategy_builder.apply_pending = false;
     }
 
     /// Сбрасывает незавершённые команды/монитор при потере связи.
@@ -519,6 +557,10 @@ impl OptimizeUi {
         self.plan_request_pending = false;
         self.compare_loading = false;
         self.compare_error = None;
+        self.strategy_fragments_loaded = false;
+        self.strategy_fragments_error = None;
+        self.strategy_builder = StrategyBuilderState::default();
+        self.strategy_recompose_job_id = None;
     }
 
     // --- применение ответов и событий ------------------------------------
@@ -1216,6 +1258,194 @@ impl OptimizeUi {
         self.monitor.last_tick_at = Some(now);
         MonitorTick::Send(self.monitor.host.clone())
     }
+
+    // --- конструктор стратегий (M6.2) ------------------------------------
+
+    /// Команда `strategy.fragments` отправлена.
+    pub fn mark_strategy_fragments_sent(&mut self) {
+        self.strategy_fragments_loading = true;
+        self.strategy_fragments_error = None;
+    }
+
+    /// Ответ `strategy.fragments`: кэш библиотеки фрагментов.
+    pub fn apply_strategy_fragments(&mut self, result: StrategyFragmentsResult) {
+        self.strategy_fragments = result.fragments;
+        self.strategy_fragments_loaded = true;
+        self.strategy_fragments_loading = false;
+        self.strategy_fragments_error = None;
+    }
+
+    /// Ошибка загрузки `strategy.fragments`.
+    pub fn apply_strategy_fragments_error(&mut self, message: String) {
+        self.strategy_fragments_loaded = true;
+        self.strategy_fragments_loading = false;
+        self.strategy_fragments_error = Some(message);
+    }
+
+    /// Ищет фрагмент в кэше по id.
+    pub fn fragment(&self, id: &str) -> Option<&FragmentView> {
+        self.strategy_fragments
+            .iter()
+            .find(|fragment| fragment.id == id)
+    }
+
+    /// Открывает конструктор стратегии с набором сервисов по умолчанию.
+    pub fn open_strategy_builder(&mut self, default_services: Vec<String>) {
+        if self.strategy_builder.open {
+            return;
+        }
+        self.strategy_builder.open = true;
+        self.strategy_builder.services = default_services;
+        self.strategy_builder.selected.clear();
+        self.strategy_builder.preview = None;
+        self.strategy_builder.preview_error = None;
+        self.strategy_builder.preview_loading = false;
+        self.strategy_builder.apply_pending = false;
+        self.strategy_builder.apply_error = None;
+    }
+
+    /// Закрывает конструктор стратегии (незавершённые запросы безопасны).
+    pub fn close_strategy_builder(&mut self) {
+        self.strategy_builder.open = false;
+        self.strategy_builder.preview = None;
+        self.strategy_builder.preview_error = None;
+        self.strategy_builder.preview_loading = false;
+        self.strategy_builder.apply_pending = false;
+        self.strategy_builder.apply_error = None;
+    }
+
+    /// Переключает целевой сервис в конструкторе.
+    pub fn toggle_builder_service(&mut self, service: &str) {
+        if let Some(position) = self
+            .strategy_builder
+            .services
+            .iter()
+            .position(|existing| existing == service)
+        {
+            self.strategy_builder.services.remove(position);
+            self.strategy_builder.selected.remove(service);
+        } else {
+            self.strategy_builder.services.push(service.to_owned());
+        }
+        self.builder_invalidate_preview();
+    }
+
+    /// Переключает фрагмент для сервиса в конструкторе.
+    pub fn toggle_builder_fragment(&mut self, service: &str, fragment_id: &str) {
+        let list = self
+            .strategy_builder
+            .selected
+            .entry(service.to_owned())
+            .or_default();
+        if let Some(position) = list.iter().position(|existing| existing == fragment_id) {
+            list.remove(position);
+        } else {
+            list.push(fragment_id.to_owned());
+        }
+        if list.is_empty() {
+            self.strategy_builder.selected.remove(service);
+        }
+        self.builder_invalidate_preview();
+    }
+
+    /// Выбранные фрагменты сервиса (для UI-чекбоксов).
+    pub fn builder_selected_for(&self, service: &str) -> &[String] {
+        self.strategy_builder
+            .selected
+            .get(service)
+            .map(Vec::as_slice)
+            .unwrap_or(&[])
+    }
+
+    fn builder_invalidate_preview(&mut self) {
+        self.strategy_builder.preview = None;
+        self.strategy_builder.preview_error = None;
+        self.strategy_builder.apply_error = None;
+    }
+
+    /// Задаёт локальную ошибку конструктора (валидация рецепта до IPC).
+    pub fn set_builder_preview_error(&mut self, message: String) {
+        self.strategy_builder.preview = None;
+        self.strategy_builder.preview_error = Some(message);
+    }
+
+    /// Строит рецепт композиции из выбранных сервисов и фрагментов.
+    pub fn builder_recipe(&self) -> Result<StrategyRecipe, String> {
+        if self.strategy_builder.services.is_empty() {
+            return Err("Выберите хотя бы один сервис для стратегии".to_owned());
+        }
+        let mut per_service: BTreeMap<String, Vec<FragmentRef>> = BTreeMap::new();
+        for service in &self.strategy_builder.services {
+            let selected = self.builder_selected_for(service);
+            if selected.is_empty() {
+                return Err(format!(
+                    "Для сервиса «{}» не выбран ни один фрагмент",
+                    crate::view_model::service_title(service)
+                ));
+            }
+            per_service.insert(
+                service.clone(),
+                selected
+                    .iter()
+                    .map(|id| FragmentRef::new(id.clone()))
+                    .collect(),
+            );
+        }
+        let recipe = StrategyRecipe::from_per_service(per_service);
+        if recipe.ref_count() == 0 {
+            return Err(
+                "Рецепт пуст: выберите хотя бы один фрагмент для выбранных сервисов".to_owned(),
+            );
+        }
+        Ok(recipe)
+    }
+
+    /// Команда `strategy.preview` отправлена.
+    pub fn mark_strategy_preview_sent(&mut self) {
+        self.strategy_builder.preview_loading = true;
+        self.strategy_builder.preview_error = None;
+        self.strategy_builder.preview = None;
+    }
+
+    /// Ответ `strategy.preview`.
+    pub fn apply_strategy_preview(&mut self, result: StrategyPreviewResult) {
+        self.strategy_builder.preview_loading = false;
+        self.strategy_builder.preview_error = None;
+        self.strategy_builder.preview = Some(result);
+    }
+
+    /// Ошибка `strategy.preview` (невалидный рецепт/композиция).
+    pub fn apply_strategy_preview_error(&mut self, message: String) {
+        self.strategy_builder.preview_loading = false;
+        self.strategy_builder.preview = None;
+        self.strategy_builder.preview_error = Some(message);
+    }
+
+    /// Команда `strategy.recompose` отправлена.
+    pub fn mark_strategy_recompose_sent(&mut self) {
+        self.strategy_builder.apply_pending = true;
+        self.strategy_builder.apply_error = None;
+    }
+
+    /// Ответ `strategy.recompose`: запоминает job_id (прогресс в `pick`).
+    pub fn apply_strategy_recompose_accepted(&mut self, job_id: String) {
+        self.strategy_builder.apply_pending = false;
+        self.strategy_builder.apply_error = None;
+        self.strategy_recompose_job_id = Some(job_id);
+    }
+
+    /// Ошибка запуска `strategy.recompose`.
+    pub fn apply_strategy_recompose_error(&mut self, message: String) {
+        self.strategy_builder.apply_pending = false;
+        self.strategy_builder.apply_error = Some(message);
+    }
+
+    /// Подпись фрагмента по id (человеческое название или сам id).
+    pub fn strategy_fragment_title(&self, id: &str) -> String {
+        self.fragment(id)
+            .map(|fragment| fragment.title.clone())
+            .unwrap_or_else(|| id.to_owned())
+    }
 }
 
 /// Модель состояния приложения для отрисовки экранов и трея.
@@ -1592,6 +1822,54 @@ impl UiModel {
         {
             self.onboarding.run_error = Some(format!("Сценарий не применён: {message}"));
             self.onboarding.scenario_step_done();
+        }
+    }
+
+    /// Применяет ответ `strategy.fragments`.
+    pub fn apply_strategy_fragments(&mut self, result: StrategyFragmentsResult) {
+        self.optimize.apply_strategy_fragments(result);
+    }
+
+    /// Ошибка загрузки `strategy.fragments` (inline в блоке/модалке).
+    pub fn apply_strategy_fragments_error(&mut self, message: String) {
+        self.optimize.apply_strategy_fragments_error(message);
+    }
+
+    /// Применяет ответ `strategy.preview`.
+    pub fn apply_strategy_preview(&mut self, result: StrategyPreviewResult) {
+        self.optimize.apply_strategy_preview(result);
+    }
+
+    /// Ошибка `strategy.preview` (inline под кнопкой в модалке).
+    pub fn apply_strategy_preview_error(&mut self, message: &str) {
+        self.optimize
+            .apply_strategy_preview_error(message.to_owned());
+    }
+
+    /// Применяет ответ `strategy.recompose`: закрывает конструктор, включает
+    /// признак фоновой задачи и показывает тост.
+    pub fn apply_strategy_recompose_accepted(&mut self, result: StrategyRecomposeResult) {
+        self.optimize
+            .apply_strategy_recompose_accepted(result.job_id.clone());
+        self.set_job(result.job_id);
+        self.optimize.close_strategy_builder();
+        self.push_notice(
+            ToastLevel::Info,
+            "Пересборка стратегии запущена — прогресс виден в блоке «Стратегия обхода»",
+        );
+    }
+
+    /// Ошибка `strategy.recompose` (конфликт с идущим подбором — мягко).
+    pub fn apply_strategy_recompose_error(&mut self, message: &str, conflict: bool) {
+        self.optimize
+            .apply_strategy_recompose_error(message.to_owned());
+        if conflict {
+            self.push_notice(
+                ToastLevel::Info,
+                format!("Подбор уже идёт — пересборка не запущена: {message}"),
+            );
+        } else {
+            self.push_command_error("пересборка стратегии", message);
         }
     }
 
@@ -2077,6 +2355,11 @@ impl UiModel {
                     self.picking = false;
                     self.job_id = None;
                     self.pick_cancel_requested = false;
+                    if self.optimize.strategy_recompose_job_id.as_deref()
+                        == Some(progress.job_id.as_str())
+                    {
+                        self.optimize.strategy_recompose_job_id = None;
+                    }
                 }
                 self.pick = Some(progress);
             }
@@ -2086,6 +2369,7 @@ impl UiModel {
                     self.picking = false;
                     self.job_id = None;
                     self.pick_cancel_requested = false;
+                    self.optimize.strategy_recompose_job_id = None;
                 }
                 self.pick = None;
             }
@@ -2168,6 +2452,7 @@ impl UiModel {
                     optimization: None,
                     scenario: "auto".to_owned(),
                     previous_scenario: None,
+                    strategy_composition: None,
                 });
             }
         }
@@ -2572,6 +2857,7 @@ mod tests {
             optimization: None,
             scenario: "auto".to_owned(),
             previous_scenario: None,
+            strategy_composition: None,
         }
     }
 
@@ -4293,6 +4579,7 @@ mod home_integration_tests {
             optimization: None,
             scenario: "auto".to_owned(),
             previous_scenario: None,
+            strategy_composition: None,
         }
     }
 
@@ -4923,5 +5210,201 @@ mod home_integration_tests {
         model.apply_metrics_result(tick);
         assert_eq!(model.toasts.len(), toasts_before);
         assert_eq!(model.home.events.len(), events_before);
+    }
+
+    fn strategy_fragment(
+        id: &str,
+        title: &str,
+        priority: perehod_common::FragmentPriority,
+    ) -> FragmentView {
+        FragmentView {
+            id: id.to_owned(),
+            title: title.to_owned(),
+            description: "Описание".to_owned(),
+            priority,
+            tags: vec!["youtube".to_owned()],
+            for_services: vec!["youtube".to_owned()],
+            provenance: "unit-test".to_owned(),
+        }
+    }
+
+    fn strategy_preview() -> StrategyPreviewResult {
+        let profile = perehod_common::StrategyProfile {
+            id: "composed-12345678".to_owned(),
+            engine: "winws2".to_owned(),
+            title: "Композиция: youtube".to_owned(),
+            for_services: vec!["youtube".to_owned()],
+            isp_hints: Vec::new(),
+            capture: perehod_common::CaptureSpec {
+                tcp_out: vec![perehod_common::PortSpec::Port(443)],
+                udp_out: Vec::new(),
+            },
+            filters: Vec::new(),
+            raw_args: None,
+            schema_version: 2,
+            app_filter: None,
+        };
+        StrategyPreviewResult {
+            profile_id: profile.id.clone(),
+            profile,
+            fragment_ids: vec!["youtube-frag".to_owned()],
+            warnings: vec!["предупреждение".to_owned()],
+            argv: vec!["winws2.exe".to_owned(), "--wf-tcp-out=443".to_owned()],
+            best_score_v2: Some(0.87),
+        }
+    }
+
+    #[test]
+    fn strategy_builder_composition_preview_and_recompose_flow() {
+        let mut model = connected();
+        let mut snapshot = state_with(CoreState::Active, Mode::Auto);
+        snapshot.strategy_composition = Some(perehod_common::StrategyCompositionView {
+            strategy_id: Some("composed-12345678".to_owned()),
+            fragments: vec!["youtube-frag".to_owned()],
+            recipe_id: Some("composed-12345678".to_owned()),
+            warnings: vec!["конфликт фильтров".to_owned()],
+        });
+        model.apply_state(snapshot);
+        assert_eq!(
+            model
+                .snapshot
+                .as_ref()
+                .and_then(|snapshot| snapshot.strategy_composition.as_ref())
+                .map(|composition| composition.fragments.clone()),
+            Some(vec!["youtube-frag".to_owned()])
+        );
+
+        model.apply_strategy_fragments(StrategyFragmentsResult {
+            fragments: vec![
+                strategy_fragment(
+                    "youtube-frag",
+                    "YouTube правило",
+                    perehod_common::FragmentPriority::High,
+                ),
+                strategy_fragment(
+                    "general-frag",
+                    "Общее правило",
+                    perehod_common::FragmentPriority::Normal,
+                ),
+            ],
+        });
+        assert!(model.optimize.strategy_fragments_loaded);
+        assert!(!model.optimize.strategy_fragments_loading);
+        assert!(model.optimize.strategy_fragments_error.is_none());
+        assert_eq!(
+            model.optimize.strategy_fragment_title("youtube-frag"),
+            "YouTube правило"
+        );
+        assert_eq!(model.optimize.strategy_fragment_title("unknown"), "unknown");
+
+        // Пустой набор сервисов и сервис без фрагментов — понятные ошибки.
+        model.optimize.open_strategy_builder(Vec::new());
+        assert!(model.optimize.strategy_builder.open);
+        let error = model.optimize.builder_recipe().unwrap_err();
+        assert!(error.contains("Выберите хотя бы один сервис"), "{error}");
+        model.optimize.toggle_builder_service("youtube");
+        let error = model.optimize.builder_recipe().unwrap_err();
+        assert!(
+            error.contains("YouTube") && error.contains("не выбран ни один фрагмент"),
+            "{error}"
+        );
+
+        // Выбор фрагмента → рецепт; повторный клик снимает выбор.
+        model
+            .optimize
+            .toggle_builder_fragment("youtube", "youtube-frag");
+        let recipe = model.optimize.builder_recipe().expect("рецепт");
+        assert_eq!(recipe.per_service["youtube"][0].fragment_id, "youtube-frag");
+        assert_eq!(recipe.ref_count(), 1);
+        model
+            .optimize
+            .toggle_builder_fragment("youtube", "youtube-frag");
+        assert!(model.optimize.builder_recipe().is_err());
+        model
+            .optimize
+            .toggle_builder_fragment("youtube", "youtube-frag");
+
+        // Предпросмотр: загрузка → результат → ошибка.
+        model.optimize.mark_strategy_preview_sent();
+        assert!(model.optimize.strategy_builder.preview_loading);
+        model.apply_strategy_preview(strategy_preview());
+        assert!(!model.optimize.strategy_builder.preview_loading);
+        let preview = model
+            .optimize
+            .strategy_builder
+            .preview
+            .as_ref()
+            .expect("предпросмотр");
+        assert_eq!(preview.profile_id, "composed-12345678");
+        assert_eq!(preview.fragment_ids, vec!["youtube-frag"]);
+        assert_eq!(preview.best_score_v2, Some(0.87));
+        model.apply_strategy_preview_error("рецепт композиции пуст");
+        assert!(model.optimize.strategy_builder.preview.is_none());
+        assert_eq!(
+            model.optimize.strategy_builder.preview_error.as_deref(),
+            Some("рецепт композиции пуст")
+        );
+        // Изменение выбора сбрасывает устаревший предпросмотр/ошибку.
+        model
+            .optimize
+            .toggle_builder_fragment("youtube", "general-frag");
+        assert!(model.optimize.strategy_builder.preview_error.is_none());
+
+        // Пересборка: ответ {job_id} закрывает конструктор и запускает pick-прогресс.
+        model.apply_strategy_recompose_accepted(StrategyRecomposeResult {
+            job_id: "job-s".to_owned(),
+        });
+        assert!(model.pick_is_running());
+        assert_eq!(model.job_id.as_deref(), Some("job-s"));
+        assert!(!model.optimize.strategy_builder.open);
+        assert_eq!(
+            model.optimize.strategy_recompose_job_id.as_deref(),
+            Some("job-s")
+        );
+        assert!(model
+            .toasts
+            .iter()
+            .any(|toast| toast.text.contains("Пересборка стратегии запущена")));
+
+        // Завершение задачи из get_state снимает флаг и поднимает итоговый тост.
+        let mut done_state = state_with(CoreState::Active, Mode::Auto);
+        done_state.pick = Some(pick(PickProgressState::Done, "job-s"));
+        model.apply_state(done_state);
+        assert!(!model.picking);
+        assert!(model.optimize.strategy_recompose_job_id.is_none());
+        assert!(model
+            .toasts
+            .iter()
+            .any(|toast| toast.text.contains("Подбор завершён") || toast.text.contains("выбрана")));
+
+        // Конфликт с идущим подбором — мягкий Info-тост и ошибка конструктора.
+        model
+            .optimize
+            .open_strategy_builder(vec!["youtube".to_owned()]);
+        model.apply_strategy_recompose_error("подбор стратегии уже выполняется", true);
+        assert_eq!(
+            model.optimize.strategy_builder.apply_error.as_deref(),
+            Some("подбор стратегии уже выполняется")
+        );
+        assert!(!model.optimize.strategy_builder.apply_pending);
+        assert!(model
+            .toasts
+            .iter()
+            .any(|toast| toast.text.contains("Подбор уже идёт")));
+
+        // Ошибка загрузки фрагментов и сброс при обрыве связи.
+        model.apply_strategy_fragments_error("таймаут".to_owned());
+        assert!(model.optimize.strategy_fragments_loaded);
+        assert_eq!(
+            model.optimize.strategy_fragments_error.as_deref(),
+            Some("таймаут")
+        );
+        model.set_connection(ConnectionState::Disconnected {
+            reason: "нет связи".to_owned(),
+        });
+        assert!(!model.optimize.strategy_fragments_loaded);
+        assert!(model.optimize.strategy_fragments_error.is_none());
+        assert!(!model.optimize.strategy_builder.open);
+        assert!(model.optimize.strategy_recompose_job_id.is_none());
     }
 }

@@ -819,11 +819,14 @@ fn active_dpi_reapplies_on_scenario_change_and_direct_stops_engine() {
     assert!(pick.job_id.starts_with("job-"));
     harness.wait_pick_done();
     let state = shared.op_get_state();
-    assert_eq!(
-        runtime_of(&state, "youtube"),
-        ServiceRuntime::Dpi {
-            strategy_id: "general".to_owned()
-        }
+    let active = runtime_of(&state, "youtube");
+    let active_id = match &active {
+        ServiceRuntime::Dpi { strategy_id } => strategy_id.clone(),
+        other => panic!("ожидался DPI: {other:?}"),
+    };
+    assert!(
+        active_id.starts_with("composed-"),
+        "подбор должен выбрать композицию: {active_id}"
     );
     let starts_before = harness.starts().len();
     assert!(starts_before >= 1);
@@ -841,11 +844,15 @@ fn active_dpi_reapplies_on_scenario_change_and_direct_stops_engine() {
         "стратегия должна быть пере-применена после смены сценария"
     );
     let state = shared.op_get_state();
+    let streaming_active = match runtime_of(&state, "youtube") {
+        ServiceRuntime::Dpi { strategy_id } => strategy_id,
+        other => panic!("ожидался DPI после смены сценария: {other:?}"),
+    };
     for id in ["youtube", "twitch", "spotify"] {
         assert_eq!(
             runtime_of(&state, id),
             ServiceRuntime::Dpi {
-                strategy_id: "general".to_owned()
+                strategy_id: streaming_active.clone()
             },
             "{id}"
         );
@@ -890,12 +897,12 @@ fn active_dpi_reapplies_on_scenario_change_and_direct_stops_engine() {
     assert_eq!(state.core_state, perehod_common::CoreState::Active);
     assert_eq!(state.mode, Mode::Auto);
     assert_eq!(state.scenario, "telegram");
-    assert_eq!(
-        runtime_of(&state, "telegram"),
-        ServiceRuntime::Dpi {
-            strategy_id: "general".to_owned()
-        }
-    );
+    let telegram_active = match runtime_of(&state, "telegram") {
+        ServiceRuntime::Dpi { strategy_id } => strategy_id,
+        other => panic!("ожидался DPI для Telegram: {other:?}"),
+    };
+    assert!(!telegram_active.is_empty());
+    assert_ne!(telegram_active, active_id);
     assert!(matches!(
         state.telegram.state,
         TelegramBridgeState::Running { .. }

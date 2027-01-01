@@ -38,8 +38,8 @@ use perehod_common::{
     BackupKind, CompareResult, Config, CoreState, CustomSiteExportResult, CustomSiteImportResult,
     CustomSiteKind, CustomSitePresetsResult, CustomSiteResult, CustomSitesListResult, DaemonPaths,
     DiagnosisReport, DiagnosticsResult, EngineManifest, EngineProcessStatus, EngineStatus,
-    Envelope, ErrorBody, ErrorCode, ExportReportResult, GetStateResult, LogEvent, LogLevel,
-    MeasurementKind, MeasurementRunSummary, MeasurementSnapshot, MetricsErrorEvent,
+    Envelope, ErrorBody, ErrorCode, ExportReportResult, FragmentView, GetStateResult, LogEvent,
+    LogLevel, MeasurementKind, MeasurementRunSummary, MeasurementSnapshot, MetricsErrorEvent,
     MetricsGetStateResult, MetricsHistoryResult, MetricsJobState, MetricsJobView,
     MetricsProgressEvent, MetricsResultEvent, MetricsRunParams, MetricsRunResult,
     MobileExportResult, Mode, NetworkObservation, NetworkProfilesResult,
@@ -48,7 +48,8 @@ use perehod_common::{
     ProbeServiceResult, ProxyServer, ProxySubscriptionResult, QuicPolicy, RouteSnapshot,
     ScenarioApplyResult, ScenarioDef, ScenarioPreview, ScenariosListResult, ServiceDef,
     ServiceRoute, SetQuicPolicyResult, SetServiceResult, State, StateEvent, StateResult,
-    StrategyProfile, SubscribeTopic, SubscriptionInput, SubscriptionStatusView,
+    StrategyFragmentsResult, StrategyPreviewResult, StrategyProfile, StrategyRecipe,
+    StrategyRecomposeResult, SubscribeTopic, SubscriptionInput, SubscriptionStatusView,
     TelegramBridgeState, TelegramGetLinkResult, TelegramStateResult, TelegramStatusView,
     ToastEvent, ToastLevel,
 };
@@ -91,7 +92,7 @@ use crate::optimize_runtime::{OptimizeRuntime, OptimizeSystemBackend, SystemOpti
 use crate::proxy_runtime::{ProxyAdmin, ProxyAdminError, RuntimeProxy};
 use crate::reapply_queue::{ReapplyKind, ReapplyQueue, ReapplyRequest};
 use crate::report::{engine_report_entries, write_report, ReportData, REPORT_LOG_TAIL_BYTES};
-use crate::runtime::{load_seed, CoreDpiEngine, DpiEngineDiagnostics};
+use crate::runtime::{load_fragment_library, load_seed, CoreDpiEngine, DpiEngineDiagnostics};
 use crate::telegram_runtime::{TelegramAdmin, TelegramRuntime};
 use crate::util::format_rfc3339;
 
@@ -596,6 +597,9 @@ pub struct DaemonInit {
     pub engine_manifest: Option<EngineManifest>,
     /// Установлен ли DPI-движок (для отчёта/диагностики).
     pub engine_installed: bool,
+    /// Корень DPI-движка (для реального `ValidationContext` фрагментов); `None` —
+    /// структурная валидация (тесты/движок не установлен).
+    pub engine_root: Option<PathBuf>,
     /// Сигнал остановки, общий с `run_daemon` (SCM/консоль/`stop_daemon`).
     pub shutdown: ShutdownSignal,
     /// Административные операции подписки (VPN-фолбэк, M2); `None` — M1-режим
@@ -630,6 +634,7 @@ impl fmt::Debug for DaemonInit {
             .field("pipe_name", &self.pipe_name)
             .field("is_service", &self.is_service)
             .field("engine_installed", &self.engine_installed)
+            .field("engine_root", &self.engine_root)
             .field("proxy_admin", &self.proxy_admin.is_some())
             .field("telegram_admin", &self.telegram_admin.is_some())
             .field("quic_policy_handle", &self.quic_policy_handle.is_some())
@@ -656,6 +661,7 @@ impl DaemonInit {
             config_extras: Map::new(),
             engine_manifest: None,
             engine_installed: false,
+            engine_root: None,
             shutdown: ShutdownSignal::new(),
             proxy_admin: None,
             telegram_admin: None,
@@ -862,6 +868,11 @@ pub(crate) enum PickRequest {
         /// систему без обхода до ручного вмешательства).
         fallback_full: bool,
     },
+    /// `strategy.recompose`: пересборка стратегии из текущей библиотеки
+    /// фрагментов (свежие кандидаты-композиции + seed-профили).
+    Recompose {
+        targets: Vec<String>,
+    },
 }
 
 #[derive(Clone, Copy)]
@@ -948,6 +959,15 @@ where
                 );
             }
         }
+        let (fragments, fragment_validation, fragment_notices) = load_fragment_library(
+            &init.paths,
+            init.engine_root.as_deref(),
+            init.engine_installed,
+        );
+        for notice in &fragment_notices {
+            tracing::warn!("{notice}");
+            startup_notices.push(notice.clone());
+        }
         let mut orchestrator = Orchestrator::new(
             config,
             services.clone(),
@@ -957,6 +977,7 @@ where
             probes,
             proxy,
         );
+        orchestrator.set_fragments(fragments, fragment_validation);
         orchestrator.set_incident_count_24h(count_incidents_24h(
             &init.paths.incidents_dir(),
             SystemTime::now(),
@@ -1545,11 +1566,35 @@ where
             let core_active = matches!(core.orchestrator.core_state(), CoreState::Active);
             let active_strategy = core.orchestrator.active_strategy().map(str::to_owned);
             let eligible = !core.orchestrator.eligible_candidates(&[]).is_empty();
+            let target_services: Vec<String> = self
+                .service_defs
+                .iter()
+                .filter(|service| !service.policy.protected)
+                .filter_map(|service| {
+                    let cfg =
+                        perehod_common::scenario::effective_service_config(&next_config, service);
+                    (cfg.enabled && matches!(cfg.route, ServiceRoute::Auto | ServiceRoute::Dpi))
+                        .then(|| service.id.clone())
+                })
+                .collect();
+            let active_covers_targets = active_strategy
+                .as_deref()
+                .and_then(|id| core.orchestrator.strategy_profile(id))
+                .is_some_and(|profile| {
+                    profile.for_services.iter().any(|item| item == "general")
+                        || target_services
+                            .iter()
+                            .all(|target| profile.for_services.iter().any(|item| item == target))
+                });
             let engine_action = if def.mode == Mode::Auto && core_active && engine_changed {
-                if active_strategy.is_some() {
+                if active_strategy.is_some() && active_covers_targets {
                     ScenarioEngineAction::Reapply
                 } else if eligible {
+                    // Активная композиция не покрывает новые сервисы сценария —
+                    // запускаем подбор/пересборку под актуальные цели.
                     ScenarioEngineAction::Pick
+                } else if active_strategy.is_some() {
+                    ScenarioEngineAction::Reapply
                 } else {
                     ScenarioEngineAction::None
                 }
@@ -2386,6 +2431,64 @@ where
         self.launch_pick_job(PickRequest::All { targets })
     }
 
+    /// `strategy.fragments`: библиотека фрагментов правил (без внутренних фильтров).
+    pub fn op_strategy_fragments(&self) -> StrategyFragmentsResult {
+        let core = lock_unpoisoned(&self.core);
+        StrategyFragmentsResult {
+            fragments: core
+                .orchestrator
+                .strategy_fragments()
+                .iter()
+                .map(FragmentView::from_def)
+                .collect(),
+        }
+    }
+
+    /// `strategy.preview`: собирает профиль по рецепту без применения; ошибка
+    /// рецепта/валидации → `BadRequest` с русским текстом.
+    pub fn op_strategy_preview(
+        &self,
+        recipe: &StrategyRecipe,
+    ) -> Result<StrategyPreviewResult, ErrorBody> {
+        let core = lock_unpoisoned(&self.core);
+        let preview = core
+            .orchestrator
+            .strategy_preview(recipe)
+            .map_err(|error| ErrorBody::new(ErrorCode::BadRequest, error.to_string()))?;
+        let profile_id = preview.profile.id.clone();
+        Ok(StrategyPreviewResult {
+            profile_id,
+            profile: preview.profile,
+            fragment_ids: preview.fragment_ids,
+            warnings: preview.warnings,
+            argv: preview.argv,
+            best_score_v2: preview.best_score_v2,
+        })
+    }
+
+    /// `strategy.recompose`: запускает фоновую пересборку стратегии из
+    /// фрагментов (`PickRequest::Recompose`) через тот же `pick_job`, что и
+    /// `pick_strategy`; конфликт при уже идущем подборе → `Conflict`.
+    pub fn op_strategy_recompose(
+        self: &Arc<Self>,
+        targets: Option<Vec<String>>,
+    ) -> Result<StrategyRecomposeResult, ErrorBody> {
+        let targets = targets.unwrap_or_default();
+        if let Some(unknown) = targets
+            .iter()
+            .find(|id| !self.service_ids.iter().any(|known| known == *id))
+        {
+            return Err(ErrorBody::new(
+                ErrorCode::NotFound,
+                format!("сервис «{unknown}» не найден"),
+            ));
+        }
+        let result = self.launch_pick_job(PickRequest::Recompose { targets })?;
+        Ok(StrategyRecomposeResult {
+            job_id: result.job_id,
+        })
+    }
+
     /// Авто-применение `best_strategy` из истории текущей сети при старте службы.
     ///
     /// Срабатывает только в режиме `auto` и `CoreState::Active` (см.
@@ -2526,6 +2629,14 @@ where
                                 &shared.pick_cancel,
                                 &mut on_progress,
                             ),
+                            PickRequest::Recompose { targets } => {
+                                core.orchestrator.strategy_recompose_with_progress(
+                                    targets,
+                                    now,
+                                    &shared.pick_cancel,
+                                    &mut on_progress,
+                                )
+                            }
                         }
                     };
                     shared.finish_mutation(&mut core, SystemTime::now(), PersistFlags::STATE);
@@ -3994,6 +4105,7 @@ where
         optimization: None,
         scenario: config.scenario.clone(),
         previous_scenario: config.previous_scenario.clone(),
+        strategy_composition: core.orchestrator.strategy_composition(),
     }
 }
 
@@ -4243,6 +4355,7 @@ pub fn run_daemon(
         config_extras: config_load.extras,
         engine_manifest: seed.engine_manifest.clone(),
         engine_installed: seed.engine_installed,
+        engine_root: Some(seed.engine_root.clone()),
         shutdown: shutdown.clone(),
         proxy_admin: Some(proxy_admin),
         telegram_admin: Some(telegram_admin),

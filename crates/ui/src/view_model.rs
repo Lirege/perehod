@@ -6,12 +6,13 @@
 use perehod_common::{
     BlockerClass, BufferbloatGrade, CompareDelta, CompareVerdict, CoreState, CustomSiteKind,
     CustomSitePreset, DiagnosisReport, DnsBenchEntry, DnsResolverKind, EngineProcessStatus,
-    EngineStatus, GetStateResult, HealthSummary, LogLevel, MeasurementKind, MeasurementRunSummary,
-    MetricsJobState, MetricsJobView, MetricsRouteSnapshot, MetricsSuite, Mode, OptimizeOutcome,
-    OptimizeProposal, OptimizeProposalKind, OptimizeRecord, OptimizeState, PickProgress,
-    PickProgressState, PingSeries, ProbeClass, ProbeFamily, ProbeRecord, ProbeResult, QualityScore,
-    QuicPolicy, RiskLevel, ScenarioApplyResult, ScenarioPreview, ScenarioView, ServiceRoute,
-    ServiceRuntime, ServiceStateView, SpeedResult, StepStatus, SubscriptionStatusView,
+    EngineStatus, FragmentPriority, FragmentView, GetStateResult, HealthSummary, LogLevel,
+    MeasurementKind, MeasurementRunSummary, MetricsJobState, MetricsJobView, MetricsRouteSnapshot,
+    MetricsSuite, Mode, OptimizeOutcome, OptimizeProposal, OptimizeProposalKind, OptimizeRecord,
+    OptimizeState, PickProgress, PickProgressState, PingSeries, ProbeClass, ProbeFamily,
+    ProbeRecord, ProbeResult, QualityScore, QuicPolicy, RiskLevel, ScenarioApplyResult,
+    ScenarioPreview, ScenarioView, ServiceRoute, ServiceRuntime, ServiceStateView, SpeedResult,
+    StepStatus, StrategyCompositionView, StrategyPreviewResult, SubscriptionStatusView,
     TelegramBridgeState, TelegramClientStats, TelegramStatusView, ToastLevel, TraceHop,
     MAX_METRICS_TARGETS, PING_BUCKET_COUNT, PING_BUCKET_UPPER_MS,
 };
@@ -2506,6 +2507,109 @@ pub fn metrics_job_running(job: Option<&MetricsJobView>) -> bool {
     job.is_some_and(|job| job.state == MetricsJobState::Running)
 }
 
+/// Строки состава активной стратегии (человеческие названия из кэша фрагментов,
+/// иначе сам id).
+pub fn composition_fragment_lines(
+    composition: &StrategyCompositionView,
+    fragments: &[FragmentView],
+) -> Vec<String> {
+    composition
+        .fragments
+        .iter()
+        .map(
+            |id| match fragments.iter().find(|fragment| &fragment.id == id) {
+                Some(fragment) => format!("{} ({id})", fragment.title),
+                None => id.clone(),
+            },
+        )
+        .collect()
+}
+
+/// Идентификаторы сервисов для конструктора стратегии: все не-protected сервисы
+/// из снимка состояния (защищённые DPI-композиции запрещены).
+pub fn builder_service_ids(snapshot: &GetStateResult) -> Vec<String> {
+    let protected: Vec<String> = perehod_common::seed_services()
+        .into_iter()
+        .filter(|service| service.policy.protected)
+        .map(|service| service.id)
+        .collect();
+    snapshot
+        .services
+        .iter()
+        .map(|service| service.id.clone())
+        .filter(|id| !protected.iter().any(|protected| protected == id))
+        .collect()
+}
+
+/// Сервисы, выбранные в конструкторе по умолчанию: включённые не-protected
+/// с маршрутом Авто/DPI.
+pub fn default_builder_services(snapshot: &GetStateResult) -> Vec<String> {
+    let allowed = builder_service_ids(snapshot);
+    snapshot
+        .services
+        .iter()
+        .filter(|service| service.enabled)
+        .filter(|service| matches!(service.route, ServiceRoute::Auto | ServiceRoute::Dpi))
+        .map(|service| service.id.clone())
+        .filter(|id| allowed.iter().any(|allowed| allowed == id))
+        .collect()
+}
+
+/// Применим ли фрагмент к сервису (по `for_services`/`tags` или общий `general`).
+pub fn fragment_applies_to_service(fragment: &FragmentView, service: &str) -> bool {
+    fragment.for_services.iter().any(|item| item == service)
+        || fragment.tags.iter().any(|tag| tag == service)
+        || fragment.tags.iter().any(|tag| tag == "general")
+}
+
+fn fragment_priority_rank(priority: FragmentPriority) -> u8 {
+    match priority {
+        FragmentPriority::High => 0,
+        FragmentPriority::Normal => 1,
+        FragmentPriority::Low => 2,
+    }
+}
+
+/// Фрагменты, применимые к сервису, в детерминированном порядке
+/// (приоритет high → normal → low, затем id).
+pub fn fragments_for_service<'a>(
+    fragments: &'a [FragmentView],
+    service: &str,
+) -> Vec<&'a FragmentView> {
+    let mut result: Vec<&FragmentView> = fragments
+        .iter()
+        .filter(|fragment| fragment_applies_to_service(fragment, service))
+        .collect();
+    result.sort_by(|left, right| {
+        fragment_priority_rank(left.priority)
+            .cmp(&fragment_priority_rank(right.priority))
+            .then_with(|| left.id.cmp(&right.id))
+    });
+    result
+}
+
+/// Первые `limit` строк argv предпросмотра (для компактного отображения).
+pub fn preview_argv_preview(argv: &[String], limit: usize) -> Vec<String> {
+    argv.iter().take(limit).cloned().collect()
+}
+
+/// Подпись приоритета фрагмента (`high`/`normal`/`low`).
+pub fn fragment_priority_label(priority: FragmentPriority) -> &'static str {
+    priority.as_str()
+}
+
+/// Сводка предпросмотра композиции для модалки: профиль/фрагменты/предупреждения.
+pub fn strategy_preview_summary(preview: &StrategyPreviewResult) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    parts.push(format!("Профиль: {}", preview.profile_id));
+    parts.push(format!("Фрагментов: {}", preview.fragment_ids.len()));
+    parts.push(format!("Предупреждений: {}", preview.warnings.len()));
+    if let Some(score) = preview.best_score_v2.filter(|value| value.is_finite()) {
+        parts.push(format!("score_v2: {score:.2}"));
+    }
+    parts.join(" · ")
+}
+
 /// Сводка стратегии для блока «Стратегия обхода».
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct StrategySummary {
@@ -3573,6 +3677,7 @@ mod tests {
             optimization: None,
             scenario: "auto".to_owned(),
             previous_scenario: None,
+            strategy_composition: None,
         }
     }
 
@@ -5768,6 +5873,7 @@ mod home_view_tests {
             optimization: None,
             scenario: "auto".to_owned(),
             previous_scenario: None,
+            strategy_composition: None,
         }
     }
 
@@ -6461,5 +6567,138 @@ mod home_view_tests {
             optimize_event_text(&record(OptimizeState::RollbackFailed, None)).unwrap();
         assert_eq!(level, ToastLevel::Error);
         assert!(text.contains("Не удалось вернуть изменение"));
+    }
+
+    fn view_fragment(
+        id: &str,
+        title: &str,
+        priority: FragmentPriority,
+        services: &[&str],
+        tags: &[&str],
+    ) -> FragmentView {
+        FragmentView {
+            id: id.to_owned(),
+            title: title.to_owned(),
+            description: "Описание".to_owned(),
+            priority,
+            tags: tags.iter().map(|tag| (*tag).to_owned()).collect(),
+            for_services: services
+                .iter()
+                .map(|service| (*service).to_owned())
+                .collect(),
+            provenance: "seed".to_owned(),
+        }
+    }
+
+    #[test]
+    fn strategy_composition_builder_helpers_and_preview_summary() {
+        use perehod_common::StrategyCompositionView;
+
+        let fragments = vec![
+            view_fragment(
+                "youtube-low",
+                "YouTube низкий",
+                FragmentPriority::Low,
+                &["youtube"],
+                &["youtube"],
+            ),
+            view_fragment(
+                "general-frag",
+                "Общее правило",
+                FragmentPriority::Normal,
+                &["general"],
+                &["general"],
+            ),
+            view_fragment(
+                "youtube-high",
+                "YouTube высокий",
+                FragmentPriority::High,
+                &["youtube"],
+                &["youtube", "tls"],
+            ),
+            view_fragment(
+                "discord-normal",
+                "Discord правило",
+                FragmentPriority::Normal,
+                &["discord"],
+                &["discord"],
+            ),
+        ];
+
+        let youtube = fragments_for_service(&fragments, "youtube");
+        let ids: Vec<&str> = youtube
+            .iter()
+            .map(|fragment| fragment.id.as_str())
+            .collect();
+        assert_eq!(ids, vec!["youtube-high", "general-frag", "youtube-low"]);
+        let discord = fragments_for_service(&fragments, "discord");
+        let ids: Vec<&str> = discord
+            .iter()
+            .map(|fragment| fragment.id.as_str())
+            .collect();
+        assert_eq!(ids, vec!["discord-normal", "general-frag"]);
+        assert_eq!(fragment_priority_label(FragmentPriority::High), "high");
+        assert!(fragments_for_service(&fragments, "twitch").len() == 1);
+
+        let composition = StrategyCompositionView {
+            strategy_id: Some("composed-12345678".to_owned()),
+            fragments: vec!["youtube-high".to_owned(), "unknown-id".to_owned()],
+            recipe_id: Some("composed-12345678".to_owned()),
+            warnings: vec!["конфликт фильтров".to_owned()],
+        };
+        assert_eq!(
+            composition_fragment_lines(&composition, &fragments),
+            vec![
+                "YouTube высокий (youtube-high)".to_owned(),
+                "unknown-id".to_owned()
+            ]
+        );
+
+        let snapshot = snapshot(CoreState::Active, true);
+        let service_ids = builder_service_ids(&snapshot);
+        assert!(service_ids.contains(&"youtube".to_owned()));
+        assert!(service_ids.contains(&"discord".to_owned()));
+        assert!(
+            !service_ids.contains(&"github".to_owned()),
+            "protected-сервис github не должен предлагаться в конструкторе"
+        );
+        assert_eq!(
+            default_builder_services(&snapshot),
+            vec!["youtube".to_owned(), "discord".to_owned()]
+        );
+
+        let preview = StrategyPreviewResult {
+            profile_id: "composed-12345678".to_owned(),
+            profile: perehod_common::StrategyProfile {
+                id: "composed-12345678".to_owned(),
+                engine: "winws2".to_owned(),
+                title: "Композиция".to_owned(),
+                for_services: vec!["youtube".to_owned()],
+                isp_hints: Vec::new(),
+                capture: perehod_common::CaptureSpec {
+                    tcp_out: Vec::new(),
+                    udp_out: Vec::new(),
+                },
+                filters: Vec::new(),
+                raw_args: None,
+                schema_version: 2,
+                app_filter: None,
+            },
+            fragment_ids: vec!["youtube-high".to_owned()],
+            warnings: vec!["предупреждение".to_owned()],
+            argv: vec![
+                "winws2.exe".to_owned(),
+                "--wf-tcp-out=443".to_owned(),
+                "--blob=zero4:0x00000000".to_owned(),
+            ],
+            best_score_v2: Some(0.87),
+        };
+        assert_eq!(preview_argv_preview(&preview.argv, 2).len(), 2);
+        assert_eq!(preview_argv_preview(&preview.argv, 0).len(), 0);
+        let summary = strategy_preview_summary(&preview);
+        assert!(summary.contains("composed-12345678"), "{summary}");
+        assert!(summary.contains("Фрагментов: 1"), "{summary}");
+        assert!(summary.contains("Предупреждений: 1"), "{summary}");
+        assert!(summary.contains("score_v2: 0.87"), "{summary}");
     }
 }

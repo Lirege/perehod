@@ -21,7 +21,8 @@ use perehod_common::{
     PingSeries, ProbeDef, ProbeFamily, ProbeKind, ProbeResult, ProbeResultEvent,
     ProbeServiceParams, ProbeServiceResult, QuicPolicy, RouteSnapshot, ServiceRoute,
     ServiceRuntime, SetModeParams, SetQuicPolicyResult, SetServiceParams, SetServiceResult,
-    SpeedResult, State, StateResult, StepStatus, StopDaemonParams, StrategyProfile,
+    SpeedResult, State, StateResult, StepStatus, StopDaemonParams, StrategyFragmentsResult,
+    StrategyPreviewParams, StrategyPreviewResult, StrategyProfile, StrategyRecomposeResult,
     SubscribeParams, SubscribeTopic,
 };
 use perehod_core::diagnose::DiagnoseTarget;
@@ -35,6 +36,17 @@ use perehod_daemon::runtime::{DpiEngineDiagnostics, NoProxy};
 use perehod_win::netguard::{NetSnapshot, ScState, ServiceSnapshot};
 use perehod_win::pipe::{ClientIdentity, PipeClient, PipeError, PipeServer};
 use serde_json::{json, Value};
+
+fn active_strategy_id(state: &GetStateResult, service_id: &str) -> Option<String> {
+    state
+        .services
+        .iter()
+        .find(|service| service.id == service_id)
+        .and_then(|service| match &service.runtime {
+            ServiceRuntime::Dpi { strategy_id } => Some(strategy_id.clone()),
+            _ => None,
+        })
+}
 
 const WAIT: Duration = Duration::from_secs(5);
 
@@ -1071,9 +1083,15 @@ fn pick_strategy_runs_in_background_with_events_and_netguard() {
     let progress = during.pick.clone().expect("прогресс подбора в get_state");
     assert_eq!(progress.job_id, pick.job_id);
     assert_eq!(progress.state, PickProgressState::Running);
-    assert_eq!(progress.candidate_id.as_deref(), Some("general"));
+    assert!(
+        progress
+            .candidate_id
+            .as_deref()
+            .is_some_and(|id| id.starts_with("composed-")),
+        "ожидался кандидат-композиция: {progress:?}"
+    );
     assert_eq!(progress.candidate_index, 1);
-    assert_eq!(progress.candidate_total, 1);
+    assert!(progress.candidate_total >= 1);
     assert_eq!(progress.run, 1);
     assert_eq!(progress.runs_total, 2);
     assert_eq!(progress.service_id.as_deref(), Some("youtube"));
@@ -1104,10 +1122,19 @@ fn pick_strategy_runs_in_background_with_events_and_netguard() {
         .wait_event_matching("service_status", Duration::from_secs(10), |env| {
             env.params["id"] == json!("youtube")
                 && env.params["runtime"] == json!("dpi")
-                && env.params["strategy_id"] == json!("general")
+                && env.params["strategy_id"]
+                    .as_str()
+                    .is_some_and(|id| !id.is_empty())
         })
         .expect("событие service_status youtube=dpi");
-    assert_eq!(dpi_event.params["strategy_id"], json!("general"));
+    let active_id = dpi_event.params["strategy_id"]
+        .as_str()
+        .expect("strategy_id в событии")
+        .to_owned();
+    assert!(
+        active_id.starts_with("composed-"),
+        "ожидалась композиция: {active_id}"
+    );
     let probe_event = client
         .wait_event_matching("probe_result", Duration::from_secs(5), |env| {
             env.params["service_id"] == json!("youtube")
@@ -1132,7 +1159,7 @@ fn pick_strategy_runs_in_background_with_events_and_netguard() {
             .map(|s| {
                 s.runtime
                     == ServiceRuntime::Dpi {
-                        strategy_id: "general".to_owned(),
+                        strategy_id: active_id.clone(),
                     }
             })
             .unwrap_or(false);
@@ -1151,7 +1178,7 @@ fn pick_strategy_runs_in_background_with_events_and_netguard() {
     assert_eq!(
         discord.runtime,
         ServiceRuntime::Dpi {
-            strategy_id: "general".to_owned()
+            strategy_id: active_id.clone()
         }
     );
     let protected = final_state
@@ -1164,21 +1191,31 @@ fn pick_strategy_runs_in_background_with_events_and_netguard() {
     let final_progress = final_state.pick.clone().expect("итоговый прогресс подбора");
     assert_eq!(final_progress.job_id, pick.job_id);
     assert_eq!(final_progress.state, PickProgressState::Done);
-    assert_eq!(final_progress.candidate_id.as_deref(), Some("general"));
+    assert_eq!(
+        final_progress.candidate_id.as_deref(),
+        Some(active_id.as_str())
+    );
     assert!(final_progress.finished_at.is_some());
     assert!(final_progress
         .message
         .as_deref()
         .unwrap_or_default()
-        .contains("general"));
+        .contains(&active_id));
 
-    // Движок запускался (запуск на проверку кандидата + финальный запуск
-    // выбранной стратегии), NetGuard снял ровно один снапшот и пока не восстанавливал.
+    // Движок запускался (проверка кандидата + финальный запуск выбранной
+    // стратегии), NetGuard снял ровно один снапшот и пока не восстанавливал.
     {
         let observed = env.engine_observed.lock().unwrap();
-        assert_eq!(
-            observed.starts,
-            vec!["general".to_owned(), "general".to_owned()]
+        assert!(observed.starts.len() >= 2, "{:?}", observed.starts);
+        assert!(
+            observed
+                .starts
+                .iter()
+                .filter(|id| id.as_str() == active_id.as_str())
+                .count()
+                >= 2,
+            "финальная стратегия должна запускаться повторно: {:?}",
+            observed.starts
         );
     }
     {
@@ -1211,7 +1248,7 @@ fn pick_strategy_runs_in_background_with_events_and_netguard() {
             .history
             .get("youtube")
             .and_then(|h| h.best_strategy.as_deref()),
-        Some("general")
+        Some(active_id.as_str())
     );
 
     // set_mode(off) останавливает движок и восстанавливает NetGuard.
@@ -1425,17 +1462,8 @@ fn set_mode_off_cancels_running_pick_and_allows_new_pick() {
         "повторный подбор не завершился"
     );
     let state = env.shared.op_get_state();
-    let youtube = state
-        .services
-        .iter()
-        .find(|service| service.id == "youtube")
-        .expect("youtube");
-    assert_eq!(
-        youtube.runtime,
-        ServiceRuntime::Dpi {
-            strategy_id: "general".to_owned()
-        }
-    );
+    let active = active_strategy_id(&state, "youtube").expect("активная стратегия");
+    assert!(active.starts_with("composed-"), "{active}");
     assert!(
         env.probe_calls
             .lock()
@@ -1601,7 +1629,10 @@ fn cancel_pick_cancels_running_pick_without_changing_mode_and_allows_new_pick() 
     assert_eq!(
         youtube.runtime,
         ServiceRuntime::Dpi {
-            strategy_id: "general".to_owned()
+            strategy_id: progress
+                .candidate_id
+                .clone()
+                .expect("победитель в прогрессе")
         }
     );
 }
@@ -2225,9 +2256,15 @@ fn set_quic_policy_persists_reports_in_state_and_reapplies_active_strategy() {
         .unwrap_or_else(|p| p.into_inner())
         .starts
         .clone();
-    assert!(starts_after.iter().all(|id| id == "general"));
+    let state_after = env.shared.op_get_state();
+    let active = active_strategy_id(&state_after, "youtube").expect("активная стратегия");
+    assert!(
+        starts_after[starts_before..].iter().all(|id| id == &active),
+        "reapply должен перезапускать активную стратегию: {:?} vs {active}",
+        &starts_after[starts_before..]
+    );
     assert!(starts_after.len() > starts_before);
-    assert_eq!(env.shared.op_get_state().quic_policy, QuicPolicy::Fake);
+    assert_eq!(state_after.quic_policy, QuicPolicy::Fake);
     env.shared.shutdown();
 }
 
@@ -2383,8 +2420,13 @@ fn custom_sites_change_reapplies_active_strategy_only_when_active() {
         starts_after.len() > starts_before,
         "движок не перезапускался: {starts_after:?}"
     );
-    assert!(starts_after.iter().all(|id| id == "general"));
     let state = env.shared.op_get_state();
+    let active = active_strategy_id(&state, "youtube").expect("активная стратегия");
+    assert!(
+        starts_after[starts_before..].iter().all(|id| id == &active),
+        "reapply должен перезапускать активную стратегию: {:?} vs {active}",
+        &starts_after[starts_before..]
+    );
     let youtube = state
         .services
         .iter()
@@ -2393,7 +2435,7 @@ fn custom_sites_change_reapplies_active_strategy_only_when_active() {
     assert_eq!(
         youtube.runtime,
         ServiceRuntime::Dpi {
-            strategy_id: "general".to_owned()
+            strategy_id: active
         }
     );
     env.shared.shutdown();
@@ -2480,9 +2522,16 @@ fn custom_sites_change_during_pick_reapplies_after_pick() {
         .unwrap_or_else(|p| p.into_inner())
         .starts
         .clone();
-    // Полный подбор (trial + commit) и один отложенный SingleCandidate (trial + commit).
-    assert_eq!(starts.len(), 4, "ожидались два запуска подбора: {starts:?}");
-    assert!(starts.iter().all(|id| id == "general"), "{starts:?}");
+    // Полный подбор (trial кандидатов + commit) и один отложенный SingleCandidate
+    // (trial + commit активной стратегии).
+    let active = active_strategy_id(&state, "youtube").expect("активная стратегия");
+    assert!(starts.len() >= 4, "ожидались запуски подбора: {starts:?}");
+    assert_eq!(starts.last(), Some(&active), "{starts:?}");
+    assert_eq!(
+        starts[starts.len() - 2],
+        active,
+        "последние два запуска — reapply активной стратегии: {starts:?}"
+    );
     let youtube = state
         .services
         .iter()
@@ -2491,7 +2540,7 @@ fn custom_sites_change_during_pick_reapplies_after_pick() {
     assert_eq!(
         youtube.runtime,
         ServiceRuntime::Dpi {
-            strategy_id: "general".to_owned()
+            strategy_id: active
         }
     );
     env.shared.shutdown();
@@ -2579,8 +2628,10 @@ fn multiple_changes_during_pick_coalesce_into_single_reapply() {
         .unwrap_or_else(|p| p.into_inner())
         .starts
         .clone();
-    assert_eq!(starts.len(), 4, "один reapply (trial+commit): {starts:?}");
-    assert!(starts.iter().all(|id| id == "general"));
+    let active = active_strategy_id(&state, "youtube").expect("активная стратегия");
+    assert!(starts.len() >= 4, "один reapply (trial+commit): {starts:?}");
+    assert_eq!(starts.last(), Some(&active), "{starts:?}");
+    assert_eq!(starts[starts.len() - 2], active, "{starts:?}");
     let content = fs::read_to_string(&list_path).unwrap();
     assert!(content.contains("second.example.com"));
     assert!(!content.contains("first.example.com"));
@@ -2592,7 +2643,7 @@ fn multiple_changes_during_pick_coalesce_into_single_reapply() {
             .find(|service| service.id == "youtube")
             .map(|service| service.runtime.clone()),
         Some(ServiceRuntime::Dpi {
-            strategy_id: "general".to_owned()
+            strategy_id: active.clone()
         })
     );
     env.shared.shutdown();
@@ -2707,7 +2758,10 @@ fn cancelled_pick_with_active_strategy_applies_reapply_queue() {
         .unwrap_or_else(|p| p.into_inner())
         .starts
         .len();
-    assert_eq!(starts_after_first, 2);
+    assert!(
+        starts_after_first >= 2,
+        "первый подбор: {starts_after_first}"
+    );
 
     // Второй подбор блокируем на пробе: копим изменение, затем отменяем.
     gate.rearm();
@@ -2735,9 +2789,14 @@ fn cancelled_pick_with_active_strategy_applies_reapply_queue() {
         .clone();
     assert!(
         starts.len() >= starts_after_first + 3,
-        "ожидались trial отменённого pick, восстановление general и reapply: {starts:?}"
+        "ожидались trial отменённого pick, восстановление активной стратегии и reapply: {starts:?}"
     );
-    assert!(starts.iter().all(|id| id == "general"), "{starts:?}");
+    let active = active_strategy_id(&state, "youtube").expect("активная стратегия");
+    assert!(
+        starts[starts_after_first..].iter().all(|id| id == &active),
+        "ожидалась прежняя активная стратегия {active}: {:?}",
+        &starts[starts_after_first..]
+    );
     assert!(fs::read_to_string(&list_path)
         .unwrap()
         .contains("during.example.com"));
@@ -2748,7 +2807,7 @@ fn cancelled_pick_with_active_strategy_applies_reapply_queue() {
             .find(|service| service.id == "youtube")
             .map(|service| service.runtime.clone()),
         Some(ServiceRuntime::Dpi {
-            strategy_id: "general".to_owned()
+            strategy_id: active
         })
     );
     env.shared.shutdown();
@@ -3566,5 +3625,217 @@ fn metrics_ipc_state_history_compare_and_corrupt_latest() {
     )))
     .unwrap();
     assert_eq!(restored.latest.unwrap().id, recovered.id);
+    env.shared.shutdown();
+}
+
+#[test]
+fn strategy_fragments_preview_and_recompose_ipc() {
+    use perehod_common::{FragmentRef, StrategyRecipe};
+    use std::collections::BTreeMap;
+
+    let env = TestEnv::start(
+        "strategy-ipc",
+        Mode::Dpi,
+        vec![load_general_profile()],
+        MockProbes::new(ProbeResult::Ok {
+            latency_ms: 20,
+            mbps: Some(12.0),
+            timings: None,
+        }),
+        false,
+    );
+    let mut client = env.client();
+
+    // strategy.fragments: библиотека с человеческими названиями и без внутренних фильтров.
+    let fragments: StrategyFragmentsResult = serde_json::from_value(ok_result(&client.request(
+        "f1",
+        methods::STRATEGY_FRAGMENTS,
+        json!({}),
+    )))
+    .unwrap();
+    assert_eq!(fragments.fragments.len(), 30);
+    assert!(fragments.fragments.iter().any(|fragment| {
+        fragment.id == "youtube-tls-zero-multidisorder"
+            && !fragment.title.is_empty()
+            && !fragment.description.is_empty()
+            && !fragment.tags.is_empty()
+            && !fragment.for_services.is_empty()
+            && !fragment.provenance.is_empty()
+    }));
+
+    // strategy.preview: валидный рецепт → профиль/provenance/argv.
+    let recipe = StrategyRecipe::from_per_service(BTreeMap::from([(
+        "youtube".to_owned(),
+        vec![FragmentRef::new("youtube-tls-zero-multidisorder")],
+    )]));
+    let preview: StrategyPreviewResult = serde_json::from_value(ok_result(
+        &client.request(
+            "f2",
+            methods::STRATEGY_PREVIEW,
+            serde_json::to_value(StrategyPreviewParams {
+                recipe: recipe.clone(),
+            })
+            .unwrap(),
+        ),
+    ))
+    .unwrap();
+    assert!(preview.profile_id.starts_with("composed-"));
+    assert_eq!(preview.profile.id, preview.profile_id);
+    assert_eq!(
+        preview.fragment_ids,
+        vec!["youtube-tls-zero-multidisorder".to_owned()]
+    );
+    assert!(!preview.argv.is_empty());
+    assert!(!preview.profile.filters.is_empty());
+
+    // Невалидные рецепты → BadRequest с русским текстом.
+    let empty = client.request(
+        "f3",
+        methods::STRATEGY_PREVIEW,
+        serde_json::to_value(StrategyPreviewParams {
+            recipe: StrategyRecipe::new(),
+        })
+        .unwrap(),
+    );
+    assert_eq!(err_code(&empty), "bad_request");
+    let message = error_body(&empty)["message"]
+        .as_str()
+        .unwrap_or_default()
+        .to_owned();
+    assert!(message.contains("рецепт композиции пуст"), "{message}");
+
+    let protected = StrategyRecipe::from_per_service(BTreeMap::from([(
+        "github".to_owned(),
+        vec![FragmentRef::new("youtube-tls-zero-multidisorder")],
+    )]));
+    let bad_protected = client.request(
+        "f4",
+        methods::STRATEGY_PREVIEW,
+        serde_json::to_value(StrategyPreviewParams { recipe: protected }).unwrap(),
+    );
+    assert_eq!(err_code(&bad_protected), "bad_request");
+    assert!(error_body(&bad_protected)["message"]
+        .as_str()
+        .unwrap_or_default()
+        .contains("защищён"));
+
+    let unknown = StrategyRecipe::from_per_service(BTreeMap::from([(
+        "youtube".to_owned(),
+        vec![FragmentRef::new("no-such-fragment")],
+    )]));
+    let bad_unknown = client.request(
+        "f5",
+        methods::STRATEGY_PREVIEW,
+        serde_json::to_value(StrategyPreviewParams { recipe: unknown }).unwrap(),
+    );
+    assert_eq!(err_code(&bad_unknown), "bad_request");
+    assert!(error_body(&bad_unknown)["message"]
+        .as_str()
+        .unwrap_or_default()
+        .contains("не найден"));
+
+    // strategy.recompose: неизвестный сервис → NotFound; валидный запуск → job_id.
+    let not_found = client.request(
+        "r0",
+        methods::STRATEGY_RECOMPOSE,
+        json!({"targets": ["no-such-service"]}),
+    );
+    assert_eq!(err_code(&not_found), "not_found");
+    let started: StrategyRecomposeResult = serde_json::from_value(ok_result(&client.request(
+        "r1",
+        methods::STRATEGY_RECOMPOSE,
+        json!({"targets": ["youtube"]}),
+    )))
+    .unwrap();
+    assert!(started.job_id.starts_with("job-"));
+    let deadline = Instant::now() + WAIT;
+    while env.shared.is_pick_running() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(!env.shared.is_pick_running(), "пересборка не завершилась");
+    let state: GetStateResult = serde_json::from_value(ok_result(&client.request(
+        "r2",
+        methods::GET_STATE,
+        json!({}),
+    )))
+    .unwrap();
+    let pick = state.pick.as_ref().expect("pick progress");
+    assert_eq!(pick.job_id, started.job_id);
+    assert_eq!(pick.state, PickProgressState::Done);
+    let youtube = state
+        .services
+        .iter()
+        .find(|service| service.id == "youtube")
+        .expect("youtube");
+    match &youtube.runtime {
+        ServiceRuntime::Dpi { strategy_id } => {
+            assert!(
+                strategy_id.starts_with("composed-"),
+                "ожидалась композиция, получено {strategy_id}"
+            );
+            let composition = state
+                .strategy_composition
+                .as_ref()
+                .expect("strategy_composition активной композиции");
+            assert_eq!(
+                composition.strategy_id.as_deref(),
+                Some(strategy_id.as_str())
+            );
+            assert!(!composition.fragments.is_empty());
+            assert!(composition.recipe_id.is_some());
+        }
+        other => panic!("ожидался DPI-маршрут: {other:?}"),
+    }
+    env.shared.shutdown();
+}
+
+#[test]
+fn strategy_recompose_conflicts_with_running_pick() {
+    let gate = ProbeGate::new(true);
+    let probes = MockProbes::new(ProbeResult::Ok {
+        latency_ms: 20,
+        mbps: Some(12.0),
+        timings: None,
+    })
+    .with_gate(Arc::clone(&gate));
+    let env = TestEnv::start(
+        "strategy-conflict",
+        Mode::Dpi,
+        vec![load_general_profile()],
+        probes,
+        false,
+    );
+    let mut client = env.client();
+    let first: StrategyRecomposeResult = serde_json::from_value(ok_result(&client.request(
+        "c1",
+        methods::STRATEGY_RECOMPOSE,
+        json!({}),
+    )))
+    .unwrap();
+    assert!(first.job_id.starts_with("job-"));
+    assert!(gate.wait_entered(WAIT), "проба не началась");
+    let second = client.request("c2", methods::STRATEGY_RECOMPOSE, json!({}));
+    assert_eq!(err_code(&second), "conflict");
+    assert!(error_body(&second)["message"]
+        .as_str()
+        .unwrap_or_default()
+        .contains("подбор стратегии уже выполняется"));
+    // Прогресс виден через get_state и для recompose-задачи.
+    let state: GetStateResult = serde_json::from_value(ok_result(&client.request(
+        "c3",
+        methods::GET_STATE,
+        json!({}),
+    )))
+    .unwrap();
+    assert_eq!(
+        state.pick.as_ref().map(|pick| pick.job_id.as_str()),
+        Some(first.job_id.as_str())
+    );
+    gate.release();
+    let deadline = Instant::now() + WAIT;
+    while env.shared.is_pick_running() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(!env.shared.is_pick_running(), "пересборка не завершилась");
     env.shared.shutdown();
 }

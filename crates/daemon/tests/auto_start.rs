@@ -443,15 +443,23 @@ fn auto_start_failed_best_falls_back_to_full_pick_and_failed_direct() {
         progress.job_id, pick.job_id,
         "должен быть запущен новый подбор"
     );
-    assert_eq!(progress.candidate_total, 2);
+    assert!(
+        progress.candidate_total >= 2,
+        "полный подбор должен включать seed-кандидаты и композиции: {progress:?}"
+    );
+    let starts = harness.starts();
     assert_eq!(
-        harness.starts(),
-        vec![
-            "general".to_owned(),
-            "general".to_owned(),
-            "general-alt".to_owned()
-        ],
-        "после провала best должен запускаться полный перебор кандидатов"
+        starts.first().map(String::as_str),
+        Some("general"),
+        "первым должен пробоваться best из истории: {starts:?}"
+    );
+    assert!(
+        starts.iter().any(|id| id == "general-alt"),
+        "после провала best должен запускаться полный перебор кандидатов: {starts:?}"
+    );
+    assert!(
+        starts.iter().any(|id| id == "general"),
+        "seed-профиль должен участвовать в полном переборе: {starts:?}"
     );
     assert!(
         matches!(runtime_of(&state, "youtube"), ServiceRuntime::Failed { .. }),
@@ -495,11 +503,18 @@ fn auto_start_on_boot_without_history_best_runs_full_pick() {
     let state = harness.shared.op_get_state();
     let progress = state.pick.as_ref().expect("прогресс подбора");
     assert_eq!(progress.state, perehod_common::PickProgressState::Done);
-    assert_eq!(progress.candidate_id.as_deref(), Some("general-mixed"));
+    let candidate_id = progress
+        .candidate_id
+        .clone()
+        .expect("победитель полного подбора");
+    assert!(
+        candidate_id.starts_with("composed-"),
+        "композитор должен собрать стратегию из фрагментов: {candidate_id}"
+    );
     assert_eq!(
         runtime_of(&state, "youtube"),
         ServiceRuntime::Dpi {
-            strategy_id: "general-mixed".to_owned()
+            strategy_id: candidate_id
         }
     );
     harness.shared.shutdown();

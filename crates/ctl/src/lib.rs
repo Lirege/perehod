@@ -27,8 +27,10 @@ use perehod_common::{
     PingSeries, ProbeResult, ProbeServiceParams, ProbeServiceResult, ScenarioApplyResult,
     ScenarioIdParams, ScenarioPreview, ScenarioPreviewResult, ScenariosListResult, ServiceRoute,
     ServiceRuntime, ServiceStateView, SetModeParams, SetServiceParams, SetServiceResult,
-    StateResult, StopDaemonParams, SubscribeParams, SubscribeTopic, SubscriptionInput,
-    TelegramGetLinkParams, TelegramGetLinkResult, PIPE_NAME,
+    StateResult, StopDaemonParams, StrategyFragmentsResult, StrategyPreviewParams,
+    StrategyPreviewResult, StrategyRecipe, StrategyRecomposeParams, StrategyRecomposeResult,
+    SubscribeParams, SubscribeTopic, SubscriptionInput, TelegramGetLinkParams,
+    TelegramGetLinkResult, PIPE_NAME,
 };
 use perehod_win::pipe::PipeClient;
 use serde::de::DeserializeOwned;
@@ -58,6 +60,11 @@ perehod-ctl — управление службой Perehod (perehod-daemon)
   scenario list                 список сценариев и текущий/предыдущий
   scenario preview <id>         предпросмотр изменений сценария
   scenario apply <id>           применить сценарий (сервисы, режим, QUIC, Telegram)
+  strategy fragments            список фрагментов правил (конструктор стратегий)
+  strategy preview <recipe.json|json>
+                                предпросмотр композиции по рецепту (файл или JSON)
+  strategy recompose [--targets youtube,discord]
+                                пересобрать стратегию из фрагментов, дождаться итога
   pick [--services a,b]         подобрать и включить стратегию (в фоне)
   cancel                        отменить активный подбор стратегии (режим не меняется)
   probe <service_id>            выполнить пробы сервиса
@@ -221,6 +228,18 @@ pub enum Command {
     ScenarioApply {
         /// Идентификатор сценария.
         id: String,
+    },
+    /// `strategy fragments` — библиотека фрагментов правил.
+    StrategyFragments,
+    /// `strategy preview <recipe.json|json>` — предпросмотр композиции.
+    StrategyPreview {
+        /// Путь к JSON-файлу рецепта или inline JSON.
+        source: String,
+    },
+    /// `strategy recompose [--targets ...]` — пересборка стратегии в фоне.
+    StrategyRecompose {
+        /// Целевые сервисы (пусто — все активные не-protected).
+        targets: Vec<String>,
     },
     /// `pick [--services ...]`.
     Pick {
@@ -412,6 +431,7 @@ where
     let mut optimize_run: Option<String> = None;
     let mut mobile_out: Option<PathBuf> = None;
     let mut mobile_force = false;
+    let mut strategy_targets: Option<Vec<String>> = None;
 
     while let Some(arg) = iter.next() {
         let (flag, inline) = match arg.split_once('=') {
@@ -470,18 +490,15 @@ where
                     Some(value) => value,
                     None => require_value(&mut iter, "--services")?,
                 };
-                let list: Vec<String> = value
-                    .split(',')
-                    .map(str::trim)
-                    .filter(|item| !item.is_empty())
-                    .map(str::to_owned)
-                    .collect();
-                if list.is_empty() {
-                    return Err(CtlError::Cli(
-                        "--services: укажите список идентификаторов через запятую".to_owned(),
-                    ));
-                }
+                let list = parse_service_list(&value, "--services")?;
                 pick_services = Some(list);
+            }
+            "--targets" => {
+                let value = match inline {
+                    Some(value) => value,
+                    None => require_value(&mut iter, "--targets")?,
+                };
+                strategy_targets = Some(parse_service_list(&value, "--targets")?);
             }
             "--file" => {
                 let value = match inline {
@@ -703,10 +720,51 @@ where
                 }
             }
         }
+        "strategy" => {
+            let Some(sub) = rest.first() else {
+                return Err(CtlError::Cli(
+                    "использование: strategy <fragments|preview|recompose>".to_owned(),
+                ));
+            };
+            let sub_args = &rest[1..];
+            match sub.as_str() {
+                "fragments" => {
+                    ensure_no_args(sub_args, "strategy fragments")?;
+                    Command::StrategyFragments
+                }
+                "preview" => {
+                    ensure_max_args(sub_args, 1, "strategy preview")?;
+                    let Some(source) = sub_args.first() else {
+                        return Err(CtlError::Cli(
+                            "использование: strategy preview <recipe.json|json>".to_owned(),
+                        ));
+                    };
+                    if source.trim().is_empty() {
+                        return Err(CtlError::Cli(
+                            "strategy preview: пустой путь/JSON рецепта".to_owned(),
+                        ));
+                    }
+                    Command::StrategyPreview {
+                        source: source.clone(),
+                    }
+                }
+                "recompose" => {
+                    ensure_no_args(sub_args, "strategy recompose")?;
+                    Command::StrategyRecompose {
+                        targets: strategy_targets.clone().unwrap_or_default(),
+                    }
+                }
+                other => {
+                    return Err(CtlError::Cli(format!(
+                        "strategy: неизвестная подкоманда «{other}» (fragments, preview, recompose)"
+                    )))
+                }
+            }
+        }
         "pick" => {
             ensure_no_args(&rest, "pick")?;
             Command::Pick {
-                services: pick_services.unwrap_or_default(),
+                services: pick_services.clone().unwrap_or_default(),
             }
         }
         "cancel" => {
@@ -1108,8 +1166,40 @@ where
             "опции --out и --force допустимы только для mobile export".to_owned(),
         ));
     }
+    if strategy_targets.is_some() && !matches!(command, Command::StrategyRecompose { .. }) {
+        return Err(CtlError::Cli(
+            "опция --targets допустима только для strategy recompose".to_owned(),
+        ));
+    }
+    if pick_services.is_some() && !matches!(command, Command::Pick { .. }) {
+        return Err(CtlError::Cli(
+            "опция --services допустима только для pick".to_owned(),
+        ));
+    }
     options.command = command;
     Ok(options)
+}
+
+fn parse_service_list(value: &str, flag: &str) -> Result<Vec<String>, CtlError> {
+    let list: Vec<String> = value
+        .split(',')
+        .map(str::trim)
+        .filter(|item| !item.is_empty())
+        .map(str::to_owned)
+        .collect();
+    if list.is_empty() {
+        return Err(CtlError::Cli(format!(
+            "{flag}: укажите список идентификаторов через запятую"
+        )));
+    }
+    for item in &list {
+        if !perehod_common::is_valid_service_id(item) {
+            return Err(CtlError::Cli(format!(
+                "{flag}: некорректный id сервиса «{item}» (ожидается [a-z0-9-]+)"
+            )));
+        }
+    }
+    Ok(list)
 }
 
 fn ensure_no_args(rest: &[String], command: &str) -> Result<(), CtlError> {
@@ -2472,6 +2562,7 @@ fn command_timeout(options: &Options) -> Duration {
         }),
         Command::Ping { .. } => Duration::from_secs(30),
         Command::DnsBench => Duration::from_secs(25),
+        Command::StrategyRecompose { .. } => Duration::from_secs(60),
         _ => Duration::from_secs(15),
     }
 }
@@ -2561,6 +2652,258 @@ fn run_mobile_export<C: CtlTransport>(
     Ok(())
 }
 
+/// Загружает `StrategyRecipe` из inline JSON или файла по пути.
+pub fn load_strategy_recipe(source: &str) -> Result<StrategyRecipe, CtlError> {
+    let trimmed = source.trim();
+    if trimmed.is_empty() {
+        return Err(CtlError::Cli(
+            "strategy preview: пустой путь/JSON рецепта".to_owned(),
+        ));
+    }
+    let text = if trimmed.starts_with('{') {
+        trimmed.to_owned()
+    } else {
+        fs::read_to_string(trimmed).map_err(|error| {
+            CtlError::Cli(format!(
+                "strategy preview: не удалось прочитать файл «{trimmed}»: {error}"
+            ))
+        })?
+    };
+    serde_json::from_str::<StrategyRecipe>(&text).map_err(|error| {
+        CtlError::Cli(format!(
+            "strategy preview: некорректный JSON рецепта: {error}"
+        ))
+    })
+}
+
+fn priority_ru(priority: perehod_common::FragmentPriority) -> &'static str {
+    match priority {
+        perehod_common::FragmentPriority::High => "high",
+        perehod_common::FragmentPriority::Normal => "normal",
+        perehod_common::FragmentPriority::Low => "low",
+    }
+}
+
+fn print_strategy_fragments(
+    result: &StrategyFragmentsResult,
+    out: &mut dyn Write,
+) -> std::io::Result<()> {
+    writeln!(out, "Фрагменты правил: {}", result.fragments.len())?;
+    for fragment in &result.fragments {
+        writeln!(
+            out,
+            "  [{}] {} — {}",
+            priority_ru(fragment.priority),
+            fragment.id,
+            fragment.title
+        )?;
+        writeln!(
+            out,
+            "     сервисы: {}; теги: {}; источник: {}",
+            if fragment.for_services.is_empty() {
+                "—".to_owned()
+            } else {
+                fragment.for_services.join(", ")
+            },
+            if fragment.tags.is_empty() {
+                "—".to_owned()
+            } else {
+                fragment.tags.join(", ")
+            },
+            fragment.provenance
+        )?;
+    }
+    Ok(())
+}
+
+fn print_strategy_preview(
+    preview: &StrategyPreviewResult,
+    out: &mut dyn Write,
+) -> std::io::Result<()> {
+    writeln!(out, "Профиль: {}", preview.profile_id)?;
+    writeln!(out, "Название: {}", preview.profile.title)?;
+    writeln!(
+        out,
+        "Сервисы: {}",
+        if preview.profile.for_services.is_empty() {
+            "—".to_owned()
+        } else {
+            preview.profile.for_services.join(", ")
+        }
+    )?;
+    writeln!(
+        out,
+        "Фрагменты ({}): {}",
+        preview.fragment_ids.len(),
+        if preview.fragment_ids.is_empty() {
+            "—".to_owned()
+        } else {
+            preview.fragment_ids.join(", ")
+        }
+    )?;
+    match preview.best_score_v2.filter(|value| value.is_finite()) {
+        Some(score) => writeln!(out, "score_v2 из истории: {score:.2}")?,
+        None => writeln!(out, "score_v2 из истории: —")?,
+    }
+    if preview.warnings.is_empty() {
+        writeln!(out, "Предупреждения: нет")?;
+    } else {
+        writeln!(out, "Предупреждения ({}):", preview.warnings.len())?;
+        for warning in &preview.warnings {
+            writeln!(out, "  - {warning}")?;
+        }
+    }
+    writeln!(out, "Аргументы winws2 ({}):", preview.argv.len())?;
+    for arg in preview.argv.iter().take(20) {
+        writeln!(out, "  {arg}")?;
+    }
+    if preview.argv.len() > 20 {
+        writeln!(out, "  … ещё {}", preview.argv.len() - 20)?;
+    }
+    Ok(())
+}
+
+fn pick_state_snake(state: PickProgressState) -> &'static str {
+    match state {
+        PickProgressState::Running => "running",
+        PickProgressState::Done => "done",
+        PickProgressState::Cancelled => "cancelled",
+        PickProgressState::Failed => "failed",
+    }
+}
+
+fn active_strategy_from_state(state: &GetStateResult) -> Option<String> {
+    state
+        .services
+        .iter()
+        .filter(|service| service.enabled)
+        .find_map(|service| match &service.runtime {
+            ServiceRuntime::Dpi { strategy_id } if !strategy_id.trim().is_empty() => {
+                Some(strategy_id.trim().to_owned())
+            }
+            _ => None,
+        })
+        .or_else(|| {
+            state
+                .strategy_composition
+                .as_ref()
+                .and_then(|composition| composition.strategy_id.clone())
+        })
+}
+
+fn run_strategy_recompose<C: CtlTransport>(
+    client: &mut C,
+    targets: &[String],
+    options: &Options,
+    out: &mut dyn Write,
+) -> Result<(), CtlError> {
+    let timeout = command_timeout(options);
+    let params = StrategyRecomposeParams {
+        targets: if targets.is_empty() {
+            None
+        } else {
+            Some(targets.to_vec())
+        },
+    };
+    let result = client.request(methods::STRATEGY_RECOMPOSE, json!(params), timeout)?;
+    let started: StrategyRecomposeResult = from_value(result, "strategy.recompose")?;
+    let job_id = started.job_id;
+    if !options.json {
+        writeln!(
+            out,
+            "Пересборка стратегии запущена (job {job_id}), ожидаем завершения…"
+        )
+        .ok();
+    }
+    let deadline = std::time::Instant::now() + timeout;
+    let mut last_progress = String::new();
+    loop {
+        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+        if remaining.is_zero() {
+            return Err(CtlError::Io(
+                "таймаут ожидания пересборки стратегии".to_owned(),
+            ));
+        }
+        let request_timeout = remaining.min(Duration::from_secs(15));
+        let state_value =
+            client.request(methods::GET_STATE, json!(EmptyParams {}), request_timeout)?;
+        let state: GetStateResult = from_value(state_value, "get_state")?;
+        if let Some(pick) = state.pick.as_ref().filter(|pick| pick.job_id == job_id) {
+            if pick.state == PickProgressState::Running {
+                if !options.json {
+                    let line = pick_progress_ru(pick);
+                    if line != last_progress {
+                        writeln!(out, "{line}").ok();
+                        last_progress = line;
+                    }
+                }
+            } else {
+                let strategy_id = pick
+                    .candidate_id
+                    .clone()
+                    .or_else(|| active_strategy_from_state(&state));
+                if pick.state == PickProgressState::Done {
+                    if options.json {
+                        print_json_result(
+                            &json!({
+                                "job_id": job_id,
+                                "state": pick_state_snake(pick.state),
+                                "message": pick.message,
+                                "strategy_id": strategy_id,
+                                "score": pick.score,
+                                "score_v2": pick.score_v2,
+                                "composition": state.strategy_composition,
+                            }),
+                            out,
+                        );
+                    } else {
+                        writeln!(out, "{}", pick_progress_ru(pick)).ok();
+                        if let Some(strategy) = &strategy_id {
+                            writeln!(out, "Активная стратегия: {strategy}").ok();
+                        }
+                        if let Some(composition) = &state.strategy_composition {
+                            writeln!(
+                                out,
+                                "Состав: {}",
+                                if composition.fragments.is_empty() {
+                                    "—".to_owned()
+                                } else {
+                                    composition.fragments.join(", ")
+                                }
+                            )
+                            .ok();
+                        }
+                    }
+                    return Ok(());
+                }
+                let code = if pick.state == PickProgressState::Cancelled {
+                    "recompose_cancelled"
+                } else {
+                    "recompose_failed"
+                };
+                let message = pick.message.clone().unwrap_or_else(|| match pick.state {
+                    PickProgressState::Cancelled => "пересборка стратегии отменена".to_owned(),
+                    _ => "пересборка стратегии не удалась".to_owned(),
+                });
+                return Err(CtlError::Daemon {
+                    code: code.to_owned(),
+                    message,
+                    detail_code: None,
+                });
+            }
+        }
+        let sleep = deadline
+            .saturating_duration_since(std::time::Instant::now())
+            .min(Duration::from_millis(250));
+        if sleep.is_zero() {
+            return Err(CtlError::Io(
+                "таймаут ожидания пересборки стратегии".to_owned(),
+            ));
+        }
+        std::thread::sleep(sleep);
+    }
+}
+
 /// Выполняет команду через переданный транспорт и печатает результат
 /// (без отдельного потока stderr; предупреждения уходят в переданный `out`).
 ///
@@ -2599,6 +2942,9 @@ pub fn run_with_io<C: CtlTransport>(
         Command::MobileExport { out: target, force } => {
             return run_mobile_export(client, options, target.as_deref(), *force, out, err);
         }
+        Command::StrategyRecompose { targets } => {
+            return run_strategy_recompose(client, targets, options, out);
+        }
         _ => {}
     }
     let timeout = command_timeout(options);
@@ -2607,7 +2953,8 @@ pub fn run_with_io<C: CtlTransport>(
         Command::Measure { .. }
         | Command::Ping { .. }
         | Command::DnsBench
-        | Command::MobileExport { .. } => {
+        | Command::MobileExport { .. }
+        | Command::StrategyRecompose { .. } => {
             unreachable!("обработаны выше")
         }
         Command::Hello => (
@@ -2635,6 +2982,16 @@ pub fn run_with_io<C: CtlTransport>(
         Command::ScenarioApply { id } => (
             methods::SCENARIOS_APPLY,
             json!(ScenarioIdParams { id: id.clone() }),
+        ),
+        Command::StrategyFragments => (
+            methods::STRATEGY_FRAGMENTS,
+            json!(perehod_common::StrategyFragmentsParams {}),
+        ),
+        Command::StrategyPreview { source } => (
+            methods::STRATEGY_PREVIEW,
+            json!(StrategyPreviewParams {
+                recipe: load_strategy_recipe(source)?,
+            }),
         ),
         Command::Pick { services } => (
             methods::PICK_STRATEGY,
@@ -2807,6 +3164,14 @@ pub fn run_with_io<C: CtlTransport>(
             let applied: ScenarioApplyResult = from_value(result, "scenarios.apply")?;
             print_scenario_apply(&applied, out).ok();
         }
+        Command::StrategyFragments => {
+            let fragments: StrategyFragmentsResult = from_value(result, "strategy.fragments")?;
+            print_strategy_fragments(&fragments, out).ok();
+        }
+        Command::StrategyPreview { .. } => {
+            let preview: StrategyPreviewResult = from_value(result, "strategy.preview")?;
+            print_strategy_preview(&preview, out).ok();
+        }
         Command::Pick { .. } => {
             let picked: PickStrategyResult = from_value(result, "pick_strategy")?;
             writeln!(
@@ -2939,6 +3304,7 @@ pub fn run_with_io<C: CtlTransport>(
         Command::Version | Command::Help => {}
         Command::Measure { .. } | Command::Ping { .. } | Command::DnsBench => {}
         Command::MobileExport { .. } => {}
+        Command::StrategyRecompose { .. } => {}
     }
     Ok(())
 }
@@ -3182,6 +3548,7 @@ mod tests {
             optimization: None,
             scenario: "auto".into(),
             previous_scenario: None,
+            strategy_composition: None,
         }
     }
 
@@ -4907,5 +5274,362 @@ mod tests {
         assert!(dir_target.is_dir());
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn sample_strategy_fragment() -> perehod_common::FragmentView {
+        perehod_common::FragmentView {
+            id: "youtube-tls-zero-multidisorder".into(),
+            title: "YouTube: TLS zero multidisorder".into(),
+            description: "Описание фрагмента".into(),
+            priority: perehod_common::FragmentPriority::High,
+            tags: vec!["youtube".into(), "tls".into()],
+            for_services: vec!["youtube".into()],
+            provenance: "seed:general (Flowseal zapret 2.0.0)".into(),
+        }
+    }
+
+    fn sample_preview_result() -> StrategyPreviewResult {
+        let profile = perehod_common::StrategyProfile {
+            id: "composed-12345678".into(),
+            engine: "winws2".into(),
+            title: "Композиция: youtube".into(),
+            for_services: vec!["youtube".into()],
+            isp_hints: vec![],
+            capture: perehod_common::CaptureSpec {
+                tcp_out: vec![perehod_common::PortSpec::Port(443)],
+                udp_out: vec![],
+            },
+            filters: vec![],
+            raw_args: None,
+            schema_version: 2,
+            app_filter: None,
+        };
+        StrategyPreviewResult {
+            profile_id: profile.id.clone(),
+            profile,
+            fragment_ids: vec!["youtube-tls-zero-multidisorder".into()],
+            warnings: vec!["сервис «discord» не содержит фрагментов — пропущен".into()],
+            argv: vec![
+                r"C:\ProgramData\Perehod\engines\zapret\2.0.0\winws2.exe".into(),
+                "--wf-tcp-out=443".into(),
+            ],
+            best_score_v2: Some(0.87),
+        }
+    }
+
+    fn state_with_recompose_pick(
+        job_id: &str,
+        state: PickProgressState,
+        message: &str,
+    ) -> GetStateResult {
+        let mut snapshot = sample_state();
+        snapshot.pick = Some(PickProgress {
+            job_id: job_id.to_owned(),
+            state,
+            candidate_id: if state == PickProgressState::Done {
+                Some("composed-12345678".into())
+            } else {
+                Some("composed-abcdef12".into())
+            },
+            candidate_index: 1,
+            candidate_total: 2,
+            run: 1,
+            runs_total: 2,
+            service_id: None,
+            probe_name: None,
+            started_at: "2026-12-31T10:00:00Z".into(),
+            finished_at: if state == PickProgressState::Running {
+                None
+            } else {
+                Some("2026-12-31T10:00:09Z".into())
+            },
+            message: Some(message.to_owned()),
+            score: Some(0.9),
+            score_v2: Some(0.87),
+        });
+        if state == PickProgressState::Done {
+            snapshot.services[0].runtime = ServiceRuntime::Dpi {
+                strategy_id: "composed-12345678".into(),
+            };
+            snapshot.strategy_composition = Some(perehod_common::StrategyCompositionView {
+                strategy_id: Some("composed-12345678".into()),
+                fragments: vec!["youtube-tls-zero-multidisorder".into()],
+                recipe_id: Some("composed-12345678".into()),
+                warnings: vec![],
+            });
+        }
+        snapshot
+    }
+
+    #[test]
+    fn parse_strategy_commands_and_errors() {
+        assert_eq!(
+            parse(&["strategy", "fragments"]).unwrap().command,
+            Command::StrategyFragments
+        );
+        assert_eq!(
+            parse(&["strategy", "preview", "recipe.json"])
+                .unwrap()
+                .command,
+            Command::StrategyPreview {
+                source: "recipe.json".into()
+            }
+        );
+        let inline = r#"{"per_service":{"youtube":[{"fragment_id":"f"}]}}"#;
+        assert_eq!(
+            parse(&["strategy", "preview", inline]).unwrap().command,
+            Command::StrategyPreview {
+                source: inline.into()
+            }
+        );
+        assert_eq!(
+            parse(&["strategy", "recompose"]).unwrap().command,
+            Command::StrategyRecompose { targets: vec![] }
+        );
+        assert_eq!(
+            parse(&["strategy", "recompose", "--targets", "youtube,discord"])
+                .unwrap()
+                .command,
+            Command::StrategyRecompose {
+                targets: vec!["youtube".into(), "discord".into()]
+            }
+        );
+        assert_eq!(
+            parse(&["strategy", "recompose", "--targets=youtube"])
+                .unwrap()
+                .command,
+            Command::StrategyRecompose {
+                targets: vec!["youtube".into()]
+            }
+        );
+        assert!(USAGE.contains("strategy fragments"));
+        assert!(USAGE.contains("strategy preview <recipe.json|json>"));
+        assert!(USAGE.contains("strategy recompose [--targets"));
+        for args in [
+            &["strategy"][..],
+            &["strategy", "bogus"][..],
+            &["strategy", "preview"][..],
+            &["strategy", "fragments", "extra"][..],
+            &["strategy", "recompose", "youtube"][..],
+            &["strategy", "preview", "a.json", "extra"][..],
+            &["strategy", "recompose", "--targets", " , "][..],
+            &["strategy", "recompose", "--targets", "Bad ID"][..],
+            &["strategy", "fragments", "--targets", "youtube"][..],
+            &["pick", "--targets", "youtube"][..],
+        ] {
+            assert!(
+                matches!(parse(args), Err(CtlError::Cli(_))),
+                "args={args:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn run_strategy_fragments_and_preview_human_and_json() {
+        let fragments = StrategyFragmentsResult {
+            fragments: vec![sample_strategy_fragment()],
+        };
+        let mut transport = MockTransport {
+            responses: vec![Ok(serde_json::to_value(&fragments).unwrap())],
+            calls: vec![],
+        };
+        let options = parse(&["strategy", "fragments"]).unwrap();
+        let mut out = Vec::new();
+        run_with(&mut transport, &options, &mut out).unwrap();
+        let text = String::from_utf8(out).unwrap();
+        assert!(text.contains("Фрагменты правил: 1"), "{text}");
+        assert!(
+            text.contains("[high] youtube-tls-zero-multidisorder"),
+            "{text}"
+        );
+        assert!(text.contains("YouTube: TLS zero multidisorder"), "{text}");
+        assert!(text.contains("источник: seed:general"), "{text}");
+        assert_eq!(transport.calls[0].0, methods::STRATEGY_FRAGMENTS);
+
+        let mut transport = MockTransport {
+            responses: vec![Ok(serde_json::to_value(&fragments).unwrap())],
+            calls: vec![],
+        };
+        let options = parse(&["--json", "strategy", "fragments"]).unwrap();
+        let mut out = Vec::new();
+        run_with(&mut transport, &options, &mut out).unwrap();
+        let parsed: Value = serde_json::from_str(&String::from_utf8(out).unwrap()).unwrap();
+        assert_eq!(parsed["ok"], true);
+        assert_eq!(
+            parsed["result"]["fragments"][0]["id"],
+            fragments.fragments[0].id
+        );
+        assert_eq!(parsed["result"]["fragments"][0]["priority"], "high");
+
+        // Предпросмотр inline JSON.
+        let preview = sample_preview_result();
+        let recipe =
+            r#"{"per_service":{"youtube":[{"fragment_id":"youtube-tls-zero-multidisorder"}]}}"#;
+        let mut transport = MockTransport {
+            responses: vec![Ok(serde_json::to_value(&preview).unwrap())],
+            calls: vec![],
+        };
+        let options = parse(&["strategy", "preview", recipe]).unwrap();
+        let mut out = Vec::new();
+        run_with(&mut transport, &options, &mut out).unwrap();
+        let text = String::from_utf8(out).unwrap();
+        assert!(text.contains("Профиль: composed-12345678"), "{text}");
+        assert!(text.contains("youtube-tls-zero-multidisorder"), "{text}");
+        assert!(text.contains("Предупреждения (1)"), "{text}");
+        assert!(text.contains("score_v2 из истории: 0.87"), "{text}");
+        assert!(text.contains("--wf-tcp-out=443"), "{text}");
+        assert_eq!(transport.calls[0].0, methods::STRATEGY_PREVIEW);
+        assert_eq!(
+            transport.calls[0].1["recipe"]["per_service"]["youtube"][0]["fragment_id"],
+            "youtube-tls-zero-multidisorder"
+        );
+
+        // Предпросмотр из файла + --json.
+        let dir = std::env::temp_dir().join(format!("perehod-ctl-recipe-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let recipe_path = dir.join("recipe.json");
+        fs::write(&recipe_path, recipe).unwrap();
+        let mut transport = MockTransport {
+            responses: vec![Ok(serde_json::to_value(&preview).unwrap())],
+            calls: vec![],
+        };
+        let options = parse(&[
+            "--json",
+            "strategy",
+            "preview",
+            recipe_path.to_str().unwrap(),
+        ])
+        .unwrap();
+        let mut out = Vec::new();
+        run_with(&mut transport, &options, &mut out).unwrap();
+        let parsed: Value = serde_json::from_str(&String::from_utf8(out).unwrap()).unwrap();
+        assert_eq!(parsed["ok"], true);
+        assert_eq!(parsed["result"]["profile_id"], "composed-12345678");
+        assert_eq!(parsed["result"]["best_score_v2"], 0.87);
+
+        // Ошибки загрузки рецепта: отсутствующий файл и битый JSON.
+        let mut transport = MockTransport {
+            responses: vec![],
+            calls: vec![],
+        };
+        let options = parse(&["strategy", "preview", "no-such-recipe-file.json"]).unwrap();
+        let mut out = Vec::new();
+        let error = run_with(&mut transport, &options, &mut out).unwrap_err();
+        assert!(matches!(error, CtlError::Cli(_)));
+        assert_eq!(error.exit_code(), 2);
+
+        let options = parse(&["strategy", "preview", "{broken"]).unwrap();
+        let mut out = Vec::new();
+        let error = run_with(&mut transport, &options, &mut out).unwrap_err();
+        assert!(matches!(error, CtlError::Cli(_)));
+        assert!(error.to_string().contains("некорректный JSON рецепта"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn run_strategy_recompose_waits_for_pick_and_prints_result() {
+        let job_id = "job-42";
+        let running = state_with_recompose_pick(
+            job_id,
+            PickProgressState::Running,
+            "проверяем кандидата composed-abcdef12",
+        );
+        let done = state_with_recompose_pick(
+            job_id,
+            PickProgressState::Done,
+            "выбрана стратегия composed-12345678",
+        );
+
+        // Человекочитаемый вывод + ожидание (running → done).
+        let mut transport = MockTransport {
+            responses: vec![
+                Ok(serde_json::to_value(StrategyRecomposeResult {
+                    job_id: job_id.into(),
+                })
+                .unwrap()),
+                Ok(serde_json::to_value(&running).unwrap()),
+                Ok(serde_json::to_value(&done).unwrap()),
+            ],
+            calls: vec![],
+        };
+        let options = parse(&["strategy", "recompose", "--targets", "youtube,discord"]).unwrap();
+        let mut out = Vec::new();
+        run_with(&mut transport, &options, &mut out).unwrap();
+        let text = String::from_utf8(out).unwrap();
+        assert!(
+            text.contains("Пересборка стратегии запущена (job job-42)"),
+            "{text}"
+        );
+        assert!(
+            text.contains("Активная стратегия: composed-12345678"),
+            "{text}"
+        );
+        assert!(
+            text.contains("Состав: youtube-tls-zero-multidisorder"),
+            "{text}"
+        );
+        assert_eq!(transport.calls.len(), 3);
+        assert_eq!(transport.calls[0].0, methods::STRATEGY_RECOMPOSE);
+        assert_eq!(
+            transport.calls[0].1["targets"],
+            json!(["youtube", "discord"])
+        );
+        assert_eq!(transport.calls[1].0, methods::GET_STATE);
+        assert_eq!(transport.calls[2].0, methods::GET_STATE);
+
+        // --json: только итоговый JSON (без строк прогресса).
+        let mut transport = MockTransport {
+            responses: vec![
+                Ok(serde_json::to_value(StrategyRecomposeResult {
+                    job_id: job_id.into(),
+                })
+                .unwrap()),
+                Ok(serde_json::to_value(&done).unwrap()),
+            ],
+            calls: vec![],
+        };
+        let options = parse(&["--json", "strategy", "recompose"]).unwrap();
+        let mut out = Vec::new();
+        run_with(&mut transport, &options, &mut out).unwrap();
+        let text = String::from_utf8(out).unwrap();
+        let parsed: Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(parsed["ok"], true);
+        assert_eq!(parsed["result"]["job_id"], job_id);
+        assert_eq!(parsed["result"]["state"], "done");
+        assert_eq!(parsed["result"]["strategy_id"], "composed-12345678");
+        assert_eq!(
+            parsed["result"]["composition"]["fragments"][0],
+            "youtube-tls-zero-multidisorder"
+        );
+        assert!(!text.contains("Пересборка стратегии запущена"), "{text}");
+        assert!(transport.calls[0].1["targets"].is_null());
+
+        // Провал пересборки → ошибка службы с кодом выхода 1.
+        let failed = state_with_recompose_pick(
+            job_id,
+            PickProgressState::Failed,
+            "все кандидаты провалились",
+        );
+        let mut transport = MockTransport {
+            responses: vec![
+                Ok(serde_json::to_value(StrategyRecomposeResult {
+                    job_id: job_id.into(),
+                })
+                .unwrap()),
+                Ok(serde_json::to_value(&failed).unwrap()),
+            ],
+            calls: vec![],
+        };
+        let options = parse(&["strategy", "recompose"]).unwrap();
+        let mut out = Vec::new();
+        let error = run_with(&mut transport, &options, &mut out).unwrap_err();
+        assert_eq!(error.exit_code(), 1);
+        match &error {
+            CtlError::Daemon { code, message, .. } => {
+                assert_eq!(code, "recompose_failed");
+                assert!(message.contains("провалились"), "{message}");
+            }
+            other => panic!("ожидалась ошибка службы: {other}"),
+        }
     }
 }

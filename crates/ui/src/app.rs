@@ -320,7 +320,7 @@ impl PerehodApp {
     /// Догрузка данных вкладки при входе/переподключении и отправка
     /// отложенного запроса `optimize.plan` (после замера/автооптимизации).
     fn poll_optimize_requests(&mut self, ctx: &egui::Context) {
-        let (connected, need_load, need_plan) = {
+        let (connected, need_load, need_plan, need_fragments) = {
             let model = lock_model(&self.model);
             let connected = model.is_connected();
             let need_load = connected
@@ -332,10 +332,19 @@ impl PerehodApp {
                 && model.optimize.plan_request_pending
                 && !model.optimize.plan_loading
                 && (model.optimize.metrics_loaded || model.optimize.latest.is_some());
-            (connected, need_load, need_plan)
+            let need_fragments = connected
+                && (self.tab == Tab::Optimize || model.optimize.strategy_builder.open)
+                && !model.optimize.strategy_fragments_loaded
+                && !model.optimize.strategy_fragments_loading
+                && model.optimize.strategy_fragments_error.is_none();
+            (connected, need_load, need_plan, need_fragments)
         };
         if need_load {
             self.send_optimize_load();
+            ctx.request_repaint();
+        }
+        if need_fragments {
+            let _ = self.client.send(IpcCommand::StrategyFragments);
             ctx.request_repaint();
         }
         if connected && need_plan {
@@ -763,6 +772,7 @@ impl PerehodApp {
                         command,
                         IpcCommand::SetMode(_)
                             | IpcCommand::PickStrategy { .. }
+                            | IpcCommand::StrategyRecompose { .. }
                             | IpcCommand::ScenariosApply { .. }
                             | IpcCommand::Pause { .. }
                     );
@@ -1033,6 +1043,113 @@ impl PerehodApp {
                 }
                 UiAction::OptimizeCloseCandidates => {
                     lock_model(&self.model).optimize.candidates_open = false;
+                }
+                UiAction::StrategyOpenBuilder => {
+                    let (connected, default_services) = {
+                        let model = lock_model(&self.model);
+                        let defaults = model
+                            .snapshot
+                            .as_ref()
+                            .map(view_model::default_builder_services)
+                            .unwrap_or_default();
+                        (model.is_connected(), defaults)
+                    };
+                    if !connected {
+                        lock_model(&self.model).push_notice(
+                            ToastLevel::Error,
+                            "Служба недоступна — конструктор стратегии недоступен",
+                        );
+                    } else {
+                        let need_load = {
+                            let mut model = lock_model(&self.model);
+                            model.optimize.open_strategy_builder(default_services);
+                            !model.optimize.strategy_fragments_loaded
+                                && !model.optimize.strategy_fragments_loading
+                                && model.optimize.strategy_fragments_error.is_none()
+                        };
+                        if need_load {
+                            let _ = self.client.send(IpcCommand::StrategyFragments);
+                        }
+                        ctx.request_repaint();
+                    }
+                }
+                UiAction::StrategyCloseBuilder => {
+                    lock_model(&self.model).optimize.close_strategy_builder();
+                }
+                UiAction::StrategyToggleService(service) => {
+                    lock_model(&self.model)
+                        .optimize
+                        .toggle_builder_service(&service);
+                }
+                UiAction::StrategyToggleFragment {
+                    service,
+                    fragment_id,
+                } => {
+                    lock_model(&self.model)
+                        .optimize
+                        .toggle_builder_fragment(&service, &fragment_id);
+                }
+                UiAction::StrategyPreviewRequest => {
+                    let result = lock_model(&self.model).optimize.builder_recipe();
+                    match result {
+                        Ok(recipe) => {
+                            if let Err(err) =
+                                self.client.send(IpcCommand::StrategyPreview { recipe })
+                            {
+                                lock_model(&self.model).push_notice(
+                                    ToastLevel::Error,
+                                    format!("Не удалось запросить предпросмотр: {err}"),
+                                );
+                            }
+                        }
+                        Err(message) => {
+                            lock_model(&self.model)
+                                .optimize
+                                .set_builder_preview_error(message);
+                        }
+                    }
+                }
+                UiAction::StrategyRecomposeRequest => {
+                    let (recipe_result, services) = {
+                        let model = lock_model(&self.model);
+                        (
+                            model.optimize.builder_recipe(),
+                            model.optimize.strategy_builder.services.clone(),
+                        )
+                    };
+                    match recipe_result {
+                        Ok(_) => {
+                            let targets = if services.is_empty() {
+                                None
+                            } else {
+                                Some(services)
+                            };
+                            if let Err(err) =
+                                self.client.send(IpcCommand::StrategyRecompose { targets })
+                            {
+                                lock_model(&self.model).push_notice(
+                                    ToastLevel::Error,
+                                    format!("Не удалось запустить пересборку: {err}"),
+                                );
+                            }
+                        }
+                        Err(message) => {
+                            let mut model = lock_model(&self.model);
+                            model.optimize.strategy_builder.apply_error = Some(message);
+                        }
+                    }
+                }
+                UiAction::StrategyFragmentsRetry => {
+                    lock_model(&self.model)
+                        .optimize
+                        .mark_strategy_fragments_sent();
+                    if let Err(err) = self.client.send(IpcCommand::StrategyFragments) {
+                        lock_model(&self.model)
+                            .optimize
+                            .apply_strategy_fragments_error(format!(
+                                "Не удалось запросить фрагменты: {err}"
+                            ));
+                    }
                 }
                 UiAction::OptimizeRetryLoad => {
                     self.send_optimize_load();
@@ -1450,6 +1567,14 @@ impl eframe::App for PerehodApp {
                 model.optimize.set_speed_confirm(false);
                 model.optimize.cancel_auto_modal();
                 model.optimize.candidates_open = false;
+            }
+            let close_builder = {
+                let model = lock_model(&self.model);
+                model.optimize.strategy_builder.open
+                    && !model.optimize.strategy_builder.apply_pending
+            };
+            if close_builder {
+                actions.push(UiAction::StrategyCloseBuilder);
             }
             ui.ctx().request_repaint();
         }

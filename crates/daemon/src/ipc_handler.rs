@@ -509,6 +509,21 @@ where
         methods::SCENARIOS_APPLY => with_params::<ScenarioIdParams, _, _>(params, |parsed| {
             shared.op_scenarios_apply(&parsed.id)
         }),
+        methods::STRATEGY_FRAGMENTS => {
+            with_params::<perehod_common::StrategyFragmentsParams, _, _>(params, |_| {
+                Ok(shared.op_strategy_fragments())
+            })
+        }
+        methods::STRATEGY_PREVIEW => {
+            with_params::<perehod_common::StrategyPreviewParams, _, _>(params, |parsed| {
+                shared.op_strategy_preview(&parsed.recipe)
+            })
+        }
+        methods::STRATEGY_RECOMPOSE => {
+            with_params::<perehod_common::StrategyRecomposeParams, _, _>(params, |parsed| {
+                shared.op_strategy_recompose(parsed.targets)
+            })
+        }
         methods::METRICS_GET_STATE => {
             with_params::<EmptyParams, _, _>(params, |_| Ok(shared.op_metrics_get_state()))
         }

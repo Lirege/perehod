@@ -33,8 +33,10 @@ use perehod_common::{
     ProbeServiceResult, QuicPolicy, ScenarioApplyResult, ScenarioIdParams, ScenarioPreviewResult,
     ScenariosListResult, ServiceRoute, ServiceStatusEvent, SetModeParams, SetQuicPolicyParams,
     SetQuicPolicyResult, SetServiceParams, SetServiceResult, StateEvent, StateResult,
-    SubscribeParams, SubscribeTopic, SubscriptionInput, TelegramGetLinkResult, TelegramStateResult,
-    ToastEvent, ToastLevel, PIPE_NAME,
+    StrategyFragmentsResult, StrategyPreviewParams, StrategyPreviewResult, StrategyRecipe,
+    StrategyRecomposeParams, StrategyRecomposeResult, SubscribeParams, SubscribeTopic,
+    SubscriptionInput, TelegramGetLinkResult, TelegramStateResult, ToastEvent, ToastLevel,
+    PIPE_NAME,
 };
 use perehod_win::{PipeClient, PipeError};
 
@@ -224,6 +226,18 @@ pub enum IpcCommand {
         /// Запрос из мастера настройки (мягкие ошибки, без тоста).
         onboarding: bool,
     },
+    /// `strategy.fragments {}` — библиотека фрагментов правил.
+    StrategyFragments,
+    /// `strategy.preview { recipe }` — предпросмотр композиции стратегии.
+    StrategyPreview {
+        /// Рецепт композиции.
+        recipe: StrategyRecipe,
+    },
+    /// `strategy.recompose { targets? }` — пересборка стратегии в фоне.
+    StrategyRecompose {
+        /// Целевые сервисы (`None` — все активные не-protected).
+        targets: Option<Vec<String>>,
+    },
 }
 
 impl IpcCommand {
@@ -272,6 +286,9 @@ impl IpcCommand {
             Self::MobileExportProfile => methods::MOBILE_EXPORT_PROFILE,
             Self::NetworkProfiles => methods::NETWORK_PROFILES,
             Self::DiagnoseService { .. } => methods::DIAGNOSE,
+            Self::StrategyFragments => methods::STRATEGY_FRAGMENTS,
+            Self::StrategyPreview { .. } => methods::STRATEGY_PREVIEW,
+            Self::StrategyRecompose { .. } => methods::STRATEGY_RECOMPOSE,
         }
     }
 
@@ -320,6 +337,9 @@ impl IpcCommand {
             Self::MobileExportProfile => "экспорт профиля для телефона",
             Self::NetworkProfiles => "загрузка сетевых профилей",
             Self::DiagnoseService { .. } => "диагностика сервиса",
+            Self::StrategyFragments => "загрузка фрагментов стратегий",
+            Self::StrategyPreview { .. } => "предпросмотр стратегии",
+            Self::StrategyRecompose { .. } => "пересборка стратегии",
         }
     }
 
@@ -348,7 +368,14 @@ impl IpcCommand {
             | Self::ExportReport
             | Self::TelegramConnect
             | Self::TelegramDisconnect
-            | Self::TelegramGetLink => serde_json::to_value(EmptyParams {}),
+            | Self::TelegramGetLink
+            | Self::StrategyFragments => serde_json::to_value(EmptyParams {}),
+            Self::StrategyPreview { recipe } => serde_json::to_value(StrategyPreviewParams {
+                recipe: recipe.clone(),
+            }),
+            Self::StrategyRecompose { targets } => serde_json::to_value(StrategyRecomposeParams {
+                targets: targets.clone(),
+            }),
             Self::StopDaemon => {
                 serde_json::to_value(perehod_common::StopDaemonParams { confirm: true })
             }
@@ -825,6 +852,9 @@ pub(crate) fn mark_command_sent(model: &mut UiModel, command: &IpcCommand) {
         } => {
             model.home.service_diagnose_pending = Some(service.clone());
         }
+        IpcCommand::StrategyFragments => model.optimize.mark_strategy_fragments_sent(),
+        IpcCommand::StrategyPreview { .. } => model.optimize.mark_strategy_preview_sent(),
+        IpcCommand::StrategyRecompose { .. } => model.optimize.mark_strategy_recompose_sent(),
         _ => {}
     }
 }
@@ -866,6 +896,13 @@ pub(crate) fn clear_command_pending(model: &mut UiModel, command: &IpcCommand) {
         IpcCommand::ScenariosList => model.home.scenarios_loading = false,
         IpcCommand::ScenariosPreview { .. } => model.home.preview_loading_id = None,
         IpcCommand::ScenariosApply { .. } => model.home.apply_pending = None,
+        IpcCommand::StrategyFragments => model.optimize.strategy_fragments_loading = false,
+        IpcCommand::StrategyPreview { .. } => {
+            model.optimize.strategy_builder.preview_loading = false
+        }
+        IpcCommand::StrategyRecompose { .. } => {
+            model.optimize.strategy_builder.apply_pending = false;
+        }
         IpcCommand::MobileExportProfile => model.mobile_export.pending = false,
         IpcCommand::NetworkProfiles => model.home.network_profiles_loading = false,
         IpcCommand::DiagnoseService { service, .. }
@@ -1305,6 +1342,31 @@ fn handle_command_failure(
         IpcCommand::MobileExportProfile => {
             ctx.update(|state| state.apply_mobile_export_error(message));
         }
+        IpcCommand::StrategyFragments => {
+            let unsupported = code == Some(ErrorCode::UnknownMethod);
+            ctx.update(|state| {
+                clear_command_pending(state, command);
+                if unsupported {
+                    state.optimize.strategy_fragments_loaded = true;
+                    state.optimize.strategy_fragments_error = None;
+                } else {
+                    state.apply_strategy_fragments_error(message.to_owned());
+                }
+            });
+        }
+        IpcCommand::StrategyPreview { .. } => {
+            ctx.update(|state| {
+                clear_command_pending(state, command);
+                state.apply_strategy_preview_error(message);
+            });
+        }
+        IpcCommand::StrategyRecompose { .. } => {
+            let conflict = code == Some(ErrorCode::Conflict);
+            ctx.update(|state| {
+                clear_command_pending(state, command);
+                state.apply_strategy_recompose_error(message, conflict);
+            });
+        }
         IpcCommand::ProbeService { id } => {
             ctx.update(|state| {
                 clear_command_pending(state, command);
@@ -1471,6 +1533,26 @@ fn handle_command_timeout(command: &IpcCommand, ctx: &SessionContext<'_>) {
         }
         IpcCommand::MobileExportProfile => {
             ctx.update(|state| state.apply_mobile_export_error(&text));
+        }
+        IpcCommand::StrategyFragments => {
+            ctx.update(|state| {
+                clear_command_pending(state, command);
+                state.apply_strategy_fragments_error(
+                    "Служба не ответила на запрос фрагментов стратегий".to_owned(),
+                );
+            });
+        }
+        IpcCommand::StrategyPreview { .. } => {
+            ctx.update(|state| {
+                clear_command_pending(state, command);
+                state.apply_strategy_preview_error(&text);
+            });
+        }
+        IpcCommand::StrategyRecompose { .. } => {
+            ctx.update(|state| {
+                clear_command_pending(state, command);
+                state.apply_strategy_recompose_error(&text, false);
+            });
         }
         IpcCommand::ProbeService { id } => {
             ctx.update(|state| {
@@ -2436,6 +2518,38 @@ fn apply_command_result(
             match serde_json::from_value::<NetworkProfilesResult>(result) {
                 Ok(response) => ctx.update(|state| state.apply_network_profiles(response)),
                 Err(_) => ctx.update(|state| state.apply_network_profiles_error()),
+            }
+        }
+        IpcCommand::StrategyFragments => {
+            match serde_json::from_value::<StrategyFragmentsResult>(result) {
+                Ok(response) => ctx.update(|state| state.apply_strategy_fragments(response)),
+                Err(err) => ctx.update(|state| {
+                    state.apply_strategy_fragments_error(format!(
+                        "некорректный ответ службы: {err}"
+                    ));
+                }),
+            }
+        }
+        IpcCommand::StrategyPreview { .. } => {
+            match serde_json::from_value::<StrategyPreviewResult>(result) {
+                Ok(response) => ctx.update(|state| state.apply_strategy_preview(response)),
+                Err(err) => ctx.update(|state| {
+                    state
+                        .apply_strategy_preview_error(&format!("некорректный ответ службы: {err}"));
+                }),
+            }
+        }
+        IpcCommand::StrategyRecompose { .. } => {
+            match serde_json::from_value::<StrategyRecomposeResult>(result) {
+                Ok(response) => {
+                    ctx.update(|state| state.apply_strategy_recompose_accepted(response))
+                }
+                Err(err) => ctx.update(|state| {
+                    state.apply_strategy_recompose_error(
+                        &format!("некорректный ответ службы: {err}"),
+                        false,
+                    );
+                }),
             }
         }
         IpcCommand::MobileExportProfile => {

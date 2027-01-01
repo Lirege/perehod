@@ -72,6 +72,25 @@ pub(crate) enum UiAction {
     OptimizeOpenCandidates,
     /// Закрыть окно сравнения кандидатов.
     OptimizeCloseCandidates,
+    /// Открыть конструктор стратегии (блок 5 «Стратегия обхода»).
+    StrategyOpenBuilder,
+    /// Закрыть конструктор стратегии.
+    StrategyCloseBuilder,
+    /// Переключить целевой сервис в конструкторе.
+    StrategyToggleService(String),
+    /// Переключить фрагмент для сервиса в конструкторе.
+    StrategyToggleFragment {
+        /// Идентификатор сервиса.
+        service: String,
+        /// Идентификатор фрагмента.
+        fragment_id: String,
+    },
+    /// Запросить предпросмотр композиции (`strategy.preview`).
+    StrategyPreviewRequest,
+    /// Запустить пересборку стратегии (`strategy.recompose`).
+    StrategyRecomposeRequest,
+    /// Повторить загрузку библиотеки фрагментов.
+    StrategyFragmentsRetry,
     /// Повторить загрузку данных вкладки.
     OptimizeRetryLoad,
     /// Повторить последний неудачный замер.

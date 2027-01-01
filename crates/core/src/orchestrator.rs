@@ -33,8 +33,8 @@ use perehod_common::{
     IncidentOutcome, IncidentProbe, LogEvent, LogLevel, Mode, PickProgressState, ProbeClass,
     ProbeDef, ProbeKind, ProbeResult, ProbeResultEvent, QuicPolicy, ServiceConfig, ServiceDef,
     ServiceHistory, ServiceRoute, ServiceRuntime, ServiceStateView, ServiceStatusEvent,
-    StandbyInfo, StandbyKind, State, StateEvent, StrategyProfile, StrategyRecipe, SubscribeTopic,
-    ToastEvent, ToastLevel,
+    StandbyInfo, StandbyKind, State, StateEvent, StrategyCompositionView, StrategyProfile,
+    StrategyRecipe, SubscribeTopic, ToastEvent, ToastLevel,
 };
 use thiserror::Error;
 
@@ -578,6 +578,7 @@ struct ComposedEntry {
     recipe: StrategyRecipe,
     profile: StrategyProfile,
     fragment_ids: Vec<String>,
+    warnings: Vec<String>,
 }
 
 /// Результат предпросмотра рецепта для IPC `strategy.preview`.
@@ -1030,6 +1031,20 @@ where
         target_services: &[String],
         now: SystemTime,
     ) -> PickOutcome {
+        let cancel = AtomicBool::new(false);
+        let mut noop = |_update: PickProgressUpdate| {};
+        self.strategy_recompose_with_progress(target_services, now, &cancel, &mut noop)
+    }
+
+    /// То же, что [`Orchestrator::strategy_recompose`], но с флагом отмены и
+    /// колбэком прогресса (для фоновой задачи daemon `strategy.recompose`).
+    pub fn strategy_recompose_with_progress(
+        &mut self,
+        target_services: &[String],
+        now: SystemTime,
+        cancel: &AtomicBool,
+        progress: &mut dyn FnMut(PickProgressUpdate),
+    ) -> PickOutcome {
         self.last_health_repick_at = None;
         self.consecutive_repick_failures = 0;
         let targets = self.resolve_targets(target_services);
@@ -1046,27 +1061,76 @@ where
                 }
             }
         }
-        let cancel = AtomicBool::new(false);
-        let mut noop = |_update: PickProgressUpdate| {};
         if candidates.is_empty() {
+            let candidates_ref: Option<&[String]> = None;
             self.pick_and_enable_strategy_inner(
                 target_services,
-                None,
+                candidates_ref,
                 now,
-                &cancel,
+                cancel,
                 true,
-                &mut noop,
+                progress,
             )
         } else {
             self.pick_and_enable_strategy_inner(
                 target_services,
                 Some(&candidates),
                 now,
-                &cancel,
+                cancel,
                 true,
-                &mut noop,
+                progress,
             )
         }
+    }
+
+    /// Состав активной составной стратегии для `get_state.strategy_composition`
+    /// (`None` — активна seed-стратегия или обход не активен).
+    pub fn strategy_composition(&self) -> Option<StrategyCompositionView> {
+        let active = self.active_strategy()?;
+        if let Some(entry) = self.composed.get(active) {
+            let recipe_id = entry.recipe.id.clone().or_else(|| Some(active.to_owned()));
+            return Some(StrategyCompositionView {
+                strategy_id: Some(active.to_owned()),
+                fragments: entry.fragment_ids.clone(),
+                recipe_id,
+                warnings: entry.warnings.clone(),
+            });
+        }
+        let mut fragments: Vec<String> = Vec::new();
+        let mut recipe_id: Option<String> = None;
+        for history in self.state.network.history.values() {
+            let matches_active = history.best_strategy.as_deref() == Some(active)
+                || history.best_recipe_id.as_deref() == Some(active);
+            if !matches_active {
+                continue;
+            }
+            if recipe_id.is_none() {
+                recipe_id = history.best_recipe_id.clone();
+            }
+            for fragment in &history.best_fragments {
+                if !fragments.contains(fragment) {
+                    fragments.push(fragment.clone());
+                }
+            }
+            if let Some(recipe) = &history.best_recipe {
+                for refs in recipe.per_service.values() {
+                    for item in refs {
+                        if !fragments.contains(&item.fragment_id) {
+                            fragments.push(item.fragment_id.clone());
+                        }
+                    }
+                }
+            }
+        }
+        if fragments.is_empty() && recipe_id.is_none() {
+            return None;
+        }
+        Some(StrategyCompositionView {
+            strategy_id: Some(active.to_owned()),
+            fragments,
+            recipe_id,
+            warnings: Vec::new(),
+        })
     }
 
     /// Устанавливает режим (`auto`/`dpi`/`off`).
@@ -2388,10 +2452,18 @@ where
     }
 
     /// Запускает движок, предварительно зарегистрировав собранный профиль
-    /// композиции (если `strategy_id` — композиция).
+    /// композиции (если `strategy_id` — композиция; при необходимости сначала
+    /// поднимает её из `best_recipe` истории).
     fn start_strategy_engine(&mut self, strategy_id: &str) -> Result<(), EngineError> {
-        if let Some(entry) = self.composed.get(strategy_id) {
-            self.engine.register_profile(&entry.profile);
+        if !self.composed.contains_key(strategy_id) && self.profile(strategy_id).is_none() {
+            self.prepare_composed_for_id(strategy_id);
+        }
+        if let Some(profile) = self
+            .composed
+            .get(strategy_id)
+            .map(|entry| entry.profile.clone())
+        {
+            self.engine.register_profile(&profile);
         }
         self.engine.start(strategy_id)
     }
@@ -2456,6 +2528,7 @@ where
                     recipe: candidate.recipe,
                     profile: candidate.profile,
                     fragment_ids: candidate.fragment_ids,
+                    warnings: candidate.warnings,
                 },
             );
         }
@@ -2567,6 +2640,7 @@ where
                     recipe,
                     profile: composed.profile,
                     fragment_ids: composed.fragment_ids,
+                    warnings: composed.warnings,
                 },
             );
         }
@@ -2607,6 +2681,7 @@ where
                     recipe: normalized,
                     profile: composed.profile,
                     fragment_ids: composed.fragment_ids,
+                    warnings: composed.warnings,
                 },
             );
             return true;

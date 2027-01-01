@@ -1038,10 +1038,15 @@ fn network_change_during_pick_in_auto_mode_cancels_and_applies_best_of_new_profi
         std::thread::sleep(Duration::from_millis(10));
     }
     let starts = engine.lock().unwrap().starts.clone();
-    // Старый подбор стартовал general ровно один раз и был отменён после
-    // первой пробы (без подтверждающего второго прогона).
+    // Старый подбор стартовал первого кандидата (композицию) ровно один раз и был
+    // отменён после первой пробы (без подтверждающего второго прогона).
+    let first_candidate = starts.first().cloned().expect("хотя бы один старт");
+    assert!(
+        first_candidate.starts_with("composed-"),
+        "первый кандидат подбора — композиция: {starts:?}"
+    );
     assert_eq!(
-        starts.iter().filter(|id| id.as_str() == "general").count(),
+        starts.iter().filter(|id| **id == first_candidate).count(),
         1,
         "старый подбор не отменён: {starts:?}"
     );
@@ -1207,8 +1212,13 @@ fn network_change_takes_priority_over_reapply_queue() {
         .unwrap_or_else(|p| p.into_inner())
         .starts
         .clone();
+    let first_candidate = starts.first().cloned().expect("хотя бы один старт");
+    assert!(
+        first_candidate.starts_with("composed-"),
+        "отменённый pick на A должен пробовать композицию: {starts:?}"
+    );
     assert_eq!(
-        starts.iter().filter(|id| id.as_str() == "general").count(),
+        starts.iter().filter(|id| **id == first_candidate).count(),
         1,
         "отменённый pick на A: {starts:?}"
     );
