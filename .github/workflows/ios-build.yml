@@ -52,8 +52,18 @@ jobs:
           set -euo pipefail
           cargo build --locked --release --target aarch64-apple-ios -p perehod-mobile-core
           cargo build --locked --release --target aarch64-apple-ios-sim -p perehod-mobile-core
-          nm -gU target/aarch64-apple-ios/release/libperehod_mobile_core.a \
-            | grep -E "_perehod_mobile_(version|free_string|decode_incy|parse_subscription|build_config|redact)$"
+          # Apple nm из Xcode 26.6 не читает часть LLVM 23-атрибутов в
+          # object-файлах нового rustc (ошибки в stderr), но таблицу символов
+          # печатает. Поэтому не роняем шаг из-за кода возврата nm и проверяем
+          # наличие каждого экспортированного символа C ABI в выводе.
+          SYMBOLS="$(nm -gU target/aarch64-apple-ios/release/libperehod_mobile_core.a 2>/dev/null || true)"
+          for sym in version free_string decode_incy parse_subscription build_config redact; do
+            if ! printf '%s\n' "$SYMBOLS" | grep -Eq "[[:space:]]T _perehod_mobile_${sym}$"; then
+              echo "::error::Не найден экспортированный символ _perehod_mobile_${sym}"
+              exit 1
+            fi
+          done
+          echo "C ABI символы perehod_mobile_* найдены"
           mkdir -p dist
           xcodebuild -create-xcframework \
             -library target/aarch64-apple-ios/release/libperehod_mobile_core.a \
