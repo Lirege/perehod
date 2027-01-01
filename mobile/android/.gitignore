@@ -1,0 +1,11 @@
+.gradle/
+local.properties
+build/
+app/build/
+app/libs/libbox.aar
+app/libs/libbox-legacy.aar
+app/src/main/jniLibs/
+*.apk
+*.aab
+*.iml
+.idea/

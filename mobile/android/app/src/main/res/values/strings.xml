@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Perehod</string>
+    <string name="notification_channel_name">Защита Perehod</string>
+    <string name="notification_channel_description">Состояние VPN-защиты Perehod</string>
+    <string name="notification_starting_title">Perehod: подготовка защиты</string>
+    <string name="notification_starting_text">Запуск туннеля и применение маршрутов…</string>
+    <string name="notification_running_title">Perehod: защита включена</string>
+    <string name="notification_running_text">Выбранные сервисы и свои сайты идут через резерв, остальное — напрямую</string>
+    <string name="notification_stop_action">Остановить</string>
+    <string name="notification_failed_title">Не удалось запустить защиту — интернет идёт напрямую</string>
+</resources>
