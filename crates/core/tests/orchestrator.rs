@@ -1,5 +1,7 @@
 //! Интеграционные тесты state machine оркестратора на mock-движке/пробах/proxy.
 
+mod support;
+
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::rc::Rc;
@@ -8,10 +10,12 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use perehod_common::{
-    seed_services, Config, CoreState, IncidentAction, IncidentOutcome, LogLevel, Mode,
+    seed_services, Config, CoreState, FragmentRef, IncidentAction, IncidentOutcome, LogLevel, Mode,
     PickProgressState, ProbeClass, ProbeDef, ProbeKind, ProbeResult, QuicPolicy, ServiceHistory,
-    ServiceRoute, ServiceRuntime, State, StrategyProfile, SubscribeTopic, ToastLevel,
+    ServiceRoute, ServiceRuntime, State, StrategyProfile, StrategyRecipe, SubscribeTopic,
+    ToastLevel,
 };
+use perehod_core::fragments::seed_fragments;
 use perehod_core::orchestrator::{
     canary_interval_secs, canary_probe_for_service, host_port_from_url, repick_backoff_secs,
     CanaryTickResult, CoreEvent, DpiEngine, EngineError, HealthTickResult, NetGuardAction,
@@ -20,6 +24,7 @@ use perehod_core::orchestrator::{
     HEALTH_REPICK_COOLDOWN_SECS, PICK_BUDGET_MS, PICK_MAX_PASSED_CANDIDATES,
     PICK_SECOND_CANDIDATE_MIN_REMAINING_MS, STANDBY_MAX_AGE_SECS, STANDBY_STABILITY_SECS,
 };
+use perehod_core::strategy::{compose_candidates, ComposeContext, ComposeError};
 use perehod_core::{Orchestrator, SCORING_RUNS};
 
 fn t0() -> SystemTime {
@@ -957,6 +962,7 @@ fn pick_skips_bad_strategy_from_history() {
             best_strategy: None,
             bad_strategies: vec!["alpha".to_owned()],
             best_score_v2: None,
+            ..ServiceHistory::default()
         },
     );
     let mut orch = setup_with(
@@ -984,6 +990,7 @@ fn all_candidates_bad_is_self_healed_on_pick() {
             best_strategy: None,
             bad_strategies: vec!["alpha".to_owned(), "beta".to_owned()],
             best_score_v2: None,
+            ..ServiceHistory::default()
         },
     );
     let mut orch = setup_with(
@@ -1046,6 +1053,7 @@ fn pick_orders_best_strategy_first_and_skips_bad() {
             best_strategy: Some("beta".to_owned()),
             bad_strategies: vec!["alpha".to_owned()],
             best_score_v2: None,
+            ..ServiceHistory::default()
         },
     );
     let mut orch = setup_with(
@@ -1091,6 +1099,7 @@ fn pick_prioritizes_best_for_any_target_and_ignores_best_bad_for_other() {
             best_strategy: Some("beta".to_owned()),
             bad_strategies: vec![],
             best_score_v2: None,
+            ..ServiceHistory::default()
         },
     );
     state.network.history.insert(
@@ -1099,6 +1108,7 @@ fn pick_prioritizes_best_for_any_target_and_ignores_best_bad_for_other() {
             best_strategy: Some("gamma".to_owned()),
             bad_strategies: vec!["beta".to_owned()],
             best_score_v2: None,
+            ..ServiceHistory::default()
         },
     );
     let mut orch = setup_with(
@@ -1550,7 +1560,7 @@ fn pick_chooses_second_candidate_with_better_score_v2() {
         state_json["network"]["history"]["youtube"]["best_score_v2"].as_f64(),
         Some(winner_score_v2)
     );
-    assert_eq!(state_json["network"]["history_version"], 2);
+    assert_eq!(state_json["network"]["history_version"], 3);
     // Оба кандидата оставили оценку в прогрессе.
     for id in ["alpha", "beta"] {
         assert!(updates.iter().any(|update| {
@@ -2679,6 +2689,7 @@ fn network_change_resets_active_and_uses_new_fingerprint_history() {
             best_strategy: None,
             bad_strategies: vec!["beta".to_owned()],
             best_score_v2: None,
+            ..ServiceHistory::default()
         },
     );
     let mut orch = setup_with(
@@ -2720,6 +2731,7 @@ fn network_change_resets_active_and_uses_new_fingerprint_history() {
             best_strategy: None,
             bad_strategies: vec!["alpha".to_owned()],
             best_score_v2: None,
+            ..ServiceHistory::default()
         },
     );
     orch.on_network_change_with_history("net-c", history_c);
@@ -2764,10 +2776,11 @@ fn network_change_with_best_history_does_not_auto_repick() {
             best_strategy: Some("beta".to_owned()),
             bad_strategies: Vec::new(),
             best_score_v2: None,
+            ..ServiceHistory::default()
         },
     );
     orch.on_network_change_with_history("net-b", history);
-    assert_eq!(orch.state().network.history_version, 2);
+    assert_eq!(orch.state().network.history_version, 3);
     assert_eq!(
         orch.state()
             .network
@@ -2807,6 +2820,7 @@ fn startup_best_candidate_requires_auto_mode_valid_profile_and_not_bad() {
             best_strategy: Some("beta".to_owned()),
             bad_strategies: Vec::new(),
             best_score_v2: None,
+            ..ServiceHistory::default()
         },
     );
     let orch = setup_with(
@@ -2880,6 +2894,7 @@ fn startup_best_candidate_requires_auto_mode_valid_profile_and_not_bad() {
             best_strategy: None,
             bad_strategies: vec!["beta".to_owned()],
             best_score_v2: None,
+            ..ServiceHistory::default()
         },
     );
     let orch = setup_with(
@@ -2900,6 +2915,7 @@ fn startup_best_candidate_requires_auto_mode_valid_profile_and_not_bad() {
             best_strategy: Some("yt-only".to_owned()),
             bad_strategies: Vec::new(),
             best_score_v2: None,
+            ..ServiceHistory::default()
         },
     );
     let orch = setup_with(
@@ -3948,4 +3964,381 @@ fn canary_24h_simulation_has_zero_false_bad() {
         incident.outcome != IncidentOutcome::Failed
             && !incident.message.as_deref().unwrap_or("").contains("bad")
     }));
+}
+
+// --- Конструктор стратегий: микро-подбор и история v3 (M6.2, T6.2.3) --------------------
+
+fn expected_composed(
+    target_ids: &[String],
+    fragments: &[perehod_common::FragmentDef],
+) -> Vec<perehod_core::strategy::ComposedCandidate> {
+    let ctx = ComposeContext::new(support::seeds_ctx());
+    compose_candidates(target_ids, fragments, &ctx, None)
+}
+
+#[test]
+fn pick_uses_composition_competes_with_seed_and_stores_recipe() {
+    let target_ids = targets(&["youtube", "discord"]);
+    let fragments = seed_fragments().expect("seed-фрагменты");
+    let fragment_count = fragments.len();
+    let expected = expected_composed(&target_ids, &fragments);
+    assert!((1..=3).contains(&expected.len()));
+    let expected_id = expected[0].profile.id.clone();
+
+    let mut orch = setup(vec![profile("alpha")], false);
+    orch.set_fragments(fragments, support::seeds_ctx());
+    assert_eq!(orch.strategy_fragments().len(), fragment_count);
+    let outcome = orch.pick_and_enable_strategy(&target_ids, None, t0());
+    let score_v2 = match outcome {
+        PickOutcome::Dpi {
+            strategy_id,
+            score_v2,
+            ..
+        } => {
+            assert_eq!(
+                strategy_id, expected_id,
+                "композиция должна конкурировать с seed"
+            );
+            assert!(strategy_id.starts_with("composed-"));
+            score_v2.expect("score_v2 композиции")
+        }
+        other => panic!("ожидался Dpi-композиция, получено {other:?}"),
+    };
+    assert_eq!(orch.active_strategy(), Some(expected_id.as_str()));
+    assert_eq!(running(&orch).as_deref(), Some(expected_id.as_str()));
+    // Собранный профиль доступен движку/диагностике и покрывает цели.
+    let active_profile = orch
+        .strategy_profile(&expected_id)
+        .expect("профиль композиции");
+    assert!(perehod_core::policy::strategy_covers_all(
+        active_profile,
+        &target_ids
+    ));
+    // Seed-профиль не запускался: оба прошедших кандидата — композиции.
+    assert!(!starts(&orch).iter().any(|id| id == "alpha"));
+
+    for target in ["youtube", "discord"] {
+        let history = orch.history_for(target).expect("история сервиса");
+        assert_eq!(history.best_strategy.as_deref(), Some(expected_id.as_str()));
+        assert_eq!(
+            history.best_recipe_id.as_deref(),
+            Some(expected_id.as_str())
+        );
+        assert_eq!(history.best_score_v2, Some(score_v2));
+        let recipe = history.best_recipe.as_ref().expect("рецепт в истории");
+        assert_eq!(recipe.id.as_deref(), Some(expected_id.as_str()));
+        assert!(!history.best_fragments.is_empty());
+        let recipe_refs = recipe.per_service.get(target).expect("сервис в рецепте");
+        assert!(history
+            .best_fragments
+            .iter()
+            .all(|fragment| recipe_refs.iter().any(|item| &item.fragment_id == fragment)));
+    }
+
+    // state.json v3 хранит рецепт и состав, читается обратно без потерь.
+    let state_json = serde_json::to_value(orch.state()).expect("state json");
+    assert_eq!(state_json["network"]["history_version"], 3);
+    assert_eq!(
+        state_json["network"]["history"]["youtube"]["best_recipe"]["id"].as_str(),
+        Some(expected_id.as_str())
+    );
+    assert!(
+        state_json["network"]["history"]["youtube"]["best_fragments"]
+            .as_array()
+            .is_some_and(|items| !items.is_empty())
+    );
+    let restored: State = serde_json::from_value(state_json).expect("state roundtrip");
+    assert_eq!(
+        restored.network.history["youtube"]
+            .best_recipe_id
+            .as_deref(),
+        Some(expected_id.as_str())
+    );
+    assert_eq!(
+        restored.network.history["youtube"].best_fragments,
+        orch.history_for("youtube")
+            .map(|history| history.best_fragments.clone())
+            .unwrap_or_default()
+    );
+}
+
+#[test]
+fn pick_falls_back_to_seed_when_compositions_fail_or_are_invalid() {
+    let target_ids = targets(&["youtube", "discord"]);
+    let fragments = seed_fragments().expect("seed-фрагменты");
+    let expected = expected_composed(&target_ids, &fragments);
+    assert!(expected.len() >= 2);
+
+    // 1) Все композиции проваливают пробу web → побеждает seed alpha.
+    let mut orch = setup(vec![profile("alpha")], false);
+    orch.set_fragments(fragments.clone(), support::seeds_ctx());
+    for candidate in &expected {
+        orch.probe_executor_mut().enqueue_fail(
+            &candidate.profile.id,
+            "youtube",
+            "web",
+            2,
+            ProbeClass::Timeout,
+        );
+    }
+    let outcome = orch.pick_and_enable_strategy(&target_ids, None, t0());
+    assert!(
+        matches!(outcome, PickOutcome::Dpi { ref strategy_id, .. } if strategy_id == "alpha"),
+        "ожидался fallback на seed alpha, получено {outcome:?}"
+    );
+    assert_eq!(orch.active_strategy(), Some("alpha"));
+    let history = orch.history_for("youtube").expect("история youtube");
+    assert_eq!(history.best_strategy.as_deref(), Some("alpha"));
+    assert!(history.best_recipe.is_none());
+    assert!(history.best_recipe_id.is_none());
+    assert!(history.best_fragments.is_empty());
+    let events = orch.drain_events();
+    assert!(events.iter().any(|event| matches!(
+        event,
+        CoreEvent::Log(log) if log.message.contains("композиция: собран кандидат")
+    )));
+
+    // 2) Невалидный фрагмент (неизвестный blob) → композиции нет, seed alpha.
+    let mut bad_fragment = fragments
+        .iter()
+        .find(|fragment| fragment.id == "youtube-tls-zero-multidisorder")
+        .cloned()
+        .expect("seed-фрагмент youtube");
+    bad_fragment.filters[0].desync[0]
+        .opts
+        .insert("blob", serde_json::Value::String("not_a_blob".to_owned()));
+    let mut orch = setup(vec![profile("alpha")], false);
+    orch.set_fragments(vec![bad_fragment], support::seeds_ctx());
+    let outcome = orch.pick_and_enable_strategy(&target_ids, None, t0());
+    assert!(
+        matches!(outcome, PickOutcome::Dpi { ref strategy_id, .. } if strategy_id == "alpha"),
+        "невалидная композиция должна откатываться на seed, получено {outcome:?}"
+    );
+    assert!(!starts(&orch).iter().any(|id| id.starts_with("composed-")));
+}
+
+#[test]
+fn pick_with_fragments_respects_20s_budget() {
+    let target_ids = targets(&["youtube", "discord"]);
+    let fragments = seed_fragments().expect("seed-фрагменты");
+    let expected = expected_composed(&target_ids, &fragments);
+    let expected_id = expected[0].profile.id.clone();
+    let second_id = expected[1].profile.id.clone();
+
+    // 20 проб первого кандидата (5 целей × 2 прогона + 5 контролей × 2) × 800 мс
+    // = 16 с; остаток 4 с < 7 с → второй кандидат не проверяется, бюджет 20 с не нарушен.
+    let (mut orch, clock) = setup_with_clock(vec![profile("alpha")], false, 800);
+    orch.set_fragments(fragments, support::seeds_ctx());
+    let outcome = orch.pick_and_enable_strategy(&target_ids, None, t0());
+    assert!(
+        matches!(outcome, PickOutcome::Dpi { ref strategy_id, .. } if strategy_id == &expected_id),
+        "ожидался первый прошедший кандидат-композиция, получено {outcome:?}"
+    );
+    let elapsed = clock.load(Ordering::SeqCst);
+    assert!(elapsed <= PICK_BUDGET_MS, "бюджет превышен: {elapsed} мс");
+    assert_eq!(elapsed, 16_000);
+    assert_eq!(
+        orch.probe_executor()
+            .count_calls(&second_id, "youtube", "web"),
+        0,
+        "второй кандидат не должен проверяться при остатке бюджета 4 с"
+    );
+    assert!(!starts(&orch).iter().any(|id| id == "alpha"));
+    let history = orch.history_for("youtube").expect("история");
+    assert_eq!(history.best_strategy.as_deref(), Some(expected_id.as_str()));
+    assert!(history.best_recipe.is_some());
+}
+
+#[test]
+fn startup_recomposes_recipe_from_history_and_falls_back_to_seed() {
+    let target_ids = targets(&["youtube", "discord"]);
+    let fragments = seed_fragments().expect("seed-фрагменты");
+    let expected = expected_composed(&target_ids, &fragments);
+    let expected_id = expected[0].profile.id.clone();
+
+    let mut orch = setup(vec![profile("alpha")], false);
+    orch.set_fragments(fragments.clone(), support::seeds_ctx());
+    let outcome = orch.pick_and_enable_strategy(&target_ids, None, t0());
+    assert!(
+        matches!(outcome, PickOutcome::Dpi { ref strategy_id, .. } if strategy_id == &expected_id),
+        "ожидался Dpi-композиция, получено {outcome:?}"
+    );
+    let saved_state = orch.state().clone();
+
+    // Новый оркестратор (перезапуск службы): профиль ещё не собран, но рецепт
+    // из истории позволяет выбрать и применить его без полного перебора.
+    let mut fresh = setup_with(
+        vec![profile("alpha")],
+        false,
+        config_auto(),
+        saved_state.clone(),
+    );
+    fresh.set_fragments(fragments.clone(), support::seeds_ctx());
+    assert_eq!(
+        fresh.startup_best_candidate().as_deref(),
+        Some(expected_id.as_str())
+    );
+    assert!(fresh.strategy_profile(&expected_id).is_none());
+    let cancel = AtomicBool::new(false);
+    let mut updates: Vec<PickProgressUpdate> = Vec::new();
+    let applied = fresh.apply_candidate_with_progress(
+        &target_ids,
+        &expected_id,
+        t0(),
+        &cancel,
+        &mut |update| updates.push(update),
+    );
+    assert!(
+        matches!(applied, PickOutcome::Dpi { ref strategy_id, .. } if strategy_id == &expected_id),
+        "ожидалось применение композиции из истории, получено {applied:?}"
+    );
+    assert_eq!(fresh.active_strategy(), Some(expected_id.as_str()));
+    assert!(fresh.strategy_profile(&expected_id).is_some());
+    assert!(starts(&fresh).iter().any(|id| id == &expected_id));
+    assert_eq!(
+        fresh
+            .history_for("youtube")
+            .and_then(|history| history.best_recipe_id.as_deref()),
+        Some(expected_id.as_str())
+    );
+
+    // Испорченный рецепт у целей → startup_best_candidate откатывается на seed best.
+    let mut corrupted = saved_state;
+    for target in ["youtube", "discord"] {
+        let entry = corrupted
+            .network
+            .history
+            .get_mut(target)
+            .expect("история цели");
+        entry.best_strategy = Some("alpha".to_owned());
+        entry.best_recipe_id = Some("alpha".to_owned());
+        let mut bad_recipe = StrategyRecipe::from_per_service(BTreeMap::from([(
+            "youtube".to_owned(),
+            vec![FragmentRef::new("missing-fragment")],
+        )]));
+        bad_recipe.id = Some(expected_id.clone());
+        entry.best_recipe = Some(bad_recipe);
+    }
+    let mut fresh_bad = setup_with(vec![profile("alpha")], false, config_auto(), corrupted);
+    fresh_bad.set_fragments(fragments, support::seeds_ctx());
+    assert_eq!(fresh_bad.startup_best_candidate().as_deref(), Some("alpha"));
+}
+
+#[test]
+fn strategy_preview_recompose_and_bad_fragments_history() {
+    let target_ids = targets(&["youtube", "discord"]);
+    let fragments = seed_fragments().expect("seed-фрагменты");
+    let expected = expected_composed(&target_ids, &fragments);
+    let expected_id = expected[0].profile.id.clone();
+    let baseline_recipe = expected[0].recipe.clone();
+
+    let mut orch = setup(vec![profile("alpha")], false);
+    assert!(matches!(
+        orch.strategy_preview(&baseline_recipe),
+        Err(ComposeError::FragmentsUnavailable)
+    ));
+    orch.set_fragments(fragments, support::seeds_ctx());
+    let preview = orch
+        .strategy_preview(&baseline_recipe)
+        .expect("предпросмотр");
+    assert_eq!(preview.profile.id, expected_id);
+    assert_eq!(preview.profile.filters, expected[0].profile.filters);
+    assert!(!preview.argv.is_empty());
+    assert!(preview.argv.iter().any(|arg| arg == "--new"));
+    assert!(preview
+        .argv
+        .iter()
+        .any(|arg| arg.starts_with("--filter-tcp=")));
+    assert_eq!(preview.best_score_v2, None);
+    assert!(preview
+        .fragment_ids
+        .contains(&"youtube-tls-zero-multidisorder".to_owned()));
+
+    let outcome = orch.pick_and_enable_strategy(&target_ids, None, t0());
+    let score_v2 = match outcome {
+        PickOutcome::Dpi {
+            strategy_id,
+            score_v2,
+            ..
+        } => {
+            assert_eq!(strategy_id, expected_id);
+            score_v2.expect("score_v2")
+        }
+        other => panic!("ожидался Dpi, получено {other:?}"),
+    };
+    let preview_after = orch
+        .strategy_preview(&baseline_recipe)
+        .expect("предпросмотр");
+    assert_eq!(preview_after.best_score_v2, Some(score_v2));
+
+    // «Пересобрать»: свежая композиция из фрагментов проходит тот же подбор.
+    let recomposed = orch.strategy_recompose(&target_ids, after(1));
+    assert!(
+        matches!(recomposed, PickOutcome::Dpi { ref strategy_id, .. } if strategy_id == &expected_id),
+        "ожидался Dpi после пересборки, получено {recomposed:?}"
+    );
+
+    // Помеченная плохой композиция очищает рецепт и помечает свои фрагменты
+    // bad_fragments для сервиса; следующий подбор не выбирает её снова.
+    orch.mark_strategy_bad("youtube", &expected_id);
+    let history = orch.history_for("youtube").expect("история youtube");
+    assert!(history.best_strategy.is_none());
+    assert!(history.best_recipe.is_none());
+    assert!(history.best_recipe_id.is_none());
+    assert!(history.best_fragments.is_empty());
+    assert!(history.bad_strategies.contains(&expected_id));
+    assert!(history
+        .bad_fragments
+        .contains(&"youtube-tls-zero-multidisorder".to_owned()));
+    assert!(history
+        .bad_fragments
+        .contains(&"general-tls-fake-tls-alt3".to_owned()));
+
+    let outcome_after = orch.pick_and_enable_strategy(&target_ids, None, after(2));
+    match outcome_after {
+        PickOutcome::Dpi { strategy_id, .. } => {
+            assert_ne!(
+                strategy_id, expected_id,
+                "плохая композиция не должна выбираться"
+            );
+        }
+        other => panic!("ожидался Dpi-фолбэк, получено {other:?}"),
+    }
+}
+
+#[test]
+fn standby_validates_composed_candidate_and_keeps_active() {
+    let target_ids = targets(&["youtube", "discord"]);
+    let fragments = seed_fragments().expect("seed-фрагменты");
+    let expected = expected_composed(&target_ids, &fragments);
+    assert!(expected.len() >= 2);
+    let active_id = expected[0].profile.id.clone();
+
+    let mut orch = setup(vec![profile("alpha")], false);
+    orch.set_fragments(fragments, support::seeds_ctx());
+    let outcome = orch.pick_and_enable_strategy(&target_ids, None, t0());
+    assert!(
+        matches!(outcome, PickOutcome::Dpi { ref strategy_id, .. } if strategy_id == &active_id)
+    );
+    let starts_before = starts(&orch).len();
+    let standby = orch.try_validate_standby(after(60));
+    let standby_id = match standby {
+        StandbyOutcome::Validated { strategy_id, score } => {
+            assert!(score.is_finite());
+            assert_ne!(strategy_id, active_id);
+            strategy_id
+        }
+        other => panic!("ожидался Validated standby, получено {other:?}"),
+    };
+    assert_eq!(orch.standby_id(), Some(standby_id.as_str()));
+    // Активная композиция восстановлена после фоновой проверки.
+    assert_eq!(orch.active_strategy(), Some(active_id.as_str()));
+    assert_eq!(running(&orch).as_deref(), Some(active_id.as_str()));
+    let new_starts = &starts(&orch)[starts_before..];
+    assert!(new_starts.contains(&standby_id));
+    assert_eq!(
+        new_starts.last().map(String::as_str),
+        Some(active_id.as_str())
+    );
+    assert!(orch.history_for("youtube").is_some());
 }

@@ -791,6 +791,7 @@ mod tests {
                 best_strategy: Some("general".to_owned()),
                 bad_strategies: vec!["bad-a".to_owned()],
                 best_score_v2: None,
+                ..ServiceHistory::default()
             },
         );
         history.insert(
@@ -799,6 +800,7 @@ mod tests {
                 best_strategy: Some("general-alt".to_owned()),
                 bad_strategies: vec!["bad-b".to_owned()],
                 best_score_v2: None,
+                ..ServiceHistory::default()
             },
         );
 
@@ -859,6 +861,7 @@ mod tests {
                 best_strategy: Some("general".to_owned()),
                 bad_strategies: Vec::new(),
                 best_score_v2: None,
+                ..ServiceHistory::default()
             },
         );
         let applied = store
@@ -880,6 +883,7 @@ mod tests {
                 best_strategy: Some("general".to_owned()),
                 bad_strategies: Vec::new(),
                 best_score_v2: None,
+                ..ServiceHistory::default()
             },
         );
         let legacy = wifi.legacy_fingerprint();
@@ -957,6 +961,7 @@ mod tests {
                 best_strategy: Some("general".to_owned()),
                 bad_strategies: vec!["bad-1".to_owned()],
                 best_score_v2: None,
+                ..ServiceHistory::default()
             },
         );
         assert!(store.sync_history(&id, &history).unwrap());
@@ -987,6 +992,7 @@ mod tests {
                 best_strategy: Some("general".to_owned()),
                 bad_strategies: Vec::new(),
                 best_score_v2: None,
+                ..ServiceHistory::default()
             },
         );
         store.sync_history(&id, &history).unwrap();

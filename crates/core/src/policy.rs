@@ -530,6 +530,7 @@ mod tests {
                 best_strategy: Some("general".to_owned()),
                 bad_strategies: vec!["bad-one".to_owned()],
                 best_score_v2: None,
+                ..ServiceHistory::default()
             },
         );
         assert!(strategy_is_bad(

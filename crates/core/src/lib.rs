@@ -19,6 +19,7 @@ pub mod policy;
 pub mod probes;
 pub mod scoring;
 pub mod speed;
+pub mod strategy;
 pub mod subscription;
 
 pub use diagnose::{
@@ -100,4 +101,8 @@ pub use speed::{
     MIN_SPEED_OPTION_TIMEOUT_MS, QUICK_IDLE_SAMPLES, QUICK_LATENCY_INTERVAL_MS,
     QUICK_MAX_LATENCY_SAMPLES, QUICK_SPEED_DOWN_BYTES, QUICK_SPEED_TIMEOUT_MS,
     QUICK_SPEED_UP_BYTES,
+};
+pub use strategy::{
+    compose_candidates, compose_recipe, preview_argv, recipe_with_priority, ComposeContext,
+    ComposeError, ComposedCandidate, ComposedStrategy, MissingServicePolicy, PREVIEW_ENGINE_ROOT,
 };

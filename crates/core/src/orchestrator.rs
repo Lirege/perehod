@@ -29,14 +29,16 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use perehod_common::ipc::events;
 use perehod_common::{
-    Config, CoreState, Envelope, HealthSummary, IncidentAction, IncidentDraft, IncidentOutcome,
-    IncidentProbe, LogEvent, LogLevel, Mode, PickProgressState, ProbeClass, ProbeDef, ProbeKind,
-    ProbeResult, ProbeResultEvent, QuicPolicy, ServiceConfig, ServiceDef, ServiceHistory,
-    ServiceRoute, ServiceRuntime, ServiceStateView, ServiceStatusEvent, StandbyInfo, StandbyKind,
-    State, StateEvent, StrategyProfile, SubscribeTopic, ToastEvent, ToastLevel,
+    Config, CoreState, Envelope, FragmentDef, HealthSummary, IncidentAction, IncidentDraft,
+    IncidentOutcome, IncidentProbe, LogEvent, LogLevel, Mode, PickProgressState, ProbeClass,
+    ProbeDef, ProbeKind, ProbeResult, ProbeResultEvent, QuicPolicy, ServiceConfig, ServiceDef,
+    ServiceHistory, ServiceRoute, ServiceRuntime, ServiceStateView, ServiceStatusEvent,
+    StandbyInfo, StandbyKind, State, StateEvent, StrategyProfile, StrategyRecipe, SubscribeTopic,
+    ToastEvent, ToastLevel,
 };
 use thiserror::Error;
 
+use crate::dpi::ValidationContext;
 use crate::policy::{
     should_trip_control_failure, strategy_covers_all, strategy_covers_service, strategy_is_bad,
     CONTROL_FAILURE_THRESHOLD,
@@ -44,6 +46,10 @@ use crate::policy::{
 use crate::scoring::{
     evaluate_candidate, is_bad_for_network, probe_pass, ranked_candidates, CandidateRun,
     CandidateVerdict, RunProbe, SCORING_RUNS,
+};
+use crate::strategy::{
+    compose_candidates, compose_recipe, preview_argv, ComposeContext, ComposeError,
+    ComposedCandidate, ComposedStrategy,
 };
 
 /// Период health-цикла в секундах (45 с).
@@ -267,11 +273,18 @@ pub enum OrchestratorError {
 /// Абстракция DPI-движка (в daemon — адаптер `winws2`).
 pub trait DpiEngine {
     /// Запускает стратегию; `Ok(())` означает, что процесс жив и готов.
+    ///
+    /// Для составных стратегий (`composed-…`) перед вызовом оркестратор передаёт
+    /// профиль через [`DpiEngine::register_profile`].
     fn start(&mut self, strategy_id: &str) -> Result<(), EngineError>;
     /// Останавливает движок; идемпотентно.
     fn stop(&mut self) -> Result<(), EngineError>;
     /// Идентификатор запущенной стратегии (`None`, если движок остановлен).
     fn running_strategy(&self) -> Option<&str>;
+    /// Регистрирует/обновляет профиль стратегии, собранный композитором, чтобы
+    /// [`DpiEngine::start`] мог его скомпилировать/запустить по `id`. Реализации,
+    /// работающие только с seed-профилями, могут не переопределять метод.
+    fn register_profile(&mut self, _profile: &StrategyProfile) {}
 }
 
 /// Абстракция исполнения проб (в daemon — реальные зонды с таймаутами).
@@ -558,6 +571,30 @@ struct StandbyState {
     score_v2: Option<f64>,
 }
 
+/// Собранный композитором профиль и его провенанс (кэш на время работы
+/// оркестратора; рецепт сохраняется в истории сети для пересборки при старте).
+#[derive(Debug, Clone)]
+struct ComposedEntry {
+    recipe: StrategyRecipe,
+    profile: StrategyProfile,
+    fragment_ids: Vec<String>,
+}
+
+/// Результат предпросмотра рецепта для IPC `strategy.preview`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct StrategyPreview {
+    /// Собранный и провалидированный профиль.
+    pub profile: StrategyProfile,
+    /// Использованные фрагменты (provenance).
+    pub fragment_ids: Vec<String>,
+    /// Предупреждения композиции (конфликты/неприменимость).
+    pub warnings: Vec<String>,
+    /// Аргументы `winws2` для предпросмотра (с представительным корнем движка).
+    pub argv: Vec<String>,
+    /// Оценка `score_v2` из истории для этого профиля (если уже проверялся).
+    pub best_score_v2: Option<f64>,
+}
+
 /// Последний результат пробы (кольцевой буфер для инцидентов).
 #[derive(Debug, Clone)]
 struct LastProbeResult {
@@ -631,6 +668,13 @@ where
     /// Максимум прошедших кандидатов для сравнения (по умолчанию
     /// [`PICK_MAX_PASSED_CANDIDATES`]).
     pick_max_passed_candidates: usize,
+    // --- Конструктор стратегий (M6.2) ---
+    /// Библиотека фрагментов для микро-подбора (пусто — композиция выключена).
+    fragments: Vec<FragmentDef>,
+    /// Контекст композиции (валидация списков/protected + допустимые сервисы).
+    compose_context: Option<ComposeContext>,
+    /// Кэш собранных композиций текущего запуска (`profile.id` → профиль/рецепт).
+    composed: BTreeMap<String, ComposedEntry>,
 }
 
 impl<D, P, X> Orchestrator<D, P, X>
@@ -718,6 +762,9 @@ where
             },
             pick_budget_ms: PICK_BUDGET_MS,
             pick_max_passed_candidates: PICK_MAX_PASSED_CANDIDATES,
+            fragments: Vec::new(),
+            compose_context: None,
+            composed: BTreeMap::new(),
         };
         let services_snapshot = orchestrator.services.clone();
         for service in &services_snapshot {
@@ -914,6 +961,112 @@ where
     /// История стратегий сервиса для текущей сети.
     pub fn history_for(&self, service_id: &str) -> Option<&ServiceHistory> {
         self.state.network.history.get(service_id)
+    }
+
+    /// Подключает библиотеку фрагментов и контекст валидации для конструктора
+    /// стратегий (микро-подбор и пересборка из истории). Пока метод не вызван,
+    /// композиция выключена и автоподбор работает только с seed-профилями.
+    pub fn set_fragments(
+        &mut self,
+        fragments: Vec<FragmentDef>,
+        validation: ValidationContext<'static>,
+    ) {
+        self.compose_context = Some(ComposeContext::new(validation));
+        self.fragments = fragments;
+        self.composed.clear();
+    }
+
+    /// Библиотека фрагментов (для IPC `strategy.fragments`).
+    pub fn fragments(&self) -> &[FragmentDef] {
+        &self.fragments
+    }
+
+    /// То же, что [`Orchestrator::fragments`], для IPC `strategy.fragments`.
+    pub fn strategy_fragments(&self) -> &[FragmentDef] {
+        &self.fragments
+    }
+
+    /// Профиль стратегии по `id`: seed-профиль или собранная композиция.
+    pub fn strategy_profile(&self, strategy_id: &str) -> Option<&StrategyProfile> {
+        self.profile(strategy_id)
+    }
+
+    /// Предпросмотр рецепта композиции (IPC `strategy.preview`): собранный
+    /// профиль, provenance, предупреждения, argv для отображения и лучший
+    /// известный `score_v2` из истории.
+    pub fn strategy_preview(
+        &self,
+        recipe: &StrategyRecipe,
+    ) -> Result<StrategyPreview, ComposeError> {
+        let Some(ctx) = self.compose_context.as_ref() else {
+            return Err(ComposeError::FragmentsUnavailable);
+        };
+        let composed = compose_recipe(recipe, &self.fragments, ctx)?;
+        let argv = preview_argv(&composed.profile, &ctx.validation)?;
+        let best_score_v2 = self
+            .state
+            .network
+            .history
+            .values()
+            .find(|history| {
+                history.best_recipe_id.as_deref() == Some(composed.profile.id.as_str())
+                    || history.best_strategy.as_deref() == Some(composed.profile.id.as_str())
+            })
+            .and_then(|history| history.best_score_v2);
+        Ok(StrategyPreview {
+            profile: composed.profile,
+            fragment_ids: composed.fragment_ids,
+            warnings: composed.warnings,
+            argv,
+            best_score_v2,
+        })
+    }
+
+    /// Пересобирает стратегию из текущей библиотеки фрагментов (IPC
+    /// `strategy.recompose`): свежие кандидаты-композиции + seed-профили,
+    /// обычная транзакция с пробами/бюджетом/фолбэком на монолит.
+    pub fn strategy_recompose(
+        &mut self,
+        target_services: &[String],
+        now: SystemTime,
+    ) -> PickOutcome {
+        self.last_health_repick_at = None;
+        self.consecutive_repick_failures = 0;
+        let targets = self.resolve_targets(target_services);
+        let mut candidates: Vec<String> = Vec::new();
+        if !targets.is_empty() {
+            for id in self.cache_composed_candidates(&targets) {
+                if !candidates.contains(&id) {
+                    candidates.push(id);
+                }
+            }
+            for id in self.eligible_candidates_for(&targets) {
+                if !candidates.contains(&id) {
+                    candidates.push(id);
+                }
+            }
+        }
+        let cancel = AtomicBool::new(false);
+        let mut noop = |_update: PickProgressUpdate| {};
+        if candidates.is_empty() {
+            self.pick_and_enable_strategy_inner(
+                target_services,
+                None,
+                now,
+                &cancel,
+                true,
+                &mut noop,
+            )
+        } else {
+            self.pick_and_enable_strategy_inner(
+                target_services,
+                Some(&candidates),
+                now,
+                &cancel,
+                true,
+                &mut noop,
+            )
+        }
     }
 
     /// Устанавливает режим (`auto`/`dpi`/`off`).
@@ -1126,8 +1279,10 @@ where
     /// - режим — [`Mode::Auto`], а ядро в [`CoreState::Active`] (в `Off`/`SafeMode`/
     ///   `Paused` и режиме `Dpi` автостарт не выполняется);
     /// - есть целевые сервисы (включённые не-protected с маршрутом `auto`/`dpi`);
-    /// - в истории целевых сервисов есть `best_strategy`, профиль существует в seed,
-    ///   покрывает все целевые сервисы и не помечен для них плохим.
+    /// - в истории целевых сервисов есть валидный `best_recipe` (собирается
+    ///   заново из фрагментов и покрывает все цели) — возвращается id композиции;
+    ///   иначе fallback на `best_strategy` seed-профиля, который существует,
+    ///   покрывает все цели и не помечен плохим.
     pub fn startup_best_candidate(&self) -> Option<String> {
         if self.config.mode != Mode::Auto || !matches!(self.core_state, CoreState::Active) {
             return None;
@@ -1135,6 +1290,9 @@ where
         let targets = self.resolve_targets(&[]);
         if targets.is_empty() {
             return None;
+        }
+        if let Some(recipe_id) = self.history_recipe_candidate_id(&targets) {
+            return Some(recipe_id);
         }
         self.history_best_candidate(&targets)
     }
@@ -1338,18 +1496,15 @@ where
             };
         }
         let candidates = match candidate_ids {
-            None => {
-                let mut fresh = self.eligible_candidates_for(&targets);
-                if fresh.is_empty() && self.reset_target_bad_strategies_if_all_blocked(&targets) {
-                    fresh = self.eligible_candidates_for(&targets);
-                }
-                fresh
-            }
+            None => self.collect_pick_candidate_ids(&targets),
             Some(list) => {
                 let mut result = Vec::new();
                 for id in list {
                     if result.contains(id) {
                         continue;
+                    }
+                    if self.profile(id).is_none() {
+                        self.prepare_composed_for_id(id);
                     }
                     let Some(profile) = self.profile(id) else {
                         let entry = id.clone();
@@ -1408,8 +1563,9 @@ where
         let mut cleared = false;
         for target in targets {
             if let Some(entry) = self.state.network.history.get_mut(target) {
-                if !entry.bad_strategies.is_empty() {
+                if !entry.bad_strategies.is_empty() || !entry.bad_fragments.is_empty() {
                     entry.bad_strategies.clear();
+                    entry.bad_fragments.clear();
                     cleared = true;
                 }
             }
@@ -1418,7 +1574,7 @@ where
             self.target_streaks.clear();
             self.log(
                 LogLevel::Warn,
-                "автоподбор: не осталось доступных кандидатов — bad_strategies целей сброшены",
+                "автоподбор: не осталось доступных кандидатов — bad_strategies/bad_fragments целей сброшены",
             );
         }
         cleared
@@ -1437,8 +1593,18 @@ where
 
     /// Помечает стратегию «плохой для этой сети» для сервиса (обновляет историю).
     ///
-    /// Повторная пометка идемпотентна; `best_strategy` очищается, если совпадала.
+    /// Повторная пометка идемпотентна; `best_strategy`/`best_recipe`/
+    /// `best_fragments` очищаются, если совпадали. Для составной стратегии её
+    /// фрагменты для этого сервиса также добавляются в `bad_fragments`
+    /// (микро-подбор перестаёт их выбирать для цели).
     pub fn mark_strategy_bad(&mut self, service_id: &str, strategy_id: &str) {
+        let fragments_bad: Vec<String> = self
+            .composed
+            .get(strategy_id)
+            .map(|entry| {
+                recipe_fragments_for_service(&entry.recipe, service_id, &entry.fragment_ids)
+            })
+            .unwrap_or_default();
         let newly_bad = {
             let entry = self
                 .state
@@ -1453,6 +1619,14 @@ where
             if entry.best_strategy.as_deref() == Some(strategy_id) {
                 entry.best_strategy = None;
                 entry.best_score_v2 = None;
+                entry.best_fragments.clear();
+                entry.best_recipe = None;
+                entry.best_recipe_id = None;
+            }
+            for fragment in fragments_bad {
+                if !entry.bad_fragments.contains(&fragment) {
+                    entry.bad_fragments.push(fragment);
+                }
             }
             !already
         };
@@ -1843,6 +2017,10 @@ where
         }
         self.standby = None;
         self.last_standby_attempt_at = Some(now);
+        // Подготавливаем композиции (из истории и свежие из фрагментов), чтобы
+        // standby мог конкурировать с seed-профилями.
+        let _ = self.cache_history_recipe_candidate(&targets);
+        let _ = self.cache_composed_candidates(&targets);
         let Some(candidate) = self.next_standby_candidate(&targets) else {
             self.log(
                 LogLevel::Debug,
@@ -1866,7 +2044,7 @@ where
         let mut score_v2: Option<f64> = None;
         let mut passed = true;
         let mut reason = String::new();
-        if let Err(error) = self.engine.start(&candidate) {
+        if let Err(error) = self.start_strategy_engine(&candidate) {
             passed = false;
             reason = format!("не запустилась: {error}");
         } else if self.engine.running_strategy() != Some(candidate.as_str()) {
@@ -1927,7 +2105,7 @@ where
         let _ = self.stop_engine_clean();
         // Восстанавливаем активную стратегию в любом случае (fail-open: не
         // оставляем систему без обхода из-за фоновой проверки).
-        let restored = self.engine.start(&active_id).is_ok()
+        let restored = self.start_strategy_engine(&active_id).is_ok()
             && self.engine.running_strategy() == Some(active_id.as_str());
         if passed && restored {
             self.standby = Some(StandbyState {
@@ -1951,7 +2129,7 @@ where
             // Активная не поднялась, а кандидат проверен — аварийно переключаемся
             // на кандидата, чтобы не остаться без обхода.
             let _ = self.stop_engine_clean();
-            if self.engine.start(&candidate).is_ok()
+            if self.start_strategy_engine(&candidate).is_ok()
                 && self.engine.running_strategy() == Some(candidate.as_str())
             {
                 self.active_strategy = Some(candidate.clone());
@@ -1962,16 +2140,8 @@ where
                             strategy_id: candidate.clone(),
                         },
                     );
-                    let entry = self
-                        .state
-                        .network
-                        .history
-                        .entry(target.clone())
-                        .or_default();
-                    entry.best_strategy = Some(candidate.clone());
-                    entry.best_score_v2 = score_v2;
-                    entry.bad_strategies.retain(|bad| bad != &candidate);
                 }
+                self.record_history_best(&targets, &candidate, score_v2);
                 self.note_strategy_committed(now);
                 self.set_health_healthy(now);
                 self.push_incident(
@@ -2169,16 +2339,31 @@ where
         self.reset_for_network_switch(new_fingerprint, history);
     }
 
-    /// Применяет миграцию истории стратегий (старая схема без `history_version`)
-    /// при инициализации/загрузке состояния; возвращает `true`, если история сброшена.
+    /// Применяет миграцию истории стратегий к актуальной `HISTORY_VERSION`
+    /// при инициализации/загрузке состояния; возвращает `true`, если история изменена.
+    ///
+    /// Для очень старых состояний (`< 2`) очищаются `bad_strategies`/`bad_fragments`
+    /// (могли быть накоплены из-за прежней пробы `youtube_video`); миграция
+    /// `2 → 3` аддитивна и сохраняет `best`/`bad`/`best_score_v2`/рецепт.
     pub fn migrate_history_if_needed(&mut self) -> bool {
+        let old_version = self.state.network.history_version;
         if !self.state.network.migrate_history() {
             return false;
         }
-        self.log(
-            LogLevel::Warn,
-            "история стратегий сброшена после обновления проб (bad_strategies очищены)",
-        );
+        if old_version < 2 {
+            self.log(
+                LogLevel::Warn,
+                "история стратегий сброшена после обновления проб (bad_strategies очищены)",
+            );
+        } else {
+            self.log(
+                LogLevel::Info,
+                format!(
+                    "история стратегий обновлена до версии {} (композитор)",
+                    perehod_common::HISTORY_VERSION
+                ),
+            );
+        }
         true
     }
 }
@@ -2196,7 +2381,312 @@ where
     }
 
     fn profile(&self, id: &str) -> Option<&StrategyProfile> {
-        self.profiles.iter().find(|profile| profile.id == id)
+        self.profiles
+            .iter()
+            .find(|profile| profile.id == id)
+            .or_else(|| self.composed.get(id).map(|entry| &entry.profile))
+    }
+
+    /// Запускает движок, предварительно зарегистрировав собранный профиль
+    /// композиции (если `strategy_id` — композиция).
+    fn start_strategy_engine(&mut self, strategy_id: &str) -> Result<(), EngineError> {
+        if let Some(entry) = self.composed.get(strategy_id) {
+            self.engine.register_profile(&entry.profile);
+        }
+        self.engine.start(strategy_id)
+    }
+
+    /// Собирает композицию из рецепта текущим контекстом (без кэширования).
+    fn compose_from_recipe(
+        &self,
+        recipe: &StrategyRecipe,
+    ) -> Result<ComposedStrategy, ComposeError> {
+        let Some(ctx) = self.compose_context.as_ref() else {
+            return Err(ComposeError::FragmentsUnavailable);
+        };
+        compose_recipe(recipe, &self.fragments, ctx)
+    }
+
+    /// Генерирует кандидатов-композиции для целей (с учётом `bad_fragments`).
+    fn generated_composed_candidates(&self, targets: &[String]) -> Vec<ComposedCandidate> {
+        let Some(ctx) = self.compose_context.as_ref() else {
+            return Vec::new();
+        };
+        if self.fragments.is_empty() {
+            return Vec::new();
+        }
+        let mut bad: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+        for (service, history) in &self.state.network.history {
+            if !history.bad_fragments.is_empty() {
+                bad.insert(
+                    service.clone(),
+                    history.bad_fragments.iter().cloned().collect(),
+                );
+            }
+        }
+        compose_candidates(targets, &self.fragments, ctx, Some(&bad))
+    }
+
+    /// Проверяет и кэширует собранный кандидат; пропускает коллизии с seed и
+    /// помеченные плохими композиции. Возвращает `id`, если профиль в кэше.
+    fn cache_composed_candidate(
+        &mut self,
+        candidate: ComposedCandidate,
+        targets: &[String],
+    ) -> Option<String> {
+        let id = candidate.profile.id.clone();
+        if self.profiles.iter().any(|profile| profile.id == id) {
+            return None;
+        }
+        if strategy_is_bad(&self.state.network.history, &id, targets) {
+            return None;
+        }
+        if !self.composed.contains_key(&id) {
+            let fragments_text = candidate.fragment_ids.join(", ");
+            self.log(
+                LogLevel::Info,
+                format!("композиция: собран кандидат «{id}» из фрагментов: {fragments_text}"),
+            );
+            for warning in &candidate.warnings {
+                self.log(LogLevel::Warn, format!("композиция «{id}»: {warning}"));
+            }
+            self.composed.insert(
+                id.clone(),
+                ComposedEntry {
+                    recipe: candidate.recipe,
+                    profile: candidate.profile,
+                    fragment_ids: candidate.fragment_ids,
+                },
+            );
+        }
+        Some(id)
+    }
+
+    /// Генерирует и кэширует свежих кандидатов-композиций для целей.
+    fn cache_composed_candidates(&mut self, targets: &[String]) -> Vec<String> {
+        let candidates = self.generated_composed_candidates(targets);
+        if candidates.is_empty() {
+            return Vec::new();
+        }
+        let mut ids = Vec::new();
+        for candidate in candidates {
+            if let Some(id) = self.cache_composed_candidate(candidate, targets) {
+                if !ids.contains(&id) {
+                    ids.push(id);
+                }
+            }
+        }
+        ids
+    }
+
+    /// Варианты `best_recipe` из истории целевых сервисов, прошедшие сборку,
+    /// покрытие всех целей и проверку «не плохая».
+    fn history_composed_options(
+        &self,
+        targets: &[String],
+    ) -> Vec<(String, StrategyRecipe, ComposedStrategy)> {
+        if self.compose_context.is_none() || self.fragments.is_empty() {
+            return Vec::new();
+        }
+        let mut options: Vec<(String, StrategyRecipe, ComposedStrategy)> = Vec::new();
+        for target in targets {
+            let Some(history) = self.state.network.history.get(target) else {
+                continue;
+            };
+            let Some(recipe) = history.best_recipe.as_ref() else {
+                continue;
+            };
+            let Ok(composed) = self.compose_from_recipe(recipe) else {
+                continue;
+            };
+            let id = composed.profile.id.clone();
+            if let Some(best) = history.best_strategy.as_deref() {
+                if best != id {
+                    continue;
+                }
+            }
+            if !strategy_covers_all(&composed.profile, targets) {
+                continue;
+            }
+            if strategy_is_bad(&self.state.network.history, &id, targets) {
+                continue;
+            }
+            let mut normalized = recipe.clone();
+            normalized.id = Some(id.clone());
+            options.push((id, normalized, composed));
+        }
+        options
+    }
+
+    /// `id` лучшего рецепта из истории по числу целевых сервисов (при равенстве —
+    /// первый по порядку целей).
+    fn history_recipe_candidate_id(&self, targets: &[String]) -> Option<String> {
+        let options = self.history_composed_options(targets);
+        if options.is_empty() {
+            return None;
+        }
+        let mut counts: Vec<(String, usize)> = Vec::new();
+        for (id, _, _) in &options {
+            match counts.iter_mut().find(|(existing, _)| existing == id) {
+                Some((_, count)) => *count += 1,
+                None => counts.push((id.clone(), 1)),
+            }
+        }
+        let mut chosen: Option<&str> = None;
+        let mut chosen_count = 0usize;
+        for (id, count) in &counts {
+            if *count > chosen_count {
+                chosen_count = *count;
+                chosen = Some(id.as_str());
+            }
+        }
+        chosen.map(str::to_owned)
+    }
+
+    /// Собирает и кэширует лучший рецепт из истории (для быстрого пути подбора
+    /// и warm standby). Возвращает `id` профиля композиции.
+    fn cache_history_recipe_candidate(&mut self, targets: &[String]) -> Option<String> {
+        let options = self.history_composed_options(targets);
+        if options.is_empty() {
+            return None;
+        }
+        let best_id = self.history_recipe_candidate_id(targets)?;
+        let (_, recipe, composed) = options.into_iter().find(|(id, _, _)| id == &best_id)?;
+        if self.profiles.iter().any(|profile| profile.id == best_id) {
+            return None;
+        }
+        if !self.composed.contains_key(&best_id) {
+            let fragments_text = composed.fragment_ids.join(", ");
+            self.log(
+                LogLevel::Info,
+                format!("композиция: восстановлена из истории «{best_id}»: {fragments_text}"),
+            );
+            self.composed.insert(
+                best_id.clone(),
+                ComposedEntry {
+                    recipe,
+                    profile: composed.profile,
+                    fragment_ids: composed.fragment_ids,
+                },
+            );
+        }
+        Some(best_id)
+    }
+
+    /// Поднимает композицию по `id` из `best_recipe` истории (для
+    /// `apply_candidate_with_progress` после `startup_best_candidate`).
+    fn prepare_composed_for_id(&mut self, id: &str) -> bool {
+        if self.composed.contains_key(id) {
+            return true;
+        }
+        let recipes: Vec<StrategyRecipe> = self
+            .state
+            .network
+            .history
+            .values()
+            .filter_map(|history| history.best_recipe.clone())
+            .collect();
+        if recipes.is_empty() || self.compose_context.is_none() || self.fragments.is_empty() {
+            return false;
+        }
+        for recipe in recipes {
+            let Ok(composed) = self.compose_from_recipe(&recipe) else {
+                continue;
+            };
+            if composed.profile.id != id {
+                continue;
+            }
+            if self.profiles.iter().any(|profile| profile.id == id) {
+                return false;
+            }
+            let mut normalized = recipe;
+            normalized.id = Some(id.to_owned());
+            self.composed.insert(
+                id.to_owned(),
+                ComposedEntry {
+                    recipe: normalized,
+                    profile: composed.profile,
+                    fragment_ids: composed.fragment_ids,
+                },
+            );
+            return true;
+        }
+        false
+    }
+
+    /// Полный список кандидатов автоподбора: лучший рецепт из истории →
+    /// кандидаты-композиции → seed-профили (best seed первым). При отсутствии
+    /// кандидатов пробует вылечить историю и повторить.
+    fn collect_pick_candidate_ids(&mut self, targets: &[String]) -> Vec<String> {
+        let mut result = Vec::new();
+        let push = |result: &mut Vec<String>, id: String| {
+            if !result.contains(&id) {
+                result.push(id);
+            }
+        };
+        if let Some(id) = self.cache_history_recipe_candidate(targets) {
+            push(&mut result, id);
+        }
+        for id in self.cache_composed_candidates(targets) {
+            push(&mut result, id);
+        }
+        for id in self.eligible_candidates_for(targets) {
+            push(&mut result, id);
+        }
+        if result.is_empty() && self.reset_target_bad_strategies_if_all_blocked(targets) {
+            if let Some(id) = self.cache_history_recipe_candidate(targets) {
+                push(&mut result, id);
+            }
+            for id in self.cache_composed_candidates(targets) {
+                push(&mut result, id);
+            }
+            for id in self.eligible_candidates_for(targets) {
+                push(&mut result, id);
+            }
+        }
+        result
+    }
+
+    /// Записывает победителя в историю целевых сервисов (включая провенанс
+    /// композиции: `best_fragments`/`best_recipe`/`best_recipe_id`).
+    fn record_history_best(
+        &mut self,
+        targets: &[String],
+        strategy_id: &str,
+        score_v2: Option<f64>,
+    ) {
+        let composed = self
+            .composed
+            .get(strategy_id)
+            .map(|entry| (entry.recipe.clone(), entry.fragment_ids.clone()));
+        for target in targets {
+            let best_fragments = match &composed {
+                Some((recipe, used)) => recipe_fragments_for_service(recipe, target, used),
+                None => Vec::new(),
+            };
+            let entry = self
+                .state
+                .network
+                .history
+                .entry(target.clone())
+                .or_default();
+            entry.best_strategy = Some(strategy_id.to_owned());
+            entry.best_score_v2 = score_v2;
+            entry.bad_strategies.retain(|bad| bad != strategy_id);
+            entry.best_fragments = best_fragments;
+            match &composed {
+                Some((recipe, _)) => {
+                    let mut normalized = recipe.clone();
+                    normalized.id = Some(strategy_id.to_owned());
+                    entry.best_recipe = Some(normalized);
+                    entry.best_recipe_id = Some(strategy_id.to_owned());
+                }
+                None => {
+                    entry.best_recipe = None;
+                    entry.best_recipe_id = None;
+                }
+            }
+        }
     }
 
     fn effective_service_config(&self, service: &ServiceDef) -> ServiceConfig {
@@ -2515,20 +3005,42 @@ where
         !strategy_is_bad(&self.state.network.history, &standby.id, targets)
     }
 
-    /// Следующий кандидат для warm standby: `best` → вторичный из истории/seed,
-    /// исключая текущую активную стратегию и помеченные плохими.
+    /// Следующий кандидат для warm standby: лучший рецепт/`best` → свежие
+    /// композиции → seed-профили, исключая текущую активную стратегию и
+    /// помеченные плохими/уже проверенные.
     fn next_standby_candidate(&self, targets: &[String]) -> Option<String> {
         if self.standby_tried.len() >= STANDBY_MAX_ATTEMPTS_PER_COMMIT {
             return None;
         }
         let active = self.active_strategy.as_deref();
-        let mut order = self.eligible_candidates_for(targets);
-        // Явный приоритет: лучшая стратегия из истории (если не активна).
-        if let Some(best) = self.history_best_candidate(targets) {
-            if let Some(position) = order.iter().position(|id| id == &best) {
-                let id = order.remove(position);
-                order.insert(0, id);
+        let mut order: Vec<String> = Vec::new();
+        let push = |order: &mut Vec<String>, id: String| {
+            if !order.contains(&id) {
+                order.push(id);
             }
+        };
+        if let Some(best) = self.history_recipe_candidate_id(targets) {
+            push(&mut order, best);
+        }
+        for (id, entry) in &self.composed {
+            if !strategy_covers_all(&entry.profile, targets) {
+                continue;
+            }
+            if strategy_is_bad(&self.state.network.history, id, targets) {
+                continue;
+            }
+            push(&mut order, id.clone());
+        }
+        let mut seed = self.eligible_candidates_for(targets);
+        // Явный приоритет: лучшая seed-стратегия из истории (если не активна).
+        if let Some(best) = self.history_best_candidate(targets) {
+            if let Some(position) = seed.iter().position(|id| id == &best) {
+                let id = seed.remove(position);
+                seed.insert(0, id);
+            }
+        }
+        for id in seed {
+            push(&mut order, id);
         }
         order.into_iter().find(|id| {
             Some(id.as_str()) != active && !self.standby_tried.iter().any(|tried| tried == id)
@@ -2649,7 +3161,7 @@ where
             else {
                 continue;
             };
-            let Some(profile) = self.profile(best) else {
+            let Some(profile) = self.profiles.iter().find(|profile| profile.id == best) else {
                 continue;
             };
             if !strategy_covers_all(profile, targets) {
@@ -2954,7 +3466,7 @@ where
                 PickProgressUpdate::running(candidate_index, candidate_total, 0, runs_total);
             candidate_update.candidate_id = Some(candidate_id.clone());
             progress(candidate_update);
-            if let Err(error) = self.engine.start(candidate_id) {
+            if let Err(error) = self.start_strategy_engine(candidate_id) {
                 self.log(
                     LogLevel::Warn,
                     format!("{action_label}: стратегия «{candidate_id}» не запустилась: {error}"),
@@ -3311,7 +3823,7 @@ where
                     );
                     continue;
                 }
-                if let Err(error) = self.engine.start(candidate_id) {
+                if let Err(error) = self.start_strategy_engine(candidate_id) {
                     self.log(
                         LogLevel::Warn,
                         format!(
@@ -3346,15 +3858,13 @@ where
                             strategy_id: committed_id.clone(),
                         },
                     );
-                    let entry = self
-                        .state
-                        .network
-                        .history
-                        .entry(target.clone())
-                        .or_default();
-                    entry.best_strategy = Some(committed_id.clone());
-                    entry.best_score_v2 = verdict.score_v2;
-                    entry.bad_strategies.retain(|bad| bad != &committed_id);
+                }
+                self.record_history_best(targets, &committed_id, verdict.score_v2);
+                if self.composed.contains_key(&committed_id) {
+                    self.log(
+                        LogLevel::Info,
+                        format!("{action_label}: стратегия «{committed_id}» собрана композитором"),
+                    );
                 }
                 self.health_cycle = 0;
                 self.control_streak = 0;
@@ -3535,7 +4045,7 @@ where
         reason: &str,
     ) -> Option<PickOutcome> {
         let _ = self.stop_engine_clean();
-        if self.engine.start(previous_id).is_err()
+        if self.start_strategy_engine(previous_id).is_err()
             || self.engine.running_strategy() != Some(previous_id)
         {
             let _ = self.stop_engine_clean();
@@ -3905,7 +4415,7 @@ where
         }
         let targets = self.resolve_targets(&[]);
         let _ = self.stop_engine_clean();
-        let started = self.engine.start(&suspended).is_ok()
+        let started = self.start_strategy_engine(&suspended).is_ok()
             && self.engine.running_strategy() == Some(suspended.as_str());
         let mut failed_class = ProbeClass::Engine;
         if started {
@@ -4019,7 +4529,7 @@ where
         if light.failed_targets.is_empty() {
             // Провалился только контроль канарейки, но Direct сейчас работает:
             // считаем сбой временным и не штрафуем стратегию.
-            if self.engine.start(active_id).is_ok()
+            if self.start_strategy_engine(active_id).is_ok()
                 && self.engine.running_strategy() == Some(active_id)
             {
                 self.canary_failure_streak = 0;
@@ -4154,8 +4664,8 @@ where
             );
         }
         let _ = self.stop_engine_clean();
-        let restarted =
-            self.engine.start(expected).is_ok() && self.engine.running_strategy() == Some(expected);
+        let restarted = self.start_strategy_engine(expected).is_ok()
+            && self.engine.running_strategy() == Some(expected);
         if restarted {
             let light = self.run_light_probes(&targets, control_index);
             if light.ok {
@@ -4321,7 +4831,7 @@ where
                 format!("standby: не удалось остановить движок: {error}"),
             );
         }
-        if let Err(error) = self.engine.start(&standby.id) {
+        if let Err(error) = self.start_strategy_engine(&standby.id) {
             self.log(
                 LogLevel::Warn,
                 format!("standby: «{}» не запустилась: {error}", standby.id),
@@ -4367,16 +4877,8 @@ where
                     strategy_id: id.clone(),
                 },
             );
-            let entry = self
-                .state
-                .network
-                .history
-                .entry(target.clone())
-                .or_default();
-            entry.best_strategy = Some(id.clone());
-            entry.best_score_v2 = score_v2;
-            entry.bad_strategies.retain(|bad| bad != &id);
         }
+        self.record_history_best(targets, &id, score_v2);
         self.note_strategy_committed(now);
         self.health = HealthSummary {
             healthy: true,
@@ -5062,6 +5564,7 @@ where
             };
             self.set_runtime(&id, runtime);
         }
+        self.composed.clear();
         self.state.network.fingerprint = new_fingerprint.to_owned();
         self.state.network.history = history;
         self.state.network.history_version = perehod_common::HISTORY_VERSION;
@@ -5074,6 +5577,28 @@ where
             "Сеть изменилась — обход сброшен, требуется перевалидация",
         );
     }
+}
+
+/// Фрагменты рецепта, реально вошедшие в композицию для сервиса (в порядке
+/// ссылок рецепта, без дубликатов). Если `used_ids` пуст — возвращаются все
+/// ссылки сервиса.
+fn recipe_fragments_for_service(
+    recipe: &StrategyRecipe,
+    service: &str,
+    used_ids: &[String],
+) -> Vec<String> {
+    let Some(refs) = recipe.per_service.get(service) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for item in refs {
+        if (used_ids.is_empty() || used_ids.contains(&item.fragment_id))
+            && !out.contains(&item.fragment_id)
+        {
+            out.push(item.fragment_id.clone());
+        }
+    }
+    out
 }
 
 fn pick_probe_update(

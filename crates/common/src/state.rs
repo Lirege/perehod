@@ -6,6 +6,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::paths::{CONFIG_VERSION, DEFAULT_TELEGRAM_PORT, STATE_VERSION};
 use crate::probe::ProbeClass;
+use crate::recipe::StrategyRecipe;
 
 fn default_mode_auto() -> Mode {
     Mode::Auto
@@ -259,13 +260,31 @@ pub struct ServiceHistory {
     /// в старых JSON отсутствует → `None`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub best_score_v2: Option<f64>,
+    /// Лучшие фрагменты композиции для сервиса (M6.2, history_version=3,
+    /// аддитивно; пустой список не сериализуется).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub best_fragments: Vec<String>,
+    /// Рецепт композиции лучшей стратегии сервиса (M6.2, history_version=3,
+    /// аддитивно) — позволяет пересобрать профиль при старте/смене сети.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub best_recipe: Option<StrategyRecipe>,
+    /// Идентификатор рецепта лучшей композиции (`best_recipe.id`/`best_strategy`;
+    /// `None` для монолитных seed-профилей).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub best_recipe_id: Option<String>,
+    /// Фрагменты, показавшие себя плохо для сервиса на этой сети (M6.2,
+    /// history_version=3): микро-подбор пропускает их для этой цели.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub bad_fragments: Vec<String>,
 }
 
 /// Версия формата истории стратегий в `state.json`.
 ///
 /// `0` — старая схема без поля `history_version` (могла содержать `bad_strategies`,
-/// ошибочно накопленные из-за прежней пробы `youtube_video`); `2` — актуальная.
-pub const HISTORY_VERSION: u32 = 2;
+/// ошибочно накопленные из-за прежней пробы `youtube_video`); `2` — M6.1
+/// (`best_score_v2`); `3` — M6.2 (композитор: `best_fragments`/`best_recipe`/
+/// `bad_fragments`). Миграция `2 → 3` аддитивна и не теряет `best`/`bad`.
+pub const HISTORY_VERSION: u32 = 3;
 
 /// Сетевая секция `state.json`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -294,16 +313,21 @@ impl Default for NetworkState {
 impl NetworkState {
     /// Мигрирует историю стратегий к актуальной [`HISTORY_VERSION`].
     ///
-    /// Для состояния старой схемы (`history_version < HISTORY_VERSION`) очищает
-    /// `bad_strategies` у всех сервисов (они могли быть помечены ошибочно до
-    /// исправления пробы `youtube_video`), сохраняет `best_strategy` и выставляет
-    /// актуальную версию. Возвращает `true`, если миграция выполнена.
+    /// Для состояния очень старой схемы (`history_version < 2`) очищает
+    /// `bad_strategies`/`bad_fragments` у всех сервисов (они могли быть помечены
+    /// ошибочно до исправления пробы `youtube_video`), сохраняя `best_strategy`,
+    /// `best_score_v2`, `best_fragments` и `best_recipe`. Для версии `2` миграция
+    /// `2 → 3` аддитивна: `best`/`bad` не теряются, выставляется новая версия.
+    /// Возвращает `true`, если миграция выполнена.
     pub fn migrate_history(&mut self) -> bool {
         if self.history_version >= HISTORY_VERSION {
             return false;
         }
-        for history in self.history.values_mut() {
-            history.bad_strategies.clear();
+        if self.history_version < 2 {
+            for history in self.history.values_mut() {
+                history.bad_strategies.clear();
+                history.bad_fragments.clear();
+            }
         }
         self.history_version = HISTORY_VERSION;
         true
@@ -629,6 +653,103 @@ mod tests {
             state.network.history["youtube"].bad_strategies,
             vec!["general-alt".to_owned()]
         );
+    }
+
+    #[test]
+    fn history_v2_to_v3_migration_preserves_best_bad_and_recipe() {
+        use crate::recipe::{FragmentRef, StrategyRecipe};
+        let mut recipe = StrategyRecipe::new();
+        recipe.id = Some("composed-deadbeef".to_owned());
+        recipe.per_service.insert(
+            "youtube".to_owned(),
+            vec![FragmentRef::new("youtube-tls-zero-multidisorder")],
+        );
+        let history = ServiceHistory {
+            best_strategy: Some("composed-deadbeef".to_owned()),
+            bad_strategies: vec!["seed-bad".to_owned()],
+            best_score_v2: Some(0.91),
+            best_fragments: vec!["youtube-tls-zero-multidisorder".to_owned()],
+            best_recipe: Some(recipe),
+            best_recipe_id: Some("composed-deadbeef".to_owned()),
+            bad_fragments: vec!["frag-bad".to_owned()],
+        };
+        let mut network = NetworkState {
+            fingerprint: "net-v2".to_owned(),
+            history: BTreeMap::from([("youtube".to_owned(), history.clone())]),
+            history_version: 2,
+        };
+        assert!(network.migrate_history());
+        assert_eq!(network.history_version, HISTORY_VERSION);
+        assert_eq!(network.history_version, 3);
+        // Миграция 2→3 аддитивна: best/bad/score/recipe/fragments сохранены.
+        assert_eq!(network.history["youtube"], history);
+        assert_eq!(
+            network.history["youtube"].best_recipe.as_ref(),
+            history.best_recipe.as_ref()
+        );
+        assert_eq!(
+            network.history["youtube"].bad_strategies,
+            vec!["seed-bad".to_owned()]
+        );
+        assert_eq!(
+            network.history["youtube"].bad_fragments,
+            vec!["frag-bad".to_owned()]
+        );
+        assert!(!network.migrate_history());
+
+        // Старый JSON версии 2 читается без новых полей, затем мигрирует.
+        let old = r#"{
+            "fingerprint": "net-old",
+            "history_version": 2,
+            "history": {
+                "youtube": {
+                    "best_strategy": "general",
+                    "bad_strategies": ["bad-a"],
+                    "best_score_v2": 0.75
+                }
+            }
+        }"#;
+        let mut parsed: NetworkState = serde_json::from_str(old).unwrap();
+        assert_eq!(
+            parsed.history["youtube"].best_fragments,
+            Vec::<String>::new()
+        );
+        assert_eq!(parsed.history["youtube"].best_recipe, None);
+        assert_eq!(parsed.history["youtube"].best_recipe_id, None);
+        assert_eq!(
+            parsed.history["youtube"].bad_fragments,
+            Vec::<String>::new()
+        );
+        assert!(parsed.migrate_history());
+        assert_eq!(parsed.history_version, 3);
+        assert_eq!(
+            parsed.history["youtube"].best_strategy.as_deref(),
+            Some("general")
+        );
+        assert_eq!(
+            parsed.history["youtube"].bad_strategies,
+            vec!["bad-a".to_owned()]
+        );
+        assert_eq!(parsed.history["youtube"].best_score_v2, Some(0.75));
+
+        // Сериализация: пустые новые поля опускаются, заданные — пишутся.
+        let with_fields = NetworkState {
+            fingerprint: "net-v3".to_owned(),
+            history: BTreeMap::from([("youtube".to_owned(), history)]),
+            history_version: HISTORY_VERSION,
+        };
+        let value = serde_json::to_value(&with_fields).unwrap();
+        assert_eq!(
+            value["history"]["youtube"]["best_recipe_id"],
+            "composed-deadbeef"
+        );
+        assert_eq!(
+            value["history"]["youtube"]["best_fragments"][0],
+            "youtube-tls-zero-multidisorder"
+        );
+        assert_eq!(value["history"]["youtube"]["bad_fragments"][0], "frag-bad");
+        let back: NetworkState = serde_json::from_value(value).unwrap();
+        assert_eq!(back, with_fields);
     }
 
     #[test]

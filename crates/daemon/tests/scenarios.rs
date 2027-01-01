@@ -353,6 +353,7 @@ fn list_preview_apply_streaming_direct_and_return() {
             best_strategy: Some("general".to_owned()),
             bad_strategies: vec!["general-alt".to_owned()],
             best_score_v2: Some(0.8),
+            ..ServiceHistory::default()
         },
     );
     state.subscription.updated_at = Some("2026-12-31T10:00:00Z".to_owned());

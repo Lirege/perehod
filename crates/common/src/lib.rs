@@ -34,6 +34,7 @@ pub mod paths;
 pub mod ping;
 pub mod probe;
 pub mod profile;
+pub mod recipe;
 pub mod redact;
 pub mod scenario;
 pub mod service;
@@ -134,6 +135,11 @@ pub use probe::{HttpTimings, ProbeClass, ProbeKind, ProbeResult};
 pub use profile::{
     default_schema_version, AppFilter, CaptureSpec, DesyncStep, FilterL7, FilterSpec, OptsMap,
     PayloadType, PortSpec, Protocol, StrategyProfile,
+};
+pub use recipe::{
+    default_recipe_schema_version, is_valid_recipe_id, FragmentRef, FragmentRefOverrides,
+    StrategyRecipe, MAX_COMPOSE_FRAGMENTS, MAX_RECIPE_ID_CHARS, MAX_RECIPE_REFS,
+    MAX_RECIPE_SERVICES, RECIPE_SCHEMA_VERSION,
 };
 pub use redact::{mask_crypt1, mask_link, mask_url, redact_text, SecretString, MASK};
 pub use scenario::{

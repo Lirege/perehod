@@ -67,7 +67,8 @@ pub struct NetworkHistory {
     /// Лучшая стратегия для сети (сводка по сервисам, для отображения).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub best_strategy: Option<String>,
-    /// Лучшие фрагменты по сервисам (зарезервировано для M6.2, пока пусто).
+    /// Лучшие (первые) фрагменты композиции по сервисам (синхронизируется из
+    /// `ServiceHistory::best_fragments`).
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub best_fragments: BTreeMap<String, String>,
     /// Полная история по сервисам (как в `state.network.history`).
@@ -91,8 +92,8 @@ impl NetworkHistory {
         result
     }
 
-    /// Пересчитывает сводные поля `best_strategy`/`bad_strategies` из
-    /// `service_history` (сохраняя `best_fragments`).
+    /// Пересчитывает сводные поля `best_strategy`/`bad_strategies` и
+    /// `best_fragments` из `service_history`.
     pub fn refresh_summary(&mut self) {
         let mut best = self
             .service_history
@@ -105,13 +106,18 @@ impl NetworkHistory {
                 .find_map(|history| history.best_strategy.clone());
         }
         let mut bad: BTreeSet<String> = BTreeSet::new();
-        for history in self.service_history.values() {
+        let mut fragments: BTreeMap<String, String> = BTreeMap::new();
+        for (service, history) in &self.service_history {
             for strategy in &history.bad_strategies {
                 bad.insert(strategy.clone());
+            }
+            if let Some(fragment) = history.best_fragments.first() {
+                fragments.insert(service.clone(), fragment.clone());
             }
         }
         self.best_strategy = best;
         self.bad_strategies = bad.into_iter().collect();
+        self.best_fragments = fragments;
     }
 
     /// Возвращает историю по сервисам для `state.network.history`.
@@ -123,13 +129,24 @@ impl NetworkHistory {
             return self.service_history.clone();
         }
         let mut map = BTreeMap::new();
-        if self.best_strategy.is_some() || !self.bad_strategies.is_empty() {
+        if self.best_strategy.is_some()
+            || !self.bad_strategies.is_empty()
+            || !self.best_fragments.is_empty()
+        {
+            let best_fragments: Vec<String> = self
+                .best_fragments
+                .get("youtube")
+                .cloned()
+                .into_iter()
+                .collect();
             map.insert(
                 "youtube".to_owned(),
                 ServiceHistory {
                     best_strategy: self.best_strategy.clone(),
                     bad_strategies: self.bad_strategies.clone(),
                     best_score_v2: None,
+                    best_fragments,
+                    ..ServiceHistory::default()
                 },
             );
         }
@@ -227,12 +244,17 @@ impl NetworkProfile {
         *self != before
     }
 
-    /// Синхронизирует историю профиля с `state.network.history` (сводка
-    /// пересчитывается, `best_fragments` сохраняются). Возвращает `true`, если
-    /// история изменилась.
+    /// Синхронизирует историю профиля с `state.network.history`.
+    ///
+    /// Сводка `best_strategy`/`bad_strategies`/`best_fragments` пересчитывается из
+    /// `ServiceHistory`. Если в новой истории нет `best_fragments` (старое
+    /// состояние), сохраняются прежние `best_fragments` профиля. Возвращает
+    /// `true`, если история изменилась.
     pub fn sync_history_from_state(&mut self, history: &BTreeMap<String, ServiceHistory>) -> bool {
         let mut updated = NetworkHistory::from_service_history(history);
-        updated.best_fragments = self.history.best_fragments.clone();
+        if updated.best_fragments.is_empty() {
+            updated.best_fragments = self.history.best_fragments.clone();
+        }
         if updated == self.history {
             return false;
         }
@@ -891,6 +913,7 @@ mod tests {
                 best_strategy: Some("general".to_owned()),
                 bad_strategies: vec!["bad-1".to_owned()],
                 best_score_v2: None,
+                ..ServiceHistory::default()
             },
         );
         history.insert(
@@ -899,6 +922,7 @@ mod tests {
                 best_strategy: Some("general-alt".to_owned()),
                 bad_strategies: vec!["bad-2".to_owned(), "bad-1".to_owned()],
                 best_score_v2: None,
+                ..ServiceHistory::default()
             },
         );
         let profile_history = NetworkHistory::from_service_history(&history);
@@ -924,6 +948,91 @@ mod tests {
         assert!(!profile.update_from_observation(&changed));
         // id/история не меняются при обновлении наблюдением.
         assert_eq!(profile.history.service_history, history);
+    }
+
+    #[test]
+    fn network_history_syncs_best_fragments_from_state_history() {
+        let history = BTreeMap::from([
+            (
+                "youtube".to_owned(),
+                ServiceHistory {
+                    best_strategy: Some("composed-1".to_owned()),
+                    bad_strategies: vec!["bad-a".to_owned()],
+                    best_score_v2: Some(0.8),
+                    best_fragments: vec![
+                        "youtube-tls-zero-multidisorder".to_owned(),
+                        "general-tls-fake-tls-alt3".to_owned(),
+                    ],
+                    ..ServiceHistory::default()
+                },
+            ),
+            (
+                "discord".to_owned(),
+                ServiceHistory {
+                    best_strategy: Some("composed-1".to_owned()),
+                    best_fragments: vec!["discord-media-fake-tls".to_owned()],
+                    ..ServiceHistory::default()
+                },
+            ),
+        ]);
+        let network_history = NetworkHistory::from_service_history(&history);
+        assert_eq!(
+            network_history
+                .best_fragments
+                .get("youtube")
+                .map(String::as_str),
+            Some("youtube-tls-zero-multidisorder")
+        );
+        assert_eq!(
+            network_history
+                .best_fragments
+                .get("discord")
+                .map(String::as_str),
+            Some("discord-media-fake-tls")
+        );
+        assert_eq!(network_history.to_service_history(), history);
+
+        let mut profile = wifi_observation("HomeNet", "192.168.1.1").to_profile(UNIX_EPOCH);
+        assert!(profile.sync_history_from_state(&history));
+        assert_eq!(
+            profile.history.best_fragments,
+            network_history.best_fragments
+        );
+        assert_eq!(profile.history.service_history, history);
+        // Состояние без best_fragments (старая схема) сохраняет прежние фрагменты.
+        let legacy = BTreeMap::from([(
+            "youtube".to_owned(),
+            ServiceHistory {
+                best_strategy: Some("general".to_owned()),
+                ..ServiceHistory::default()
+            },
+        )]);
+        assert!(profile.sync_history_from_state(&legacy));
+        assert_eq!(
+            profile
+                .history
+                .best_fragments
+                .get("youtube")
+                .map(String::as_str),
+            Some("youtube-tls-zero-multidisorder")
+        );
+        // Ручной профиль с best_fragments без service_history синтезирует историю.
+        let manual = NetworkProfile {
+            history: NetworkHistory {
+                best_strategy: Some("composed-1".to_owned()),
+                best_fragments: BTreeMap::from([(
+                    "youtube".to_owned(),
+                    "frag-youtube-a".to_owned(),
+                )]),
+                ..NetworkHistory::default()
+            },
+            ..wifi_observation("HomeNet", "192.168.1.1").to_profile(UNIX_EPOCH)
+        };
+        let synthesized = manual.service_history();
+        assert_eq!(
+            synthesized["youtube"].best_fragments,
+            vec!["frag-youtube-a".to_owned()]
+        );
     }
 
     #[test]
