@@ -1309,6 +1309,11 @@ where
             }
             record
         };
+        // Снимаем флаг проверки ДО публикации финального события: иначе
+        // подписчик, получив событие, может сразу вызвать optimize_tick и
+        // получить пропуск из-за ещё установленного флага (гонка в тестах/UI).
+        self.optimize_validation_in_progress
+            .store(false, Ordering::SeqCst);
         self.publish_optimize_state(&record);
         if record.state == OptimizeState::PendingKeep {
             tracing::info!(
