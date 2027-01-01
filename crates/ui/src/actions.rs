@@ -171,4 +171,15 @@ pub(crate) enum UiAction {
     DnsFlushCache,
     /// Проверить подмену DNS (`dns.poison_check`).
     DnsPoisonCheck,
+    /// Запустить «Интернет-паспорт» (`passport.scan`).
+    PassportScan {
+        /// Быстрый режим (ключевые цели).
+        fast: bool,
+        /// Включить цели из «Моих сайтов».
+        include_custom: bool,
+    },
+    /// Экспортировать последний паспорт (`passport.export`).
+    PassportExport(perehod_common::PassportExportFormat),
+    /// Повторить загрузку паспорта (`passport.get`).
+    PassportRetryLoad,
 }

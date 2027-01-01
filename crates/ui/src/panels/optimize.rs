@@ -2958,6 +2958,7 @@ mod tests {
             scenario: "auto".to_owned(),
             previous_scenario: None,
             dns_guard: None,
+            passport_job: None,
             strategy_composition: Some(StrategyCompositionView {
                 strategy_id: Some("composed-12345678".to_owned()),
                 fragments: vec!["youtube-frag".to_owned()],

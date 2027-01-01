@@ -83,6 +83,8 @@ pub struct PerehodApp {
     show_on_first_logic: bool,
     /// Момент последней проверки системной темы (для режима «Системная»).
     last_system_theme_check: Instant,
+    /// Момент последнего опроса `network_profiles` на вкладке «Диагностика».
+    last_diag_network_poll_at: Option<Instant>,
 }
 
 impl PerehodApp {
@@ -186,6 +188,7 @@ impl PerehodApp {
             hide_on_first_logic: hide_on_start,
             show_on_first_logic,
             last_system_theme_check: Instant::now(),
+            last_diag_network_poll_at: None,
         }
     }
 
@@ -215,6 +218,7 @@ impl PerehodApp {
                     || model.optimize.apply_pending.is_some()
                     || model.optimize.plan_loading
                     || model.optimize.metrics_loading
+                    || model.passport.is_scanning()
                     || onboarding_busy,
                 model.state_revision,
             )
@@ -280,6 +284,41 @@ impl PerehodApp {
         });
         let _ = self.client.send(IpcCommand::OptimizeStatus);
         let _ = self.client.send(IpcCommand::DnsStatus);
+    }
+
+    /// Догрузка «Паспорта сети» и текущей сети на вкладке «Диагностика»
+    /// (при входе, после смены сети и при переподключении).
+    fn poll_passport_requests(&mut self, ctx: &egui::Context) {
+        if self.tab != Tab::Diagnostics {
+            return;
+        }
+        let now = Instant::now();
+        let (connected, need_get, need_profiles) = {
+            let model = lock_model(&self.model);
+            let connected = model.is_connected();
+            let need_get = connected
+                && !model.passport.loaded
+                && !model.passport.loading
+                && model.passport.error.is_none();
+            let profiles_due = self
+                .last_diag_network_poll_at
+                .is_none_or(|last| now.duration_since(last) >= Duration::from_secs(10));
+            let need_profiles = connected && profiles_due && !model.home.network_profiles_loading;
+            (connected, need_get, need_profiles)
+        };
+        if !connected {
+            return;
+        }
+        if need_profiles {
+            let _ = self.client.send(IpcCommand::NetworkProfiles);
+            self.last_diag_network_poll_at = Some(now);
+        }
+        if need_get {
+            let _ = self.client.send(IpcCommand::PassportGet);
+        }
+        if need_get || need_profiles {
+            ctx.request_repaint();
+        }
     }
 
     /// Тик живого монитора пинга: раз в ~1.3 с отправляет одиночный замер
@@ -761,6 +800,19 @@ impl PerehodApp {
                             if can_load {
                                 self.send_optimize_load();
                             }
+                        }
+                    }
+                    if tab == Tab::Diagnostics {
+                        self.last_diag_network_poll_at = None;
+                        let connected = lock_model(&self.model).is_connected();
+                        if connected {
+                            let mut model = lock_model(&self.model);
+                            // Освежим кэш паспорта из службы при входе на вкладку
+                            // (отчёт остаётся видимым до ответа).
+                            model.passport.loaded = false;
+                            model.passport.error = None;
+                            drop(model);
+                            let _ = self.client.send(IpcCommand::GetDiagnostics);
                         }
                     }
                     self.tab = tab;
@@ -1251,6 +1303,52 @@ impl PerehodApp {
                         );
                     }
                 }
+                UiAction::PassportScan {
+                    fast,
+                    include_custom,
+                } => {
+                    let (connected, scanning) = {
+                        let model = lock_model(&self.model);
+                        (model.is_connected(), model.passport.is_scanning())
+                    };
+                    if !connected {
+                        lock_model(&self.model).push_notice(
+                            ToastLevel::Error,
+                            "Служба недоступна — паспорт сети сейчас не построить",
+                        );
+                    } else if scanning {
+                        lock_model(&self.model).push_notice(
+                            ToastLevel::Info,
+                            "Паспорт уже строится — дождитесь завершения",
+                        );
+                    } else if let Err(err) = self.client.send(IpcCommand::PassportScan {
+                        fast,
+                        include_custom,
+                    }) {
+                        lock_model(&self.model).push_notice(
+                            ToastLevel::Error,
+                            format!("Не удалось запустить паспорт сети: {err}"),
+                        );
+                    }
+                }
+                UiAction::PassportExport(format) => {
+                    if let Err(err) = self.client.send(IpcCommand::PassportExport { format }) {
+                        lock_model(&self.model).push_notice(
+                            ToastLevel::Error,
+                            format!("Не удалось экспортировать паспорт: {err}"),
+                        );
+                    }
+                }
+                UiAction::PassportRetryLoad => {
+                    lock_model(&self.model).passport.error = None;
+                    if let Err(err) = self.client.send(IpcCommand::PassportGet) {
+                        lock_model(&self.model).push_notice(
+                            ToastLevel::Error,
+                            format!("Не удалось запросить паспорт: {err}"),
+                        );
+                    }
+                }
+
                 UiAction::SetAccent(accent) => self.apply_accent(ctx, accent),
                 UiAction::CompactToggle(enable) => {
                     if enable {
@@ -1460,6 +1558,7 @@ impl eframe::App for PerehodApp {
         self.poll_custom_sites(ctx);
         self.poll_optimize_requests(ctx);
         self.poll_home_requests(ctx);
+        self.poll_passport_requests(ctx);
         self.poll_monitor(ctx);
         self.poll_site_check(ctx);
         self.poll_onboarding(ctx);
@@ -1497,6 +1596,28 @@ impl eframe::App for PerehodApp {
                 ToastLevel::Info,
                 view_model::custom_site_updated_notice(updated.kind, &updated.name),
             );
+            ctx.request_repaint();
+        }
+
+        // Готовый экспорт паспорта: сохраняем в %LocalAppData%\Perehod\passport-export.<ext>.
+        let pending_export = lock_model(&self.model).passport.take_pending_export();
+        if let Some(export) = pending_export {
+            let path = settings::default_passport_export_path(export.format);
+            match settings::save_passport_export(&path, &export.content) {
+                Ok(()) => {
+                    let text = view_model::passport_export_saved_notice(
+                        &path.display().to_string(),
+                        export.format,
+                    );
+                    lock_model(&self.model).push_notice(ToastLevel::Info, text);
+                }
+                Err(err) => {
+                    lock_model(&self.model).push_notice(
+                        ToastLevel::Error,
+                        format!("Не удалось сохранить паспорт: {err}"),
+                    );
+                }
+            }
             ctx.request_repaint();
         }
 

@@ -15,6 +15,7 @@ pub mod metrics;
 pub mod netprobe;
 pub mod optimize;
 pub mod orchestrator;
+pub mod passport;
 pub mod ping;
 pub mod policy;
 pub mod probes;
@@ -86,6 +87,12 @@ pub use orchestrator::{
     HEALTH_VIDEO_EVERY, LOG_TARGET, PICK_BUDGET_MS, PICK_BUDGET_SECS, PICK_COMMIT_RESERVE_MS,
     PICK_DEFAULT_PROBE_TIMEOUT_MS, PICK_MAX_PASSED_CANDIDATES, PICK_PROBE_MIN_REMAINING_MS,
     PICK_SECOND_CANDIDATE_MIN_REMAINING_MS,
+};
+pub use passport::{
+    build_catalog, build_recommendations, diagnose_limits, fit_report_to_limit, normalize_domain,
+    normalize_network_id, passport_budget, run_passport, target_report_from_diagnosis,
+    PassportScanContext, FAST_BUDGET_MS, FAST_KEY_TARGET_IDS, FAST_TARGET_LIMIT, FULL_BUDGET_MS,
+    MAX_EVIDENCE_CHARS,
 };
 pub use ping::{
     run_ping_targets, run_ping_targets_detailed, PingTargetOutcome, ICMP_FALLBACK_PROBES,

@@ -279,6 +279,69 @@ pub fn save_settings(settings: &UiSettings) -> Result<(), String> {
     save_settings_to(&default_settings_path(), settings)
 }
 
+/// Имя файла экспорта «Паспорта сети» в `%LocalAppData%\Perehod` (без расширения).
+pub const PASSPORT_EXPORT_FILE_STEM: &str = "passport-export";
+
+/// Путь экспорта паспорта в `<LocalAppData>\Perehod\passport-export.<json|txt>`.
+pub fn passport_export_path_in(
+    local_app_data_base: &Path,
+    format: perehod_common::PassportExportFormat,
+) -> PathBuf {
+    perehod_common::paths::perehod_local_app_data_dir(local_app_data_base).join(format!(
+        "{PASSPORT_EXPORT_FILE_STEM}.{}",
+        format.extension()
+    ))
+}
+
+/// Путь экспорта паспорта по умолчанию (`%LocalAppData%\Perehod\passport-export.<ext>`).
+pub fn default_passport_export_path(format: perehod_common::PassportExportFormat) -> PathBuf {
+    let base = std::env::var_os("LOCALAPPDATA")
+        .map(PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir);
+    passport_export_path_in(&base, format)
+}
+
+/// Атомарно записывает текст экспорта паспорта (temp + sync_all + rename).
+pub fn save_passport_export(path: &Path, content: &str) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)
+            .map_err(|err| format!("не удалось создать папку {}: {err}", parent.display()))?;
+    }
+    let file_name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("passport-export.txt");
+    let counter = TEMP_COUNTER.fetch_add(1, Ordering::SeqCst);
+    let temp_path = path.with_file_name(format!(
+        ".{file_name}.{}.{}.tmp",
+        std::process::id(),
+        counter
+    ));
+    let write_result = (|| -> Result<(), String> {
+        let mut file = fs::File::create(&temp_path).map_err(|err| {
+            format!(
+                "не удалось создать временный файл {}: {err}",
+                temp_path.display()
+            )
+        })?;
+        file.write_all(content.as_bytes())
+            .map_err(|err| format!("не удалось записать паспорт: {err}"))?;
+        file.sync_all()
+            .map_err(|err| format!("не удалось сохранить паспорт на диск: {err}"))?;
+        drop(file);
+        fs::rename(&temp_path, path).map_err(|err| {
+            format!(
+                "не удалось сохранить файл паспорта {}: {err}",
+                path.display()
+            )
+        })
+    })();
+    if write_result.is_err() {
+        let _ = fs::remove_file(&temp_path);
+    }
+    write_result
+}
+
 /// Преобразует значение `AppsUseLightTheme` в тему: `0` → тёмная, иначе светлая,
 /// отсутствие значения/ошибка → тёмная.
 pub fn theme_from_apps_use_light(value: Option<u32>) -> ThemeMode {

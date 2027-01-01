@@ -3785,6 +3785,151 @@ pub fn probe_event_text(service_id: &str, result: &ProbeResult) -> Option<String
     }
 }
 
+// ---------------------------------------------------------------------------
+// «Паспорт сети» (M6.2, T6.2.6): подписи, цвета, сводка и дисклеймер.
+// ---------------------------------------------------------------------------
+
+/// Обязательная подпись под паспортом сети (честность охвата).
+pub const PASSPORT_DISCLAIMER: &str =
+    "Паспорт — проверка выбранных целей (каталог + свои сайты), а не аудит всего интернета.";
+
+/// Цвет вердикта паспорта (зелёный/жёлтый/серый/красный по смыслу).
+pub fn passport_verdict_color(verdict: perehod_common::PassportVerdict) -> StatusColor {
+    match verdict {
+        perehod_common::PassportVerdict::Ok => StatusColor::Green,
+        perehod_common::PassportVerdict::Blocked
+        | perehod_common::PassportVerdict::Dns
+        | perehod_common::PassportVerdict::Ipv6Broken => StatusColor::Yellow,
+        perehod_common::PassportVerdict::IpBlocked => StatusColor::Red,
+        perehod_common::PassportVerdict::Geo | perehod_common::PassportVerdict::Unknown => {
+            StatusColor::Gray
+        }
+    }
+}
+
+/// Текстовая иконка вердикта (дублирует цвет для доступности).
+pub fn passport_verdict_icon(verdict: perehod_common::PassportVerdict) -> &'static str {
+    match verdict {
+        perehod_common::PassportVerdict::Ok => "✓",
+        perehod_common::PassportVerdict::Blocked => "!",
+        perehod_common::PassportVerdict::Dns => "!",
+        perehod_common::PassportVerdict::Ipv6Broken => "!",
+        perehod_common::PassportVerdict::IpBlocked => "✕",
+        perehod_common::PassportVerdict::Geo => "i",
+        perehod_common::PassportVerdict::Unknown => "?",
+    }
+}
+
+/// Подпись «вердикт · класс» для строки таблицы целей.
+pub fn passport_verdict_text(
+    blocker: perehod_common::BlockerClass,
+    verdict: perehod_common::PassportVerdict,
+) -> String {
+    let verdict_title = verdict.title_ru();
+    let class_title = blocker.title_ru();
+    if verdict_title == class_title || matches!(verdict, perehod_common::PassportVerdict::Ok) {
+        verdict_title.to_owned()
+    } else {
+        format!("{verdict_title} · {class_title}")
+    }
+}
+
+/// Строка сводки: «Работает напрямую: N · Обходится DPI: N · … · Требует резерв: …».
+pub fn passport_summary_line(report: &perehod_common::PassportReport) -> String {
+    let reserve = report.reserve_names();
+    let reserve_text = if reserve.is_empty() {
+        "нет".to_owned()
+    } else {
+        reserve.join(", ")
+    };
+    format!(
+        "Работает напрямую: {} · Обходится DPI: {} · Заблокировано по IP: {} · Сломано по IPv6: {} · Требует резерв: {}",
+        report.summary.direct_ok,
+        report.summary.dpi_bypass,
+        report.summary.blocked_ip,
+        report.summary.broken_ipv6,
+        reserve_text
+    )
+}
+
+/// Дата сканирования в коротком виде (`2026-12-31 10:00 UTC`).
+pub fn passport_date_ru(generated_at: &str) -> String {
+    let trimmed = generated_at.trim();
+    if trimmed.is_empty() {
+        return "—".to_owned();
+    }
+    let normalized = trimmed.replace('T', " ");
+    let without_z = normalized.trim_end_matches('Z');
+    let text: String = without_z.chars().take(16).collect();
+    if text.len() < 10 {
+        trimmed.to_owned()
+    } else {
+        format!("{text} UTC")
+    }
+}
+
+/// Тип сети по-русски.
+pub fn network_kind_ru(kind: perehod_common::NetworkKind) -> &'static str {
+    match kind {
+        perehod_common::NetworkKind::Wifi => "Wi-Fi",
+        perehod_common::NetworkKind::Ethernet => "Ethernet",
+        perehod_common::NetworkKind::Other => "другая сеть",
+    }
+}
+
+/// Строка карточки текущей сети: «Wi-Fi Home · Wi-Fi».
+pub fn passport_network_line(passport: &crate::model::PassportUi) -> String {
+    let label = passport
+        .network_label
+        .clone()
+        .or_else(|| {
+            passport
+                .report
+                .as_ref()
+                .and_then(|report| report.network_label.clone())
+        })
+        .filter(|label| !label.trim().is_empty())
+        .unwrap_or_else(|| "Сеть не определена".to_owned());
+    match passport.network_kind {
+        Some(kind) => format!("{label} · {}", network_kind_ru(kind)),
+        None => label,
+    }
+}
+
+/// Текст прогресса сканирования паспорта (для панели).
+pub fn passport_progress_text(passport: &crate::model::PassportUi) -> Option<String> {
+    if !passport.is_scanning() {
+        return None;
+    }
+    let (done, total) = passport
+        .progress
+        .as_ref()
+        .map(|progress| (progress.done, progress.total))
+        .or_else(|| passport.job.as_ref().map(|job| (job.done, job.total)))
+        .unwrap_or((0, 0));
+    if total == 0 {
+        Some("Проверяем цели…".to_owned())
+    } else {
+        Some(format!("Проверяем {done}/{total}…"))
+    }
+}
+
+/// Задержка цели в таблице («95 мс» или «—»).
+pub fn passport_latency_text(latency_ms: Option<u32>) -> String {
+    match latency_ms {
+        Some(ms) => format!("{ms} мс"),
+        None => "—".to_owned(),
+    }
+}
+
+/// Тост об сохранённом экспорте паспорта.
+pub fn passport_export_saved_notice(
+    path: &str,
+    format: perehod_common::PassportExportFormat,
+) -> String {
+    format!("Паспорт сохранён ({}): {path}", format.as_str())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3848,6 +3993,7 @@ mod tests {
             previous_scenario: None,
             strategy_composition: None,
             dns_guard: None,
+            passport_job: None,
         }
     }
 
@@ -5559,6 +5705,7 @@ mod tests {
                 upstreams: vec!["google".to_owned()],
                 poison_spoofed: Some(false),
             }),
+            passport_job: None,
         };
         model.apply_state(state);
         let dns = model.optimize.dns_status.as_ref().expect("dns статус");
@@ -6236,6 +6383,7 @@ mod home_view_tests {
             previous_scenario: None,
             strategy_composition: None,
             dns_guard: None,
+            passport_job: None,
         }
     }
 
@@ -7062,5 +7210,176 @@ mod home_view_tests {
         assert!(summary.contains("Фрагментов: 1"), "{summary}");
         assert!(summary.contains("Предупреждений: 1"), "{summary}");
         assert!(summary.contains("score_v2: 0.87"), "{summary}");
+    }
+
+    fn passport_fixture(
+        network: &str,
+        label: &str,
+        targets: &[(&str, perehod_common::BlockerClass)],
+    ) -> perehod_common::PassportReport {
+        let rows: Vec<perehod_common::PassportTargetReport> = targets
+            .iter()
+            .enumerate()
+            .map(
+                |(index, (name, blocker))| perehod_common::PassportTargetReport {
+                    id: format!("target-{index}"),
+                    name: (*name).to_owned(),
+                    service_id: None,
+                    custom: false,
+                    target: format!("host-{index}.example.com"),
+                    blocker: *blocker,
+                    verdict: perehod_common::PassportVerdict::from_blocker(*blocker),
+                    note_ru: perehod_common::blocker_note_ru(*blocker).to_owned(),
+                    latency_ms: Some(50 + index as u32),
+                    evidence_short: None,
+                },
+            )
+            .collect();
+        let summary = perehod_common::PassportSummary::from_targets(&rows);
+        perehod_common::PassportReport {
+            schema_version: 1,
+            id: format!("passport-{network}"),
+            generated_at: "2026-12-31T10:05:00Z".to_owned(),
+            network_profile_id: network.to_owned(),
+            network_label: Some(label.to_owned()),
+            fast: false,
+            summary,
+            targets: rows,
+            recommendations: vec!["Рекомендация".to_owned()],
+            notes: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn passport_view_model_fixtures_for_five_networks() {
+        use perehod_common::BlockerClass;
+
+        // 1. Норма: всё работает напрямую.
+        let normal = passport_fixture(
+            "np-normal",
+            "Wi-Fi Home",
+            &[
+                ("YouTube", BlockerClass::OkDirect),
+                ("Яндекс", BlockerClass::OkDirect),
+            ],
+        );
+        let line = passport_summary_line(&normal);
+        assert!(line.contains("Работает напрямую: 2"), "{line}");
+        assert!(line.contains("Требует резерв: нет"), "{line}");
+        let ok = &normal.targets[0];
+        assert_eq!(passport_verdict_color(ok.verdict), StatusColor::Green);
+        assert_eq!(passport_verdict_icon(ok.verdict), "✓");
+        assert_eq!(passport_verdict_text(ok.blocker, ok.verdict), "Работает");
+
+        // 2. SNI-блок: нужен DPI-обход.
+        let sni = passport_fixture(
+            "np-sni",
+            "Wi-Fi Cafe",
+            &[
+                ("YouTube", BlockerClass::SniReset),
+                ("Яндекс", BlockerClass::OkDirect),
+            ],
+        );
+        let line = passport_summary_line(&sni);
+        assert!(line.contains("Обходится DPI: 1"), "{line}");
+        let blocked = &sni.targets[0];
+        assert_eq!(passport_verdict_color(blocked.verdict), StatusColor::Yellow);
+        assert_eq!(passport_verdict_icon(blocked.verdict), "!");
+        let text = passport_verdict_text(blocked.blocker, blocked.verdict);
+        assert!(text.contains("Нужен обход DPI"), "{text}");
+        assert!(text.contains("Сброс TLS"), "{text}");
+
+        // 3. IP-блок Instagram/Facebook: нужен резерв.
+        let ip = passport_fixture(
+            "np-ip",
+            "Ethernet",
+            &[
+                ("Instagram", BlockerClass::IpBlocked),
+                ("Facebook", BlockerClass::IpBlocked),
+                ("Яндекс", BlockerClass::OkDirect),
+            ],
+        );
+        let line = passport_summary_line(&ip);
+        assert!(line.contains("Заблокировано по IP: 2"), "{line}");
+        assert!(
+            line.contains("Требует резерв: Instagram, Facebook"),
+            "{line}"
+        );
+        let ip_row = &ip.targets[0];
+        assert_eq!(passport_verdict_color(ip_row.verdict), StatusColor::Red);
+        assert_eq!(passport_verdict_icon(ip_row.verdict), "✕");
+        assert!(
+            passport_verdict_text(ip_row.blocker, ip_row.verdict).contains("Заблокировано по IP")
+        );
+
+        // 4. DNS-подмена.
+        let dns = passport_fixture(
+            "np-dns",
+            "Wi-Fi 2",
+            &[("Discord", BlockerClass::DnsSpoofed)],
+        );
+        assert!(passport_summary_line(&dns).contains("Требует резерв: нет"));
+        let dns_row = &dns.targets[0];
+        assert_eq!(passport_verdict_color(dns_row.verdict), StatusColor::Yellow);
+        assert!(passport_verdict_text(dns_row.blocker, dns_row.verdict).contains("Проблема DNS"));
+
+        // 5. Сломанный IPv6 + captive portal.
+        let v6 = passport_fixture(
+            "np-v6",
+            "Mobile",
+            &[
+                ("YouTube", BlockerClass::Ipv6Broken),
+                ("Яндекс", BlockerClass::CaptivePortal),
+            ],
+        );
+        assert_eq!(
+            passport_verdict_color(v6.targets[0].verdict),
+            StatusColor::Yellow
+        );
+        assert_eq!(
+            passport_verdict_color(v6.targets[1].verdict),
+            StatusColor::Gray
+        );
+        assert_eq!(passport_verdict_icon(v6.targets[1].verdict), "?");
+        assert_eq!(
+            passport_date_ru(&normal.generated_at),
+            "2026-12-31 10:05 UTC"
+        );
+        assert_eq!(passport_date_ru(""), "—");
+        assert_eq!(passport_latency_text(Some(95)), "95 мс");
+        assert_eq!(passport_latency_text(None), "—");
+        assert!(PASSPORT_DISCLAIMER.contains("не аудит всего интернета"));
+
+        let mut passport = crate::model::PassportUi {
+            network_label: Some("Wi-Fi Home".to_owned()),
+            network_kind: Some(perehod_common::NetworkKind::Wifi),
+            report: Some(normal),
+            ..Default::default()
+        };
+        assert_eq!(passport_network_line(&passport), "Wi-Fi Home · Wi-Fi");
+        assert!(passport_progress_text(&passport).is_none());
+        passport.scan_pending = true;
+        assert_eq!(
+            passport_progress_text(&passport).as_deref(),
+            Some("Проверяем цели…")
+        );
+        passport.progress = Some(perehod_common::PassportProgressEvent {
+            job_id: "j".to_owned(),
+            stage: "classify".to_owned(),
+            done: 3,
+            total: 7,
+            percent: 42,
+        });
+        assert_eq!(
+            passport_progress_text(&passport).as_deref(),
+            Some("Проверяем 3/7…")
+        );
+        assert_eq!(
+            passport_export_saved_notice(
+                r"C:\LAD\Perehod\passport-export.txt",
+                perehod_common::PassportExportFormat::Txt
+            ),
+            r"Паспорт сохранён (txt): C:\LAD\Perehod\passport-export.txt"
+        );
     }
 }

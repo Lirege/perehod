@@ -646,6 +646,22 @@ where
                 shared.op_dns_benchmark()
             })
         }
+        methods::PASSPORT_SCAN => {
+            with_params::<perehod_common::PassportScanParams, _, _>(params, |parsed| {
+                shared.op_passport_scan(parsed)
+            })
+        }
+        methods::PASSPORT_GET => {
+            with_params::<EmptyParams, _, _>(params, |_| Ok(shared.op_passport_get()))
+        }
+        methods::PASSPORT_EXPORT => {
+            with_params::<perehod_common::PassportExportParams, _, _>(params, |parsed| {
+                shared.op_passport_export(&parsed)
+            })
+        }
+        methods::PASSPORT_INVALIDATE => {
+            with_params::<EmptyParams, _, _>(params, |_| shared.op_passport_invalidate())
+        }
         methods::UPDATES_CHECK | methods::UPDATES_APPLY => DispatchOutcome::err(ErrorBody::new(
             ErrorCode::NotAvailable,
             "обновления будут доступны начиная с M3",

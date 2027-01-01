@@ -30,6 +30,7 @@ pub mod metrics;
 pub mod netprobe;
 pub mod network_profile;
 pub mod optimize;
+pub mod passport;
 pub mod paths;
 pub mod ping;
 pub mod probe;
@@ -85,9 +86,12 @@ pub use ipc::{
     NetworkProfilesResult, NetworkRenameProfileParams, NetworkRenameProfileResult, OkResult,
     OptimizeApplyParams, OptimizeApplyResult, OptimizePlanParams, OptimizePlanResult,
     OptimizeRecordParams, OptimizeRecordResult, OptimizeStateEvent, OptimizeStatusParams,
-    OptimizeStatusResult, PauseParams, PickCancelParams, PickCancelResult, PickProgress,
-    PickProgressState, PickStrategyParams, PickStrategyResult, ProbeRecord, ProbeResultEvent,
-    ProbeServiceParams, ProbeServiceResult, ProxyImportSubscriptionParams,
+    OptimizeStatusResult, PassportErrorEvent, PassportExportParams, PassportExportResult,
+    PassportGetParams, PassportGetResult, PassportInvalidateParams, PassportInvalidateResult,
+    PassportJobState, PassportJobView, PassportProgressEvent, PassportResultEvent,
+    PassportScanParams, PassportScanResult, PauseParams, PickCancelParams, PickCancelResult,
+    PickProgress, PickProgressState, PickStrategyParams, PickStrategyResult, ProbeRecord,
+    ProbeResultEvent, ProbeServiceParams, ProbeServiceResult, ProxyImportSubscriptionParams,
     ProxyRefreshSubscriptionParams, ProxyRemoveSubscriptionParams, ProxySubscriptionResult,
     ResponseError, ResponseOk, ServiceStateView, ServiceStatusEvent, SetModeParams,
     SetQuicPolicyParams, SetQuicPolicyResult, SetServiceParams, SetServiceResult, StateEvent,
@@ -122,13 +126,23 @@ pub use optimize::{
     EffectVerdict, OptimizeAction, OptimizeOutcome, OptimizeProposal, OptimizeProposalKind,
     OptimizeRecord, OptimizeState, RiskLevel,
 };
+pub use passport::{
+    blocker_note_ru, passport_export_filename, render_passport_txt, PassportCacheFile,
+    PassportCustomTarget, PassportExportFormat, PassportHistoryEntry, PassportReport,
+    PassportSummary, PassportTargetReport, PassportTargetSpec, PassportVerdict,
+    MAX_PASSPORT_CACHE_BYTES, MAX_PASSPORT_HISTORY, MAX_PASSPORT_NAME_CHARS, MAX_PASSPORT_NOTES,
+    MAX_PASSPORT_RECOMMENDATIONS, MAX_PASSPORT_REPORT_BYTES, MAX_PASSPORT_TARGETS,
+    MAX_PASSPORT_TARGET_CHARS, MAX_PASSPORT_TEXT_CHARS, PASSPORT_SCHEMA_VERSION,
+    PASSPORT_UNKNOWN_NETWORK_ID,
+};
 pub use paths::{
     DaemonPaths, ARGV_MAX_LEN, CONFIG_VERSION, DEFAULT_TELEGRAM_HOST, DEFAULT_TELEGRAM_PORT,
     ENVELOPE_VERSION, INCIDENTS_DIR_NAME, IPC_MAX_MESSAGE_BYTES, IPC_PROTOCOL_VERSION,
     LOG_MAX_FILES, LOG_MAX_FILE_BYTES, METRICS_BASELINES_DIR_NAME, METRICS_DIR_NAME,
     METRICS_LATEST_FILE, METRICS_RUNS_FILE, NETWORK_PROFILES_FILE_NAME, OPTIMIZATION_DIR_NAME,
-    OPTIMIZATION_HISTORY_FILE, OPTIMIZATION_PENDING_FILE, PIPE_NAME, PROFILE_MAX_FILTERS,
-    SCHEMA_VERSION, STATE_VERSION, SUBSCRIPTION_MAX_BYTES, SUBSCRIPTION_MAX_SERVERS,
+    OPTIMIZATION_HISTORY_FILE, OPTIMIZATION_PENDING_FILE, PASSPORT_DIR_NAME, PIPE_NAME,
+    PROFILE_MAX_FILTERS, SCHEMA_VERSION, STATE_VERSION, SUBSCRIPTION_MAX_BYTES,
+    SUBSCRIPTION_MAX_SERVERS,
 };
 pub use ping::{
     load_latency_targets, parse_custom_target, seed_latency_targets, validate_target,

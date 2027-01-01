@@ -45,7 +45,10 @@ use perehod_common::{
     MetricsGetStateResult, MetricsHistoryResult, MetricsJobState, MetricsJobView,
     MetricsProgressEvent, MetricsResultEvent, MetricsRunParams, MetricsRunResult,
     MobileExportResult, Mode, NetworkObservation, NetworkProfilesResult,
-    NetworkRenameProfileResult, PickCancelResult, PickProgress, PickProgressState,
+    NetworkRenameProfileResult, PassportCustomTarget, PassportErrorEvent, PassportExportParams,
+    PassportExportResult, PassportGetResult, PassportInvalidateResult, PassportJobState,
+    PassportJobView, PassportProgressEvent, PassportReport, PassportResultEvent,
+    PassportScanParams, PassportScanResult, PickCancelResult, PickProgress, PickProgressState,
     PickStrategyResult, ProbeDef, ProbeKind, ProbeRecord, ProbeResult, ProbeResultEvent,
     ProbeServiceResult, ProxyServer, ProxySubscriptionResult, QuicPolicy, RouteSnapshot,
     ScenarioApplyResult, ScenarioDef, ScenarioPreview, ScenariosListResult, ServiceDef,
@@ -96,6 +99,12 @@ use crate::network_profiles::{
     NetworkProfilesStore, NetworkSource, NetworkWatch, SystemNetworkSource, WatchOutcome,
 };
 use crate::optimize_runtime::{OptimizeRuntime, OptimizeSystemBackend, SystemOptimizeBackend};
+use crate::passport_runtime::{
+    execute_passport_job, PassportBackend, SystemPassportBackend, PASSPORT_JOB_THREAD_NAME,
+    STAGE_CLASSIFY as PASSPORT_STAGE_CLASSIFY, STAGE_DONE as PASSPORT_STAGE_DONE,
+    STAGE_ERROR as PASSPORT_STAGE_ERROR,
+};
+use crate::passport_store::PassportStore;
 use crate::proxy_runtime::{ProxyAdmin, ProxyAdminError, RuntimeProxy};
 use crate::reapply_queue::{ReapplyKind, ReapplyQueue, ReapplyRequest};
 use crate::report::{engine_report_entries, write_report, ReportData, REPORT_LOG_TAIL_BYTES};
@@ -636,6 +645,8 @@ pub struct DaemonInit {
     pub dns_shield_backend: Option<Arc<dyn DnsSystemBackend>>,
     /// Фабрика движка DNS-щита (`None` — [`LiveShieldEngineFactory`]).
     pub dns_shield_engine_factory: Option<Arc<dyn ShieldEngineFactory>>,
+    /// Бэкенд «Интернет-паспорта» (`None` — системная диагностика, M6.2).
+    pub passport_backend: Option<Arc<dyn PassportBackend>>,
 }
 
 impl fmt::Debug for DaemonInit {
@@ -663,6 +674,7 @@ impl fmt::Debug for DaemonInit {
                 "dns_shield_engine_factory",
                 &self.dns_shield_engine_factory.is_some(),
             )
+            .field("passport_backend", &self.passport_backend.is_some())
             .finish_non_exhaustive()
     }
 }
@@ -691,6 +703,7 @@ impl DaemonInit {
             optimize_actions: None,
             dns_shield_backend: None,
             dns_shield_engine_factory: None,
+            passport_backend: None,
         }
     }
 
@@ -828,6 +841,9 @@ where
     client_identity_provider: ClientIdentityProvider,
     dns_shield: Mutex<DnsShieldRuntime>,
     dns_poison_in_progress: AtomicBool,
+    pub(crate) passport_store: Mutex<PassportStore>,
+    passport_backend: Arc<dyn PassportBackend>,
+    passport_job: Mutex<Option<PassportJobView>>,
 }
 
 #[derive(Default)]
@@ -957,6 +973,7 @@ where
         }
         let network_profiles = NetworkProfilesStore::open(&init.paths);
         let metrics_store = MetricsStore::open(&init.paths);
+        let passport_store = PassportStore::open(&init.paths);
         let optimize = OptimizeRuntime::open(&init.paths);
         let optimize_actions: Arc<dyn OptimizeSystemBackend> = init
             .optimize_actions
@@ -1083,6 +1100,11 @@ where
             client_identity_provider,
             dns_shield: Mutex::new(dns_shield),
             dns_poison_in_progress: AtomicBool::new(false),
+            passport_store: Mutex::new(passport_store),
+            passport_backend: init
+                .passport_backend
+                .unwrap_or_else(|| Arc::new(SystemPassportBackend::new())),
+            passport_job: Mutex::new(None),
         })
     }
 
@@ -1572,40 +1594,7 @@ where
             (target, strategy)
         };
 
-        let state = self.cached_view_or_compute().state;
-        let core_state = match &state.core_state {
-            CoreState::Off => "off",
-            CoreState::Active => "active",
-            CoreState::Paused { .. } => "paused",
-            CoreState::SafeMode => "safe_mode",
-        }
-        .to_owned();
-        let telegram_state = match &state.telegram.state {
-            TelegramBridgeState::Stopped => "stopped",
-            TelegramBridgeState::Starting => "starting",
-            TelegramBridgeState::Running { .. } => "running",
-            TelegramBridgeState::Degraded { .. } => "degraded",
-            TelegramBridgeState::Stopping => "stopping",
-            TelegramBridgeState::Failed { .. } => "failed",
-        }
-        .to_owned();
-        let engine_failed = matches!(state.core_state, CoreState::SafeMode)
-            || (matches!(state.core_state, CoreState::Active) && active_strategy.is_none());
-        let route = RouteSnapshot {
-            core_state: Some(core_state),
-            mode: Some(state.mode.as_str().to_owned()),
-            active_strategy,
-            proxy_configured: state.subscription.configured,
-            telegram_state: Some(telegram_state),
-            quic_policy: Some(
-                match state.quic_policy {
-                    QuicPolicy::Fake => "fake",
-                    QuicPolicy::BlockUdp443 => "block_udp443",
-                }
-                .to_owned(),
-            ),
-            engine_failed,
-        };
+        let route = self.route_snapshot_for(active_strategy);
 
         // Сетевые шаги — без удержания мьютекса ядра (параллельные pick/health не блокируются).
         let report = self.diagnose_runner.run(&target, &route);
@@ -2184,6 +2173,157 @@ where
         Ok(perehod_core::metrics::compare_runs(&run_a, &run_b))
     }
 
+    /// Снимок маршрута/обхода для диагностики (без секретов).
+    fn route_snapshot_for(&self, active_strategy: Option<String>) -> RouteSnapshot {
+        let state = self.cached_view_or_compute().state;
+        let core_state = match &state.core_state {
+            CoreState::Off => "off",
+            CoreState::Active => "active",
+            CoreState::Paused { .. } => "paused",
+            CoreState::SafeMode => "safe_mode",
+        }
+        .to_owned();
+        let telegram_state = match &state.telegram.state {
+            TelegramBridgeState::Stopped => "stopped",
+            TelegramBridgeState::Starting => "starting",
+            TelegramBridgeState::Running { .. } => "running",
+            TelegramBridgeState::Degraded { .. } => "degraded",
+            TelegramBridgeState::Stopping => "stopping",
+            TelegramBridgeState::Failed { .. } => "failed",
+        }
+        .to_owned();
+        let engine_failed = matches!(state.core_state, CoreState::SafeMode)
+            || (matches!(state.core_state, CoreState::Active) && active_strategy.is_none());
+        RouteSnapshot {
+            core_state: Some(core_state),
+            mode: Some(state.mode.as_str().to_owned()),
+            active_strategy,
+            proxy_configured: state.subscription.configured,
+            telegram_state: Some(telegram_state),
+            quic_policy: Some(
+                match state.quic_policy {
+                    QuicPolicy::Fake => "fake",
+                    QuicPolicy::BlockUdp443 => "block_udp443",
+                }
+                .to_owned(),
+            ),
+            engine_failed,
+        }
+    }
+
+    /// Снимок маршрута/обхода для паспорта/диагностики на текущий момент.
+    pub(crate) fn diagnose_route_snapshot(&self) -> RouteSnapshot {
+        let active_strategy = {
+            let core = lock_unpoisoned(&self.core);
+            core.orchestrator.active_strategy().map(str::to_owned)
+        };
+        self.route_snapshot_for(active_strategy)
+    }
+
+    /// Список seed-сервисов (для каталога паспорта).
+    pub(crate) fn service_defs(&self) -> &[ServiceDef] {
+        &self.service_defs
+    }
+
+    /// Бэкенд паспорта (системный или инъектированный в тестах).
+    pub(crate) fn passport_backend(&self) -> Arc<dyn PassportBackend> {
+        Arc::clone(&self.passport_backend)
+    }
+
+    /// Текущая сеть: `(id профиля или "unknown", название профиля)`.
+    pub(crate) fn current_network_info(&self) -> (String, Option<String>) {
+        let from_store = {
+            let store = lock_unpoisoned(&self.network_profiles);
+            store.current_id().map(|id| {
+                (
+                    id.to_owned(),
+                    store.get(id).map(|profile| profile.label.clone()),
+                )
+            })
+        };
+        match from_store {
+            Some((id, label)) => (id, label),
+            None => (self.current_metrics_profile_id(), None),
+        }
+    }
+
+    /// Цели из «Моих сайтов» для паспорта (первый домен каждой включённой записи).
+    pub(crate) fn passport_custom_targets(&self) -> Vec<PassportCustomTarget> {
+        let store = lock_unpoisoned(&self.custom_sites);
+        store
+            .sites()
+            .iter()
+            .filter(|site| site.enabled)
+            .filter_map(|site| {
+                site.domains.first().map(|domain| PassportCustomTarget {
+                    id: site.id.clone(),
+                    name: site.name.clone(),
+                    domain: domain.clone(),
+                })
+            })
+            .collect()
+    }
+
+    /// Сохраняет отчёт паспорта в кэш его сети.
+    pub fn record_passport_report(&self, report: &PassportReport) -> Result<(), ErrorBody> {
+        lock_unpoisoned(&self.passport_store)
+            .save(&report.network_profile_id, report)
+            .map_err(|error| error.to_error_body())
+    }
+
+    /// `passport.get`: последний паспорт текущей сети и история (сводки).
+    pub fn op_passport_get(&self) -> PassportGetResult {
+        let profile_id = self.current_metrics_profile_id();
+        let store = lock_unpoisoned(&self.passport_store);
+        PassportGetResult {
+            report: store.latest(&profile_id),
+            history: store.history(&profile_id),
+        }
+    }
+
+    /// `passport.export`: экспорт последнего паспорта текущей сети (json/txt).
+    pub fn op_passport_export(
+        &self,
+        params: &PassportExportParams,
+    ) -> Result<PassportExportResult, ErrorBody> {
+        let profile_id = self.current_metrics_profile_id();
+        let report = lock_unpoisoned(&self.passport_store)
+            .latest(&profile_id)
+            .ok_or_else(|| {
+                ErrorBody::new(
+                    ErrorCode::NotFound,
+                    "паспорт для текущей сети ещё не построен — запустите сканирование",
+                )
+            })?;
+        let format = params.format;
+        let content = match format {
+            perehod_common::PassportExportFormat::Json => serde_json::to_string_pretty(&report)
+                .map_err(|error| {
+                    ErrorBody::new(
+                        ErrorCode::Internal,
+                        format!("не удалось сериализовать паспорт: {error}"),
+                    )
+                })?,
+            perehod_common::PassportExportFormat::Txt => {
+                perehod_common::render_passport_txt(&report)
+            }
+        };
+        Ok(PassportExportResult {
+            format,
+            content,
+            filename: perehod_common::passport_export_filename(&report, format),
+        })
+    }
+
+    /// `passport.invalidate`: очищает кэш паспорта текущей сети.
+    pub fn op_passport_invalidate(&self) -> Result<PassportInvalidateResult, ErrorBody> {
+        let profile_id = self.current_metrics_profile_id();
+        let removed = lock_unpoisoned(&self.passport_store)
+            .invalidate(&profile_id)
+            .map_err(|error| error.to_error_body())?;
+        Ok(PassportInvalidateResult { removed })
+    }
+
     /// Текущий идентификатор сетевого профиля для замеров (`np-…`).
     pub(crate) fn current_metrics_profile_id(&self) -> String {
         let id = {
@@ -2273,6 +2413,178 @@ where
     /// Снимок текущей/последней задачи замеров для `get_state.metrics_job`.
     fn metrics_job_snapshot(&self) -> Option<MetricsJobView> {
         lock_unpoisoned(&self.metrics_job).clone()
+    }
+
+    /// Снимок текущей/последней задачи паспорта для `get_state.passport_job`.
+    fn passport_job_snapshot(&self) -> Option<PassportJobView> {
+        lock_unpoisoned(&self.passport_job).clone()
+    }
+
+    /// Обновляет `get_state.passport_job` без публикации события.
+    pub(crate) fn update_passport_job_progress(
+        &self,
+        job_id: &str,
+        stage: &str,
+        done: u32,
+        total: u32,
+        percent: u8,
+    ) {
+        let mut slot = lock_unpoisoned(&self.passport_job);
+        let Some(job) = slot.as_mut() else {
+            return;
+        };
+        if job.job_id != job_id || job.state != PassportJobState::Running {
+            return;
+        }
+        job.stage = Some(stage.to_owned());
+        job.done = done.min(total);
+        job.total = total;
+        job.percent = percent.min(100);
+    }
+
+    fn publish_passport_event<T: Serialize>(&self, method: &str, payload: &T) {
+        let value = match serde_json::to_value(payload) {
+            Ok(value) => value,
+            Err(error) => {
+                tracing::error!("IPC: ошибка сериализации события {method}: {error}");
+                return;
+            }
+        };
+        let envelope = Envelope::event(self.bus.next_event_id(), method, value);
+        self.bus.publish(SubscribeTopic::Passport, &envelope);
+    }
+
+    /// Публикует событие `passport.progress` подписчикам темы `Passport`.
+    pub(crate) fn publish_passport_progress(&self, event: &PassportProgressEvent) {
+        self.publish_passport_event(events::PASSPORT_PROGRESS, event);
+    }
+
+    /// Завершает задачу паспорта успешно: `passport_job = done`, события
+    /// `passport.progress (done, 100)` и `passport.result {report}`.
+    pub(crate) fn complete_passport_job_ok(&self, job_id: &str, report: PassportReport) {
+        let total = u32::try_from(report.targets.len()).unwrap_or(u32::MAX);
+        {
+            let mut slot = lock_unpoisoned(&self.passport_job);
+            if let Some(job) = slot.as_mut() {
+                if job.job_id == job_id {
+                    job.state = PassportJobState::Done;
+                    job.stage = Some(PASSPORT_STAGE_DONE.to_owned());
+                    job.done = total;
+                    job.total = total;
+                    job.percent = 100;
+                    job.finished_at = Some(format_rfc3339(SystemTime::now()));
+                    job.message = Some(format!("паспорт готов: {}", report.id));
+                }
+            }
+        }
+        self.publish_passport_progress(&PassportProgressEvent {
+            job_id: job_id.to_owned(),
+            stage: PASSPORT_STAGE_DONE.to_owned(),
+            done: total,
+            total,
+            percent: 100,
+        });
+        self.publish_passport_event(events::PASSPORT_RESULT, &PassportResultEvent { report });
+    }
+
+    /// Завершает задачу паспорта ошибкой: `passport_job = failed`, событие
+    /// `passport.error {job_id, message}` (без секретов).
+    pub(crate) fn complete_passport_job_err(&self, job_id: &str, message: &str) {
+        let safe: String = redact_text(message).chars().take(200).collect();
+        {
+            let mut slot = lock_unpoisoned(&self.passport_job);
+            if let Some(job) = slot.as_mut() {
+                if job.job_id == job_id {
+                    job.state = PassportJobState::Failed;
+                    job.stage = Some(PASSPORT_STAGE_ERROR.to_owned());
+                    job.finished_at = Some(format_rfc3339(SystemTime::now()));
+                    job.message = Some(safe.clone());
+                }
+            }
+        }
+        self.publish_passport_event(
+            events::PASSPORT_ERROR,
+            &PassportErrorEvent {
+                job_id: job_id.to_owned(),
+                message: safe,
+            },
+        );
+    }
+
+    /// `passport.scan`: проверяет параметры, занимает единственный слот задачи
+    /// и запускает паспорт в отдельном потоке `perehod-passport`.
+    /// Повторный запуск во время активного — `Conflict`.
+    pub fn op_passport_scan(
+        self: &Arc<Self>,
+        params: PassportScanParams,
+    ) -> Result<PassportScanResult, ErrorBody> {
+        let started_at = format_rfc3339(SystemTime::now());
+        let job_id = {
+            let mut slot = lock_unpoisoned(&self.passport_job);
+            if let Some(existing) = slot
+                .as_ref()
+                .filter(|job| job.state == PassportJobState::Running)
+            {
+                return Err(ErrorBody::new(
+                    ErrorCode::Conflict,
+                    format!("паспорт уже строится ({})", existing.job_id),
+                ));
+            }
+            let counter = self.job_counter.fetch_add(1, Ordering::Relaxed) + 1;
+            let job_id = format!("passport-{}-{counter}", std::process::id());
+            *slot = Some(PassportJobView {
+                job_id: job_id.clone(),
+                state: PassportJobState::Running,
+                fast: params.fast,
+                include_custom: params.include_custom,
+                stage: Some(PASSPORT_STAGE_CLASSIFY.to_owned()),
+                done: 0,
+                total: 0,
+                percent: 0,
+                started_at,
+                finished_at: None,
+                message: None,
+            });
+            job_id
+        };
+        let shared = Arc::clone(self);
+        let reporter_shared = Arc::clone(&shared);
+        let thread_job_id = job_id.clone();
+        let report_job_id = job_id.clone();
+        let spawn_result = thread::Builder::new()
+            .name(PASSPORT_JOB_THREAD_NAME.to_owned())
+            .spawn(move || {
+                let started = Instant::now();
+                let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+                    execute_passport_job(&shared, &thread_job_id, params, started)
+                }));
+                match outcome {
+                    Ok(Ok(report)) => {
+                        reporter_shared.complete_passport_job_ok(&report_job_id, report)
+                    }
+                    Ok(Err(message)) => {
+                        tracing::warn!(
+                            "passport.scan {report_job_id}: паспорт не построен: {}",
+                            redact_text(&message)
+                        );
+                        reporter_shared.complete_passport_job_err(&report_job_id, &message);
+                    }
+                    Err(_) => {
+                        let message = "внутренняя ошибка паспорта (panic)";
+                        tracing::error!("passport.scan {report_job_id}: {message}");
+                        reporter_shared.complete_passport_job_err(&report_job_id, message);
+                    }
+                }
+            });
+        if let Err(error) = spawn_result {
+            self.complete_passport_job_err(&job_id, "не удалось запустить задачу паспорта");
+            tracing::error!("не удалось запустить поток паспорта: {error}");
+            return Err(ErrorBody::new(
+                ErrorCode::Internal,
+                "не удалось запустить задачу паспорта",
+            ));
+        }
+        Ok(PassportScanResult { job_id })
     }
 
     /// Обновляет представление `get_state.metrics_job` без публикации события.
@@ -3927,6 +4239,7 @@ where
                     cached.state.metrics_job = self.metrics_job_snapshot();
                     cached.state.optimization = self.optimization_snapshot();
                     cached.state.dns_guard = Some(self.dns_guard_summary());
+                    cached.state.passport_job = self.passport_job_snapshot();
                     return cached;
                 }
                 let core = lock_unpoisoned(&self.core);
@@ -3938,6 +4251,7 @@ where
         view.state.metrics_job = self.metrics_job_snapshot();
         view.state.optimization = self.optimization_snapshot();
         view.state.dns_guard = Some(self.dns_guard_summary());
+        view.state.passport_job = self.passport_job_snapshot();
         *lock_unpoisoned(&self.cached) = Some(view.clone());
         view
     }
@@ -3989,6 +4303,7 @@ where
         view.state.metrics_job = self.metrics_job_snapshot();
         view.state.optimization = self.optimization_snapshot();
         view.state.dns_guard = Some(self.dns_guard_summary());
+        view.state.passport_job = self.passport_job_snapshot();
         *lock_unpoisoned(&self.cached) = Some(view);
     }
 
@@ -4429,6 +4744,7 @@ where
         previous_scenario: config.previous_scenario.clone(),
         strategy_composition: core.orchestrator.strategy_composition(),
         dns_guard: None,
+        passport_job: None,
     }
 }
 
@@ -4714,6 +5030,7 @@ pub fn run_daemon(
         optimize_actions: None,
         dns_shield_backend: None,
         dns_shield_engine_factory: None,
+        passport_backend: None,
     };
     let shared = DaemonShared::new(
         init,

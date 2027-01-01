@@ -21,17 +21,21 @@ use perehod_common::{
     OptimizeApplyParams, OptimizeApplyResult, OptimizeOutcome, OptimizePlanParams,
     OptimizePlanResult, OptimizeProposal, OptimizeProposalKind, OptimizeRecord,
     OptimizeRecordParams, OptimizeRecordResult, OptimizeState, OptimizeStateEvent,
-    OptimizeStatusResult, PauseParams, PickCancelParams, PickCancelResult, PickProgress,
-    PickProgressState, PickStrategyParams, PickStrategyResult, PingRtt, PingSeries, ProbeFamily,
-    ProbeRecord, ProbeResult, ProbeResultEvent, ProbeServiceParams, ProbeServiceResult,
-    QualityScore, QuicPolicy, ResponseError, RiskLevel, RouteSnapshot, ScenarioApplyResult,
-    ScenarioIdParams, ScenarioPreview, ScenarioPreviewResult, ScenarioView, ScenariosListResult,
-    ServiceRoute, ServiceRuntime, ServiceStateView, ServiceStatusEvent, SetModeParams,
-    SetQuicPolicyParams, SetQuicPolicyResult, SetServiceParams, SetServiceResult, StateEvent,
-    StateResult, StopDaemonParams, StrategyCompositionView, StrategyFragmentsResult,
-    StrategyPreviewParams, StrategyPreviewResult, StrategyProfile, StrategyRecomposeParams,
-    StrategyRecomposeResult, SubscribeParams, TelegramBridgeState, TelegramClientStats,
-    TelegramGetLinkResult, TelegramStateResult, TelegramStatusView, ToastEvent, ToastLevel,
+    OptimizeStatusResult, PassportErrorEvent, PassportExportFormat, PassportExportParams,
+    PassportExportResult, PassportGetResult, PassportHistoryEntry, PassportJobState,
+    PassportJobView, PassportProgressEvent, PassportReport, PassportResultEvent,
+    PassportScanParams, PassportScanResult, PassportSummary, PassportTargetReport, PassportVerdict,
+    PauseParams, PickCancelParams, PickCancelResult, PickProgress, PickProgressState,
+    PickStrategyParams, PickStrategyResult, PingRtt, PingSeries, ProbeFamily, ProbeRecord,
+    ProbeResult, ProbeResultEvent, ProbeServiceParams, ProbeServiceResult, QualityScore,
+    QuicPolicy, ResponseError, RiskLevel, RouteSnapshot, ScenarioApplyResult, ScenarioIdParams,
+    ScenarioPreview, ScenarioPreviewResult, ScenarioView, ScenariosListResult, ServiceRoute,
+    ServiceRuntime, ServiceStateView, ServiceStatusEvent, SetModeParams, SetQuicPolicyParams,
+    SetQuicPolicyResult, SetServiceParams, SetServiceResult, StateEvent, StateResult,
+    StopDaemonParams, StrategyCompositionView, StrategyFragmentsResult, StrategyPreviewParams,
+    StrategyPreviewResult, StrategyProfile, StrategyRecomposeParams, StrategyRecomposeResult,
+    SubscribeParams, TelegramBridgeState, TelegramClientStats, TelegramGetLinkResult,
+    TelegramStateResult, TelegramStatusView, ToastEvent, ToastLevel,
 };
 use perehod_common::{
     DnsEnableParams, DnsFlushResult, DnsPoisonCheckResult, DnsShieldState, DnsStateEvent,
@@ -86,6 +90,10 @@ struct MockState {
     strategy_composition: Mutex<Option<StrategyCompositionView>>,
     dns_status: Mutex<DnsStatusView>,
     dns_fail: AtomicBool,
+    passport_report: Mutex<Option<PassportReport>>,
+    passport_history: Mutex<Vec<PassportHistoryEntry>>,
+    passport_job: Mutex<Option<PassportJobView>>,
+    passport_conflict: AtomicBool,
 }
 
 impl MockState {
@@ -150,6 +158,10 @@ impl MockState {
                 last_error: None,
             }),
             dns_fail: AtomicBool::new(false),
+            passport_report: Mutex::new(None),
+            passport_history: Mutex::new(Vec::new()),
+            passport_job: Mutex::new(None),
+            passport_conflict: AtomicBool::new(false),
         }
     }
 
@@ -228,6 +240,7 @@ fn sample_state() -> GetStateResult {
         previous_scenario: None,
         strategy_composition: None,
         dns_guard: None,
+        passport_job: None,
     }
 }
 
@@ -376,6 +389,7 @@ fn build_reply(state: &MockState, envelope: &Envelope) -> Result<Envelope, serde
             snapshot.metrics_job = state.metrics_job.lock().unwrap().clone();
             snapshot.optimization = state.optimization.lock().unwrap().clone();
             snapshot.strategy_composition = state.strategy_composition.lock().unwrap().clone();
+            snapshot.passport_job = state.passport_job.lock().unwrap().clone();
             let result = serde_json::to_value(snapshot)?;
             Envelope::response_ok(id, method, &result)
         }
@@ -1325,6 +1339,80 @@ fn build_reply(state: &MockState, envelope: &Envelope) -> Result<Envelope, serde
             let result = serde_json::to_value(DnsPoisonCheckResult { result })?;
             Envelope::response_ok(id, method, &result)
         }
+        methods::PASSPORT_GET => {
+            let _: perehod_common::PassportGetParams =
+                serde_json::from_value(envelope.params.clone()).expect("passport.get params");
+            let result = serde_json::to_value(PassportGetResult {
+                report: state.passport_report.lock().unwrap().clone(),
+                history: state.passport_history.lock().unwrap().clone(),
+            })?;
+            Envelope::response_ok(id, method, &result)
+        }
+        methods::PASSPORT_SCAN => {
+            let params: PassportScanParams =
+                serde_json::from_value(envelope.params.clone()).expect("passport.scan params");
+            if state.passport_conflict.load(Ordering::SeqCst) {
+                return Envelope::response_error(
+                    id,
+                    method,
+                    ResponseError::new(ErrorBody::new(
+                        ErrorCode::Conflict,
+                        "паспорт уже строится (passport-job-0)",
+                    )),
+                );
+            }
+            *state.passport_job.lock().unwrap() = Some(PassportJobView {
+                job_id: "passport-job-1".to_owned(),
+                state: PassportJobState::Running,
+                fast: params.fast,
+                include_custom: params.include_custom,
+                stage: Some("classify".to_owned()),
+                done: 0,
+                total: 0,
+                percent: 0,
+                started_at: "2026-12-31T10:00:00Z".to_owned(),
+                finished_at: None,
+                message: None,
+            });
+            let result = serde_json::to_value(PassportScanResult {
+                job_id: "passport-job-1".to_owned(),
+            })?;
+            Envelope::response_ok(id, method, &result)
+        }
+        methods::PASSPORT_EXPORT => {
+            let params: PassportExportParams =
+                serde_json::from_value(envelope.params.clone()).expect("passport.export params");
+            let report = state.passport_report.lock().unwrap().clone();
+            let Some(report) = report else {
+                return Envelope::response_error(
+                    id,
+                    method,
+                    ResponseError::new(ErrorBody::new(
+                        ErrorCode::NotFound,
+                        "паспорт ещё не построен",
+                    )),
+                );
+            };
+            let content = match params.format {
+                PassportExportFormat::Json => {
+                    serde_json::to_string_pretty(&report).unwrap_or_default()
+                }
+                PassportExportFormat::Txt => perehod_common::render_passport_txt(&report),
+            };
+            let result = serde_json::to_value(PassportExportResult {
+                format: params.format,
+                content,
+                filename: perehod_common::passport_export_filename(&report, params.format),
+            })?;
+            Envelope::response_ok(id, method, &result)
+        }
+        methods::PASSPORT_INVALIDATE => {
+            let removed = state.passport_report.lock().unwrap().take().is_some();
+            state.passport_history.lock().unwrap().clear();
+            let result =
+                serde_json::to_value(perehod_common::PassportInvalidateResult { removed })?;
+            Envelope::response_ok(id, method, &result)
+        }
         other => Envelope::response_error(
             id,
             method,
@@ -1507,7 +1595,8 @@ fn connects_handshakes_and_applies_events() {
                 "toast",
                 "metrics",
                 "optimize",
-                "dns"
+                "dns",
+                "passport"
             ]
         })
     );
@@ -4312,6 +4401,286 @@ fn dns_shield_flow_status_enable_disable_flush_poison_and_event() {
             .unwrap()
             .contains("порт занят"));
         assert!(m.toasts.iter().any(|toast| toast.text.contains("DNS-щит")));
+    });
+
+    drop(client);
+    drop(server);
+}
+
+fn sample_passport_report(id: &str, network: &str) -> PassportReport {
+    let target = PassportTargetReport {
+        id: "instagram-web".to_owned(),
+        name: "Instagram".to_owned(),
+        service_id: Some("instagram".to_owned()),
+        custom: false,
+        target: "www.instagram.com".to_owned(),
+        blocker: BlockerClass::IpBlocked,
+        verdict: PassportVerdict::IpBlocked,
+        note_ru: "Сервер недоступен по IP — DPI не поможет".to_owned(),
+        latency_ms: None,
+        evidence_short: None,
+    };
+    PassportReport {
+        schema_version: 1,
+        id: id.to_owned(),
+        generated_at: "2026-12-31T10:00:00Z".to_owned(),
+        network_profile_id: network.to_owned(),
+        network_label: Some("Wi-Fi Home".to_owned()),
+        fast: true,
+        summary: PassportSummary {
+            direct_ok: 1,
+            blocked_ip: 1,
+            total: 2,
+            ..PassportSummary::default()
+        },
+        targets: vec![target],
+        recommendations: vec!["Нужен резервный туннель".to_owned()],
+        notes: Vec::new(),
+    }
+}
+
+#[test]
+fn passport_flow_get_scan_progress_result_export_and_events() {
+    let pipe = unique_pipe("passport");
+    let state = Arc::new(MockState::new("0.5.0-passport"));
+    let report = sample_passport_report("passport-1", "np-1");
+    *state.passport_report.lock().unwrap() = Some(report.clone());
+    *state.passport_history.lock().unwrap() = vec![report.history_entry()];
+    let server = spawn_mock_server(&pipe, state.clone());
+    let model = Arc::new(Mutex::new(UiModel::new()));
+    let client = IpcClient::start(fast_config(&pipe), model.clone(), None);
+    let handle = server.handle();
+    wait_for(Duration::from_secs(3), "подключение", || {
+        with_model(&model, |m| {
+            m.connection == ConnectionState::Connected && m.snapshot.is_some()
+        })
+    });
+
+    // Подписка по умолчанию включает тему passport.
+    let subscribe = find_request(&state, "subscribe");
+    let topics = subscribe.params["topics"].as_array().unwrap();
+    assert!(topics.iter().any(|topic| topic == "passport"), "{topics:?}");
+
+    // passport.get: последний отчёт и история.
+    client.send(IpcCommand::PassportGet).expect("passport.get");
+    wait_for(Duration::from_secs(3), "passport.get", || {
+        with_model(&model, |m| {
+            m.passport.loaded
+                && !m.passport.loading
+                && m.passport.report.is_some()
+                && m.passport.history.len() == 1
+        })
+    });
+    assert_eq!(
+        find_request(&state, "passport.get").params,
+        serde_json::json!({})
+    );
+    with_model(&model, |m| {
+        assert_eq!(m.passport.report.as_ref().unwrap().id, "passport-1");
+        assert!(m.passport.error.is_none());
+    });
+
+    // passport.scan: быстрый режим без своих сайтов.
+    client
+        .send(IpcCommand::PassportScan {
+            fast: true,
+            include_custom: false,
+        })
+        .expect("passport.scan");
+    wait_for(Duration::from_secs(3), "passport.scan принят", || {
+        with_model(&model, |m| {
+            m.passport
+                .job
+                .as_ref()
+                .is_some_and(|job| job.job_id == "passport-job-1")
+                && m.passport.is_scanning()
+        })
+    });
+    let scan = find_last_request(&state, "passport.scan");
+    assert_eq!(scan.params, serde_json::json!({"fast": true}));
+    assert!(scan.params.get("include_custom").is_none());
+
+    // passport.progress.
+    broadcast_event(
+        &handle,
+        events::PASSPORT_PROGRESS,
+        serde_json::to_value(PassportProgressEvent {
+            job_id: "passport-job-1".to_owned(),
+            stage: "classify".to_owned(),
+            done: 3,
+            total: 7,
+            percent: 42,
+        })
+        .unwrap(),
+    );
+    wait_for(Duration::from_secs(3), "passport.progress", || {
+        with_model(&model, |m| {
+            m.passport
+                .progress
+                .as_ref()
+                .is_some_and(|p| p.done == 3 && p.total == 7 && p.percent == 42)
+        })
+    });
+    with_model(&model, |m| {
+        assert_eq!(m.passport.job.as_ref().map(|job| job.percent), Some(42));
+    });
+
+    // passport.result: новый отчёт, job done, история дополняется.
+    let new_report = sample_passport_report("passport-2", "np-1");
+    *state.passport_report.lock().unwrap() = Some(new_report.clone());
+    broadcast_event(
+        &handle,
+        events::PASSPORT_RESULT,
+        serde_json::to_value(PassportResultEvent {
+            report: new_report.clone(),
+        })
+        .unwrap(),
+    );
+    wait_for(Duration::from_secs(3), "passport.result", || {
+        with_model(&model, |m| {
+            m.passport
+                .report
+                .as_ref()
+                .is_some_and(|r| r.id == "passport-2")
+                && !m.passport.is_scanning()
+        })
+    });
+    with_model(&model, |m| {
+        assert_eq!(
+            m.passport.job.as_ref().map(|job| job.state),
+            Some(PassportJobState::Done)
+        );
+        assert_eq!(m.passport.history.len(), 2);
+        assert_eq!(m.passport.history[0].id, "passport-2");
+    });
+
+    // passport.export (txt) -> pending_export для записи файла.
+    client
+        .send(IpcCommand::PassportExport {
+            format: PassportExportFormat::Txt,
+        })
+        .expect("passport.export");
+    wait_for(Duration::from_secs(3), "passport.export", || {
+        with_model(&model, |m| m.passport.pending_export.is_some())
+    });
+    assert_eq!(
+        find_request(&state, "passport.export").params,
+        serde_json::json!({"format": "txt"})
+    );
+    let pending = model
+        .lock()
+        .unwrap()
+        .passport
+        .take_pending_export()
+        .expect("экспорт");
+    assert_eq!(pending.format, PassportExportFormat::Txt);
+    assert!(pending.filename.ends_with(".txt"));
+    assert!(pending.content.contains("Паспорт сети Perehod"));
+
+    // Конфликт passport.scan → тост и ошибка без снятия отчёта.
+    state.passport_conflict.store(true, Ordering::SeqCst);
+    client
+        .send(IpcCommand::PassportScan {
+            fast: false,
+            include_custom: true,
+        })
+        .expect("passport.scan conflict");
+    wait_for(
+        Duration::from_secs(3),
+        "конфликт passport.scan",
+        || {
+            with_model(&model, |m| {
+                m.passport.error.is_some()
+                    && !m.passport.scan_pending
+                    && m.toasts
+                        .iter()
+                        .any(|toast| toast.text.contains("Паспорт уже строится"))
+            })
+        },
+    );
+    with_model(&model, |m| {
+        assert!(m.passport.report.is_some());
+        assert!(m
+            .passport
+            .error
+            .as_deref()
+            .unwrap()
+            .contains("уже строится"));
+    });
+    state.passport_conflict.store(false, Ordering::SeqCst);
+
+    // passport.error событие.
+    client
+        .send(IpcCommand::PassportScan {
+            fast: true,
+            include_custom: false,
+        })
+        .expect("passport.scan 2");
+    wait_for(
+        Duration::from_secs(3),
+        "passport.scan 2 принят",
+        || {
+            with_model(&model, |m| {
+                m.passport
+                    .job
+                    .as_ref()
+                    .is_some_and(|job| job.state == PassportJobState::Running)
+                    && m.passport.history.len() == 2
+            })
+        },
+    );
+    broadcast_event(
+        &handle,
+        events::PASSPORT_ERROR,
+        serde_json::to_value(PassportErrorEvent {
+            job_id: "passport-job-1".to_owned(),
+            message: "не удалось сохранить паспорт".to_owned(),
+        })
+        .unwrap(),
+    );
+    wait_for(Duration::from_secs(3), "passport.error", || {
+        with_model(&model, |m| {
+            !m.passport.is_scanning()
+                && m.passport.error.as_deref() == Some("не удалось сохранить паспорт")
+        })
+    });
+
+    // get_state.passport_job синхронизирует задачу.
+    *state.passport_job.lock().unwrap() = Some(PassportJobView {
+        job_id: "passport-job-9".to_owned(),
+        state: PassportJobState::Done,
+        fast: false,
+        include_custom: true,
+        stage: Some("done".to_owned()),
+        done: 22,
+        total: 22,
+        percent: 100,
+        started_at: "2026-12-31T10:00:00Z".to_owned(),
+        finished_at: Some("2026-12-31T10:01:00Z".to_owned()),
+        message: Some("паспорт готов: passport-2".to_owned()),
+    });
+    client.send(IpcCommand::GetState).expect("get_state");
+    wait_for(Duration::from_secs(3), "get_state passport_job", || {
+        with_model(&model, |m| {
+            m.passport
+                .job
+                .as_ref()
+                .is_some_and(|job| job.job_id == "passport-job-9" && job.percent == 100)
+        })
+    });
+
+    // passport.invalidate очищает кэш в модели.
+    client
+        .send(IpcCommand::PassportInvalidate)
+        .expect("passport.invalidate");
+    wait_for(Duration::from_secs(3), "passport.invalidate", || {
+        with_model(&model, |m| {
+            m.passport.report.is_none()
+                && m.passport.history.is_empty()
+                && m.toasts
+                    .iter()
+                    .any(|toast| toast.text.contains("Кэш паспорта очищен"))
+        })
     });
 
     drop(client);

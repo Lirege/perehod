@@ -13,14 +13,16 @@ use perehod_common::{
     DnsStatusView, EngineStatus, ExportReportResult, FragmentRef, FragmentView, GetStateDnsGuard,
     GetStateOptimization, GetStateResult, HealthSummary, HelloResult, LogEvent, LogLevel,
     MeasurementRunSummary, MetricsErrorEvent, MetricsGetStateResult, MetricsHistoryResult,
-    MetricsJobState, MetricsJobView, MetricsProgressEvent, MetricsSuite, Mode,
+    MetricsJobState, MetricsJobView, MetricsProgressEvent, MetricsSuite, Mode, NetworkKind,
     NetworkProfilesResult, OptimizeApplyResult, OptimizePlanResult, OptimizeProposal,
-    OptimizeRecord, OptimizeState, OptimizeStatusResult, PickCancelResult, PickProgress,
-    PickProgressState, PoisonCheckResult, ProbeRecord, ProbeResult, ProbeResultEvent, QualityScore,
-    QuicPolicy, RiskLevel, ScenarioApplyResult, ScenarioPreview, ScenariosListResult, ServiceRoute,
-    ServiceRuntime, ServiceStateView, ServiceStatusEvent, StateEvent, StrategyFragmentsResult,
-    StrategyPreviewResult, StrategyRecipe, StrategyRecomposeResult, TelegramBridgeState,
-    TelegramStatusView, ToastEvent, ToastLevel, DEFAULT_TELEGRAM_PORT,
+    OptimizeRecord, OptimizeState, OptimizeStatusResult, PassportErrorEvent, PassportExportFormat,
+    PassportExportResult, PassportGetResult, PassportHistoryEntry, PassportJobState,
+    PassportJobView, PassportProgressEvent, PassportReport, PassportScanResult, PickCancelResult,
+    PickProgress, PickProgressState, PoisonCheckResult, ProbeRecord, ProbeResult, ProbeResultEvent,
+    QualityScore, QuicPolicy, RiskLevel, ScenarioApplyResult, ScenarioPreview, ScenariosListResult,
+    ServiceRoute, ServiceRuntime, ServiceStateView, ServiceStatusEvent, StateEvent,
+    StrategyFragmentsResult, StrategyPreviewResult, StrategyRecipe, StrategyRecomposeResult,
+    TelegramBridgeState, TelegramStatusView, ToastEvent, ToastLevel, DEFAULT_TELEGRAM_PORT,
 };
 
 pub use crate::home_model::{
@@ -1561,6 +1563,291 @@ impl OptimizeUi {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Вкладка «Диагностика» → «Паспорт сети» (M6.2, T6.2.6).
+// ---------------------------------------------------------------------------
+
+/// Состояние секции «Паспорт сети» в модели UI (без секретов).
+#[derive(Debug, Clone, Default)]
+pub struct PassportUi {
+    /// Текущая сеть из `network_profiles` (id, название, тип).
+    pub network_id: Option<String>,
+    /// Человеческое название текущей сети.
+    pub network_label: Option<String>,
+    /// Тип текущей сети.
+    pub network_kind: Option<NetworkKind>,
+    /// Последний паспорт текущей сети (из `passport.get`/`passport.result`).
+    pub report: Option<PassportReport>,
+    /// История паспортов текущей сети (сводки, свежие первыми).
+    pub history: Vec<PassportHistoryEntry>,
+    /// Загружен ли паспорт в текущей сессии (для `passport.get`).
+    pub loaded: bool,
+    /// Идёт запрос `passport.get`.
+    pub loading: bool,
+    /// Ошибка загрузки/сканирования (без секретов).
+    pub error: Option<String>,
+    /// Текущая/последняя задача `passport.scan` (из `get_state.passport_job`).
+    pub job: Option<PassportJobView>,
+    /// Отправлен `passport.scan`, ждём `{job_id}`.
+    pub scan_pending: bool,
+    /// Последний прогресс (`passport.progress`).
+    pub progress: Option<PassportProgressEvent>,
+    /// Последний запрос сканирования `(fast, include_custom)`.
+    pub last_request: Option<(bool, bool)>,
+    /// Идёт экспорт (`passport.export`).
+    pub export_pending: Option<PassportExportFormat>,
+    /// Ошибка экспорта.
+    pub export_error: Option<String>,
+    /// Готовый экспорт, ожидающий сохранения в файл/тост (`app.rs`).
+    pub pending_export: Option<PassportExportResult>,
+}
+
+impl PassportUi {
+    /// Идёт ли построение паспорта.
+    pub fn is_scanning(&self) -> bool {
+        self.scan_pending
+            || self
+                .job
+                .as_ref()
+                .is_some_and(|job| job.state == PassportJobState::Running)
+    }
+
+    /// Текущий прогресс 0..=100 (из job/прогресса).
+    pub fn percent(&self) -> u8 {
+        if let Some(job) = &self.job {
+            match job.state {
+                PassportJobState::Running => return job.percent.min(100),
+                PassportJobState::Done => return 100,
+                PassportJobState::Failed => {}
+            }
+        }
+        self.progress
+            .as_ref()
+            .map(|progress| progress.percent.min(100))
+            .unwrap_or(0)
+    }
+
+    /// Отметка отправки `passport.get`.
+    pub fn mark_get_sent(&mut self) {
+        self.loading = true;
+        self.error = None;
+    }
+
+    /// Ответ `passport.get`: последний отчёт и история текущей сети.
+    pub fn apply_get(&mut self, result: PassportGetResult) {
+        self.loading = false;
+        self.loaded = true;
+        self.error = None;
+        self.report = result.report;
+        self.history = result.history;
+        if self.history.len() > perehod_common::MAX_PASSPORT_HISTORY {
+            self.history.truncate(perehod_common::MAX_PASSPORT_HISTORY);
+        }
+    }
+
+    /// Ошибка `passport.get` (карточка с «Повторить»).
+    pub fn apply_get_error(&mut self, message: String) {
+        self.loading = false;
+        self.loaded = true;
+        self.error = Some(message);
+    }
+
+    /// Отметка отправки `passport.scan`.
+    pub fn mark_scan_sent(&mut self, fast: bool, include_custom: bool) {
+        self.scan_pending = true;
+        self.error = None;
+        self.last_request = Some((fast, include_custom));
+        self.progress = None;
+    }
+
+    /// Ответ `passport.scan` (`{job_id}`) — задача запущена в фоне.
+    pub fn apply_scan_accepted(
+        &mut self,
+        result: PassportScanResult,
+        fast: bool,
+        include_custom: bool,
+    ) {
+        self.scan_pending = false;
+        self.error = None;
+        self.progress = None;
+        self.job = Some(PassportJobView {
+            job_id: result.job_id,
+            state: PassportJobState::Running,
+            fast,
+            include_custom,
+            stage: Some("classify".to_owned()),
+            done: 0,
+            total: 0,
+            percent: 0,
+            started_at: String::new(),
+            finished_at: None,
+            message: None,
+        });
+    }
+
+    /// Ошибка запуска/сканирования (`passport.error`/IPC).
+    pub fn apply_scan_error(&mut self, message: &str) {
+        self.scan_pending = false;
+        self.error = Some(message.to_owned());
+        if let Some(job) = &mut self.job {
+            if job.state == PassportJobState::Running {
+                job.state = PassportJobState::Failed;
+                job.message = Some(message.to_owned());
+            }
+        }
+    }
+
+    /// Событие `passport.progress`.
+    pub fn apply_progress(&mut self, event: PassportProgressEvent) {
+        match &mut self.job {
+            Some(job) => {
+                if !job.job_id.is_empty() && job.job_id != event.job_id {
+                    return;
+                }
+                job.job_id = event.job_id.clone();
+                job.state = PassportJobState::Running;
+                job.stage = Some(event.stage.clone());
+                job.done = event.done;
+                job.total = event.total;
+                job.percent = event.percent.min(100);
+            }
+            None => {
+                self.job = Some(PassportJobView {
+                    job_id: event.job_id.clone(),
+                    state: PassportJobState::Running,
+                    fast: self.last_request.map(|(fast, _)| fast).unwrap_or(false),
+                    include_custom: self.last_request.map(|(_, custom)| custom).unwrap_or(false),
+                    stage: Some(event.stage.clone()),
+                    done: event.done,
+                    total: event.total,
+                    percent: event.percent.min(100),
+                    started_at: String::new(),
+                    finished_at: None,
+                    message: None,
+                });
+            }
+        }
+        self.progress = Some(event);
+    }
+
+    /// Событие `passport.result` (и сохранение в кэш модели).
+    pub fn apply_result(&mut self, report: PassportReport) {
+        self.scan_pending = false;
+        self.progress = None;
+        self.error = None;
+        self.loaded = true;
+        let total = u32::try_from(report.targets.len()).unwrap_or(u32::MAX);
+        if let Some(job) = &mut self.job {
+            job.state = PassportJobState::Done;
+            job.stage = Some("done".to_owned());
+            job.done = total;
+            job.total = total;
+            job.percent = 100;
+            job.finished_at = Some(report.generated_at.clone());
+            job.message = Some(format!("паспорт готов: {}", report.id));
+        }
+        let entry = report.history_entry();
+        self.history.retain(|existing| existing.id != entry.id);
+        self.history.insert(0, entry);
+        self.history.truncate(perehod_common::MAX_PASSPORT_HISTORY);
+        self.report = Some(report);
+    }
+
+    /// Событие `passport.error`.
+    pub fn apply_error(&mut self, event: &PassportErrorEvent) {
+        let matches_job = self
+            .job
+            .as_ref()
+            .is_none_or(|job| job.job_id.is_empty() || job.job_id == event.job_id);
+        if !matches_job {
+            return;
+        }
+        if let Some(job) = &mut self.job {
+            job.state = PassportJobState::Failed;
+            job.stage = Some("error".to_owned());
+            job.message = Some(event.message.clone());
+        }
+        self.scan_pending = false;
+        self.error = Some(event.message.clone());
+    }
+
+    /// Синхронизирует задачу из `get_state.passport_job`.
+    pub fn sync_job(&mut self, job: PassportJobView) {
+        if job.state == PassportJobState::Running {
+            self.scan_pending = false;
+        }
+        if job.state == PassportJobState::Done && self.scan_pending {
+            self.scan_pending = false;
+        }
+        if job.state == PassportJobState::Failed && self.error.is_none() {
+            self.error = job.message.clone();
+        }
+        if job.state == PassportJobState::Done
+            && self.job.as_ref().is_some_and(|previous| {
+                previous.job_id == job.job_id && previous.state == PassportJobState::Running
+            })
+        {
+            // Результат мог прийти раньше/позже; отчёт дозагрузится по входу/событию.
+            self.progress = None;
+        }
+        self.job = Some(job);
+    }
+
+    /// Отметка отправки `passport.export`.
+    pub fn mark_export_sent(&mut self, format: PassportExportFormat) {
+        self.export_pending = Some(format);
+        self.export_error = None;
+    }
+
+    /// Ответ `passport.export` — сохраняется в очередь записи файла `app.rs`.
+    pub fn apply_export(&mut self, result: PassportExportResult) {
+        self.export_pending = None;
+        self.export_error = None;
+        self.pending_export = Some(result);
+    }
+
+    /// Ошибка `passport.export`.
+    pub fn apply_export_error(&mut self, message: &str) {
+        self.export_pending = None;
+        self.export_error = Some(message.to_owned());
+    }
+
+    /// Забирает готовый экспорт для записи файла (однократно).
+    pub fn take_pending_export(&mut self) -> Option<PassportExportResult> {
+        self.pending_export.take()
+    }
+
+    /// Сброс текущих ожиданий при обрыве/переподключении (кэш отчёта не трогаем).
+    pub fn reset_transient(&mut self) {
+        self.loading = false;
+        self.scan_pending = false;
+        self.export_pending = None;
+        self.pending_export = None;
+        self.error = None;
+        self.export_error = None;
+    }
+
+    /// Сброс при отключении от службы.
+    pub fn on_disconnected(&mut self) {
+        self.reset_transient();
+        self.loaded = false;
+        self.job = None;
+        self.progress = None;
+        self.report = None;
+        self.history.clear();
+    }
+
+    /// Сброс при смене сети (у каждой сети свой кэш).
+    pub fn reset_for_network_change(&mut self) {
+        self.reset_transient();
+        self.loaded = false;
+        self.job = None;
+        self.progress = None;
+        self.report = None;
+        self.history.clear();
+    }
+}
+
 /// Модель состояния приложения для отрисовки экранов и трея.
 #[derive(Debug, Clone)]
 pub struct UiModel {
@@ -1672,6 +1959,8 @@ pub struct UiModel {
     pub onboarding: OnboardingUi,
     /// Экспорт профиля для телефона (без секретов: только путь/метаданные).
     pub mobile_export: MobileExportUi,
+    /// Секция «Паспорт сети» вкладки «Диагностика» (M6.2).
+    pub passport: PassportUi,
     next_toast_id: u64,
 }
 
@@ -1731,6 +2020,7 @@ impl Default for UiModel {
             home: HomeUi::default(),
             onboarding: OnboardingUi::default(),
             mobile_export: MobileExportUi::default(),
+            passport: PassportUi::default(),
             next_toast_id: 1,
         }
     }
@@ -1777,6 +2067,7 @@ impl UiModel {
             self.home.site_check.pending = None;
             self.mobile_export.pending = false;
             self.mobile_export.confirm_open = false;
+            self.passport.on_disconnected();
             self.onboarding.on_disconnected();
             self.optimize.on_disconnected();
             if let Some(snapshot) = &mut self.snapshot {
@@ -1830,6 +2121,7 @@ impl UiModel {
         self.home.site_check.queue.clear();
         self.home.site_check.pending = None;
         self.mobile_export.pending = false;
+        self.passport.reset_transient();
         self.onboarding.apply_in_flight = false;
         self.optimize.reset_transient();
     }
@@ -1854,6 +2146,9 @@ impl UiModel {
         self.apply_pick(progress);
         if let Some(job) = state.metrics_job.clone() {
             self.optimize.sync_metrics_job(job);
+        }
+        if let Some(job) = state.passport_job.clone() {
+            self.passport.sync_job(job);
         }
         if let Some(optimization) = state.optimization.clone() {
             self.optimize.sync_optimization(optimization);
@@ -1987,9 +2282,75 @@ impl UiModel {
         }
     }
 
-    /// Применяет `network_profiles` (название текущей сети для Главной).
+    /// Применяет `network_profiles` (название текущей сети для Главной и
+    /// карточки «Паспорт сети»; при смене сети кэш паспорта сбрасывается).
     pub fn apply_network_profiles(&mut self, result: NetworkProfilesResult) {
+        let previous_id = self.passport.network_id.clone();
+        let current = result
+            .current_id
+            .as_deref()
+            .and_then(|id| result.profiles.iter().find(|profile| profile.id == id));
+        self.passport.network_id = result.current_id.clone();
+        self.passport.network_label = current.map(|profile| profile.label.clone());
+        self.passport.network_kind = current.map(|profile| profile.kind);
+        let changed = previous_id.is_some()
+            && previous_id != result.current_id
+            && result.current_id.is_some();
+        if changed {
+            self.passport.reset_for_network_change();
+        }
         self.home.apply_network_profiles(result.current_label);
+    }
+
+    /// Применяет ответ `passport.get`.
+    pub fn apply_passport_get(&mut self, result: PassportGetResult) {
+        self.passport.apply_get(result);
+    }
+
+    /// Ошибка `passport.get`.
+    pub fn apply_passport_get_error(&mut self, message: &str) {
+        self.passport.apply_get_error(message.to_owned());
+    }
+
+    /// Ответ `passport.scan`.
+    pub fn apply_passport_scan_accepted(
+        &mut self,
+        result: PassportScanResult,
+        fast: bool,
+        include_custom: bool,
+    ) {
+        self.passport
+            .apply_scan_accepted(result, fast, include_custom);
+    }
+
+    /// Ошибка запуска `passport.scan` (Conflict/BadRequest/таймаут/обрыв).
+    pub fn apply_passport_scan_error(&mut self, message: &str) {
+        self.passport.apply_scan_error(message);
+    }
+
+    /// Событие `passport.progress`.
+    pub fn apply_passport_progress(&mut self, event: PassportProgressEvent) {
+        self.passport.apply_progress(event);
+    }
+
+    /// Событие `passport.result`.
+    pub fn apply_passport_result(&mut self, report: PassportReport) {
+        self.passport.apply_result(report);
+    }
+
+    /// Событие `passport.error`.
+    pub fn apply_passport_error(&mut self, event: &PassportErrorEvent) {
+        self.passport.apply_error(event);
+    }
+
+    /// Ответ `passport.export`.
+    pub fn apply_passport_export(&mut self, result: PassportExportResult) {
+        self.passport.apply_export(result);
+    }
+
+    /// Ошибка `passport.export`.
+    pub fn apply_passport_export_error(&mut self, message: &str) {
+        self.passport.apply_export_error(message);
     }
 
     /// Ошибка загрузки `network_profiles` (мягко).
@@ -2589,6 +2950,7 @@ impl UiModel {
                     previous_scenario: None,
                     strategy_composition: None,
                     dns_guard: None,
+                    passport_job: None,
                 });
             }
         }
@@ -2995,6 +3357,7 @@ mod tests {
             previous_scenario: None,
             strategy_composition: None,
             dns_guard: None,
+            passport_job: None,
         }
     }
 
@@ -4718,6 +5081,7 @@ mod home_integration_tests {
             previous_scenario: None,
             strategy_composition: None,
             dns_guard: None,
+            passport_job: None,
         }
     }
 
@@ -5544,5 +5908,269 @@ mod home_integration_tests {
         assert!(model.optimize.strategy_fragments_error.is_none());
         assert!(!model.optimize.strategy_builder.open);
         assert!(model.optimize.strategy_recompose_job_id.is_none());
+    }
+
+    fn sample_passport_for_model(id: &str, network: &str) -> PassportReport {
+        let target = perehod_common::PassportTargetReport {
+            id: "instagram-web".to_owned(),
+            name: "Instagram".to_owned(),
+            service_id: Some("instagram".to_owned()),
+            custom: false,
+            target: "www.instagram.com".to_owned(),
+            blocker: BlockerClass::IpBlocked,
+            verdict: perehod_common::PassportVerdict::IpBlocked,
+            note_ru: "Сервер недоступен по IP — DPI не поможет".to_owned(),
+            latency_ms: None,
+            evidence_short: None,
+        };
+        PassportReport {
+            schema_version: 1,
+            id: id.to_owned(),
+            generated_at: "2026-12-31T10:00:00Z".to_owned(),
+            network_profile_id: network.to_owned(),
+            network_label: Some("Wi-Fi Home".to_owned()),
+            fast: true,
+            summary: perehod_common::PassportSummary {
+                direct_ok: 1,
+                blocked_ip: 1,
+                total: 2,
+                ..Default::default()
+            },
+            targets: vec![target],
+            recommendations: vec!["Нужен резервный туннель".to_owned()],
+            notes: Vec::new(),
+        }
+    }
+
+    fn network_profiles_result(id: &str, label: &str, kind: NetworkKind) -> NetworkProfilesResult {
+        NetworkProfilesResult {
+            profiles: vec![perehod_common::NetworkProfile {
+                id: id.to_owned(),
+                label: label.to_owned(),
+                kind,
+                ..Default::default()
+            }],
+            current_id: Some(id.to_owned()),
+            current_label: Some(label.to_owned()),
+        }
+    }
+
+    #[test]
+    fn passport_get_scan_progress_result_export_and_errors() {
+        let mut model = UiModel::new();
+        // Пустой get: не ошибка, loaded = true.
+        model.passport.mark_get_sent();
+        assert!(model.passport.loading);
+        model.apply_passport_get(PassportGetResult::default());
+        assert!(!model.passport.loading);
+        assert!(model.passport.loaded);
+        assert!(model.passport.report.is_none());
+        assert!(model.passport.error.is_none());
+
+        // Ошибка get.
+        model.passport.mark_get_sent();
+        model.apply_passport_get_error("служба недоступна");
+        assert!(!model.passport.loading);
+        assert_eq!(model.passport.error.as_deref(), Some("служба недоступна"));
+        model.passport.error = None;
+
+        // Запуск сканирования.
+        model.passport.mark_scan_sent(true, false);
+        assert!(model.passport.scan_pending);
+        assert!(model.passport.is_scanning());
+        assert_eq!(model.passport.last_request, Some((true, false)));
+        model.apply_passport_scan_accepted(
+            PassportScanResult {
+                job_id: "passport-1-1".to_owned(),
+            },
+            true,
+            false,
+        );
+        assert!(!model.passport.scan_pending);
+        assert!(model.passport.is_scanning());
+        assert_eq!(
+            model.passport.job.as_ref().map(|job| job.state),
+            Some(PassportJobState::Running)
+        );
+
+        // Прогресс от чужой задачи игнорируется.
+        model.apply_passport_progress(PassportProgressEvent {
+            job_id: "other".to_owned(),
+            stage: "classify".to_owned(),
+            done: 1,
+            total: 2,
+            percent: 50,
+        });
+        assert!(model.passport.progress.is_none());
+        model.apply_passport_progress(PassportProgressEvent {
+            job_id: "passport-1-1".to_owned(),
+            stage: "classify".to_owned(),
+            done: 1,
+            total: 2,
+            percent: 50,
+        });
+        assert_eq!(model.passport.percent(), 50);
+        assert_eq!(model.passport.progress.as_ref().map(|p| p.done), Some(1));
+
+        // Результат: отчёт, история, job done.
+        let report = sample_passport_for_model("passport-1", "np-1");
+        model.apply_passport_result(report.clone());
+        assert!(!model.passport.is_scanning());
+        assert_eq!(
+            model.passport.report.as_ref().map(|r| r.id.as_str()),
+            Some("passport-1")
+        );
+        assert_eq!(model.passport.history.len(), 1);
+        assert_eq!(
+            model.passport.job.as_ref().map(|job| job.state),
+            Some(PassportJobState::Done)
+        );
+        assert_eq!(
+            model.passport.job.as_ref().map(|job| job.percent),
+            Some(100)
+        );
+        assert_eq!(model.passport.percent(), 100);
+
+        // Повторный результат с тем же id не дублирует историю.
+        model.apply_passport_result(report.clone());
+        assert_eq!(model.passport.history.len(), 1);
+        // Новая сеть/новый отчёт добавляется в начало, история ≤ 3.
+        for index in 2..=5 {
+            model.apply_passport_result(sample_passport_for_model(
+                &format!("passport-{index}"),
+                "np-1",
+            ));
+        }
+        assert_eq!(
+            model.passport.history.len(),
+            perehod_common::MAX_PASSPORT_HISTORY
+        );
+        assert_eq!(
+            model.passport.history.first().map(|h| h.id.as_str()),
+            Some("passport-5")
+        );
+
+        // Ошибка события passport.error.
+        model.passport.mark_scan_sent(false, true);
+        model.apply_passport_scan_accepted(
+            PassportScanResult {
+                job_id: "passport-2-1".to_owned(),
+            },
+            false,
+            true,
+        );
+        model.apply_passport_error(&PassportErrorEvent {
+            job_id: "passport-2-1".to_owned(),
+            message: "не удалось сохранить паспорт".to_owned(),
+        });
+        assert!(!model.passport.is_scanning());
+        assert_eq!(
+            model.passport.error.as_deref(),
+            Some("не удалось сохранить паспорт")
+        );
+        assert_eq!(
+            model.passport.job.as_ref().map(|job| job.state),
+            Some(PassportJobState::Failed)
+        );
+        // Событие с другим job_id игнорируется.
+        model.apply_passport_error(&PassportErrorEvent {
+            job_id: "passport-3-1".to_owned(),
+            message: "чужая ошибка".to_owned(),
+        });
+        assert_eq!(
+            model.passport.error.as_deref(),
+            Some("не удалось сохранить паспорт")
+        );
+
+        // Экспорт: pending -> ответ -> забираем содержимое.
+        model.passport.mark_export_sent(PassportExportFormat::Txt);
+        assert_eq!(
+            model.passport.export_pending,
+            Some(PassportExportFormat::Txt)
+        );
+        model.apply_passport_export(PassportExportResult {
+            format: PassportExportFormat::Txt,
+            content: "Паспорт".to_owned(),
+            filename: "passport-5.txt".to_owned(),
+        });
+        assert!(model.passport.export_pending.is_none());
+        let pending = model.passport.take_pending_export().expect("экспорт");
+        assert_eq!(pending.content, "Паспорт");
+        assert!(model.passport.take_pending_export().is_none());
+        model.passport.mark_export_sent(PassportExportFormat::Json);
+        model.apply_passport_export_error("нет отчёта");
+        assert_eq!(model.passport.export_error.as_deref(), Some("нет отчёта"));
+        assert!(model.passport.export_pending.is_none());
+    }
+
+    #[test]
+    fn passport_sync_state_job_network_change_and_disconnect() {
+        let mut model = UiModel::new();
+        model.set_connection(ConnectionState::Connected);
+        model.apply_network_profiles(network_profiles_result(
+            "np-1",
+            "Wi-Fi Home",
+            NetworkKind::Wifi,
+        ));
+        assert_eq!(model.passport.network_id.as_deref(), Some("np-1"));
+        assert_eq!(model.passport.network_label.as_deref(), Some("Wi-Fi Home"));
+        assert_eq!(model.passport.network_kind, Some(NetworkKind::Wifi));
+
+        model.apply_passport_result(sample_passport_for_model("passport-1", "np-1"));
+        assert!(model.passport.loaded);
+
+        // get_state.passport_job синхронизирует задачу.
+        let mut state = state_with(CoreState::Off, Mode::Auto);
+        state.passport_job = Some(PassportJobView {
+            job_id: "passport-9-1".to_owned(),
+            state: PassportJobState::Running,
+            fast: false,
+            include_custom: true,
+            stage: Some("classify".to_owned()),
+            done: 2,
+            total: 10,
+            percent: 20,
+            started_at: "2026-12-31T10:00:00Z".to_owned(),
+            finished_at: None,
+            message: None,
+        });
+        model.apply_state(state);
+        assert_eq!(
+            model.passport.job.as_ref().map(|job| job.job_id.as_str()),
+            Some("passport-9-1")
+        );
+        assert!(model.passport.is_scanning());
+        assert_eq!(model.passport.percent(), 20);
+
+        // Смена сети сбрасывает кэш паспорта (у каждой сети свой).
+        model.apply_network_profiles(network_profiles_result(
+            "np-2",
+            "Ethernet",
+            NetworkKind::Ethernet,
+        ));
+        assert_eq!(model.passport.network_id.as_deref(), Some("np-2"));
+        assert!(model.passport.report.is_none());
+        assert!(model.passport.history.is_empty());
+        assert!(model.passport.job.is_none());
+        assert!(!model.passport.loaded);
+
+        // Повторное применение того же профиля не сбрасывает загруженный отчёт.
+        model.apply_passport_result(sample_passport_for_model("passport-2", "np-2"));
+        model.apply_network_profiles(network_profiles_result(
+            "np-2",
+            "Ethernet",
+            NetworkKind::Ethernet,
+        ));
+        assert!(model.passport.report.is_some());
+
+        // Отключение очищает состояние паспорта.
+        model.set_connection(ConnectionState::Disconnected {
+            reason: "нет связи".to_owned(),
+        });
+        assert!(model.passport.report.is_none());
+        assert!(model.passport.history.is_empty());
+        assert!(!model.passport.loaded);
+        assert!(model.passport.job.is_none());
+        assert!(!model.passport.is_scanning());
     }
 }

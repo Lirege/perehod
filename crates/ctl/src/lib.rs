@@ -24,15 +24,17 @@ use perehod_common::{
     MetricsProgressEvent, MetricsResultEvent, MetricsRunParams, MetricsRunResult, MetricsSuite,
     MobileExportResult, Mode, OkResult, OptimizeApplyParams, OptimizeApplyResult, OptimizeOutcome,
     OptimizePlanParams, OptimizePlanResult, OptimizeRecord, OptimizeRecordParams,
-    OptimizeRecordResult, OptimizeState, OptimizeStatusResult, PauseParams, PickCancelParams,
-    PickCancelResult, PickProgress, PickProgressState, PickStrategyParams, PickStrategyResult,
-    PingSeries, ProbeResult, ProbeServiceParams, ProbeServiceResult, ScenarioApplyResult,
-    ScenarioIdParams, ScenarioPreview, ScenarioPreviewResult, ScenariosListResult, ServiceRoute,
-    ServiceRuntime, ServiceStateView, SetModeParams, SetServiceParams, SetServiceResult,
-    StateResult, StopDaemonParams, StrategyFragmentsResult, StrategyPreviewParams,
-    StrategyPreviewResult, StrategyRecipe, StrategyRecomposeParams, StrategyRecomposeResult,
-    SubscribeParams, SubscribeTopic, SubscriptionInput, TelegramGetLinkParams,
-    TelegramGetLinkResult, PIPE_NAME,
+    OptimizeRecordResult, OptimizeState, OptimizeStatusResult, PassportErrorEvent,
+    PassportExportFormat, PassportExportParams, PassportExportResult, PassportGetResult,
+    PassportProgressEvent, PassportResultEvent, PassportScanParams, PassportScanResult,
+    PauseParams, PickCancelParams, PickCancelResult, PickProgress, PickProgressState,
+    PickStrategyParams, PickStrategyResult, PingSeries, ProbeResult, ProbeServiceParams,
+    ProbeServiceResult, ScenarioApplyResult, ScenarioIdParams, ScenarioPreview,
+    ScenarioPreviewResult, ScenariosListResult, ServiceRoute, ServiceRuntime, ServiceStateView,
+    SetModeParams, SetServiceParams, SetServiceResult, StateResult, StopDaemonParams,
+    StrategyFragmentsResult, StrategyPreviewParams, StrategyPreviewResult, StrategyRecipe,
+    StrategyRecomposeParams, StrategyRecomposeResult, SubscribeParams, SubscribeTopic,
+    SubscriptionInput, TelegramGetLinkParams, TelegramGetLinkResult, PIPE_NAME,
 };
 use perehod_win::pipe::PipeClient;
 use serde::de::DeserializeOwned;
@@ -51,7 +53,8 @@ perehod-ctl — управление службой Perehod (perehod-daemon)
   --pipe-name <name>   имя named pipe (по умолчанию \\\\.\\pipe\\perehod-daemon-v1)
   --json               печатать результат в JSON (машиночитаемо)
   --timeout <sec>      таймаут ожидания ответа (по умолчанию 15 с; probe — 90 с; diagnose — 20 с;
-                       measure — 35/80/30/30/25/30/40 с по набору; ping — 30 с; dns bench — 25 с)
+                       measure — 35/80/30/30/25/30/40 с по набору; ping — 30 с; dns bench — 25 с;
+                       passport scan — 70 с (--fast) / 150 с (полный))
 
 Команды:
   hello                         проверить связь со службой
@@ -93,6 +96,11 @@ perehod-ctl — управление службой Perehod (perehod-daemon)
   dns flush                     очистить кэш DNS-щита
   dns poison-check              проверить подмену DNS (системный vs DoH)
   dns benchmark                 DNS-бенчмарк через службу (dns.benchmark)
+  passport scan [--fast] [--include-custom]
+                                построить «Интернет-паспорт» сети и дождаться итога
+  passport show                 последний паспорт текущей сети (отчёт и история)
+  passport export [--format json|txt] [--out <file>]
+                                экспортировать последний паспорт (без секретов)
   pause <minutes>               пауза (0 — снять паузу)
   diag                          диагностика (движки, последние пробы)
   report                        собрать отчёт (zip) и показать путь
@@ -336,6 +344,22 @@ pub enum Command {
     DnsPoisonCheck,
     /// `dns benchmark` — синхронный DNS-бенчмарк через `dns.benchmark`.
     DnsBenchmark,
+    /// `passport scan [--fast] [--include-custom]`.
+    PassportScan {
+        /// Быстрый режим (сокращённый набор целей/таймауты).
+        fast: bool,
+        /// Включить цели из «Моих сайтов».
+        include_custom: bool,
+    },
+    /// `passport show` — последний паспорт текущей сети и история.
+    PassportShow,
+    /// `passport export [--format json|txt] [--out <file>]`.
+    PassportExport {
+        /// Формат экспорта.
+        format: PassportExportFormat,
+        /// Куда сохранить (если не задано — stdout).
+        out: Option<PathBuf>,
+    },
     /// `pause <minutes>`.
     Pause(u32),
     /// `diag`.
@@ -457,6 +481,9 @@ where
     let mut optimize_run: Option<String> = None;
     let mut mobile_out: Option<PathBuf> = None;
     let mut mobile_force = false;
+    let mut passport_fast = false;
+    let mut passport_include_custom = false;
+    let mut passport_format: Option<PassportExportFormat> = None;
     let mut strategy_targets: Option<Vec<String>> = None;
     let mut dns_upstreams: Option<Vec<String>> = None;
     let mut dns_prefer_ipv4: Option<Vec<String>> = None;
@@ -653,6 +680,32 @@ where
                     None => require_value(&mut iter, "--prefer-ipv4")?,
                 };
                 dns_prefer_ipv4 = Some(parse_dns_domains(&value, "--prefer-ipv4")?);
+            }
+            "--fast" => {
+                if inline.is_some() {
+                    return Err(CtlError::Cli("--fast не принимает значения".to_owned()));
+                }
+                passport_fast = true;
+            }
+            "--include-custom" => {
+                if inline.is_some() {
+                    return Err(CtlError::Cli(
+                        "--include-custom не принимает значения".to_owned(),
+                    ));
+                }
+                passport_include_custom = true;
+            }
+            "--format" => {
+                let value = match inline {
+                    Some(value) => value,
+                    None => require_value(&mut iter, "--format")?,
+                };
+                let format = PassportExportFormat::parse(&value).ok_or_else(|| {
+                    CtlError::Cli(format!(
+                        "--format: неизвестный формат «{value}» (ожидается json или txt)"
+                    ))
+                })?;
+                passport_format = Some(format);
             }
             "--version" | "-V" => {
                 options.command = Command::Version;
@@ -1058,6 +1111,39 @@ where
                 }
             }
         }
+        "passport" => {
+            let Some(sub) = rest.first() else {
+                return Err(CtlError::Cli(
+                    "использование: passport <scan|show|export>".to_owned(),
+                ));
+            };
+            let sub_args = &rest[1..];
+            match sub.as_str() {
+                "scan" => {
+                    ensure_no_args(sub_args, "passport scan")?;
+                    Command::PassportScan {
+                        fast: passport_fast,
+                        include_custom: passport_include_custom,
+                    }
+                }
+                "show" => {
+                    ensure_no_args(sub_args, "passport show")?;
+                    Command::PassportShow
+                }
+                "export" => {
+                    ensure_no_args(sub_args, "passport export")?;
+                    Command::PassportExport {
+                        format: passport_format.unwrap_or_default(),
+                        out: mobile_out.clone(),
+                    }
+                }
+                other => {
+                    return Err(CtlError::Cli(format!(
+                        "passport: неизвестная подкоманда «{other}» (scan, show, export)"
+                    )))
+                }
+            }
+        }
         "pause" => {
             let Some(value) = rest.first() else {
                 return Err(CtlError::Cli("использование: pause <minutes>".to_owned()));
@@ -1217,9 +1303,31 @@ where
             "опция --run допустима только для optimize plan".to_owned(),
         ));
     }
-    if (mobile_out.is_some() || mobile_force) && !matches!(command, Command::MobileExport { .. }) {
+    if mobile_force && !matches!(command, Command::MobileExport { .. }) {
         return Err(CtlError::Cli(
-            "опции --out и --force допустимы только для mobile export".to_owned(),
+            "опция --force допустима только для mobile export".to_owned(),
+        ));
+    }
+    if mobile_out.is_some()
+        && !matches!(
+            command,
+            Command::MobileExport { .. } | Command::PassportExport { .. }
+        )
+    {
+        return Err(CtlError::Cli(
+            "опция --out допустима только для mobile export и passport export".to_owned(),
+        ));
+    }
+    if (passport_fast || passport_include_custom)
+        && !matches!(command, Command::PassportScan { .. })
+    {
+        return Err(CtlError::Cli(
+            "опции --fast и --include-custom допустимы только для passport scan".to_owned(),
+        ));
+    }
+    if passport_format.is_some() && !matches!(command, Command::PassportExport { .. }) {
+        return Err(CtlError::Cli(
+            "опция --format допустима только для passport export".to_owned(),
         ));
     }
     if strategy_targets.is_some() && !matches!(command, Command::StrategyRecompose { .. }) {
@@ -2465,6 +2573,188 @@ fn run_dns_benchmark_ipc<C: CtlTransport>(
     Ok(())
 }
 
+fn print_passport_get(result: &PassportGetResult, out: &mut dyn Write) -> std::io::Result<()> {
+    match &result.report {
+        Some(report) => {
+            write!(out, "{}", perehod_common::render_passport_txt(report))?;
+        }
+        None => {
+            writeln!(
+                out,
+                "Паспорт для текущей сети ещё не построен — выполните: perehod-ctl passport scan"
+            )?;
+        }
+    }
+    if !result.history.is_empty() {
+        writeln!(out)?;
+        writeln!(out, "История паспортов сети ({}):", result.history.len())?;
+        for entry in &result.history {
+            writeln!(
+                out,
+                "  {} — {} — {} — работает {}, DPI {}, IP-блок {}, IPv6 {}",
+                entry.id,
+                entry.generated_at,
+                if entry.fast {
+                    "быстрый"
+                } else {
+                    "полный"
+                },
+                entry.summary.direct_ok,
+                entry.summary.dpi_bypass,
+                entry.summary.blocked_ip,
+                entry.summary.broken_ipv6
+            )?;
+        }
+    }
+    Ok(())
+}
+
+fn run_passport_scan<C: CtlTransport>(
+    client: &mut C,
+    fast: bool,
+    include_custom: bool,
+    options: &Options,
+    out: &mut dyn Write,
+) -> Result<(), CtlError> {
+    let timeout = command_timeout(options);
+    client.clear_pending_events();
+    client.request(
+        methods::SUBSCRIBE,
+        json!(SubscribeParams {
+            topics: vec![SubscribeTopic::Passport],
+        }),
+        timeout,
+    )?;
+    let result = client.request(
+        methods::PASSPORT_SCAN,
+        json!(PassportScanParams {
+            include_custom,
+            fast,
+        }),
+        timeout,
+    )?;
+    let started: PassportScanResult = from_value(result, "passport.scan")?;
+    let job_id = started.job_id;
+    if !options.json {
+        let _ = writeln!(
+            out,
+            "Паспорт сети: проверяем цели ({})…",
+            if fast {
+                "быстрый режим"
+            } else {
+                "полный режим"
+            }
+        );
+    }
+    let deadline = std::time::Instant::now() + timeout;
+    loop {
+        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+        if remaining.is_zero() {
+            return Err(CtlError::Io(
+                "таймаут ожидания результата паспорта".to_owned(),
+            ));
+        }
+        let (method, payload) = client.wait_event(remaining)?;
+        match method.as_str() {
+            events::PASSPORT_PROGRESS => {
+                if let Ok(progress) = serde_json::from_value::<PassportProgressEvent>(payload) {
+                    if progress.job_id == job_id && !options.json {
+                        let _ = writeln!(
+                            out,
+                            "  {} — {}/{} ({}%)",
+                            passport_stage_ru(&progress.stage),
+                            progress.done,
+                            progress.total,
+                            progress.percent
+                        );
+                    }
+                }
+            }
+            events::PASSPORT_RESULT => {
+                let event: PassportResultEvent = from_value(payload, "passport.result")?;
+                if options.json {
+                    print_json_result(&event.report, out);
+                } else {
+                    write!(
+                        out,
+                        "{}",
+                        perehod_common::render_passport_txt(&event.report)
+                    )
+                    .ok();
+                }
+                return Ok(());
+            }
+            events::PASSPORT_ERROR => {
+                let event: PassportErrorEvent = from_value(payload, "passport.error")?;
+                if event.job_id == job_id || event.job_id.is_empty() {
+                    return Err(CtlError::Daemon {
+                        code: "passport_failed".to_owned(),
+                        message: event.message,
+                        detail_code: None,
+                    });
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn passport_stage_ru(stage: &str) -> &str {
+    match stage {
+        "classify" => "классификация целей",
+        "done" => "готово",
+        "error" => "ошибка",
+        other => other,
+    }
+}
+
+fn run_passport_export<C: CtlTransport>(
+    client: &mut C,
+    format: PassportExportFormat,
+    out_path: Option<&Path>,
+    options: &Options,
+    out: &mut dyn Write,
+) -> Result<(), CtlError> {
+    let timeout = command_timeout(options);
+    let result = client.request(
+        methods::PASSPORT_EXPORT,
+        json!(PassportExportParams { format }),
+        timeout,
+    )?;
+    let export: PassportExportResult = from_value(result, "passport.export")?;
+    match out_path {
+        Some(path) => {
+            write_secret_file_atomic(path, &export.content)?;
+            if options.json {
+                print_json_result(
+                    &json!({
+                        "path": path.display().to_string(),
+                        "format": export.format,
+                        "filename": export.filename,
+                        "bytes": export.content.len(),
+                    }),
+                    out,
+                );
+            } else {
+                let _ = writeln!(
+                    out,
+                    "Паспорт сохранён: {} ({}, {} байт)",
+                    path.display(),
+                    export.format,
+                    export.content.len()
+                );
+            }
+        }
+        None => {
+            write!(out, "{}", export.content).ok();
+            if !export.content.ends_with('\n') {
+                writeln!(out).ok();
+            }
+        }
+    }
+    Ok(())
+}
+
 fn print_poison_result(
     result: &perehod_common::PoisonCheckResult,
     out: &mut dyn Write,
@@ -2798,6 +3088,7 @@ fn command_timeout(options: &Options) -> Duration {
         Command::Ping { .. } => Duration::from_secs(30),
         Command::DnsBench | Command::DnsBenchmark => Duration::from_secs(25),
         Command::StrategyRecompose { .. } => Duration::from_secs(60),
+        Command::PassportScan { fast, .. } => Duration::from_secs(if *fast { 70 } else { 150 }),
         _ => Duration::from_secs(15),
     }
 }
@@ -3181,6 +3472,18 @@ pub fn run_with_io<C: CtlTransport>(
         Command::StrategyRecompose { targets } => {
             return run_strategy_recompose(client, targets, options, out);
         }
+        Command::PassportScan {
+            fast,
+            include_custom,
+        } => {
+            return run_passport_scan(client, *fast, *include_custom, options, out);
+        }
+        Command::PassportExport {
+            format,
+            out: out_path,
+        } => {
+            return run_passport_export(client, *format, out_path.as_deref(), options, out);
+        }
         _ => {}
     }
     let timeout = command_timeout(options);
@@ -3191,7 +3494,9 @@ pub fn run_with_io<C: CtlTransport>(
         | Command::DnsBench
         | Command::DnsBenchmark
         | Command::MobileExport { .. }
-        | Command::StrategyRecompose { .. } => {
+        | Command::StrategyRecompose { .. }
+        | Command::PassportScan { .. }
+        | Command::PassportExport { .. } => {
             unreachable!("обработаны выше")
         }
         Command::Hello => (
@@ -3345,6 +3650,7 @@ pub fn run_with_io<C: CtlTransport>(
         Command::DnsDisable => (methods::DNS_DISABLE, json!(DnsDisableParams {})),
         Command::DnsFlush => (methods::DNS_FLUSH, json!(DnsFlushParams {})),
         Command::DnsPoisonCheck => (methods::DNS_POISON_CHECK, json!(DnsPoisonCheckParams {})),
+        Command::PassportShow => (methods::PASSPORT_GET, json!(EmptyParams {})),
         Command::UpdatesCheck => (methods::UPDATES_CHECK, json!(EmptyParams {})),
         Command::UpdatesApply => (methods::UPDATES_APPLY, json!(EmptyParams {})),
         Command::Stop => (
@@ -3551,6 +3857,10 @@ pub fn run_with_io<C: CtlTransport>(
             let checked: DnsPoisonCheckResult = from_value(result, "dns.poison_check")?;
             print_poison_result(&checked.result, out).ok();
         }
+        Command::PassportShow => {
+            let passport: PassportGetResult = from_value(result, "passport.get")?;
+            print_passport_get(&passport, out).ok();
+        }
         Command::UpdatesCheck => {
             let check: perehod_common::UpdatesCheckResult = from_value(result, "updates.check")?;
             if check.available {
@@ -3577,6 +3887,7 @@ pub fn run_with_io<C: CtlTransport>(
         Command::DnsBenchmark => {}
         Command::MobileExport { .. } => {}
         Command::StrategyRecompose { .. } => {}
+        Command::PassportScan { .. } | Command::PassportExport { .. } => {}
     }
     Ok(())
 }
@@ -3822,6 +4133,7 @@ mod tests {
             previous_scenario: None,
             strategy_composition: None,
             dns_guard: None,
+            passport_job: None,
         }
     }
 
@@ -6144,5 +6456,301 @@ mod tests {
             }
             other => panic!("ожидалась ошибка службы: {other}"),
         }
+    }
+
+    fn sample_passport_report() -> perehod_common::PassportReport {
+        perehod_common::PassportReport {
+            schema_version: 1,
+            id: "passport-1".into(),
+            generated_at: "2026-12-31T10:00:00Z".into(),
+            network_profile_id: "np-1".into(),
+            network_label: Some("Wi-Fi Home".into()),
+            fast: true,
+            summary: perehod_common::PassportSummary {
+                direct_ok: 1,
+                blocked_ip: 1,
+                total: 2,
+                ..Default::default()
+            },
+            targets: vec![perehod_common::PassportTargetReport {
+                id: "instagram-web".into(),
+                name: "Instagram".into(),
+                service_id: Some("instagram".into()),
+                custom: false,
+                target: "www.instagram.com".into(),
+                blocker: perehod_common::BlockerClass::IpBlocked,
+                verdict: perehod_common::PassportVerdict::IpBlocked,
+                note_ru: "Сервер недоступен по IP — DPI не поможет".into(),
+                latency_ms: None,
+                evidence_short: None,
+            }],
+            recommendations: vec!["Нужен резервный туннель".into()],
+            notes: vec![],
+        }
+    }
+
+    #[test]
+    fn parse_passport_commands_and_usage() {
+        assert_eq!(
+            parse(&["passport", "scan"]).unwrap().command,
+            Command::PassportScan {
+                fast: false,
+                include_custom: false,
+            }
+        );
+        assert_eq!(
+            parse(&["passport", "scan", "--fast", "--include-custom"])
+                .unwrap()
+                .command,
+            Command::PassportScan {
+                fast: true,
+                include_custom: true,
+            }
+        );
+        assert_eq!(
+            parse(&["passport", "show"]).unwrap().command,
+            Command::PassportShow
+        );
+        assert_eq!(
+            parse(&["passport", "export"]).unwrap().command,
+            Command::PassportExport {
+                format: PassportExportFormat::Json,
+                out: None,
+            }
+        );
+        assert_eq!(
+            parse(&[
+                "passport",
+                "export",
+                "--format",
+                "txt",
+                "--out",
+                r"C:\tmp\passport.txt",
+            ])
+            .unwrap()
+            .command,
+            Command::PassportExport {
+                format: PassportExportFormat::Txt,
+                out: Some(PathBuf::from(r"C:\tmp\passport.txt")),
+            }
+        );
+        assert!(parse(&["passport"]).is_err());
+        assert!(parse(&["passport", "bad"]).is_err());
+        assert!(parse(&["passport", "scan", "--format", "txt"]).is_err());
+        assert!(parse(&["passport", "export", "--format", "pdf"]).is_err());
+        assert!(parse(&["passport", "show", "--fast"]).is_err());
+        assert!(parse(&["passport", "show", "--out", "x"]).is_err());
+        assert!(parse(&["status", "--include-custom"]).is_err());
+        assert!(parse(&["passport", "scan", "extra"]).is_err());
+        assert!(USAGE.contains("passport scan [--fast] [--include-custom]"));
+        assert!(USAGE.contains("passport show"));
+        assert!(USAGE.contains("passport export [--format json|txt] [--out <file>]"));
+    }
+
+    #[test]
+    fn run_passport_scan_waits_for_events_and_prints_report() {
+        let report = sample_passport_report();
+        let job_id = "passport-1-1";
+        let events = vec![
+            (
+                events::PASSPORT_PROGRESS,
+                serde_json::to_value(PassportProgressEvent {
+                    job_id: job_id.into(),
+                    stage: "classify".into(),
+                    done: 1,
+                    total: 2,
+                    percent: 50,
+                })
+                .unwrap(),
+            ),
+            (
+                events::PASSPORT_PROGRESS,
+                serde_json::to_value(PassportProgressEvent {
+                    job_id: "other-job".into(),
+                    stage: "classify".into(),
+                    done: 2,
+                    total: 2,
+                    percent: 100,
+                })
+                .unwrap(),
+            ),
+            (
+                events::PASSPORT_RESULT,
+                serde_json::to_value(PassportResultEvent {
+                    report: report.clone(),
+                })
+                .unwrap(),
+            ),
+        ];
+        let mut transport = EventMockTransport::new(
+            vec![
+                Ok(serde_json::to_value(OkResult::ok()).unwrap()),
+                Ok(serde_json::to_value(PassportScanResult {
+                    job_id: job_id.into(),
+                })
+                .unwrap()),
+            ],
+            events.clone(),
+        );
+        let options = parse(&["passport", "scan", "--fast"]).unwrap();
+        let mut out = Vec::new();
+        run_with(&mut transport, &options, &mut out).unwrap();
+        let text = String::from_utf8(out).unwrap();
+        assert!(text.contains("классификация целей — 1/2 (50%)"), "{text}");
+        assert!(!text.contains("other-job"), "{text}");
+        assert!(text.contains("Паспорт сети Perehod"), "{text}");
+        assert!(text.contains("Instagram"), "{text}");
+        assert_eq!(transport.calls[0].0, methods::SUBSCRIBE);
+        assert_eq!(transport.calls[0].1, json!({"topics": ["passport"]}));
+        assert_eq!(transport.calls[0].2, Duration::from_secs(70));
+        assert_eq!(transport.calls[1].0, methods::PASSPORT_SCAN);
+        assert_eq!(transport.calls[1].1["fast"], true);
+        assert_eq!(transport.calls[1].2, Duration::from_secs(70));
+
+        // Полный режим: таймаут 150 с, --json печатает только отчёт.
+        let mut transport = EventMockTransport::new(
+            vec![
+                Ok(serde_json::to_value(OkResult::ok()).unwrap()),
+                Ok(serde_json::to_value(PassportScanResult {
+                    job_id: job_id.into(),
+                })
+                .unwrap()),
+            ],
+            vec![(
+                events::PASSPORT_RESULT,
+                serde_json::to_value(PassportResultEvent {
+                    report: report.clone(),
+                })
+                .unwrap(),
+            )],
+        );
+        let options = parse(&["--json", "passport", "scan", "--include-custom"]).unwrap();
+        let mut out = Vec::new();
+        run_with(&mut transport, &options, &mut out).unwrap();
+        let text = String::from_utf8(out).unwrap();
+        let parsed: Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(parsed["ok"], true);
+        assert_eq!(parsed["result"]["id"], "passport-1");
+        assert!(!text.contains("проверяем цели"), "{text}");
+        assert_eq!(transport.calls[0].2, Duration::from_secs(150));
+        assert_eq!(transport.calls[1].1["include_custom"], true);
+
+        // Событие ошибки → ошибка службы с кодом passport_failed.
+        let mut transport = EventMockTransport::new(
+            vec![
+                Ok(serde_json::to_value(OkResult::ok()).unwrap()),
+                Ok(serde_json::to_value(PassportScanResult {
+                    job_id: job_id.into(),
+                })
+                .unwrap()),
+            ],
+            vec![(
+                events::PASSPORT_ERROR,
+                serde_json::to_value(PassportErrorEvent {
+                    job_id: job_id.into(),
+                    message: "mock: не удалось сохранить паспорт".into(),
+                })
+                .unwrap(),
+            )],
+        );
+        let options = parse(&["passport", "scan", "--fast"]).unwrap();
+        let mut out = Vec::new();
+        let error = run_with(&mut transport, &options, &mut out).unwrap_err();
+        assert_eq!(error.exit_code(), 1);
+        match &error {
+            CtlError::Daemon { code, message, .. } => {
+                assert_eq!(code, "passport_failed");
+                assert!(message.contains("не удалось сохранить"), "{message}");
+            }
+            other => panic!("ожидалась ошибка службы: {other}"),
+        }
+    }
+
+    #[test]
+    fn run_passport_show_and_export_to_stdout_and_file() {
+        let report = sample_passport_report();
+        let get = PassportGetResult {
+            report: Some(report.clone()),
+            history: vec![report.history_entry()],
+        };
+        let mut transport = MockTransport {
+            responses: vec![Ok(serde_json::to_value(&get).unwrap())],
+            calls: vec![],
+        };
+        let options = parse(&["passport", "show"]).unwrap();
+        let mut out = Vec::new();
+        run_with(&mut transport, &options, &mut out).unwrap();
+        let text = String::from_utf8(out).unwrap();
+        assert!(text.contains("Паспорт сети Perehod"), "{text}");
+        assert!(text.contains("Wi-Fi Home (np-1)"), "{text}");
+        assert!(text.contains("История паспортов сети (1)"), "{text}");
+        assert_eq!(transport.calls[0].0, methods::PASSPORT_GET);
+
+        let mut transport = MockTransport {
+            responses: vec![Ok(
+                serde_json::to_value(PassportGetResult::default()).unwrap()
+            )],
+            calls: vec![],
+        };
+        let options = parse(&["passport", "show"]).unwrap();
+        let mut out = Vec::new();
+        run_with(&mut transport, &options, &mut out).unwrap();
+        assert!(String::from_utf8(out).unwrap().contains("ещё не построен"));
+
+        // Экспорт в stdout (txt) — без обёртки.
+        let export = PassportExportResult {
+            format: PassportExportFormat::Txt,
+            content: "Паспорт сети Perehod\nЦели: Instagram\n".into(),
+            filename: "passport-1.txt".into(),
+        };
+        let mut transport = MockTransport {
+            responses: vec![Ok(serde_json::to_value(&export).unwrap())],
+            calls: vec![],
+        };
+        let options = parse(&["passport", "export", "--format", "txt"]).unwrap();
+        let mut out = Vec::new();
+        run_with(&mut transport, &options, &mut out).unwrap();
+        let text = String::from_utf8(out).unwrap();
+        assert_eq!(text, "Паспорт сети Perehod\nЦели: Instagram\n");
+        assert_eq!(transport.calls[0].0, methods::PASSPORT_EXPORT);
+        assert_eq!(transport.calls[0].1, json!({"format": "txt"}));
+
+        // Экспорт в файл (--out) + JSON-сводка.
+        let target = std::env::temp_dir().join(format!(
+            "perehod-ctl-passport-export-{}.json",
+            std::process::id()
+        ));
+        let _ = fs::remove_file(&target);
+        let export_json = PassportExportResult {
+            format: PassportExportFormat::Json,
+            content: "{\"schema_version\":1}\n".into(),
+            filename: "passport-1.json".into(),
+        };
+        let mut transport = MockTransport {
+            responses: vec![Ok(serde_json::to_value(&export_json).unwrap())],
+            calls: vec![],
+        };
+        let options = parse(&[
+            "--json",
+            "passport",
+            "export",
+            "--out",
+            target.to_str().unwrap(),
+        ])
+        .unwrap();
+        let mut out = Vec::new();
+        run_with(&mut transport, &options, &mut out).unwrap();
+        let text = String::from_utf8(out).unwrap();
+        let parsed: Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(parsed["ok"], true);
+        assert_eq!(parsed["result"]["format"], "json");
+        assert_eq!(parsed["result"]["filename"], "passport-1.json");
+        assert_eq!(
+            fs::read_to_string(&target).unwrap(),
+            "{\"schema_version\":1}\n"
+        );
+        assert_eq!(transport.calls[0].0, methods::PASSPORT_EXPORT);
+        assert_eq!(transport.calls[0].1, json!({"format": "json"}));
+        let _ = fs::remove_file(&target);
     }
 }

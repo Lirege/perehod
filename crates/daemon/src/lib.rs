@@ -44,6 +44,10 @@ pub mod network_profiles;
 pub mod optimize_runtime;
 /// Хранилище оптимизаций M6.1 (`optimization/history.jsonl`, `pending.json`).
 pub mod optimize_store;
+/// Рантайм «Интернет-паспорта» M6.2 (`passport.scan`, классификация целей).
+pub mod passport_runtime;
+/// Кэш «Интернет-паспорта» по сетевым профилям (`passport/<id>.json`).
+pub mod passport_store;
 pub mod proxy_runtime;
 /// Очередь отложенного пере-применения активной DPI-стратегии.
 pub mod reapply_queue;

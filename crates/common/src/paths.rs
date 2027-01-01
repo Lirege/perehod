@@ -81,6 +81,8 @@ pub const METRICS_RUNS_FILE: &str = "runs.jsonl";
 pub const METRICS_LATEST_FILE: &str = "latest.json";
 /// Имя подкаталога эталонов «до» для A/B (`baselines`).
 pub const METRICS_BASELINES_DIR_NAME: &str = "baselines";
+/// Имя каталога кэша «Интернет-паспорта» (`passport`, M6.2).
+pub const PASSPORT_DIR_NAME: &str = "passport";
 /// Имя каталога оптимизаций (`optimization`).
 pub const OPTIMIZATION_DIR_NAME: &str = "optimization";
 /// Имя файла истории оптимизаций (`history.jsonl`).
@@ -246,6 +248,11 @@ impl DaemonPaths {
     /// Каталог эталонов «до» для A/B (`metrics\baselines`).
     pub fn metrics_baselines_dir(&self) -> PathBuf {
         self.metrics_dir().join(METRICS_BASELINES_DIR_NAME)
+    }
+
+    /// Каталог кэша «Интернет-паспорта» по сетям (`passport`).
+    pub fn passport_dir(&self) -> PathBuf {
+        self.program_data.join(PASSPORT_DIR_NAME)
     }
 
     /// Каталог оптимизаций (`optimization`).

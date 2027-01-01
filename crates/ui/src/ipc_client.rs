@@ -29,15 +29,17 @@ use perehod_common::{
     MetricsResultEvent, MetricsRunParams, MetricsRunResult, MetricsSuite, MobileExportResult, Mode,
     NetworkProfilesResult, OkResult, OptimizeApplyParams, OptimizeApplyResult, OptimizePlanParams,
     OptimizePlanResult, OptimizeRecordParams, OptimizeRecordResult, OptimizeStateEvent,
-    OptimizeStatusResult, PauseParams, PickCancelParams, PickCancelResult, PickStrategyParams,
-    PickStrategyResult, ProbeRecord, ProbeResult, ProbeResultEvent, ProbeServiceParams,
-    ProbeServiceResult, QuicPolicy, ScenarioApplyResult, ScenarioIdParams, ScenarioPreviewResult,
-    ScenariosListResult, ServiceRoute, ServiceStatusEvent, SetModeParams, SetQuicPolicyParams,
-    SetQuicPolicyResult, SetServiceParams, SetServiceResult, StateEvent, StateResult,
-    StrategyFragmentsResult, StrategyPreviewParams, StrategyPreviewResult, StrategyRecipe,
-    StrategyRecomposeParams, StrategyRecomposeResult, SubscribeParams, SubscribeTopic,
-    SubscriptionInput, TelegramGetLinkResult, TelegramStateResult, ToastEvent, ToastLevel,
-    PIPE_NAME,
+    OptimizeStatusResult, PassportErrorEvent, PassportExportFormat, PassportExportParams,
+    PassportExportResult, PassportGetResult, PassportInvalidateResult, PassportProgressEvent,
+    PassportResultEvent, PassportScanParams, PassportScanResult, PauseParams, PickCancelParams,
+    PickCancelResult, PickStrategyParams, PickStrategyResult, ProbeRecord, ProbeResult,
+    ProbeResultEvent, ProbeServiceParams, ProbeServiceResult, QuicPolicy, ScenarioApplyResult,
+    ScenarioIdParams, ScenarioPreviewResult, ScenariosListResult, ServiceRoute, ServiceStatusEvent,
+    SetModeParams, SetQuicPolicyParams, SetQuicPolicyResult, SetServiceParams, SetServiceResult,
+    StateEvent, StateResult, StrategyFragmentsResult, StrategyPreviewParams, StrategyPreviewResult,
+    StrategyRecipe, StrategyRecomposeParams, StrategyRecomposeResult, SubscribeParams,
+    SubscribeTopic, SubscriptionInput, TelegramGetLinkResult, TelegramStateResult, ToastEvent,
+    ToastLevel, PIPE_NAME,
 };
 use perehod_win::{PipeClient, PipeError};
 
@@ -254,6 +256,22 @@ pub enum IpcCommand {
     DnsFlush,
     /// `dns.poison_check {}` — проверить подмену DNS.
     DnsPoisonCheck,
+    /// `passport.get {}` — последний паспорт текущей сети и история.
+    PassportGet,
+    /// `passport.scan { fast, include_custom }` — запуск паспорта в фоне.
+    PassportScan {
+        /// Быстрый режим (ключевые цели, сокращённые таймауты).
+        fast: bool,
+        /// Включить цели из «Моих сайтов».
+        include_custom: bool,
+    },
+    /// `passport.export { format }` — экспорт последнего паспорта.
+    PassportExport {
+        /// Формат экспорта (`json`/`txt`).
+        format: PassportExportFormat,
+    },
+    /// `passport.invalidate {}` — очистить кэш паспорта текущей сети.
+    PassportInvalidate,
 }
 
 impl IpcCommand {
@@ -310,6 +328,10 @@ impl IpcCommand {
             Self::DnsDisable => methods::DNS_DISABLE,
             Self::DnsFlush => methods::DNS_FLUSH,
             Self::DnsPoisonCheck => methods::DNS_POISON_CHECK,
+            Self::PassportGet => methods::PASSPORT_GET,
+            Self::PassportScan { .. } => methods::PASSPORT_SCAN,
+            Self::PassportExport { .. } => methods::PASSPORT_EXPORT,
+            Self::PassportInvalidate => methods::PASSPORT_INVALIDATE,
         }
     }
 
@@ -366,6 +388,10 @@ impl IpcCommand {
             Self::DnsDisable => "выключение DNS-щита",
             Self::DnsFlush => "очистка кэша DNS-щита",
             Self::DnsPoisonCheck => "проверка подмены DNS",
+            Self::PassportGet => "загрузка паспорта сети",
+            Self::PassportScan { .. } => "построение паспорта сети",
+            Self::PassportExport { .. } => "экспорт паспорта сети",
+            Self::PassportInvalidate => "очистка кэша паспорта",
         }
     }
 
@@ -399,7 +425,19 @@ impl IpcCommand {
             | Self::DnsStatus
             | Self::DnsDisable
             | Self::DnsFlush
-            | Self::DnsPoisonCheck => serde_json::to_value(EmptyParams {}),
+            | Self::DnsPoisonCheck
+            | Self::PassportGet
+            | Self::PassportInvalidate => serde_json::to_value(EmptyParams {}),
+            Self::PassportScan {
+                fast,
+                include_custom,
+            } => serde_json::to_value(PassportScanParams {
+                include_custom: *include_custom,
+                fast: *fast,
+            }),
+            Self::PassportExport { format } => {
+                serde_json::to_value(PassportExportParams { format: *format })
+            }
             Self::DnsEnable {
                 upstreams,
                 prefer_ipv4_domains,
@@ -618,6 +656,7 @@ impl Default for IpcClientConfig {
                 SubscribeTopic::Metrics,
                 SubscribeTopic::Optimize,
                 SubscribeTopic::Dns,
+                SubscribeTopic::Passport,
             ],
             client_version: env!("CARGO_PKG_VERSION").to_owned(),
             on_telegram_link: None,
@@ -898,6 +937,13 @@ pub(crate) fn mark_command_sent(model: &mut UiModel, command: &IpcCommand) {
         | IpcCommand::DnsDisable
         | IpcCommand::DnsFlush
         | IpcCommand::DnsPoisonCheck => model.optimize.mark_dns_action_sent(),
+        IpcCommand::PassportGet => model.passport.mark_get_sent(),
+        IpcCommand::PassportScan {
+            fast,
+            include_custom,
+        } => model.passport.mark_scan_sent(*fast, *include_custom),
+        IpcCommand::PassportExport { format } => model.passport.mark_export_sent(*format),
+        IpcCommand::PassportInvalidate => {}
         _ => {}
     }
 }
@@ -951,6 +997,10 @@ pub(crate) fn clear_command_pending(model: &mut UiModel, command: &IpcCommand) {
         | IpcCommand::DnsDisable
         | IpcCommand::DnsFlush
         | IpcCommand::DnsPoisonCheck => model.optimize.dns_pending = false,
+        IpcCommand::PassportGet => model.passport.loading = false,
+        IpcCommand::PassportScan { .. } => model.passport.scan_pending = false,
+        IpcCommand::PassportExport { .. } => model.passport.export_pending = None,
+        IpcCommand::PassportInvalidate => {}
         IpcCommand::MobileExportProfile => model.mobile_export.pending = false,
         IpcCommand::NetworkProfiles => model.home.network_profiles_loading = false,
         IpcCommand::DiagnoseService { service, .. }
@@ -1434,6 +1484,41 @@ fn handle_command_failure(
                 state.push_command_error(command.label_ru(), message);
             });
         }
+        IpcCommand::PassportGet => {
+            ctx.update(|state| {
+                state.apply_passport_get_error(message);
+            });
+        }
+        IpcCommand::PassportScan { .. } => {
+            let conflict = code == Some(ErrorCode::Conflict);
+            ctx.update(|state| {
+                clear_command_pending(state, command);
+                state.apply_passport_scan_error(message);
+                if conflict {
+                    let text = if message.trim().is_empty() {
+                        "Паспорт уже строится — дождитесь завершения".to_owned()
+                    } else {
+                        format!("Паспорт уже строится — дождитесь завершения: {message}")
+                    };
+                    state.push_notice(ToastLevel::Info, text);
+                } else {
+                    state.push_command_error(command.label_ru(), message);
+                }
+            });
+        }
+        IpcCommand::PassportExport { .. } => {
+            ctx.update(|state| {
+                clear_command_pending(state, command);
+                state.apply_passport_export_error(message);
+                state.push_command_error(command.label_ru(), message);
+            });
+        }
+        IpcCommand::PassportInvalidate => {
+            ctx.update(|state| {
+                clear_command_pending(state, command);
+                state.push_command_error(command.label_ru(), message);
+            });
+        }
         IpcCommand::ProbeService { id } => {
             ctx.update(|state| {
                 clear_command_pending(state, command);
@@ -1634,6 +1719,32 @@ fn handle_command_timeout(command: &IpcCommand, ctx: &SessionContext<'_>) {
             ctx.update(|state| {
                 clear_command_pending(state, command);
                 state.optimize.apply_dns_error(text.clone());
+                state.push_notice(ToastLevel::Error, text);
+            });
+        }
+        IpcCommand::PassportGet => {
+            ctx.update(|state| {
+                clear_command_pending(state, command);
+                state.apply_passport_get_error(&text);
+            });
+        }
+        IpcCommand::PassportScan { .. } => {
+            ctx.update(|state| {
+                clear_command_pending(state, command);
+                state.apply_passport_scan_error(&text);
+                state.push_notice(ToastLevel::Error, text);
+            });
+        }
+        IpcCommand::PassportExport { .. } => {
+            ctx.update(|state| {
+                clear_command_pending(state, command);
+                state.apply_passport_export_error(&text);
+                state.push_notice(ToastLevel::Error, text);
+            });
+        }
+        IpcCommand::PassportInvalidate => {
+            ctx.update(|state| {
+                clear_command_pending(state, command);
                 state.push_notice(ToastLevel::Error, text);
             });
         }
@@ -1984,6 +2095,26 @@ fn handle_event(envelope: &Envelope, ctx: &mut SessionContext<'_>) {
         events::DNS_STATE => {
             if let Ok(event) = serde_json::from_value::<DnsStateEvent>(envelope.params.clone()) {
                 ctx.update(|state| state.apply_dns_status(event.status));
+            }
+        }
+        events::PASSPORT_PROGRESS => {
+            if let Ok(event) =
+                serde_json::from_value::<PassportProgressEvent>(envelope.params.clone())
+            {
+                ctx.update(|state| state.apply_passport_progress(event));
+            }
+        }
+        events::PASSPORT_RESULT => {
+            if let Ok(event) =
+                serde_json::from_value::<PassportResultEvent>(envelope.params.clone())
+            {
+                ctx.update(|state| state.apply_passport_result(event.report));
+            }
+        }
+        events::PASSPORT_ERROR => {
+            if let Ok(event) = serde_json::from_value::<PassportErrorEvent>(envelope.params.clone())
+            {
+                ctx.update(|state| state.apply_passport_error(&event));
             }
         }
         _ => {}
@@ -2553,6 +2684,49 @@ fn apply_command_result(
                     state
                         .optimize
                         .apply_dns_error(format!("некорректный ответ службы: {err}"));
+                }),
+            }
+        }
+        IpcCommand::PassportGet => match serde_json::from_value::<PassportGetResult>(result) {
+            Ok(response) => ctx.update(|state| state.apply_passport_get(response)),
+            Err(err) => ctx.update(|state| {
+                state.apply_passport_get_error(&format!("некорректный ответ службы: {err}"));
+            }),
+        },
+        IpcCommand::PassportScan {
+            fast,
+            include_custom,
+        } => match serde_json::from_value::<PassportScanResult>(result) {
+            Ok(response) => ctx.update(|state| {
+                state.apply_passport_scan_accepted(response, fast, include_custom);
+            }),
+            Err(err) => ctx.update(|state| {
+                state.apply_passport_scan_error(&format!("некорректный ответ службы: {err}"));
+            }),
+        },
+        IpcCommand::PassportExport { .. } => {
+            match serde_json::from_value::<PassportExportResult>(result) {
+                Ok(response) => ctx.update(|state| state.apply_passport_export(response)),
+                Err(err) => ctx.update(|state| {
+                    state.apply_passport_export_error(&format!("некорректный ответ службы: {err}"));
+                }),
+            }
+        }
+        IpcCommand::PassportInvalidate => {
+            match serde_json::from_value::<PassportInvalidateResult>(result) {
+                Ok(response) => ctx.update(|state| {
+                    if response.removed {
+                        state.passport.report = None;
+                        state.passport.history.clear();
+                        state.passport.loaded = true;
+                        state.push_notice(ToastLevel::Info, "Кэш паспорта очищен");
+                    }
+                }),
+                Err(err) => ctx.update(|state| {
+                    state.push_command_error(
+                        "очистка кэша паспорта",
+                        &format!("некорректный ответ службы: {err}"),
+                    );
                 }),
             }
         }

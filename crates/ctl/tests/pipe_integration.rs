@@ -62,6 +62,7 @@ fn sample_state() -> GetStateResult {
         previous_scenario: None,
         strategy_composition: None,
         dns_guard: None,
+        passport_job: None,
     }
 }
 

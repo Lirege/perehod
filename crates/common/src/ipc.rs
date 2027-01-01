@@ -15,6 +15,7 @@ use crate::metrics::{
 };
 use crate::network_profile::NetworkProfile;
 use crate::optimize::{OptimizeProposal, OptimizeRecord};
+use crate::passport::{PassportExportFormat, PassportHistoryEntry, PassportReport};
 use crate::paths::{ENVELOPE_VERSION, IPC_MAX_MESSAGE_BYTES, IPC_PROTOCOL_VERSION};
 use crate::probe::ProbeResult;
 use crate::profile::StrategyProfile;
@@ -341,6 +342,8 @@ pub enum SubscribeTopic {
     Optimize,
     /// События `dns.state` (M6.2, DNS-щит).
     Dns,
+    /// События `passport.progress`/`passport.result`/`passport.error` (M6.2).
+    Passport,
 }
 
 /// Параметры `subscribe`.
@@ -1004,6 +1007,9 @@ pub struct GetStateResult {
     /// Краткий статус DNS-щита (M6.2, аддитивно; `None` — нет данных).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dns_guard: Option<GetStateDnsGuard>,
+    /// Задача «Интернет-паспорта» `passport.scan` (текущая/последняя; M6.2, аддитивно).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub passport_job: Option<PassportJobView>,
 }
 
 /// Краткий статус DNS-щита для `get_state.dns_guard` (без секретов).
@@ -1506,6 +1512,148 @@ pub struct MetricsErrorEvent {
     pub message: String,
 }
 
+/// Параметры `passport.scan`.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PassportScanParams {
+    /// Включить цели из «Моих сайтов» (по умолчанию выключено).
+    #[serde(skip_serializing_if = "is_false")]
+    pub include_custom: bool,
+    /// Быстрый режим (сокращённый набор целей и таймауты).
+    #[serde(skip_serializing_if = "is_false")]
+    pub fast: bool,
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
+}
+
+/// Результат `passport.scan` (`{job_id}`); итог приходит событием `passport.result`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PassportScanResult {
+    /// Идентификатор фоновой задачи паспорта.
+    pub job_id: String,
+}
+
+/// Состояние задачи `passport.scan` (`PassportJobView.state`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PassportJobState {
+    /// Паспорт строится.
+    #[default]
+    Running,
+    /// Паспорт готов и сохранён в кэше сети.
+    Done,
+    /// Ошибка выполнения (без секретов).
+    Failed,
+}
+
+/// Прогресс/итог задачи `passport.scan` для `get_state.passport_job` (без секретов).
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PassportJobView {
+    /// Идентификатор задачи (`passport-<pid>-<n>`).
+    pub job_id: String,
+    /// Состояние задачи.
+    pub state: PassportJobState,
+    /// Быстрый режим.
+    pub fast: bool,
+    /// Включены ли цели из «Моих сайтов».
+    pub include_custom: bool,
+    /// Текущий/последний этап (`scan`/`classify`/`save`/`done`/`error`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub stage: Option<String>,
+    /// Сколько целей уже проверено.
+    pub done: u32,
+    /// Всего целей в паспорте.
+    pub total: u32,
+    /// Прогресс 0..=100.
+    pub percent: u8,
+    /// Время старта задачи (RFC3339 UTC).
+    pub started_at: String,
+    /// Время завершения задачи (RFC3339 UTC), если завершена.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub finished_at: Option<String>,
+    /// Безопасный краткий итог/причина (без секретов).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
+}
+
+/// Событие `passport.progress`: прогресс задачи паспорта (≤ 4 Гц).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PassportProgressEvent {
+    /// Идентификатор задачи.
+    pub job_id: String,
+    /// Этап (`scan`/`classify`/`save`/`done`).
+    pub stage: String,
+    /// Сколько целей уже проверено.
+    pub done: u32,
+    /// Всего целей.
+    pub total: u32,
+    /// Прогресс 0..=100.
+    pub percent: u8,
+}
+
+/// Событие `passport.result`: готовый отчёт паспорта.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PassportResultEvent {
+    /// Готовый отчёт (сохранён в кэше текущей сети).
+    pub report: PassportReport,
+}
+
+/// Событие `passport.error`: ошибка задачи паспорта (без секретов).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PassportErrorEvent {
+    /// Идентификатор задачи.
+    pub job_id: String,
+    /// Безопасное сообщение об ошибке по-русски.
+    pub message: String,
+}
+
+/// Параметры `passport.get` (`{}`).
+pub type PassportGetParams = EmptyParams;
+
+/// Результат `passport.get`: последний отчёт текущей сети и история (сводки).
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PassportGetResult {
+    /// Последний отчёт паспорта текущей сети (если есть).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub report: Option<PassportReport>,
+    /// История паспортов текущей сети (сводки, свежие первыми).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub history: Vec<PassportHistoryEntry>,
+}
+
+/// Параметры `passport.export`.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PassportExportParams {
+    /// Формат экспорта (`json` по умолчанию или `txt`).
+    pub format: PassportExportFormat,
+}
+
+/// Результат `passport.export` (без секретов).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PassportExportResult {
+    /// Формат экспорта.
+    pub format: PassportExportFormat,
+    /// Содержимое отчёта (JSON или читаемый текст).
+    pub content: String,
+    /// Безопасное имя файла (`passport-<ts>.json|txt`).
+    pub filename: String,
+}
+
+/// Параметры `passport.invalidate` (`{}`).
+pub type PassportInvalidateParams = EmptyParams;
+
+/// Результат `passport.invalidate` (`{removed}`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PassportInvalidateResult {
+    /// Был ли удалён кэш текущей сети.
+    pub removed: bool,
+}
+
 /// Параметры `optimize.plan`.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(default)]
@@ -1789,6 +1937,14 @@ pub mod methods {
     pub const DNS_POISON_CHECK: &str = "dns.poison_check";
     /// `dns.benchmark` — синхронный DNS-бенчмарк (системный + DoH).
     pub const DNS_BENCHMARK: &str = "dns.benchmark";
+    /// `passport.scan` — запуск «Интернет-паспорта» в фоне (M6.2).
+    pub const PASSPORT_SCAN: &str = "passport.scan";
+    /// `passport.get` — последний паспорт текущей сети и история.
+    pub const PASSPORT_GET: &str = "passport.get";
+    /// `passport.export` — экспорт последнего паспорта (json/txt).
+    pub const PASSPORT_EXPORT: &str = "passport.export";
+    /// `passport.invalidate` — очистить кэш паспорта текущей сети.
+    pub const PASSPORT_INVALIDATE: &str = "passport.invalidate";
 }
 
 /// Имена событий IPC.
@@ -1813,6 +1969,12 @@ pub mod events {
     pub const OPTIMIZE_STATE: &str = "optimize.state";
     /// `dns.state` — изменение статуса DNS-щита (`{status}`).
     pub const DNS_STATE: &str = "dns.state";
+    /// `passport.progress` — прогресс задачи паспорта.
+    pub const PASSPORT_PROGRESS: &str = "passport.progress";
+    /// `passport.result` — готовый паспорт (`{report}`).
+    pub const PASSPORT_RESULT: &str = "passport.result";
+    /// `passport.error` — ошибка задачи паспорта (`{job_id, message}`).
+    pub const PASSPORT_ERROR: &str = "passport.error";
 }
 
 #[cfg(test)]
@@ -2276,6 +2438,7 @@ mod tests {
             previous_scenario: None,
             strategy_composition: None,
             dns_guard: None,
+            passport_job: None,
         };
 
         let value = serde_json::to_value(&result).unwrap();
@@ -2977,6 +3140,150 @@ mod tests {
         let subscribe: SubscribeParams =
             serde_json::from_value(json!({"topics": ["metrics"]})).unwrap();
         assert_eq!(subscribe.topics, vec![SubscribeTopic::Metrics]);
+    }
+
+    #[test]
+    fn passport_types_events_and_methods_serde() {
+        assert_eq!(methods::PASSPORT_SCAN, "passport.scan");
+        assert_eq!(methods::PASSPORT_GET, "passport.get");
+        assert_eq!(methods::PASSPORT_EXPORT, "passport.export");
+        assert_eq!(methods::PASSPORT_INVALIDATE, "passport.invalidate");
+        assert_eq!(events::PASSPORT_PROGRESS, "passport.progress");
+        assert_eq!(events::PASSPORT_RESULT, "passport.result");
+        assert_eq!(events::PASSPORT_ERROR, "passport.error");
+        assert_eq!(
+            serde_json::to_value(SubscribeTopic::Passport).unwrap(),
+            json!("passport")
+        );
+        let subscribe: SubscribeParams =
+            serde_json::from_value(json!({"topics": ["passport"]})).unwrap();
+        assert_eq!(subscribe.topics, vec![SubscribeTopic::Passport]);
+
+        let params: PassportScanParams = serde_json::from_value(json!({})).unwrap();
+        assert!(!params.fast);
+        assert!(!params.include_custom);
+        let params = PassportScanParams {
+            include_custom: true,
+            fast: true,
+        };
+        assert_eq!(
+            serde_json::to_value(&params).unwrap(),
+            json!({"include_custom": true, "fast": true})
+        );
+        assert_eq!(
+            serde_json::from_value::<PassportScanParams>(
+                json!({"include_custom": true, "fast": false})
+            )
+            .unwrap(),
+            PassportScanParams {
+                include_custom: true,
+                fast: false
+            }
+        );
+
+        let job = PassportJobView {
+            job_id: "passport-1-1".into(),
+            state: PassportJobState::Running,
+            fast: true,
+            include_custom: false,
+            stage: Some("classify".into()),
+            done: 2,
+            total: 7,
+            percent: 28,
+            started_at: "2026-12-31T10:00:00Z".into(),
+            finished_at: None,
+            message: None,
+        };
+        let value = serde_json::to_value(&job).unwrap();
+        assert_eq!(value["state"], "running");
+        assert_eq!(value["fast"], true);
+        assert_eq!(value["done"], 2);
+        assert_eq!(value["total"], 7);
+        assert!(value.get("finished_at").is_none());
+        assert_eq!(
+            serde_json::from_value::<PassportJobView>(value).unwrap(),
+            job
+        );
+        let minimal: PassportJobView = serde_json::from_value(json!({})).unwrap();
+        assert_eq!(minimal.state, PassportJobState::Running);
+        assert_eq!(minimal.percent, 0);
+
+        let progress = PassportProgressEvent {
+            job_id: "passport-1-1".into(),
+            stage: "classify".into(),
+            done: 3,
+            total: 7,
+            percent: 42,
+        };
+        assert_eq!(
+            serde_json::to_value(&progress).unwrap(),
+            json!({
+                "job_id": "passport-1-1",
+                "stage": "classify",
+                "done": 3,
+                "total": 7,
+                "percent": 42
+            })
+        );
+        let error = PassportErrorEvent {
+            job_id: "passport-1-1".into(),
+            message: "не удалось сохранить паспорт".into(),
+        };
+        assert_eq!(
+            serde_json::from_value::<PassportErrorEvent>(serde_json::to_value(&error).unwrap())
+                .unwrap(),
+            error
+        );
+
+        let result = crate::passport::PassportReport {
+            id: "passport-1".into(),
+            generated_at: "2026-12-31T10:00:00Z".into(),
+            network_profile_id: "unknown".into(),
+            fast: true,
+            ..crate::passport::PassportReport::default()
+        };
+        let event = PassportResultEvent {
+            report: result.clone(),
+        };
+        let value = serde_json::to_value(&event).unwrap();
+        assert_eq!(value["report"]["id"], "passport-1");
+        assert_eq!(
+            serde_json::from_value::<PassportResultEvent>(value)
+                .unwrap()
+                .report,
+            result
+        );
+
+        let get: PassportGetResult = serde_json::from_value(json!({})).unwrap();
+        assert!(get.report.is_none());
+        assert!(get.history.is_empty());
+        let mut get_value = serde_json::to_value(&get).unwrap();
+        assert!(get_value.get("report").is_none());
+        assert!(get_value.get("history").is_none());
+        get_value["report"] = serde_json::to_value(&result).unwrap();
+        let parsed: PassportGetResult = serde_json::from_value(get_value).unwrap();
+        assert_eq!(parsed.report, Some(result));
+
+        let export_params: PassportExportParams = serde_json::from_value(json!({})).unwrap();
+        assert_eq!(
+            export_params.format,
+            crate::passport::PassportExportFormat::Json
+        );
+        let bad = serde_json::from_value::<PassportExportParams>(json!({"format": "pdf"}));
+        assert!(bad.is_err());
+        let export = PassportExportResult {
+            format: crate::passport::PassportExportFormat::Txt,
+            content: "Паспорт".into(),
+            filename: "passport-1.txt".into(),
+        };
+        assert_eq!(
+            serde_json::to_value(&export).unwrap(),
+            json!({"format": "txt", "content": "Паспорт", "filename": "passport-1.txt"})
+        );
+        assert_eq!(
+            serde_json::to_value(PassportInvalidateResult { removed: true }).unwrap(),
+            json!({"removed": true})
+        );
     }
 
     #[test]
